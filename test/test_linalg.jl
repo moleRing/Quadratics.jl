@@ -3,7 +3,7 @@
 # (eigendecompositions in BigFloat).
 
 const MACHINE_TYPES = (Float32, Float64, ComplexF32, ComplexF64)
-const DOUBLE_TYPES = (Double64, Complex{Double64})          # double-double: pure Julia
+const DOUBLE_TYPES = (Double64, Complex{Double64})  # double-double: pure Julia
 const HOST_BACKENDS = (FaerBackend(), LapackBackend(), JuliaBackend())
 
 linalgTolerance(T) = 1e3 * eps(real(T))
@@ -16,17 +16,21 @@ hostCases(types) = [(backend, T) for backend in HOST_BACKENDS for T in types
 
 @testset "backend selection" begin
     A, x = randn(4, 3), randn(4)
-    cpu = cpuBackend()                                   # faer, unless QUADRATICS_CPU_BACKEND says lapack
+    cpu = cpuBackend()  # faer, unless QUADRATICS_CPU_BACKEND says lapack
     @test cpu isa Union{FaerBackend, LapackBackend}
     @test linearAlgebraBackend(A) === cpu
     @test linearAlgebraBackend(A', x) === cpu
     @test linearAlgebraBackend(transpose(A), x) === cpu
     @test linearAlgebraBackend(view(A, 1:2:3, :), x[1:2]) === cpu
     @test linearAlgebraBackend(ComplexF32.(A)) === cpu
-    @test linearAlgebraBackend(big.(A)) isa JuliaBackend               # BigFloat: pure Julia
-    @test linearAlgebraBackend(Double64.(A)) isa JuliaBackend          # double-double: pure Julia
-    @test linearAlgebraBackend(A, Float32.(x)) isa JuliaBackend         # mixed element types
-    @test linearAlgebraBackend(rand(1:3, 3, 3)) isa JuliaBackend        # integers
+    # BigFloat: pure Julia
+    @test linearAlgebraBackend(big.(A)) isa JuliaBackend
+    # double-double: pure Julia
+    @test linearAlgebraBackend(Double64.(A)) isa JuliaBackend
+    # mixed element types
+    @test linearAlgebraBackend(A, Float32.(x)) isa JuliaBackend
+    # integers
+    @test linearAlgebraBackend(rand(1:3, 3, 3)) isa JuliaBackend
     @test linearAlgebraBackend(JLArray(A), JLArray(x)) isa DeviceBackend
     @test linearAlgebraBackend(JLArray(A)', JLArray(x)) isa DeviceBackend
     # The switch: process-wide, returning the previous backend.
@@ -47,18 +51,20 @@ end
         tol = linalgTolerance(T)
         A, B = rnd(rng, T, 6, 3), rnd(rng, T, 6, 4)
         copies = Quadratics._blasCopies[]
-        C = multiply(backend, A', B)                      # adjoints and plain matrices: no copy
+        C = multiply(backend, A', B)  # adjoints and plain matrices: no copy
         c = multiply(backend, A', B[:, 1])
         V = multiply(backend, view(A, 2:5, :), B[1:3, 1:2])
         @test Quadratics._blasCopies[] == copies
         @test C ≈ A' * B rtol = tol
         @test c ≈ A' * B[:, 1] rtol = tol
         @test V ≈ A[2:5, :] * B[1:3, 1:2] rtol = tol
-        strided = view(A, 1:2:5, :)                       # stride 2 down the columns
-        @test multiply(backend, strided', B[1:2:5, :]) ≈ A[1:2:5, :]' * B[1:2:5, :] rtol = tol
+        strided = view(A, 1:2:5, :)   # stride 2 down the columns
+        @test multiply(backend, strided', B[1:2:5, :]) ≈
+              A[1:2:5, :]' * B[1:2:5, :] rtol = tol
         @test Quadratics._blasCopies[] == copies + 1
         out = zeros(T, 8, 4)
-        multiply!(backend, view(out, 1:2:8, :), A[1:4, :], B[1:3, :], 2, 0)   # the output, written through a copy
+        # the output, written through a copy
+        multiply!(backend, view(out, 1:2:8, :), A[1:4, :], B[1:3, :], 2, 0)
         @test out[1:2:8, :] ≈ 2 * (A[1:4, :] * B[1:3, :]) rtol = tol
         @test all(iszero, out[2:2:8, :])
         @test Quadratics._blasCopies[] == copies + 2
@@ -66,7 +72,8 @@ end
     end
 end
 
-@testset "products: $(nameof(typeof(backend))), $T" for (backend, T) in hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat))
+@testset "products: $(nameof(typeof(backend))), $T" for (backend, T) in
+         hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat))
     rng = Xoshiro(20)
     A, B, x = rnd(rng, T, 5, 3), rnd(rng, T, 5, 4), rnd(rng, T, 5)
     tol = linalgTolerance(T)
@@ -74,18 +81,20 @@ end
     @test multiply(backend, transpose(A), B) ≈ transpose(A) * B rtol = tol
     @test multiply(backend, B', A) ≈ B' * A rtol = tol
     @test multiply(backend, A', x) ≈ A' * x rtol = tol
-    @test multiply(backend, A, multiply(backend, A', B)) ≈ A * (A' * B) rtol = tol
+    @test multiply(backend, A, multiply(backend, A', B)) ≈
+          A * (A' * B) rtol = tol
 
     # α and β: β = 0 overwrites without reading, β = 1 accumulates.
     C = fill(T(NaN), 3, 4)
     @test multiply!(backend, C, A', B, 2, 0) ≈ 2 * (A' * B) rtol = tol
     C0 = rnd(rng, T, 3, 4)
     @test multiply!(backend, copy(C0), A', B, 1, 1) ≈ A' * B + C0 rtol = tol
-    @test multiply!(backend, copy(C0), A', B, -0.5, 0.25) ≈ -0.5 * (A' * B) + 0.25 * C0 rtol = tol
+    @test multiply!(backend, copy(C0), A', B, -0.5, 0.25) ≈
+          -0.5 * (A' * B) + 0.25 * C0 rtol = tol
 
     # Strided views with non-unit strides, as operands and as destination.
     wide = rnd(rng, T, 9, 8)
-    V = view(wide, 1:2:9, 2:2:8)                               # 5 × 4, strides (2, 18)
+    V = view(wide, 1:2:9, 2:2:8)  # 5 × 4, strides (2, 18)
     @test multiply(backend, A', V) ≈ A' * Matrix(V) rtol = tol
     Cv = view(zeros(T, 7, 9), 2:4, 1:2:7)
     multiply!(backend, Cv, A', B, 1, 0)
@@ -97,7 +106,8 @@ end
     @test multiply!(backend, S, S, copy(S), 1, 0) ≈ expected rtol = tol
 
     # Empty inner dimension.
-    @test multiply!(backend, ones(T, 2, 2), zeros(T, 2, 0), zeros(T, 0, 2), 1, 3) == fill(T(3), 2, 2)
+    @test multiply!(backend, ones(T, 2, 2), zeros(T, 2, 0), zeros(T, 0, 2),
+                    1, 3) == fill(T(3), 2, 2)
     @test_throws DimensionMismatch multiply(backend, A, B)
 
     @test innerProduct(backend, x, x) ≈ dot(x, x) rtol = tol
@@ -106,7 +116,9 @@ end
     @test_throws DimensionMismatch innerProduct(backend, A, B)
 end
 
-@testset "solvers: $(nameof(typeof(backend))), $T" for (backend, T) in hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat, Complex{BigFloat}))
+@testset "solvers: $(nameof(typeof(backend))), $T" for (backend, T) in
+         hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat,
+                    Complex{BigFloat}))
     rng = Xoshiro(21)
     n = 6
     tol = linalgTolerance(T)
@@ -114,7 +126,8 @@ end
     H = randomHermitianPD(rng, T, n)
     b, B = rnd(rng, T, n), rnd(rng, T, n, 3)
 
-    @test norm(M * solveLU(backend, M, b) - b) <= tol * norm(M) * norm(solveLU(backend, M, b))
+    @test norm(M * solveLU(backend, M, b) - b) <=
+          tol * norm(M) * norm(solveLU(backend, M, b))
     X = solveLU(backend, M, B)
     @test size(X) == size(B) && norm(M * X - B) <= tol * norm(M) * norm(X)
     @test_throws SingularException solveLU(backend, T[1 2; 2 4], T[1, 1])
@@ -132,7 +145,10 @@ end
     @test_throws PosDefException choleskySolve(backend, -H, B)
 end
 
-@testset "Hermitian eigendecomposition: $(nameof(typeof(backend))), $T" for (backend, T) in hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat, Complex{BigFloat}))
+@testset "Hermitian eigendecomposition: \
+          $(nameof(typeof(backend))), $T" for (backend, T) in
+         hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat,
+                    Complex{BigFloat}))
     rng = Xoshiro(22)
     n = 7
     tol = linalgTolerance(T)
@@ -151,7 +167,9 @@ end
     @test hermitianEigen(backend, garbage)[1] ≈ values rtol = tol
 end
 
-@testset "Hermitian inertia: $(nameof(typeof(backend))), $T" for (backend, T) in hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat, Complex{BigFloat}))
+@testset "Hermitian inertia: $(nameof(typeof(backend))), $T" for (backend, T) in
+         hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat,
+                    Complex{BigFloat}))
     rng = Xoshiro(26)
     @test hermitianInertia(backend, zeros(T, 0, 0)) == (0, 0, 0)
     # Q diag(λ) Qᴴ with known signs, eigenvalues spread over four orders.
@@ -160,8 +178,9 @@ end
         Q = Matrix(qr(randn(rng, T <: Complex ? ComplexF64 : Float64, n, n)).Q)
         H = T.(Q * Diagonal(λ) * Q')
         H = (H + H') / 2
-        @test hermitianInertia(backend, H) == (count(>(0), λ), count(<(0), λ), 0)
-        garbage = copy(H)                                    # only the lower triangle is read
+        @test hermitianInertia(backend, H) ==
+              (count(>(0), λ), count(<(0), λ), 0)
+        garbage = copy(H)  # only the lower triangle is read
         n > 1 && (garbage[1, end] = T(NaN))
         @test hermitianInertia(backend, garbage) == hermitianInertia(backend, H)
     end
@@ -191,8 +210,10 @@ end
         tol = linalgTolerance(T)
         H = randomHermitianPD(rng, T, 8)
         B = rnd(rng, T, 8, 2)
-        @test hermitianEigen(backend, H)[1] ≈ hermitianEigen(JuliaBackend(), H)[1] rtol = tol
-        @test choleskySolve(backend, H, B) ≈ choleskySolve(JuliaBackend(), H, B) rtol = tol
+        @test hermitianEigen(backend, H)[1] ≈
+              hermitianEigen(JuliaBackend(), H)[1] rtol = tol
+        @test choleskySolve(backend, H, B) ≈
+              choleskySolve(JuliaBackend(), H, B) rtol = tol
         @test solveLU(backend, H, B) ≈ solveLU(JuliaBackend(), H, B) rtol = tol
     end
 end
@@ -203,14 +224,17 @@ end
     rng = Xoshiro(24)
     n = 10
     M = randn(rng, n, n - 2)
-    H = M * M' + 1e-6 * I                                    # rank n − 2 plus a small shift: cond ~1e7
+    # rank n − 2 plus a small shift: cond ~1e7
+    H = M * M' + 1e-6 * I
     b = randn(rng, n)
     xFaer = choleskySolve(H, b)
     xReference = choleskySolve(big.(H), big.(b))
     relativeError = Float64(norm(xFaer - xReference) / norm(xReference))
-    conditionNumber = Float64(maximum(hermitianEigen(big.(H))[1]) / minimum(hermitianEigen(big.(H))[1]))
+    conditionNumber = Float64(maximum(hermitianEigen(big.(H))[1]) /
+                              minimum(hermitianEigen(big.(H))[1]))
     @test relativeError <= 100 * conditionNumber * eps(Float64)
-    @test relativeError > eps(Float64)                       # the reference resolves the error
+    # the reference resolves the error
+    @test relativeError > eps(Float64)
 end
 
 @testset "device backend (JLArray)" begin
@@ -232,7 +256,8 @@ end
         Hd, bd = JLArray(H), JLArray(rnd(rng, T, 4))
         for X in (solveLU(Hd, bd), choleskySolve(Hd, bd))
             @test X isa JLArray
-            @test norm(H * Array(X) - Array(bd)) <= tol * norm(H) * norm(Array(X))
+            @test norm(H * Array(X) - Array(bd)) <=
+                  tol * norm(H) * norm(Array(X))
         end
         values, V = hermitianEigen(Hd)
         @test values isa JLArray && V isa JLArray
@@ -254,16 +279,20 @@ function structuredMatrix(family, rng, T, n)
     if family == :random                                     # well-conditioned
         M = randn(rng, T, n, n)
         return (M + M') / 2 + 2n * I
-    elseif family == :psdWall                                # eigenvalues down to ε^(1/2)/100
+    # eigenvalues down to ε^(1/2)/100
+    elseif family == :psdWall
         return withSpectrum(spread(0, log10(sqrt(eps(R))) - 2))
-    elseif family == :repeated                               # eigenvalues 1 and 2, repeated
+    # eigenvalues 1 and 2, repeated
+    elseif family == :repeated
         return withSpectrum([i <= n ÷ 2 ? 1 : 2 for i in 1:n])
-    elseif family == :badlyScaled                            # D·H·D, D from 1e-2 to 1e2
+    # D·H·D, D from 1e-2 to 1e2
+    elseif family == :badlyScaled
         M = randn(rng, T, n, n)
         D = Diagonal(T.(spread(-2, 2)))
         S = D * (M * M' + n * I) * D
         return (S + S') / 2
-    elseif family == :lagrangian                             # A_λ = diag(λ) + ssᵀ, integer s
+    # A_λ = diag(λ) + ssᵀ, integer s
+    elseif family == :lagrangian
         s = T.(rand(rng, 1:2^10, n))
         return Diagonal(T.(rand(rng, n) .+ 0.1)) + s * s'
     end
@@ -271,7 +300,8 @@ end
 
 const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
 
-@testset "structured matrices: $(nameof(typeof(backend))), $T" for (backend, T) in hostCases(MACHINE_TYPES)
+@testset "structured matrices: $(nameof(typeof(backend))), \
+          $T" for (backend, T) in hostCases(MACHINE_TYPES)
     ε = eps(real(T))
     for family in FAMILIES, n in (1, 2, 20, 100), seed in 1:2
         rng = Xoshiro(seed)
@@ -280,8 +310,8 @@ const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
         λLapack = eigvals(Hermitian(H))
         wellPosed = λLapack[1] > 0 && λLapack[end] / λLapack[1] * ε < 1e-2
 
-        # Eigendecomposition: residual, orthonormality, and agreement with LAPACK
-        # on the scale of Weyl's bound, at any conditioning.
+        # Eigendecomposition: residual, orthonormality, and agreement with
+        # LAPACK on the scale of Weyl's bound, at any conditioning.
         λ, V = hermitianEigen(backend, H)
         @test norm(H * V - V * Diagonal(λ)) <= 10n * ε * norm(H)
         @test norm(V' * V - I) <= 50n * ε
@@ -293,37 +323,47 @@ const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
             condition = λLapack[end] / λLapack[1]
             xExact = big.(H) \ big.(B)
             for x in (solveLU(backend, H, B), choleskySolve(backend, H, B))
-                @test Float64(norm(big.(x) - xExact) / norm(xExact)) <= 20 * condition * ε
+                @test Float64(norm(big.(x) - xExact) / norm(xExact)) <=
+                      20 * condition * ε
             end
         end
     end
 end
 
-@testset "structured matrices: BigFloat against LinearAlgebra's generic routines" begin
+@testset "structured matrices: BigFloat against \
+          LinearAlgebra's generic routines" begin
     for T in (BigFloat, Complex{BigFloat}), family in FAMILIES, n in (1, 5, 20)
         rng = Xoshiro(1)
-        H64 = structuredMatrix(family, rng, T <: Complex ? ComplexF64 : Float64, n)
+        H64 = structuredMatrix(family, rng, T <: Complex ? ComplexF64 : Float64,
+                               n)
         H, B = T.(H64), T.(randn(rng, n, 2))
         ε = eps(BigFloat)
         condition = cond(H64)
-        @test Float64(norm(solveLU(JuliaBackend(), H, B) - H \ B) / norm(H \ B)) <= 20 * condition * ε
-        @test Float64(norm(choleskySolve(JuliaBackend(), H, B) - cholesky(Hermitian(H)) \ B) / norm(H \ B)) <= 20 * condition * ε
+        @test Float64(norm(solveLU(JuliaBackend(), H, B) - H \ B) /
+                      norm(H \ B)) <= 20 * condition * ε
+        @test Float64(norm(choleskySolve(JuliaBackend(), H, B) -
+                           cholesky(Hermitian(H)) \ B) / norm(H \ B)) <=
+              20 * condition * ε
         λ, V = hermitianEigen(JuliaBackend(), H)
         @test norm(H * V - V * Diagonal(λ)) <= 10n * ε * norm(H)
         @test norm(V' * V - I) <= 50n * ε
-        # LinearAlgebra has no BigFloat eigensolver, so compare with Float64 LAPACK.
-        @test Float64(maximum(abs, λ - eigvals(Hermitian(H64)))) <= 10n * eps(Float64) * norm(H64)
+        # LinearAlgebra has no BigFloat eigensolver, so compare with Float64
+        # LAPACK.
+        @test Float64(maximum(abs, λ - eigvals(Hermitian(H64)))) <=
+              10n * eps(Float64) * norm(H64)
     end
 end
 
-@testset "structured matrices: double-double against BigFloat, $T" for T in DOUBLE_TYPES
-    # No LAPACK in double-double, so the references are BigFloat: LinearAlgebra's
-    # generic LU for solves, and the (separately validated) BigFloat Jacobi
-    # method for eigenvalues.
+@testset "structured matrices: double-double \
+          against BigFloat, $T" for T in DOUBLE_TYPES
+    # No LAPACK in double-double, so the references are BigFloat:
+    # LinearAlgebra's generic LU for solves, and the (separately validated)
+    # BigFloat Jacobi method for eigenvalues.
     ε = eps(real(T))
     for family in FAMILIES, n in (1, 2, 20, 40)
         rng = Xoshiro(1)
-        H = T.(structuredMatrix(family, rng, T <: Complex ? ComplexF64 : Float64, n))
+        H = T.(structuredMatrix(family, rng,
+                                T <: Complex ? ComplexF64 : Float64, n))
         B = T.(randn(rng, n, 2))
         λExact = hermitianEigen(JuliaBackend(), big.(H))[1]
 
@@ -336,7 +376,8 @@ end
         if λExact[1] > 0 && condition * ε < 1e-2
             xExact = big.(H) \ big.(B)
             for x in (solveLU(H, B), choleskySolve(H, B))
-                @test Float64(norm(big.(x) - xExact) / norm(xExact)) <= 20 * condition * ε
+                @test Float64(norm(big.(x) - xExact) / norm(xExact)) <=
+                      20 * condition * ε
             end
         end
     end
@@ -345,7 +386,8 @@ end
 @testset "precision ladder: Float64 fails where double-double succeeds" begin
     # The 12 × 12 Hilbert matrix, stored in Float64, has condition number
     # ~1.7e16: past what Float64 can resolve (cond·ε ≈ 4), well within
-    # double-double (cond·ε ≈ 1e-15). The reference is exact for the stored matrix.
+    # double-double (cond·ε ≈ 1e-15). The reference is exact for the stored
+    # matrix.
     n = 12
     H = [1 / (i + j - 1) for i in 1:n, j in 1:n]
     b = ones(n)
@@ -353,7 +395,8 @@ end
     condition = Float64(cond(big.(H)))
     relativeError(x) = Float64(norm(big.(x) - xExact) / norm(xExact))
     errorFloat64 = relativeError(solveLU(H, b))                          # faer
-    errorDouble64 = relativeError(solveLU(Double64.(H), Double64.(b)))  # pure Julia
+    # pure Julia
+    errorDouble64 = relativeError(solveLU(Double64.(H), Double64.(b)))
     @test errorDouble64 <= 20 * condition * eps(Double64)
     @test errorFloat64 > 1000 * errorDouble64
 end

@@ -1,55 +1,51 @@
 # The pointwise part P = D + Ξ and its factorization at a shift σ,
 #
-#     P − σ = T D_T Tᴴ,   D_T real diagonal,   T nonsingular.
+#     P − σ = T D_T Tᴴ,   D_T real diagonal,   T nonsingular
 #
-# Design: docs/design-notes.md §7 (couplings) and §9 (the factor basis).
+# (developer notes §5). The types are in src/types.jl.
 #
 # Couplings join coordinates of different blocks into components; after a
 # permutation P is block diagonal, one block per component, and uncoupled
-# coordinates are 1 × 1 blocks. The factorization is Bunch–Kaufman's LBLᴴ, with
-# every 2 × 2 pivot, and every block left over at a root (below), diagonalized
-# by its eigendecomposition, so that D_T is diagonal. By Sylvester's law of
+# coordinates are 1 × 1 blocks. The factorization is Bunch–Kaufman's LBLᴴ,
+# with every 2 × 2 pivot, and every block left over at a root, diagonalized by
+# its eigendecomposition, so that D_T is diagonal. By Sylvester's law of
 # inertia D_T has the inertia of P − σ, and in the coordinates z = Tᴴx the
-# quadratic is diagonal plus factored again, D_T for D − σ and T⁻¹U for U: the
-# factor basis, where the direct methods of §9 apply unchanged.
+# quadratic is diagonal plus factored again, D_T for D − σ and T⁻¹U for U:
+# the factor basis, where the direct methods apply unchanged.
 #
-# Two paths, by component size:
+# Two paths, by the size of a component:
+#
 # - pairs (two coordinates, from one coupling between two blocks): one 2 × 2
 #   pivot each, diagonalized in closed form, batched along the pairs on the
-#   device. It does not depend on σ: the pairs are factored once per call, and
-#   a quadratic whose components are all pairs is factored shift-invariantly;
+#   device. It holds for every σ, so the pairs are factored once per call;
 # - larger components: a sparse multifrontal LBLᴴ on the host. An approximate
-#   minimum degree ordering (faer) and the elimination tree give the fronts.
-#   Each front eliminates its fully summed variables with threshold pivoting
-#   (1 × 1 and 2 × 2 pivots, every multiplier at most 1/u) and passes those that
-#   fail the test on to its parent (delayed pivots). Variables still delayed at
-#   a root form a small dense block, diagonalized by an eigendecomposition.
+#   minimum degree ordering and the elimination tree give the fronts. Each
+#   front eliminates its fully summed variables with threshold pivoting
+#   (1 × 1 and 2 × 2 pivots, every multiplier at most 1/u) and passes those
+#   that fail the test on to its parent (delayed pivots); variables still
+#   delayed at a root form a small dense block, diagonalized by an
+#   eigendecomposition.
 #
 # faer's own sparse LBLᵀ (0.24.4) pivots only within supernodes and runs an
 # unpivoted LDLᵀ when its symbolic analysis picks the simplicial form, so it
 # cannot certify the inertia of an indefinite P − σ; the elimination here is
-# Julia, with faer for the ordering, the eigendecompositions and large products.
-#
-# Nothing numerical is kept between calls: the structure (components, the
-# ordering, the fronts) depends only on the coupling patterns and is built with
-# the quadratic, and the factorization is recomputed for each call (and, for
-# the sparse part, each shift).
+# Julia, with faer (or SuiteSparse) for the ordering and the dense
+# eigendecompositions. Nothing numerical is kept between calls: the structure
+# depends only on the coupling patterns and is built with the quadratic, and
+# the factorization is recomputed for each call (and, for the sparse part,
+# each shift).
 
-# The number of variables a chunk collects before it closes, at a component's
-# end: enough work per task for threads to pay off, and enough chunks for
-# several threads at level one (10² chunks at 4 × 10⁵ coordinates). Speed only:
-# the results do not depend on it, nor on the number of threads.
+# The number of variables a chunk collects before it closes, at the end of a
+# component: enough work per task for threads to pay off, and enough chunks
+# for several threads at level one (10² chunks at 4 × 10⁵ coordinates). Speed
+# only: the results depend neither on it nor on the number of threads.
 const _CHUNK_VARIABLES = 4096
 
 # Supernodes merge into their parents while the merged front has at most this
 # many columns: small components become one dense front each (full freedom to
-# pivot), and large ones get fewer, larger fronts, at the cost of some explicit
-# zeros.
+# pivot), and large ones get fewer, larger fronts, at the cost of some
+# explicit zeros.
 const _RELAXED_COLUMNS = 16
-
-# The file runs from what the rest of the package calls (the factorization
-# method, the structure, the factorization of P − σ and the maps T, Tᴴ, T⁻¹,
-# T⁻ᴴ) to the machinery behind it; the types are in src/types.jl.
 
 # -----------------------------------------------------------------------------
 # The factorization method
@@ -58,53 +54,53 @@ const _RELAXED_COLUMNS = 16
 """
     PointwiseFactorization(; pivotThreshold = (1 + √17)/8)
 
-How the solvers factor the pointwise part, P − σ = T D_T Tᴴ, for a quadratic
+How the solvers factor the pointwise part, P − σ = T D_T Tᴴ, of a quadratic
 with couplings (see [`PointwiseStructure`](@ref)):
 
-- `pivotThreshold` (u, in (0, 1]; default Bunch–Kaufman's α = (1 + √17)/8 ≈
-  0.64): in the sparse factorization a 1 × 1 pivot p is accepted when |p| ≥ u·γ,
-  with γ the largest other entry of its column in the front, and a 2 × 2 pivot
-  P when |P⁻¹|·(γ₁, γ₂)ᵀ ≤ 1/u entrywise (Duff and Reid's test, γ₁ and γ₂ the
-  largest entries of its columns outside it); either way every multiplier in L
-  is at most 1/u in modulus. Pivots that fail are delayed to the parent front,
-  and those still left at a root are diagonalized by an eigendecomposition.
-  Every error made in the factor basis is amplified by cond(T), which u
-  controls: on random sparse components of about 100 coordinates, with shifts
-  across the spectrum, cond(T) reached 10⁷ at the usual sparse default u = 0.1
-  and stayed at most 160 for u ≥ 0.5, with almost no delayed pivots.
+- `pivotThreshold` (u, in (0, 1]; by default Bunch–Kaufman's α ≈ 0.64): in
+  the sparse factorization a 1 × 1 pivot p is accepted when |p| ≥ u·γ, with γ
+  the largest other entry of its column in the front, and a 2 × 2 pivot P
+  when |P⁻¹|·(γ₁, γ₂)ᵀ ≤ 1/u entrywise (Duff and Reid's test, γ₁ and γ₂ the
+  largest entries of its columns outside it), so that every multiplier in L
+  is at most 1/u. Pivots that fail are delayed to the parent front, and those
+  left at a root are diagonalized by an eigendecomposition. Every error made
+  in the factor basis is amplified by cond(T), which u controls: on random
+  sparse components of about 100 coordinates, with shifts across the
+  spectrum, cond(T) reached 10⁷ at the usual sparse u = 0.1 and stayed below
+  160 for u ≥ 0.5, with almost no delayed pivots.
 
-Pairs need no threshold: each is one 2 × 2 pivot, diagonalized in closed form,
-which holds for every shift (T = Q unitary on the pair, D_T = μ − σ).
-
-Each factorization carries its backward error, ‖(P − σ) − T D_T Tᴴ‖ relative to
-‖P − σ‖: exact (entrywise) for the pairs, and estimated from a product with a
-random vector for the sparse part. The solvers report the largest as
-`factorizationError`.
+Pairs need no threshold: each is one 2 × 2 pivot, diagonalized in closed form
+for every shift (T = Q unitary on the pair, D_T = μ − σ). Each factorization
+carries its backward error, ‖(P − σ) − T D_T Tᴴ‖ relative to ‖P − σ‖, exact
+for the pairs and estimated from a product with a random vector for the
+sparse part; the solvers report the largest as `factorizationError`.
 """
-PointwiseFactorization(; pivotThreshold = _bunchKaufmanα(Float64))::PointwiseFactorization =
+PointwiseFactorization(; pivotThreshold = _bunchKaufmanα(Float64)
+                       )::PointwiseFactorization =
     PointwiseFactorization(pivotThreshold)
 
 # -----------------------------------------------------------------------------
-# Structure (from the patterns, built with the quadratic)
+# The structure (from the patterns, built with the quadratic)
 # -----------------------------------------------------------------------------
 
 function Base.show(io::IO, structure::PointwiseStructure)::Nothing
     larger = structure.sparse === nothing ? 0 : structure.sparse.components
-    print(io, "PointwiseStructure(", _pairCount(structure.pairs), " pairs, ", larger,
-          " larger components; largest ", structure.largest, ")")
+    print(io, "PointwiseStructure(", _pairCount(structure.pairs), " pairs, ",
+          larger, " larger components; largest ", structure.largest, ")")
 end
 
 # The structure for the couplings (placed, with global indices) and factor
 # groups of a quadratic on `layout`; `like` is a device array for the index
 # arrays. Every coupled entry joins coordinates r < c (block k precedes block
 # l); a component is named by its smallest coordinate, its root.
-function _pointwiseStructure(layout::BlockLayout, couplings, groups, like)::PointwiseStructure
+function _pointwiseStructure(layout::BlockLayout, couplings, groups,
+                             like)::PointwiseStructure
     n = _dimension(layout)
     TI = typeof(_onDeviceOf(like, Int[]))
     entryRows = [layout.offsets[x.k] .+ x.rows for x in couplings]
     entryCols = [layout.offsets[x.l] .+ x.cols for x in couplings]
     root = _componentRoots(n, entryRows, entryCols)
-    sizes = zeros(Int, n)                                # of each component, at its root
+    sizes = zeros(Int, n)                      # of each component, at its root
     for r in root
         r > 0 && (sizes[r] += 1)
     end
@@ -120,34 +116,48 @@ function _pointwiseStructure(layout::BlockLayout, couplings, groups, like)::Poin
     pairOf = zeros(Int, n)
     pairOf[pairFirst] .= eachindex(pairFirst)
     pairOf[pairSecond] .= eachindex(pairFirst)
-    entries = Tuple{TI, TI}[(joined = findall(>(0), view(pairOf, rows));
-                             (_onDeviceOf(like, joined), _onDeviceOf(like, pairOf[rows[joined]])))
-                            for rows in entryRows]
-    pairs = _Pairs{TI}(_indexSet(like, pairFirst), _indexSet(like, pairSecond), entries)
+    entries = Tuple{TI, TI}[
+        (joined = findall(>(0), view(pairOf, rows));
+         (_onDeviceOf(like, joined), _onDeviceOf(like, pairOf[rows[joined]])))
+        for rows in entryRows]
+    pairs = _Pairs{TI}(_indexSet(like, pairFirst), _indexSet(like, pairSecond),
+                       entries)
 
     larger = [i for i in 1:n if root[i] > 0 && sizes[root[i]] >= 3]
-    sparse = isempty(larger) ? nothing : _sparseStructure(layout, couplings, larger, root, like)
+    sparse = isempty(larger) ? nothing :
+             _sparseStructure(layout, couplings, larger, root, like)
 
-    blockOf = reduce(vcat, (fill(k, size) for (k, size) in enumerate(layout.sizes)); init = Int[])
-    sparseOf = zeros(Int, n)                             # the local variable of a coordinate
-    sparse === nothing || (sparseOf[sparse.coordinates] .= eachindex(sparse.coordinates))
-    closures = _GroupClosure{TI}[_groupClosure(layout, group.support, blockOf, pairFirst, pairSecond, pairOf,
-                                               sparse, sparseOf, like) for group in something(groups, ())]
-    return PointwiseStructure{TI}(maximum(sizes; init = 0), count(>(0), root), pairs, sparse, closures)
+    blockOf = reduce(vcat, (fill(k, size)
+                            for (k, size) in enumerate(layout.sizes));
+                     init = Int[])
+    sparseOf = zeros(Int, n)            # the local variable of a coordinate
+    sparse === nothing ||
+        (sparseOf[sparse.coordinates] .= eachindex(sparse.coordinates))
+    closures = _GroupClosure{TI}[
+        _groupClosure(layout, group.support, blockOf, pairFirst, pairSecond,
+                      pairOf, sparse, sparseOf, like)
+        for group in something(groups, ())]
+    return PointwiseStructure{TI}(maximum(sizes; init = 0), count(>(0), root),
+                                  pairs, sparse, closures)
 end
 
 # -----------------------------------------------------------------------------
 # The factorization of P − σ
 # -----------------------------------------------------------------------------
 
-# Factor P − σ. `pairs` passes in the pairs' eigendecompositions from an earlier
-# call (they do not depend on σ).
-function _factorPointwise(q::Quadratic{T}, σ::Real, method::PointwiseFactorization;
-                          workspace::Workspace = Workspace(), pairs = _pairEigen(q, workspace))::_PointwiseFactor where {T}
+# Factor P − σ. `pairs` passes in the pairs' eigendecompositions from an
+# earlier call (they do not depend on σ).
+function _factorPointwise(q::Quadratic{T}, σ::Real,
+                          method::PointwiseFactorization;
+                          workspace::Workspace = Workspace(),
+                          pairs = _pairEigen(q, workspace)
+                          )::_PointwiseFactor where {T}
     structure = q.pointwise
     RealT = real(T)
     σ = RealT(σ)
-    D = q.D === nothing ? fill!(_scratch(workspace, :zeroDiagonal, _prototype(q), RealT, q.n), 0) : q.D.diag
+    D = q.D === nothing ?
+        fill!(_scratch(workspace, :zeroDiagonal, _prototype(q), RealT, q.n),
+              0) : q.D.diag
     d = (_scratch(workspace, :factorD, D, RealT, q.n) .= D .- σ)
     backward = 0.0
     if pairs !== nothing
@@ -158,12 +168,15 @@ function _factorPointwise(q::Quadratic{T}, σ::Real, method::PointwiseFactorizat
     sparse = nothing
     if structure.sparse !== nothing
         s = structure.sparse
-        dHost = (_scratch(workspace, :sparseD, s.coordinates, RealT, length(s.coordinates)) .=
+        dHost = (_scratch(workspace, :sparseD, s.coordinates, RealT,
+                          length(s.coordinates)) .=
                      _hostRows(D, s.deviceCoordinates))
         ξHost = [_onHost(x.ξ) for x in q.couplings]
-        sparse = _sparseFactor(s, dHost, ξHost, σ, method.pivotThreshold, T, workspace)
+        sparse = _sparseFactor(s, dHost, ξHost, σ, method.pivotThreshold, T,
+                               workspace)
         view(d, s.deviceCoordinates) .= _readableOn(d, sparse.d)
-        backward = max(backward, _sparseBackwardError(s, sparse, dHost, ξHost, σ, T, workspace))
+        backward = max(backward, _sparseBackwardError(s, sparse, dHost, ξHost,
+                                                      σ, T, workspace))
     end
     return _PointwiseFactor(Float64(σ), d, pairs, sparse, backward)
 end
@@ -172,47 +185,53 @@ end
 # only pairs, whose factorization does not depend on σ.
 _shiftInvariant(q::Quadratic)::Bool = q.pointwise.sparse === nothing
 
-# Inertia of D_T (that of P − σ): (i₊, i₋, i₀).
+# The inertia of D_T (that of P − σ): (i₊, i₋, i₀).
 _inertia(factor::_PointwiseFactor)::NTuple{3, Int} =
     (count(>(0), factor.d), count(<(0), factor.d), count(iszero, factor.d))
 
 # The element type of T.
 _eltype(factor::_PointwiseFactor)::Type =
-    factor.sparse !== nothing ? _eltype(factor.sparse) : factor.pairs !== nothing ? eltype(factor.pairs.φ) : eltype(factor.d)
+    factor.sparse !== nothing ? _eltype(factor.sparse) :
+    factor.pairs !== nothing ? eltype(factor.pairs.φ) : eltype(factor.d)
 (_eltype(::_SparseFactor{T})::Type{T}) where {T} = T
 
 # -----------------------------------------------------------------------------
 # Pairs: one 2 × 2 pivot each, diagonalized in closed form
 # -----------------------------------------------------------------------------
 #
-# A pair is factored as a single 2 × 2 pivot, diagonalized: P_p = Q_p diag(μ₁, μ₂)
-# Q_pᴴ, Q_p unitary. Then P_p − σ = Q_p diag(μ₁ − σ, μ₂ − σ) Q_pᴴ for every σ: the
-# pairs are factored once per call, whatever shifts the solvers need, T is
-# unitary on them (cond(T) = 1), and the Lanczos congruence there is the
-# spectral one. A quadratic whose components are all pairs is factored
-# shift-invariantly. Each pair is diagonalized by `_eigen2` (src/linalg).
+# A pair is factored as a single 2 × 2 pivot, diagonalized:
+# P_p = Q_p diag(μ₁, μ₂) Q_pᴴ with Q_p unitary, so that
+# P_p − σ = Q_p diag(μ₁ − σ, μ₂ − σ) Q_pᴴ for every σ. The pairs are factored
+# once per call, whatever shifts the solvers need, T is unitary on them
+# (cond(T) = 1), and the Lanczos congruence there is the spectral one. Each
+# pair is diagonalized by `_eigen2` (src/linalg/backends.jl).
 
-# The eigendecompositions of all pairs (`_PairEigen`, src/types.jl), or
-# nothing when there are none: one batched closed form on the device, with the
-# largest backward error.
-function _pairEigen(q::Quadratic{T}, workspace::Workspace = Workspace())::Union{Nothing, _PairEigen} where {T}
+# The eigendecompositions of all pairs (`_PairEigen`), or nothing when there
+# are none: one batched closed form on the device, with the largest backward
+# error.
+function _pairEigen(q::Quadratic{T}, workspace::Workspace = Workspace()
+                    )::Union{Nothing, _PairEigen} where {T}
     pairs = q.pointwise.pairs
     N = _pairCount(pairs)
     N == 0 && return nothing
     RealT = real(T)
-    D = q.D === nothing ? fill!(_scratch(workspace, :zeroDiagonal, _prototype(q), RealT, q.n), 0) : q.D.diag
-    # The eigendecompositions go into the workspace, where they serve the whole
-    # call; the intermediates are temporaries, freed (and their memory reused)
-    # as the call goes on.
+    D = q.D === nothing ?
+        fill!(_scratch(workspace, :zeroDiagonal, _prototype(q), RealT, q.n),
+              0) : q.D.diag
+    # The eigendecompositions go into the workspace, where they serve the
+    # whole call; the intermediates are temporaries, freed (and their memory
+    # reused) as the call goes on.
     ξ = fill!(similar(D, T, N), 0)
     for (x, (entries, columns)) in zip(q.couplings, pairs.entries)
         view(ξ, columns) .+= view(x.ξ, entries)
     end
-    a, c = _denseRows(D, pairs.first), _denseRows(D, pairs.second)    # read twice
+    a, c = _denseRows(D, pairs.first), _denseRows(D, pairs.second)  # read twice
     values = _eigen2.(a, c, ξ)
     vector(role, S)::AbstractVector = _scratch(workspace, role, D, S, N)
-    μ₁, μ₂ = (vector(:pairμ₁, RealT) .= _part.(values, Val(1))), (vector(:pairμ₂, RealT) .= _part.(values, Val(2)))
-    cs, sn = (vector(:pairCs, RealT) .= _part.(values, Val(3))), (vector(:pairSn, RealT) .= _part.(values, Val(4)))
+    μ₁ = (vector(:pairμ₁, RealT) .= _part.(values, Val(1)))
+    μ₂ = (vector(:pairμ₂, RealT) .= _part.(values, Val(2)))
+    cs = (vector(:pairCs, RealT) .= _part.(values, Val(3)))
+    sn = (vector(:pairSn, RealT) .= _part.(values, Val(4)))
     φ = (vector(:pairφ, T) .= _part.(values, Val(5)))
     backward = Float64(maximum(_pairResidual.(a, c, ξ, μ₁, μ₂, cs, sn, φ)))
     return _PairEigen(μ₁, μ₂, cs, sn, φ, backward)
@@ -227,69 +246,86 @@ end
 # type `_transformEltype`). Uncoupled rows are copied exactly; on the pairs
 # T = Q is unitary (T⁻¹ = Tᴴ = Qᴴ, T⁻ᴴ = T = Q); the sparse part's rows go
 # through the factorization on the host, in a block from the workspace.
-_transform(factor::_PointwiseFactor, structure::PointwiseStructure, X::AbstractVecOrMat, which::Symbol)::AbstractVecOrMat =
-    _transform!(similar(X, _transformEltype(factor, X)), factor, structure, X, which)
+_transform(factor::_PointwiseFactor, structure::PointwiseStructure,
+           X::AbstractVecOrMat, which::Symbol)::AbstractVecOrMat =
+    _transform!(similar(X, _transformEltype(factor, X)), factor, structure,
+                X, which)
 
-_transformEltype(factor::_PointwiseFactor, T::Type)::Type = promote_type(T, _eltype(factor))
-_transformEltype(factor::_PointwiseFactor, X::AbstractArray)::Type = _transformEltype(factor, eltype(X))
+_transformEltype(factor::_PointwiseFactor, T::Type)::Type =
+    promote_type(T, _eltype(factor))
+_transformEltype(factor::_PointwiseFactor, X::AbstractArray)::Type =
+    _transformEltype(factor, eltype(X))
 
-function _transform!(Y::AbstractVecOrMat, factor::_PointwiseFactor, structure::PointwiseStructure,
-                     X::AbstractVecOrMat, which::Symbol, workspace::Workspace = Workspace())::AbstractVecOrMat
+function _transform!(Y::AbstractVecOrMat, factor::_PointwiseFactor,
+                     structure::PointwiseStructure, X::AbstractVecOrMat,
+                     which::Symbol,
+                     workspace::Workspace = Workspace())::AbstractVecOrMat
     T = eltype(Y)
-    structure.coupled < size(X, 1) && (Y .= X)          # every row is written below otherwise
+    # Every row is written below otherwise.
+    structure.coupled < size(X, 1) && (Y .= X)
     if factor.pairs !== nothing
         p = factor.pairs
-        _rotatePairs!(Y, X, structure.pairs.first, structure.pairs.second, p.cs, p.sn, p.φ,
-                      which in (:inverse, :adjoint))
+        _rotatePairs!(Y, X, structure.pairs.first, structure.pairs.second,
+                      p.cs, p.sn, p.φ, which in (:inverse, :adjoint))
     end
     if factor.sparse !== nothing
         rows = structure.sparse.deviceCoordinates
-        H = _scratch(workspace, :sparseRows, factor.sparse.d, T, length(rows), size(X, 2))
+        H = _scratch(workspace, :sparseRows, factor.sparse.d, T, length(rows),
+                     size(X, 2))
         H .= _hostRows(X, rows)
         which === :inverse ? _sparseForward!(factor.sparse, H) :
         which === :inverseAdjoint ? _sparseBackward!(factor.sparse, H) :
-        which === :multiply ? _sparseMultiply!(factor.sparse, H) : _sparseMultiplyAdjoint!(factor.sparse, H)
+        which === :multiply ? _sparseMultiply!(factor.sparse, H) :
+                              _sparseMultiplyAdjoint!(factor.sparse, H)
         _rowView(Y, rows) .= _readableOn(Y, X isa AbstractVector ? vec(H) : H)
     end
     return Y
 end
 
-# A factor group in the factor basis, T⁻¹E_gU_g on the rows of its closure, in
-# two steps. `_groupOnPairs`, which does not depend on the shift: U_g's rows
-# copied into place (exact, and all that is needed on uncoupled coordinates)
-# and rotated on the pairs it touches. `_groupInFactorBasis`, at each shift:
-# T⁻¹ on the sparse components it touches, in a copy.
-function _groupOnPairs(pairs, closure::_GroupClosure, group, layout::BlockLayout,
-                       workspace::Workspace = Workspace(), g = 1)::AbstractMatrix
+# A factor group in the factor basis, T⁻¹E_gU_g on the rows of its closure,
+# in two steps. `_groupOnPairs`, which does not depend on the shift: U_g's
+# rows copied into place (exact, and all that is needed on uncoupled
+# coordinates) and rotated on the pairs it touches. `_groupInFactorBasis`, at
+# each shift: T⁻¹ on the sparse components it touches, in a copy.
+function _groupOnPairs(pairs, closure::_GroupClosure, group,
+                       layout::BlockLayout, workspace::Workspace = Workspace(),
+                       g = 1)::AbstractMatrix
     closure.trivial && return group.U
     U = group.U
-    Z = fill!(_scratch(workspace, (:onPairs, g), U, eltype(U), _supportSize(layout, closure.support), size(U, 2)), 0)
+    Z = fill!(_scratch(workspace, (:onPairs, g), U, eltype(U),
+                       _supportSize(layout, closure.support), size(U, 2)), 0)
     for (from, to) in closure.copies
         view(Z, to, :) .= view(U, from, :)
     end
     if length(closure.pairColumns) > 0
         columns = closure.pairColumns
-        _rotatePairs!(Z, Z, closure.pairFirstRows, closure.pairSecondRows, view(pairs.cs, columns),
-                      view(pairs.sn, columns), view(pairs.φ, columns), true)
+        _rotatePairs!(Z, Z, closure.pairFirstRows, closure.pairSecondRows,
+                      view(pairs.cs, columns), view(pairs.sn, columns),
+                      view(pairs.φ, columns), true)
     end
     return Z
 end
 
 # Every group's rows rotated on the pairs (nothing without groups).
-_groupsOnPairs(q::Quadratic, pairs, workspace::Workspace = Workspace())::Union{Nothing, Vector} =
+_groupsOnPairs(q::Quadratic, pairs, workspace::Workspace = Workspace()
+               )::Union{Nothing, Vector} =
     q.lowRank === nothing ? nothing :
     [_groupOnPairs(pairs, closure, group, q.layout, workspace, g)
-     for (g, (group, closure)) in enumerate(zip(q.lowRank, q.pointwise.closures))]
+     for (g, (group, closure)) in enumerate(zip(q.lowRank,
+                                                q.pointwise.closures))]
 
-function _groupInFactorBasis(factor::_PointwiseFactor, closure::_GroupClosure, onPairs,
-                             workspace::Workspace = Workspace(), g = 1)::AbstractMatrix
+function _groupInFactorBasis(factor::_PointwiseFactor, closure::_GroupClosure,
+                             onPairs, workspace::Workspace = Workspace(),
+                             g = 1)::AbstractMatrix
     isempty(closure.sparseVariables) && return onPairs
-    Z = copyto!(_scratch(workspace, (:closure, g), onPairs, eltype(onPairs), size(onPairs)...), onPairs)
-    H = fill!(_scratch(workspace, (:closureHost, g), factor.sparse.d, eltype(Z), length(factor.sparse.d),
-                       size(Z, 2)), 0)
+    Z = copyto!(_scratch(workspace, (:closure, g), onPairs, eltype(onPairs),
+                         size(onPairs)...), onPairs)
+    H = fill!(_scratch(workspace, (:closureHost, g), factor.sparse.d,
+                       eltype(Z), length(factor.sparse.d), size(Z, 2)), 0)
     view(H, closure.sparseVariables, :) .= _hostRows(Z, closure.sparseRows)
     _sparseForward!(factor.sparse, H)
-    _rowView(Z, closure.sparseRows) .= _readableOn(Z, view(H, closure.sparseVariables, :))
+    _rowView(Z, closure.sparseRows) .=
+        _readableOn(Z, view(H, closure.sparseVariables, :))
     return Z
 end
 
@@ -303,13 +339,23 @@ end
 
 _pairCount(pairs::_Pairs)::Int = length(pairs.first)
 
+# The root of i in the union-find forest `parent`, halving the path to it.
+function _findRoot!(parent::Vector{Int}, i::Integer)::Int
+    while parent[i] != i
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    end
+    return i
+end
+
 # The root of every coordinate's component, its smallest coordinate (0 when
 # it is uncoupled). When no coordinate is in two entries the entries are the
-# components, all pairs; otherwise union-find merges them, keeping the smaller
-# root.
+# components, all pairs; otherwise union-find merges them, keeping the
+# smaller root.
 function _componentRoots(n, entryRows, entryCols)::Vector{Int}
     root, degree = zeros(Int, n), zeros(Int, n)
-    for (rows, cols) in zip(entryRows, entryCols)       # (indices do not repeat within a coupling)
+    # (Indices do not repeat within a coupling.)
+    for (rows, cols) in zip(entryRows, entryCols)
         view(degree, rows) .+= 1
         view(degree, cols) .+= 1
     end
@@ -321,19 +367,12 @@ function _componentRoots(n, entryRows, entryCols)::Vector{Int}
         return root
     end
     parent = collect(1:n)
-    function find(i)::Int
-        while parent[i] != i
-            parent[i] = parent[parent[i]]                # path halving
-            i = parent[i]
-        end
-        return i
-    end
     for (rows, cols) in zip(entryRows, entryCols), (r, c) in zip(rows, cols)
-        a, b = find(r), find(c)
+        a, b = _findRoot!(parent, r), _findRoot!(parent, c)
         a == b || (parent[max(a, b)] = min(a, b))
     end
     for i in 1:n
-        degree[i] > 0 && (root[i] = find(i))
+        degree[i] > 0 && (root[i] = _findRoot!(parent, i))
     end
     return root
 end
@@ -341,10 +380,13 @@ end
 # The sparse structure of the components of `coordinates` (ascending global
 # coordinates, `root` naming their components): local variables, the
 # elimination order, the elimination tree and the fronts.
-function _sparseStructure(layout::BlockLayout, couplings, coordinates, root, like;
-                          chunkVariables::Integer = _CHUNK_VARIABLES)::_SparseStructure
+function _sparseStructure(layout::BlockLayout, couplings, coordinates, root,
+                          like;
+                          chunkVariables::Integer = _CHUNK_VARIABLES
+                          )::_SparseStructure
     n = _dimension(layout)
-    globalPairs(x)::Base.Iterators.Zip = zip(layout.offsets[x.k] .+ x.rows, layout.offsets[x.l] .+ x.cols)
+    globalPairs(x)::Base.Iterators.Zip =
+        zip(layout.offsets[x.k] .+ x.rows, layout.offsets[x.l] .+ x.cols)
     ns = length(coordinates)
     localOf = zeros(Int, n)
     localOf[coordinates] .= 1:ns
@@ -352,28 +394,32 @@ function _sparseStructure(layout::BlockLayout, couplings, coordinates, root, lik
     # The pattern (symmetric, without the diagonal) and the entries of P.
     neighbors = [Int[] for _ in 1:ns]
     entries = NTuple{4, Int}[]
-    for (x, coupling) in enumerate(couplings), (index, (r, c)) in enumerate(globalPairs(coupling))
+    for (x, coupling) in enumerate(couplings),
+        (index, (r, c)) in enumerate(globalPairs(coupling))
         u, v = localOf[r], localOf[c]
-        u == 0 && continue                               # a pair, or not here
+        u == 0 && continue                       # a pair, or not here
         push!(neighbors[u], v)
         push!(neighbors[v], u)
         push!(entries, (u, v, x, index))
     end
     foreach(list -> unique!(sort!(list)), neighbors)
 
-    # Elimination order (approximate minimum degree), then the elimination tree
-    # and the structure of L, postordered.
+    # The elimination order (approximate minimum degree), then the
+    # elimination tree and the structure of L, postordered. (reduce(vcat) has
+    # no init: without one it is linear.)
     colPtr = cumsum(vcat(1, length.(neighbors)))
-    order = _amdOrder(ns, colPtr, reduce(vcat, neighbors))   # (no init: reduce(vcat) is linear only without one)
+    order = _amdOrder(ns, colPtr, reduce(vcat, neighbors))
     rank = zeros(Int, ns)
     rank[order] .= 1:ns
-    structures, treeParent = _symbolicFactorization([rank[neighbors[v]] for v in order])
+    structures, treeParent =
+        _symbolicFactorization([rank[neighbors[v]] for v in order])
     post = _postorder(treeParent)
     relabel = zeros(Int, ns)
     relabel[post] .= 1:ns
     structures = [sort!(relabel[structures[j]]) for j in post]
-    treeParent = [treeParent[j] == 0 ? 0 : relabel[treeParent[j]] for j in post]
-    newOf = relabel[rank]                                # local variable → final number
+    treeParent = [treeParent[j] == 0 ? 0 : relabel[treeParent[j]]
+                  for j in post]
+    newOf = relabel[rank]                  # local variable → final number
     final = zeros(Int, ns)
     final[newOf] .= coordinates
     # Components numbered in the order of their roots (a root precedes its
@@ -385,22 +431,28 @@ function _sparseStructure(layout::BlockLayout, couplings, coordinates, root, lik
     end
 
     fronts = _fronts(structures, treeParent)
-    _attachEntries!(fronts, [(newOf[u], newOf[v], x, index) for (u, v, x, index) in entries], ns)
+    _attachEntries!(fronts,
+                    [(newOf[u], newOf[v], x, index)
+                     for (u, v, x, index) in entries], ns)
     TI = typeof(_onDeviceOf(like, Int[]))
     component = componentOfRoot[root[final]]
     chunks, chunkSizes = _chunks(fronts, component, chunkVariables)
-    return _SparseStructure{TI}(final, _indexSet(like, final), component, components, fronts, chunks, chunkSizes,
-                                [(newOf[u], newOf[v], x, index) for (u, v, x, index) in entries])
+    return _SparseStructure{TI}(final, _indexSet(like, final), component,
+                                components, fronts, chunks, chunkSizes,
+                                [(newOf[u], newOf[v], x, index)
+                                 for (u, v, x, index) in entries])
 end
 
 # The fronts in runs of whole components with at least `size` variables each
 # (the last may have fewer), and the number of variables in each run.
-function _chunks(fronts, component, size)::Tuple{Vector{UnitRange{Int}}, Vector{Int}}
+function _chunks(fronts, component,
+                 size)::Tuple{Vector{UnitRange{Int}}, Vector{Int}}
     chunks, sizes = UnitRange{Int}[], Int[]
     first, variables = 1, 0
     for (f, front) in enumerate(fronts)
         variables += length(front.columns)
-        ends = f == length(fronts) || component[fronts[f+1].columns[1]] != component[front.columns[1]]
+        ends = f == length(fronts) ||
+               component[fronts[f+1].columns[1]] != component[front.columns[1]]
         if ends && (variables >= size || f == length(fronts))
             push!(chunks, first:f)
             push!(sizes, variables)
@@ -410,9 +462,11 @@ function _chunks(fronts, component, size)::Tuple{Vector{UnitRange{Int}}, Vector{
     return chunks, sizes
 end
 
-# The column structures of L (the rows below each column) and the elimination
-# tree, for a symmetric pattern given by `neighbors` in elimination order.
-function _symbolicFactorization(neighbors)::Tuple{Vector{Vector{Int}}, Vector{Int}}
+# The column structures of L (the rows below each column) and the
+# elimination tree, for a symmetric pattern given by `neighbors` in
+# elimination order.
+function _symbolicFactorization(neighbors
+                                )::Tuple{Vector{Vector{Int}}, Vector{Int}}
     n = length(neighbors)
     structures = Vector{Vector{Int}}(undef, n)
     parent = zeros(Int, n)
@@ -424,7 +478,7 @@ function _symbolicFactorization(neighbors)::Tuple{Vector{Vector{Int}}, Vector{In
         for i in neighbors[j]
             i > j && mark[i] != j && (mark[i] = j; push!(list, i))
         end
-        for c in children[j], i in structures[c]           # the children's rows below j
+        for c in children[j], i in structures[c]  # the children's rows below j
             mark[i] != j && (mark[i] = j; push!(list, i))
         end
         structures[j] = sort!(list)
@@ -436,8 +490,8 @@ function _symbolicFactorization(neighbors)::Tuple{Vector{Vector{Int}}, Vector{In
     return structures, parent
 end
 
-# A postorder of the forest `parent` (0 at roots): every subtree contiguous and
-# each node after its children.
+# A postorder of the forest `parent` (0 at roots): every subtree contiguous
+# and each node after its children.
 function _postorder(parent)::Vector{Int}
     n = length(parent)
     children = [Int[] for _ in 1:n]
@@ -473,12 +527,13 @@ function _fronts(structures, parent)::Vector{_Front}
     for j in 1:n
         parent[j] == 0 || (childCount[parent[j]] += 1)
     end
-    # Fundamental supernodes: j joins j − 1's when j − 1's only parent is j, j has
-    # no other child, and their structures nest.
+    # Fundamental supernodes: j joins j − 1's when j − 1's only parent is j,
+    # j has no other child, and their structures nest.
     supernodeOf = zeros(Int, n)
     columns = Vector{Int}[]
     for j in 1:n
-        if j > 1 && parent[j-1] == j && childCount[j] == 1 && length(structures[j-1]) == length(structures[j]) + 1
+        if j > 1 && parent[j-1] == j && childCount[j] == 1 &&
+           length(structures[j-1]) == length(structures[j]) + 1
             supernodeOf[j] = supernodeOf[j-1]
             push!(columns[end], j)
         else
@@ -497,7 +552,8 @@ function _fronts(structures, parent)::Vector{_Front}
         p = superParent[s]
         p == 0 && continue
         p = representative(p)
-        length(columns[s]) + length(columns[p]) <= _RELAXED_COLUMNS || continue
+        length(columns[s]) + length(columns[p]) <= _RELAXED_COLUMNS ||
+            continue
         append!(columns[p], columns[s])
         append!(rows[p], rows[s])
         into[s] = p
@@ -514,7 +570,8 @@ function _fronts(structures, parent)::Vector{_Front}
         frontOf[list] .= f
     end
     F = length(frontColumns)
-    frontParent = [isempty(frontRows[f]) ? 0 : frontOf[frontRows[f][1]] for f in 1:F]
+    frontParent = [isempty(frontRows[f]) ? 0 : frontOf[frontRows[f][1]]
+                   for f in 1:F]
     children = [Int[] for _ in 1:F]
     for f in 1:F
         frontParent[f] == 0 || push!(children[frontParent[f]], f)
@@ -527,17 +584,20 @@ function _fronts(structures, parent)::Vector{_Front}
         position[layout] .= 1:length(layout)
         childPositions[f] = map(children[f]) do c
             found = position[frontRows[c]]
-            all(>(0), found) || error("internal error: a front's rows are not in its parent's layout")
+            all(>(0), found) || error(
+                "internal error: a front's rows are not in its parent's " *
+                "layout")
             found
         end
         position[layout] .= 0
     end
-    return [_Front(frontColumns[f], frontRows[f], frontParent[f], children[f], childPositions[f], NTuple{4, Int}[])
-            for f in 1:F]
+    return [_Front(frontColumns[f], frontRows[f], frontParent[f], children[f],
+                   childPositions[f], NTuple{4, Int}[]) for f in 1:F]
 end
 
-# Attach each off-diagonal entry (u, v, x, index) to the front that eliminates
-# the earlier of u and v, as positions in that front's static layout.
+# Attach each off-diagonal entry (u, v, x, index) to the front that
+# eliminates the earlier of u and v, as positions in that front's static
+# layout.
 function _attachEntries!(fronts, entries, n)::Vector{_Front}
     frontOf = zeros(Int, n)
     for (f, front) in enumerate(fronts)
@@ -552,7 +612,8 @@ function _attachEntries!(fronts, entries, n)::Vector{_Front}
         layout = vcat(front.columns, front.rows)
         position[layout] .= 1:length(layout)
         for (u, v, x, index) in byFront[f]
-            (position[u] > 0 && position[v] > 0) || error("internal error: an entry is not in its front's layout")
+            (position[u] > 0 && position[v] > 0) || error(
+                "internal error: an entry is not in its front's layout")
             push!(front.entries, (position[u], position[v], x, index))
         end
         position[layout] .= 0
@@ -560,13 +621,15 @@ function _attachEntries!(fronts, entries, n)::Vector{_Front}
     return fronts
 end
 
-# A group's closure: the blocks sharing a component with its support, and how
-# to bring its rows into the factor basis there. `blockOf` and `sparseOf` give
-# each coordinate's block and local sparse variable (0 if none), `pairOf` its
-# pair (0 if none).
-function _groupClosure(layout::BlockLayout, support, blockOf, pairFirst, pairSecond, pairOf, sparse, sparseOf,
+# A group's closure: the blocks that share a component with its support, and
+# how to bring its rows into the factor basis there. `blockOf` and `sparseOf`
+# give each coordinate's block and local sparse variable (0 if none),
+# `pairOf` its pair (0 if none).
+function _groupClosure(layout::BlockLayout, support, blockOf, pairFirst,
+                       pairSecond, pairOf, sparse, sparseOf,
                        like)::_GroupClosure
-    coordinates = reduce(vcat, (blockRange(layout, k) for k in support); init = Int[])
+    coordinates = reduce(vcat, (blockRange(layout, k) for k in support);
+                         init = Int[])
     touchedPairs = falses(length(pairFirst))
     for j in view(pairOf, coordinates)
         j > 0 && (touchedPairs[j] = true)
@@ -591,12 +654,15 @@ function _groupClosure(layout::BlockLayout, support, blockOf, pairFirst, pairSec
     # The rows of coordinates in the closure's stacking.
     start = zeros(Int, blockCount(layout))
     start[closure] .= cumsum(vcat(0, layout.sizes[closure]))[1:end-1]
-    stacked(i)::Vector{Int} = (blocks = blockOf[i]; start[blocks] .+ i .- layout.offsets[blocks])
+    stacked(i)::Vector{Int} =
+        (blocks = blockOf[i]; start[blocks] .+ i .- layout.offsets[blocks])
     TI = typeof(_onDeviceOf(like, Int[]))
-    return _GroupClosure{TI}(closure, _sharedRuns(layout, support, closure), _indexSet(like, pairColumns),
+    return _GroupClosure{TI}(closure, _sharedRuns(layout, support, closure),
+                             _indexSet(like, pairColumns),
                              _indexSet(like, stacked(pairFirst[pairColumns])),
                              _indexSet(like, stacked(pairSecond[pairColumns])),
-                             sparseVariables, _indexSet(like, stacked(sparseCoordinates)),
+                             sparseVariables,
+                             _indexSet(like, stacked(sparseCoordinates)),
                              isempty(pairColumns) && isempty(sparseVariables))
 end
 
@@ -619,8 +685,10 @@ end
 # Q = [cs sn; −conj(φ)sn conj(φ)cs] per pair; `first` and `second` are the
 # pairs' two rows (index sets). Y may be X: both rows are then copied before
 # anything is written.
-function _rotatePairs!(Y::AbstractVecOrMat, X::AbstractVecOrMat, first, second, cs, sn, φ, adjoint::Bool)::AbstractVecOrMat
-    x₁, x₂ = Y === X ? (_gather(X, first), _gather(X, second)) : (_rowView(X, first), _rowView(X, second))
+function _rotatePairs!(Y::AbstractVecOrMat, X::AbstractVecOrMat, first,
+                       second, cs, sn, φ, adjoint::Bool)::AbstractVecOrMat
+    x₁, x₂ = Y === X ? (_gather(X, first), _gather(X, second)) :
+                       (_rowView(X, first), _rowView(X, second))
     if adjoint
         _rowView(Y, first) .= cs .* x₁ .- φ .* sn .* x₂
         _rowView(Y, second) .= sn .* x₁ .+ φ .* cs .* x₂
@@ -631,8 +699,9 @@ function _rotatePairs!(Y::AbstractVecOrMat, X::AbstractVecOrMat, first, second, 
     return Y
 end
 
-# Field k of a tuple, with k a compile-time constant: the pairs' tuples mix real
-# and complex entries, and a GPU kernel cannot index such a tuple at run time.
+# Field k of a tuple, with k a compile-time constant: the pairs' tuples mix
+# real and complex entries, and a GPU kernel cannot index such a tuple at run
+# time.
 (_part(t::Tuple, ::Val{k})::Number) where {k} = t[k]
 
 # -----------------------------------------------------------------------------
@@ -653,42 +722,50 @@ function _forEachChunk(f, count::Integer)::Nothing
     return nothing
 end
 
-# Factor the sparse part of P − σ: `d` is D on the local variables and `ξ` the
-# couplings' values (host vectors), `u` the pivot threshold. Chunk by chunk,
-# on Julia's threads; all of it in workspace storage, which the factor refers
-# to.
-function _sparseFactor(structure::_SparseStructure, d::AbstractVector{RealT}, ξ::AbstractVector,
-                       σ::Real, u::Real, ::Type{T},
-                       workspace::Workspace = Workspace())::_SparseFactor{T, RealT} where {RealT, T}
+# Factor the sparse part of P − σ: `d` is D on the local variables and `ξ`
+# the couplings' values (host vectors), `u` the pivot threshold. Chunk by
+# chunk, on Julia's threads; all of it in workspace storage, which the factor
+# refers to.
+function _sparseFactor(structure::_SparseStructure, d::AbstractVector{RealT},
+                       ξ::AbstractVector, σ::Real, u::Real, ::Type{T},
+                       workspace::Workspace = Workspace()
+                       )::_SparseFactor{T, RealT} where {RealT, T}
     ns = length(structure.coordinates)
     dT = fill!(resize!(_scratchVector(workspace, :dT, RealT), ns), 0)
+    Contribution = Union{Nothing, Tuple{Vector{Int}, Int, Matrix{T}}}
     contributions = fill!(resize!(_scratchVector(workspace, :contributions,
-                                                 Union{Nothing, Tuple{Vector{Int}, Int, Matrix{T}}}),
+                                                 Contribution),
                                   length(structure.fronts)), nothing)
-    chunks = [_SparseChunk(_scratchVector(workspace, (:pivots, c), Int), _scratchVector(workspace, (:start, c), Int),
-                           _scratchVector(workspace, (:rows, c), Int), _scratchVector(workspace, (:L, c), T),
-                           empty!(_scratchVector(workspace, (:rotations, c), Tuple{Int, Int, T, T, T, T})),
-                           empty!(_scratchVector(workspace, (:rootBlocks, c), Tuple{Vector{Int}, Matrix{T}})))
+    (vector(role, ::Type{S})::Vector{S}) where {S} =
+        _scratchVector(workspace, role, S)
+    chunks = [_SparseChunk(vector((:pivots, c), Int), vector((:start, c), Int),
+                           vector((:rows, c), Int), vector((:L, c), T),
+                           empty!(vector((:rotations, c),
+                                         Tuple{Int, Int, T, T, T, T})),
+                           empty!(vector((:rootBlocks, c),
+                                         Tuple{Vector{Int}, Matrix{T}})))
               for c in eachindex(structure.chunks)]
     _forEachChunk(length(chunks)) do c
-        _factorFronts!(chunks[c], structure.fronts, structure.chunks[c], structure.chunkSizes[c], d, ξ, σ, u, dT,
-                       contributions)
+        _factorFronts!(chunks[c], structure.fronts, structure.chunks[c],
+                       structure.chunkSizes[c], d, ξ, σ, u, dT, contributions)
     end
     return _SparseFactor(chunks, dT)
 end
 
 # Factor the fronts `range` (whole components, nv variables) into `chunk`,
-# writing D_T into dT. Each front is assembled in a reused matrix: its original entries, then
-# its children's contribution blocks (their delayed variables join its fully
-# summed ones).
-function _factorFronts!(chunk::_SparseChunk{T}, fronts, range, nv, d, ξ, σ, u, dT,
-                        contributions)::_SparseChunk{T} where {T}
-    # L in flat storage, written by index (push! cost half the factorization):
-    # at most a column per variable; the entries grow as needed and are
-    # trimmed at the end. (nv comes from the structure: counting it here, a
-    # look at every front's columns, cost 8% of the factorization on chains.)
+# writing D_T into dT. Each front is assembled in a reused matrix: its
+# original entries, then its children's contribution blocks (their delayed
+# variables join its fully summed ones).
+function _factorFronts!(chunk::_SparseChunk{T}, fronts, range, nv, d, ξ, σ, u,
+                        dT, contributions)::_SparseChunk{T} where {T}
+    # L in flat storage, written by index (push! cost half the
+    # factorization): at most a column per variable; the entries grow as
+    # needed and are trimmed at the end. (nv comes from the structure:
+    # counting it here, a look at every front's columns, cost 8% of the
+    # factorization on chains.)
     (; pivots, start, rows, L, rotations, blocks) = chunk
-    resize!(pivots, nv), resize!(start, nv + 1), resize!(rows, 4nv), resize!(L, 4nv)
+    resize!(pivots, nv), resize!(start, nv + 1)
+    resize!(rows, 4nv), resize!(L, 4nv)
     columns, stored = 0, 0
     start[1] = 1
     work = Matrix{T}(undef, 0, 0)
@@ -708,7 +785,8 @@ function _factorFronts!(chunk::_SparseChunk{T}, fronts, range, nv, d, ξ, σ, u,
         size(work, 1) < nf && (work = Matrix{T}(undef, 2nf, 2nf))
         M = view(work, 1:nf, 1:nf)
         fill!(M, zero(T))
-        # Original entries; static positions past the columns move by the delayed.
+        # The original entries; static positions past the columns move by
+        # the delayed variables.
         for (i, v) in enumerate(front.columns)
             M[i, i] += d[v] - σ
         end
@@ -718,7 +796,8 @@ function _factorFronts!(chunk::_SparseChunk{T}, fronts, range, nv, d, ξ, σ, u,
             M[i, j] += value
             M[j, i] += conj(value)
         end
-        # The children's contributions: their delayed variables first, then their rows.
+        # The children's contributions: their delayed variables first, then
+        # their rows.
         offset = nc
         for (k, c) in enumerate(front.children)
             _, ndc, C = contributions[c]
@@ -726,7 +805,9 @@ function _factorFronts!(chunk::_SparseChunk{T}, fronts, range, nv, d, ξ, σ, u,
             for jj in axes(C, 2)
                 j = _contributionPosition(jj, ndc, offset, positions, nc, nd)
                 for ii in axes(C, 1)
-                    M[_contributionPosition(ii, ndc, offset, positions, nc, nd), j] += C[ii, jj]
+                    i = _contributionPosition(ii, ndc, offset, positions, nc,
+                                              nd)
+                    M[i, j] += C[ii, jj]
                 end
             end
             offset += ndc
@@ -740,14 +821,16 @@ function _factorFronts!(chunk::_SparseChunk{T}, fronts, range, nv, d, ξ, σ, u,
             if s == 1
                 dT[variables[k]] = real(M[k, k])
             else
-                μ₁, μ₂, cs, sn, φ = _eigen2(real(M[k, k]), real(M[k+1, k+1]), conj(M[k+1, k]))
+                μ₁, μ₂, cs, sn, φ = _eigen2(real(M[k, k]), real(M[k+1, k+1]),
+                                            conj(M[k+1, k]))
                 dT[variables[k]], dT[variables[k+1]] = μ₁, μ₂
-                push!(rotations, (variables[k], variables[k+1], T(cs), -conj(φ) * sn, T(sn), conj(φ) * cs))
-                M[k+1, k] = 0                              # part of B, not of L
+                push!(rotations, (variables[k], variables[k+1], T(cs),
+                                  -conj(φ) * sn, T(sn), conj(φ) * cs))
+                M[k+1, k] = 0                    # part of B, not of L
             end
             k += s
         end
-        need = stored + ne * nf                            # L's columns, without explicit zeros
+        need = stored + ne * nf          # L's columns, without explicit zeros
         need > length(L) && (resize!(rows, 2need); resize!(L, 2need))
         for j in 1:ne
             pivots[columns += 1] = variables[j]
@@ -760,7 +843,7 @@ function _factorFronts!(chunk::_SparseChunk{T}, fronts, range, nv, d, ξ, σ, u,
         end
         if front.parent == 0
             nr == 0 || error("internal error: a root front has rows below it")
-            if ne < nfs                                    # delayed to the end: diagonalize the rest
+            if ne < nfs                  # delayed to the end: diagonalize them
                 rest = ne+1:nfs
                 R = M[rest, rest]
                 values, vectors = hermitianEigen((R + R') / 2)
@@ -768,25 +851,29 @@ function _factorFronts!(chunk::_SparseChunk{T}, fronts, range, nv, d, ξ, σ, u,
                 push!(blocks, (variables[rest], vectors))
             end
         else
-            contributions[f] = (variables[ne+1:nf], nfs - ne, M[ne+1:nf, ne+1:nf])
+            contributions[f] = (variables[ne+1:nf], nfs - ne,
+                                M[ne+1:nf, ne+1:nf])
         end
     end
-    resize!(pivots, columns), resize!(start, columns + 1), resize!(rows, stored), resize!(L, stored)
+    resize!(pivots, columns), resize!(start, columns + 1)
+    resize!(rows, stored), resize!(L, stored)
     return chunk
 end
 
 # Where entry t of a child's contribution goes in its parent's front: the
-# child's ndc delayed variables follow the parent's own columns (from offset),
-# its rows go to their static positions, moved past the parent's nd delayed.
+# child's ndc delayed variables follow the parent's own columns (from
+# offset), its rows go to their static positions, moved past the parent's nd
+# delayed variables.
 @inline _contributionPosition(t, ndc, offset, positions, nc, nd)::Int =
     t <= ndc ? offset + t : (p = positions[t-ndc]; p <= nc ? p : p + nd)
 
-# Threshold pivoting on the fully summed positions 1:nfs of the Hermitian front
-# M (full storage), eliminating in place: after it, M[:, 1:ne] holds L's
-# multipliers below B's pivots (B's 2 × 2 off-diagonal entries at (k + 1, k)),
-# and M[ne+1:end, ne+1:end] the Schur complement. Swaps reorder `variables`
-# with M. Returns ne, with the pivot sizes in `sizes`.
-function _eliminateFront!(M::AbstractMatrix{T}, variables, nfs, u, sizes)::Int where {T}
+# Threshold pivoting on the fully summed positions 1:nfs of the Hermitian
+# front M (full storage), eliminating in place: after it, M[:, 1:ne] holds
+# L's multipliers below B's pivots (B's 2 × 2 off-diagonal entries at
+# (k + 1, k)), and M[ne+1:end, ne+1:end] the Schur complement. Swaps reorder
+# `variables` with M. Returns ne, with the pivot sizes in `sizes`.
+function _eliminateFront!(M::AbstractMatrix{T}, variables, nfs, u,
+                          sizes)::Int where {T}
     nf = size(M, 1)
     empty!(sizes)
     k = 1
@@ -795,26 +882,30 @@ function _eliminateFront!(M::AbstractMatrix{T}, variables, nfs, u, sizes)::Int w
         for c in k:nfs
             mcc = real(M[c, c])
             γ = _columnMax(M, c, k, nf, c, c)
-            if abs(mcc) >= u * γ                            # a 1 × 1 pivot (a zero column passes, with γ = 0)
+            # A 1 × 1 pivot (a zero column passes, with γ = 0).
+            if abs(mcc) >= u * γ
                 _swapSymmetric!(M, variables, k, c)
                 step = 1
                 break
             end
-            r = _partner(M, c, k, nfs)                     # the largest fully summed entry of column c
+            # A 2 × 2 pivot with the largest fully summed entry of column c.
+            r = _partner(M, c, k, nfs)
             r == 0 && continue
             mrc, mrr = M[r, c], real(M[r, r])
             det = mcc * mrr - abs2(mrc)
             iszero(det) && continue
-            γc, γr = _columnMax(M, c, k, nf, c, r), _columnMax(M, r, k, nf, c, r)
+            γc = _columnMax(M, c, k, nf, c, r)
+            γr = _columnMax(M, r, k, nf, c, r)
             limit = abs(det) / u
-            if abs(mrr) * γc + abs(mrc) * γr <= limit && abs(mrc) * γc + abs(mcc) * γr <= limit
+            if abs(mrr) * γc + abs(mrc) * γr <= limit &&
+               abs(mrc) * γc + abs(mcc) * γr <= limit
                 _swapSymmetric!(M, variables, k, c)
                 _swapSymmetric!(M, variables, k + 1, r == k ? c : r)
                 step = 2
                 break
             end
         end
-        step == 0 && break                                 # the rest are delayed
+        step == 0 && break                       # the rest are delayed
         step == 1 ? _eliminate1!(M, k) : _eliminate2!(M, k)
         push!(sizes, step)
         k += step
@@ -832,7 +923,8 @@ function _columnMax(M, c, from, to, a, b)::Real
     return γ
 end
 
-# The fully summed row r ≠ c (from k on) with the largest nonzero |M[r, c]|, or 0.
+# The fully summed row r ≠ c (from k on) with the largest nonzero |M[r, c]|,
+# or 0.
 function _partner(M, c, k, nfs)::Int
     best, r = zero(real(eltype(M))), 0
     for i in k:nfs
@@ -847,19 +939,14 @@ end
 # columns), and of `variables`.
 function _swapSymmetric!(M, variables, i, j)::AbstractMatrix
     i == j && return M
-    for col in axes(M, 2)
-        M[i, col], M[j, col] = M[j, col], M[i, col]
-    end
-    for row in axes(M, 1)
-        M[row, i], M[row, j] = M[row, j], M[row, i]
-    end
+    _swapRowsColumns!(M, i, j)
     variables[i], variables[j] = variables[j], variables[i]
     return M
 end
 
 # Eliminate a 1 × 1 pivot d = M[k, k]: multipliers lᵢ = M[i, k]/d below it and
-# the update M[i, j] −= lᵢ·d·conj(lⱼ). A zero pivot comes with a zero column and
-# changes nothing.
+# the update M[i, j] −= lᵢ·d·conj(lⱼ). A zero pivot comes with a zero column
+# and changes nothing.
 function _eliminate1!(M, k)::AbstractMatrix
     nf = size(M, 1)
     d = real(M[k, k])
@@ -907,7 +994,7 @@ end
 # operations of the front-by-front elimination, in its order, whatever the
 # chunks and the number of threads.
 
-# Y ← T⁻¹Y = QᴴL⁻¹Y, chunk by chunk.
+# Y ← T⁻¹Y = QᴴL⁻¹Y.
 _sparseForward!(factor::_SparseFactor, Y::AbstractMatrix)::AbstractMatrix =
     _eachChunk(factor, Y) do chunk
         (; pivots, start, rows, L) = chunk
@@ -950,7 +1037,8 @@ _sparseMultiply!(factor::_SparseFactor, Y::AbstractMatrix)::AbstractMatrix =
     end
 
 # Y ← TᴴY = QᴴLᴴY.
-_sparseMultiplyAdjoint!(factor::_SparseFactor, Y::AbstractMatrix)::AbstractMatrix =
+_sparseMultiplyAdjoint!(factor::_SparseFactor,
+                        Y::AbstractMatrix)::AbstractMatrix =
     _eachChunk(factor, Y) do chunk
         (; pivots, start, rows, L) = chunk
         @inbounds for col in axes(Y, 2), j in eachindex(pivots)
@@ -967,16 +1055,19 @@ _sparseMultiplyAdjoint!(factor::_SparseFactor, Y::AbstractMatrix)::AbstractMatri
 # share no row of Y, so each row sees the operations of the whole factor, in
 # its order. The kernels index without bounds checks: Y must have a row per
 # variable.
-function _eachChunk(apply, factor::_SparseFactor, Y::AbstractMatrix)::AbstractMatrix
+function _eachChunk(apply, factor::_SparseFactor,
+                    Y::AbstractMatrix)::AbstractMatrix
     size(Y, 1) == length(factor.d) || throw(DimensionMismatch(
-        "the block has $(size(Y, 1)) rows; the sparse part has $(length(factor.d)) variables"))
+        "the block has $(size(Y, 1)) rows; the sparse part has " *
+        "$(length(factor.d)) variables"))
     _forEachChunk(c -> apply(factor.chunks[c]), length(factor.chunks))
     return Y
 end
 
-# Y[v, :] ← QᴴY[v, :] (adjoint) or QY[v, :] for every diagonalized pivot block
-# of a chunk.
-function _rotate!(factor::_SparseChunk, Y::AbstractMatrix, adjoint::Bool)::AbstractMatrix
+# Y[v, :] ← QᴴY[v, :] (adjoint) or QY[v, :] for every diagonalized pivot
+# block of a chunk.
+function _rotate!(factor::_SparseChunk, Y::AbstractMatrix,
+                  adjoint::Bool)::AbstractMatrix
     for (v₁, v₂, q₁₁, q₂₁, q₁₂, q₂₂) in factor.rotations, col in axes(Y, 2)
         y₁, y₂ = Y[v₁, col], Y[v₂, col]
         if adjoint
@@ -995,12 +1086,15 @@ end
 
 # The backward error of the sparse factorization, ‖(P − σ)v − T D_T Tᴴv‖
 # relative to ‖P − σ‖‖v‖ for one random v, ‖P − σ‖ bounded by row sums.
-function _sparseBackwardError(structure::_SparseStructure, factor::_SparseFactor, d, ξ, σ, ::Type{T},
-                              workspace::Workspace = Workspace())::Float64 where {T}
+function _sparseBackwardError(structure::_SparseStructure,
+                              factor::_SparseFactor, d, ξ, σ, ::Type{T},
+                              workspace::Workspace = Workspace()
+                              )::Float64 where {T}
     ns = length(structure.coordinates)
     v = randn!(Xoshiro(0), _scratch(workspace, :probe, d, real(T), ns, 1))
     Pv = (_scratch(workspace, :probeP, d, T, ns, 1) .= T.((d .- σ) .* v))
-    rowSums = (_scratch(workspace, :probeRowSums, d, real(T), ns) .= abs.(d .- σ))
+    rowSums = (_scratch(workspace, :probeRowSums, d, real(T), ns) .=
+                   abs.(d .- σ))
     for (a, b, x, index) in structure.entries
         value = T(ξ[x][index])
         Pv[a] += value * v[b]
@@ -1008,8 +1102,12 @@ function _sparseBackwardError(structure::_SparseStructure, factor::_SparseFactor
         rowSums[a] += abs(value)
         rowSums[b] += abs(value)
     end
-    Tᴴv = _sparseMultiplyAdjoint!(factor, _scratch(workspace, :probeT, d, T, ns, 1) .= T.(v))
-    TDTv = _sparseMultiply!(factor, _scratch(workspace, :probeTDT, d, T, ns, 1) .= factor.d .* Tᴴv)
+    Tᴴv = _sparseMultiplyAdjoint!(factor,
+                                  _scratch(workspace, :probeT, d, T, ns, 1) .=
+                                      T.(v))
+    TDTv = _sparseMultiply!(factor,
+                            _scratch(workspace, :probeTDT, d, T, ns, 1) .=
+                                factor.d .* Tᴴv)
     scale = maximum(rowSums) * sqrt(sum(abs2, v))
     error = sqrt(sum(abs2, Pv .= Pv .- TDTv))
     return Float64(iszero(scale) ? error : error / scale)
@@ -1022,4 +1120,5 @@ end
 # Rows `rows` of X for reading on the host: a view of a host array, a copy of
 # a device one.
 _hostRows(X::AbstractVecOrMat, rows)::AbstractVecOrMat =
-    _storage(X) isa AnyGPUArray ? _onHost(_gather(X, rows)) : _rowView(X, rows)
+    _storage(X) isa AnyGPUArray ? _onHost(_gather(X, rows)) :
+                                  _rowView(X, rows)

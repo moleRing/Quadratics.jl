@@ -1,10 +1,11 @@
 # The pure-Julia pipeline: plain loops for any element type, in particular
-# BigFloat. It deliberately uses neither faer nor LinearAlgebra's
-# factorizations, so that it is an independent reference for testing: each
-# routine is the textbook algorithm, written for clarity over speed.
+# the high-precision tiers Double64 and BigFloat (developer notes §8). It
+# deliberately uses neither faer nor LinearAlgebra's factorizations, so that
+# it is an independent reference for testing: each routine is the textbook
+# algorithm, written for clarity over speed.
 
-function multiply!(::JuliaBackend, C::AbstractVecOrMat, A::AbstractVecOrMat, B::AbstractVecOrMat,
-                   α::Real, β::Real)::AbstractVecOrMat
+function multiply!(::JuliaBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
+                   B::AbstractVecOrMat, α::Real, β::Real)::AbstractVecOrMat
     _checkProduct(C, A, B)
     # Read from copies if C shares memory with an operand.
     Base.mightalias(C, _storage(A)) && (A = copy(A))
@@ -20,7 +21,8 @@ function multiply!(::JuliaBackend, C::AbstractVecOrMat, A::AbstractVecOrMat, B::
     return C
 end
 
-function innerProduct(::JuliaBackend, a::AbstractArray, b::AbstractArray)::Number
+function innerProduct(::JuliaBackend, a::AbstractArray,
+                      b::AbstractArray)::Number
     _checkSameSize(a, b)
     s = zero(promote_type(eltype(a), eltype(b)))
     for (x, y) in zip(a, b)
@@ -31,7 +33,8 @@ end
 
 # LU with partial pivoting: at step k, swap the row with the largest entry in
 # column k (on and below the diagonal) to the pivot position, then eliminate.
-function solveLU(::JuliaBackend, A::AbstractMatrix, B::AbstractVecOrMat)::AbstractVecOrMat
+function solveLU(::JuliaBackend, A::AbstractMatrix,
+                 B::AbstractVecOrMat)::AbstractVecOrMat
     n = _checkSquare(A)
     _checkRightHandSide(A, B)
     T = promote_type(eltype(A), eltype(B))
@@ -58,7 +61,7 @@ function solveLU(::JuliaBackend, A::AbstractMatrix, B::AbstractVecOrMat)::Abstra
             end
         end
     end
-    for j in 1:size(X, 2), i in n:-1:1                 # back substitution
+    for j in 1:size(X, 2), i in n:-1:1               # back substitution
         s = X[i, j]
         for l in i+1:n
             s -= M[i, l] * X[l, j]
@@ -68,8 +71,10 @@ function solveLU(::JuliaBackend, A::AbstractMatrix, B::AbstractVecOrMat)::Abstra
     return X
 end
 
-# Cholesky A = LLᴴ from the lower triangle, then forward and back substitution.
-function choleskySolve(::JuliaBackend, A::AbstractMatrix, B::AbstractVecOrMat)::AbstractVecOrMat
+# Cholesky A = LLᴴ from the lower triangle, then forward and back
+# substitution.
+function choleskySolve(::JuliaBackend, A::AbstractMatrix,
+                       B::AbstractVecOrMat)::AbstractVecOrMat
     n = _checkSquare(A)
     _checkRightHandSide(A, B)
     T = promote_type(eltype(A), eltype(B))
@@ -91,14 +96,14 @@ function choleskySolve(::JuliaBackend, A::AbstractMatrix, B::AbstractVecOrMat)::
     end
     X = Array{T}(B)
     for j in 1:size(X, 2)
-        for i in 1:n                                     # L y = b
+        for i in 1:n                                 # L y = b
             s = X[i, j]
             for l in 1:i-1
                 s -= L[i, l] * X[l, j]
             end
             X[i, j] = s / L[i, i]
         end
-        for i in n:-1:1                                  # Lᴴ x = y
+        for i in n:-1:1                              # Lᴴ x = y
             s = X[i, j]
             for l in i+1:n
                 s -= conj(L[l, i]) * X[l, j]
@@ -114,49 +119,55 @@ Cyclic Jacobi method for a Hermitian matrix (lower triangle read).
 
 Each rotation zeroes one off-diagonal pair (p, q). The pair's phase
 `e = cis(angle(a_pq))` is removed first, which reduces the 2 × 2 block to a
-real symmetric one; that block is diagonalized by the rotation with `t = tan θ`
-the smaller root of `t² + 2τt − 1 = 0`, `τ = (a_qq − a_pp) / (2|a_pq|)`. The
-combined unitary is `J = [c s; −s·ē c·ē]` on coordinates (p, q).
+real symmetric one; that block is diagonalized by the rotation with
+`t = tan θ` the smaller root of `t² + 2τt − 1 = 0`,
+`τ = (a_qq − a_pp) / (2|a_pq|)`. The combined unitary is
+`J = [c s; −s·ē c·ē]` on coordinates (p, q).
 
 A pair is skipped when it is negligible relative to its diagonal,
 `|a_pq| ≤ eps · √|a_pp a_qq|` (Demmel and Veselić's criterion, which keeps
-small eigenvalues accurate relative to their own size), or when it is so small
-that rotating on it would only add rounding error. The phase is computed with
-`cis(angle(·))` so that it has unit modulus even for subnormal entries. Sweeps
-stop when one makes no rotation.
+small eigenvalues accurate relative to their own size), or when it is so
+small that rotating on it would only add rounding error. The phase is
+computed with `cis(angle(·))` so that it has unit modulus even for subnormal
+entries. Sweeps stop when one makes no rotation.
 """
-function hermitianEigen(::JuliaBackend, A::AbstractMatrix; maxSweeps::Integer = 100)::Tuple{Vector, Matrix}
+function hermitianEigen(::JuliaBackend, A::AbstractMatrix;
+                        maxSweeps::Integer = 100)::Tuple{Vector, Matrix}
     n = _checkSquare(A)
     H = _hermitianFromLower(A)
     T = eltype(H)
     RealT = real(T)
     V = Matrix{T}(I, n, n)
-    tiny = floatmin(RealT) / eps(RealT)                 # below this, a rotation is all rounding
+    tiny = floatmin(RealT) / eps(RealT)       # below this, a rotation is noise
     converged = false
     for sweep in 1:maxSweeps
         rotated = false
         for p in 1:n-1, q in p+1:n
             magnitude = abs(H[p, q])
-            if magnitude <= eps(RealT) * sqrt(abs(real(H[p, p])) * abs(real(H[q, q]))) || magnitude < tiny
+            if magnitude <= eps(RealT) * sqrt(abs(real(H[p, p])) *
+                                              abs(real(H[q, q]))) ||
+               magnitude < tiny
                 continue
             end
             rotated = true
-            e = _unitPhase(H[p, q])                     # ±1 when real
+            e = _unitPhase(H[p, q])                  # ±1 when real
             τ = (real(H[q, q]) - real(H[p, p])) / (2 * magnitude)
             t = abs(τ) > inv(sqrt(eps(RealT))) ? inv(2τ) :
-                (τ >= 0 ? one(RealT) : -one(RealT)) / (abs(τ) + sqrt(1 + τ^2))
+                (τ >= 0 ? one(RealT) : -one(RealT)) /
+                (abs(τ) + sqrt(1 + τ^2))
             c = inv(sqrt(1 + t^2))
             s = t * c
             J11, J12, J21, J22 = T(c), T(s), -s * conj(e), c * conj(e)
-            for k in 1:n                                # columns p, q of H and V
+            for k in 1:n                             # columns p, q of H and V
                 hp, hq = H[k, p], H[k, q]
                 H[k, p], H[k, q] = hp * J11 + hq * J21, hp * J12 + hq * J22
                 vp, vq = V[k, p], V[k, q]
                 V[k, p], V[k, q] = vp * J11 + vq * J21, vp * J12 + vq * J22
             end
-            for k in 1:n                                # rows p, q of H
+            for k in 1:n                             # rows p, q of H
                 hp, hq = H[p, k], H[q, k]
-                H[p, k], H[q, k] = conj(J11) * hp + conj(J21) * hq, conj(J12) * hp + conj(J22) * hq
+                H[p, k], H[q, k] = conj(J11) * hp + conj(J21) * hq,
+                                   conj(J12) * hp + conj(J22) * hq
             end
             H[p, q] = H[q, p] = zero(T)
             H[p, p], H[q, q] = real(H[p, p]), real(H[q, q])
@@ -166,17 +177,18 @@ function hermitianEigen(::JuliaBackend, A::AbstractMatrix; maxSweeps::Integer = 
             break
         end
     end
-    converged || error("the Jacobi eigenvalue method did not converge in $maxSweeps sweeps")
+    converged || error(
+        "the Jacobi eigenvalue method did not converge in $maxSweeps sweeps")
     values = [real(H[i, i]) for i in 1:n]
     order = sortperm(values)
     return values[order], V[:, order]
 end
 
-# Bunch–Kaufman with partial pivoting (Bunch and Kaufman 1977), eliminating in
-# place on a full copy of the Hermitian matrix that the lower triangle of A
-# describes and keeping only B, which is all the inertia needs. At step k, with
-# γ = maxᵢ₍ᵢ>ₖ₎ |aᵢₖ| attained at row r, γᵣ the largest |aᵣⱼ| off the diagonal
-# of row r in the active part, and α = (1 + √17)/8, the pivot is
+# Bunch–Kaufman with partial pivoting (Bunch and Kaufman 1977), eliminating
+# in place on a full copy of the Hermitian matrix that the lower triangle of
+# A describes and keeping only B, which is all the inertia needs. At step k,
+# with γ = maxᵢ₍ᵢ>ₖ₎ |aᵢₖ| attained at row r, γᵣ the largest |aᵣⱼ| off the
+# diagonal of row r in the active part, and α = (1 + √17)/8, the pivot is
 #   - aₖₖ (1 × 1) if |aₖₖ| ≥ αγ, or if |aₖₖ|γᵣ ≥ αγ²;
 #   - aᵣᵣ (1 × 1, k and r swapped) if |aᵣᵣ| ≥ αγᵣ;
 #   - [aₖₖ aₖᵣ; aᵣₖ aᵣᵣ] (2 × 2, k + 1 and r swapped) otherwise,
@@ -187,7 +199,7 @@ function hermitianInertia(::JuliaBackend, A::AbstractMatrix)::NTuple{3, Int}
     H = _hermitianFromLower(A)
     T, RealT = eltype(H), real(eltype(H))
     α = _bunchKaufmanα(RealT)
-    d, s = zeros(RealT, n), zeros(T, n)                  # the diagonal and subdiagonal of B
+    d, s = zeros(RealT, n), zeros(T, n)      # the diagonal and subdiagonal of B
     k = 1
     while k <= n
         γ, r = zero(RealT), k
@@ -199,26 +211,31 @@ function hermitianInertia(::JuliaBackend, A::AbstractMatrix)::NTuple{3, Int}
             γᵣ = maximum(j -> j == r ? zero(RealT) : abs(H[r, j]), k:n)
             if abs(real(H[k, k])) * γᵣ < α * γ^2
                 abs(real(H[r, r])) >= α * γᵣ ? _swapRowsColumns!(H, k, r) :
-                                                (_swapRowsColumns!(H, k + 1, r); step = 2)
+                                                (_swapRowsColumns!(H, k + 1, r);
+                                                 step = 2)
             end
         end
-        if step == 1                                     # a 1 × 1 pivot p: Hᵢⱼ −= Hᵢₖ conj(Hⱼₖ)/p
+        if step == 1           # a 1 × 1 pivot p: Hᵢⱼ −= Hᵢₖ conj(Hⱼₖ)/p
             p = d[k] = real(H[k, k])
-            if !iszero(p)                                # (a zero pivot has a zero column)
+            if !iszero(p)      # (a zero pivot has a zero column)
                 for j in k+1:n, i in k+1:n
                     H[i, j] -= H[i, k] * conj(H[j, k]) / p
                 end
             end
-        else                                             # a 2 × 2 pivot P = [a conj(b); b c]
+        else                   # a 2 × 2 pivot P = [a conj(b); b c]
             a, c, b = real(H[k, k]), real(H[k+1, k+1]), H[k+1, k]
             d[k], d[k+1], s[k] = a, c, b
             det = a * c - abs2(b)
-            for i in k+2:n                               # multipliers [lᵢ₁ lᵢ₂] = [Hᵢₖ Hᵢ,ₖ₊₁] P⁻¹
+            # The multipliers [lᵢ₁ lᵢ₂] = [Hᵢₖ Hᵢ,ₖ₊₁] P⁻¹.
+            for i in k+2:n
                 w₁, w₂ = H[i, k], H[i, k+1]
-                H[i, k], H[i, k+1] = (w₁ * c - w₂ * b) / det, (w₂ * a - w₁ * conj(b)) / det
+                H[i, k], H[i, k+1] = (w₁ * c - w₂ * b) / det,
+                                     (w₂ * a - w₁ * conj(b)) / det
             end
-            for j in k+2:n, i in k+2:n                   # Hᵢⱼ −= lᵢ₁ conj(Hⱼₖ) + lᵢ₂ conj(Hⱼ,ₖ₊₁);
-                H[i, j] -= H[i, k] * H[k, j] + H[i, k+1] * H[k+1, j]   # rows k, k + 1 are untouched
+            # Hᵢⱼ −= lᵢ₁ conj(Hⱼₖ) + lᵢ₂ conj(Hⱼ,ₖ₊₁); rows k and k + 1 are
+            # untouched.
+            for j in k+2:n, i in k+2:n
+                H[i, j] -= H[i, k] * H[k, j] + H[i, k+1] * H[k+1, j]
             end
         end
         k += step

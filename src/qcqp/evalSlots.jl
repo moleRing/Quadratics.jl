@@ -1,7 +1,6 @@
-# The operations on an evaluation slot of a Lagrangian: setting its multipliers,
-# assembling, solving, the definite check, and computing the certificates,
-# gradients, point errors and Hessians. Plan: docs/plans/lagrangian.md
-# (Operations on an evaluation slot).
+# The operations on an evaluation slot of a Lagrangian: setting its
+# multipliers, assembling, solving, the definite check, and computing the
+# certificates, gradients, point errors and Hessians (developer notes §10).
 #
 # Operations on distinct evaluation slots in distinct workspaces may run
 # concurrently (Threads.@spawn): each touches only its evaluation slot, the
@@ -15,19 +14,23 @@
 """
     setMultipliers!(L, evalSlot, m)
 
-Set the evaluation slot's multipliers (λ, ν) to `m`, 2F entries in the layout of
-[`multipliers`](@ref); an inactive compressed multiplier must be zero. The
+Set the evaluation slot's multipliers (λ, ν) to `m`, 2F entries in the layout
+of [`multipliers`](@ref); an inactive compressed multiplier must be zero. The
 stage becomes `:multipliers`, the label `:unverified`, and the wall direction
 is dropped.
 """
-function setMultipliers!(L::Lagrangian, evalSlot::Integer, m::AbstractVector{<:Real})::Lagrangian
+function setMultipliers!(L::Lagrangian, evalSlot::Integer,
+                         m::AbstractVector{<:Real})::Lagrangian
     s = _evalSlot(L, evalSlot)
     F = length(L.families)
-    length(m) == 2F || throw(DimensionMismatch("$(length(m)) multipliers; the layout has 2F = $(2F)"))
+    length(m) == 2F || throw(DimensionMismatch(
+        "$(length(m)) multipliers; the layout has 2F = $(2F)"))
     all(isfinite, m) || throw(ArgumentError("the multipliers must be finite"))
     for f in 1:F
-        why = _isScalar(L.families[f]) ? "family $f is a scalar constraint" : "family $f has not been folded"
-        L.folded[f] || iszero(m[F+f]) || throw(ArgumentError("ν_$f is inactive ($why), so it must be zero"))
+        why = _isScalar(L.families[f]) ? "family $f is a scalar constraint" :
+                                          "family $f has not been folded"
+        L.folded[f] || iszero(m[F+f]) || throw(ArgumentError(
+            "ν_$f is inactive ($why), so it must be zero"))
     end
     copyto!(s.multipliers, m)
     _invalidate!(s)
@@ -43,10 +46,11 @@ structure, and the evaluation slot's plan sums q₀ and those terms with weight
 one, and each scalar constraint with weight λ_f. The multipliers enter the
 written components, which are rounded once per assembly; fixed columns, their
 offsets and the structures' cores are copied, never rounded, and equal fixed
-columns are merged by the plan. The stage becomes `:assembled`; the label stays,
-since the multipliers do.
+columns are merged by the plan. The stage becomes `:assembled`; the label
+stays, since the multipliers do.
 """
-function assemble!(L::Lagrangian{T, RealT}, evalSlot::Integer)::Lagrangian where {T, RealT}
+function assemble!(L::Lagrangian{T, RealT},
+                   evalSlot::Integer)::Lagrangian where {T, RealT}
     s = _evalSlot(L, evalSlot)
     F = length(L.families)
     m = s.multipliers
@@ -55,7 +59,8 @@ function assemble!(L::Lagrangian{T, RealT}, evalSlot::Integer)::Lagrangian where
         if _isScalar(family)
             α[1 + f] = m[f]
         else
-            family.combine!(s.copies[f], m[f], L.representatives[f], m[F+f], L.compressed[f])
+            family.combine!(s.copies[f], m[f], L.representatives[f], m[F+f],
+                            L.compressed[f])
         end
     end
     weightedSum!(s.quadratic, α, s.plan)
@@ -66,22 +71,24 @@ end
 """
     solve!(L, evalSlot; workspace = 1, method = L.solveMethod)
 
-Solve the evaluation slot's assembled quadratic into its moment factor: x⊛ into x, and
-with wall sources the fields of the unit sources, Ŷ = A_λ⁻¹Ŵ, from one setup
-(the combined [`solve!`](@ref)), in the Lagrangian's workspace `workspace`. Keeps the
-certificates and returns the pair `(stationary, fields)` of `SolveResult`s
-(`fields` is `nothing` without wall sources); the stage becomes `:solved`. It
-needs the evaluation slot assembled.
+Solve the evaluation slot's assembled quadratic into its moment factor: x⊛
+into x, and with wall sources the fields of the unit sources, Ŷ = A_λ⁻¹Ŵ,
+from one setup (the combined [`solve!`](@ref)), in the Lagrangian's workspace
+`workspace`. Keeps the certificates and returns the pair
+`(stationary, fields)` of `SolveResult`s (`fields` is `nothing` without wall
+sources); the stage becomes `:solved`. It needs the evaluation slot
+assembled.
 
 By default it checks nothing about definiteness, but it reports what its own
 work happens to see: the label becomes `:violated` on a positive count of
-negative eigenvalues at zero (the direct solve), or on a direction of negative
-curvature with a negative Rayleigh quotient (conjugate gradients). Conjugate
-gradients' unit direction is kept as the evaluation slot's wall direction, a candidate
-wall source. A solve never sets `:verified`.
+negative eigenvalues at zero (the direct solve), or on a direction of
+negative curvature with a negative Rayleigh quotient (conjugate gradients).
+Conjugate gradients' unit direction is kept as the evaluation slot's wall
+direction, a candidate wall source. A solve never sets `:verified`.
 """
 function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
-                method::SolveMethod = L.solveMethod)::Tuple{SolveResult, Union{Nothing, SolveResult}}
+                method::SolveMethod = L.solveMethod
+                )::Tuple{SolveResult, Union{Nothing, SolveResult}}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :assembled, "solve!")
@@ -90,7 +97,8 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
     if K == 0
         stationary, fields = solve!(s.x, q; method, workspace = ws), nothing
     else
-        stationary, fields = solve!(s.x, view(s.Ŷ, :, 1:K), q, view(L.Ŵ, :, 1:K); method, workspace = ws)
+        stationary, fields = solve!(s.x, view(s.Ŷ, :, 1:K), q,
+                                    view(L.Ŵ, :, 1:K); method, workspace = ws)
     end
     s.stationary, s.fields = stationary, fields
     s.stage = :solved
@@ -98,7 +106,8 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
     count !== nothing && count > 0 && (s.definiteness = :violated)
     for result in (stationary, fields)
         (result === nothing || result.direction === nothing) && continue
-        copyto!(s.wall, result.direction)                # a unit vector, kept as the candidate source
+        # A unit vector, kept as the candidate source.
+        copyto!(s.wall, result.direction)
         s.hasWall = true
         quotient = real(sum(conj.(s.wall) .* applyA(q, s.wall)))
         quotient < 0 && (s.definiteness = :violated)
@@ -114,15 +123,16 @@ The definite check of the evaluation slot's assembled quadratic, the only
 operation that sets the labels `:verified` and `:singular`. Returns the
 `EigenResult` and keeps it. With an eigenpair method (`DirectEigen`,
 `PreconditionedLanczos`) the eigenvector goes into the evaluation slot's wall
-direction, Lanczos warm-started from [x Ŷ] when the evaluation slot is solved;
-with `InertiaCount` there is none, and the wall direction is marked absent. It
-needs the evaluation slot assembled. The label follows from the result:
+direction, Lanczos warm-started from [x Ŷ] when the evaluation slot is
+solved; with `InertiaCount` there is none, and the wall direction is marked
+absent. It needs the evaluation slot assembled. The label follows from the
+result:
 
 - `:verified` if A_λ ≻ 0 is certified: the lower end of the result's bracket
   of λ_min above zero, or the status `:definite`;
 - `:violated` if a negative eigenvalue is certified: the upper end below zero
-  or a positive count below zero, or the status `:notConcave` (the eigenvector
-  is then the wall direction, the candidate wall source);
+  or a positive count below zero, or the status `:notConcave` (the
+  eigenvector is then the wall direction, the candidate wall source);
 - `:singular` otherwise: the result cannot resolve the sign, or the status is
   `:singular`.
 
@@ -131,19 +141,24 @@ needs the evaluation slot assembled. The label follows from the result:
 vector and, at a confirmed fixed point, below by the confirming run's shift,
 and `InertiaCount` by its counts.
 """
-function definiteCheck!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
+function definiteCheck!(L::Lagrangian, evalSlot::Integer;
+                        workspace::Integer = 1,
                         method::EigenMethod = L.eigenMethod)::EigenResult
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :assembled, "definiteCheck!")
     warmStart = nothing
-    if s.stage === :solved && method isa PreconditionedLanczos    # the method that uses one
-        K = length(L.μ)                                  # [x Ŷ], by broadcasts (hcat is not GPU safe)
-        warmStart = workspaceArray(ws, (:lagrangian, :warmStart), s.x, eltype(s.x), length(s.x), 1 + K)
+    # [x Ŷ] for the method that uses one, by broadcasts (hcat is not GPU
+    # safe).
+    if s.stage === :solved && method isa PreconditionedLanczos
+        K = length(L.μ)
+        warmStart = workspaceArray(ws, (:lagrangian, :warmStart), s.x,
+                                   eltype(s.x), length(s.x), 1 + K)
         view(warmStart, :, 1) .= s.x
         K > 0 && (view(warmStart, :, 2:1+K) .= view(s.Ŷ, :, 1:K))
     end
-    result = definiteCheck!(s.wall, s.quadratic; method, warmStart, workspace = ws)
+    result = definiteCheck!(s.wall, s.quadratic; method, warmStart,
+                            workspace = ws)
     s.hasWall = result.w !== nothing
     s.check = result
     s.definiteness = _definitenessLabel(result)
@@ -153,18 +168,20 @@ end
 """
     certificates(L, evalSlot; workspace = 1)
 
-The [`DualCertificates`](@ref) of a solved evaluation slot: the dual value D(λ), the
-wall-source energy R and the penalized dual D̆ = D + R, the Shor value P̆, the
-gap term λᵀe, the point errors ‖e‖∞, the defect of design notes §2's identity
-D̆ − P̆ = λᵀe + 2R, the label and whether the multipliers are in the cone, and
-the solve's and the last definite check's certificates. D(λ) is a certified
-bound only when the label is `:verified` and the multipliers are in the cone
-(`certified`), for representatives and folds that are valid constraints, which
-nothing checks. The value of the evaluation slot's quadratic at any other point is
+The [`DualCertificates`](@ref) of a solved evaluation slot: the dual value
+D(λ), the wall-source energy R and the penalized dual D̆ = D + R, the Shor
+value P̆, the gap term λᵀe, the point errors ‖e‖∞, the defect of the identity
+D̆ − P̆ = λᵀe + 2R (developer notes §1), the label and whether the
+multipliers are in the cone, and the solve's and the last definite check's
+certificates. D(λ) is a certified bound only when the label is `:verified`
+and the multipliers are in the cone (`certified`), for representatives and
+folds that are valid constraints, which nothing checks. The value of the
+evaluation slot's quadratic at any other point is
 `evaluate(quadratic(L, evalSlot), x)`.
 """
 function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
-                      workspace::Integer = 1)::DualCertificates where {T, RealT}
+                      workspace::Integer = 1
+                      )::DualCertificates where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :solved, "certificates")
@@ -174,108 +191,130 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
     energy = _energy(L, s)
     shor = RealT(pair(L.objective, s.x, K == 0 ? nothing : Y))
     g = _gradient!(zeros(RealT, 2F), L, s, Y, ws)
-    gap = sum(s.multipliers .* g)                        # inactive ν are zero, and so is their g
-    pointErrors = maximum(f -> _pointErrorNorm(L, s, f, Y, ws), 1:F; init = zero(RealT))
+    # Inactive ν are zero, and so is their g.
+    gap = sum(s.multipliers .* g)
+    pointErrors = maximum(f -> _pointErrorNorm(L, s, f, Y, ws), 1:F;
+                          init = zero(RealT))
     penalized = dual + energy
     defect = abs(penalized - shor - gap - 2 * energy)
     active, labelled = activeMultipliers(L), labels(L)
-    inCone = all(i -> !active[i] || labelled[i] === :equality || s.multipliers[i] >= 0, eachindex(active))
+    inCone = all(i -> !active[i] || labelled[i] === :equality ||
+                      s.multipliers[i] >= 0, eachindex(active))
     stationary, fields = s.stationary, s.fields
-    status = stationary.status !== :converged || fields === nothing ? stationary.status : fields.status
-    residual = max(stationary.residual, fields === nothing ? 0.0 : fields.residual)
-    factorizationError = max(stationary.factorizationError, fields === nothing ? 0.0 : fields.factorizationError)
-    return DualCertificates(dual, energy, penalized, shor, gap, pointErrors, defect, s.definiteness, inCone,
-                            s.definiteness === :verified && inCone, status, residual, factorizationError,
-                            stationary.coreRank, stationary, fields, s.check)
+    status = stationary.status !== :converged || fields === nothing ?
+             stationary.status : fields.status
+    residual = max(stationary.residual,
+                   fields === nothing ? 0.0 : fields.residual)
+    factorizationError =
+        max(stationary.factorizationError,
+            fields === nothing ? 0.0 : fields.factorizationError)
+    return DualCertificates(dual, energy, penalized, shor, gap, pointErrors,
+                            defect, s.definiteness, inCone,
+                            s.definiteness === :verified && inCone, status,
+                            residual, factorizationError, stationary.coreRank,
+                            stationary, fields, s.check)
 end
 
 """
     gradient!(g, L, evalSlot; workspace = 1)
 
 The gradient of the penalized dual D̆ with respect to the 2F global
-multipliers, into `g` (on the host): g_f = pair(R_f, x, Y) and g_{F+f} =
-pair(Q_f, x, Y) on the family's rows, with Y = Ŷ diag(μ), and zero where the
-multiplier is inactive (design notes §2: the derivatives of D̆ are the point
-errors of the moment matrix). Needs the evaluation slot solved.
+multipliers, into `g` (on the host): g_f = pair(R_f, x, Y) and
+g_{F+f} = pair(Q_f, x, Y) on the family's rows, with Y = Ŷ diag(μ), and zero
+where the multiplier is inactive (developer notes §1: the derivatives of D̆
+are the point errors of the moment matrix). Needs the evaluation slot
+solved.
 """
-function gradient!(g::AbstractVector, L::Lagrangian, evalSlot::Integer; workspace::Integer = 1)::AbstractVector
+function gradient!(g::AbstractVector, L::Lagrangian, evalSlot::Integer;
+                   workspace::Integer = 1)::AbstractVector
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :solved, "gradient!")
     length(g) == 2 * length(L.families) || throw(DimensionMismatch(
-        "g has length $(length(g)); the layout has 2F = $(2 * length(L.families))"))
+        "g has length $(length(g)); the layout has 2F = " *
+        "$(2 * length(L.families))"))
     return _gradient!(g, L, s, _scaledFields(L, s, ws), ws)
 end
 
 """
     errors!(E, L, evalSlot, f; workspace = 1)
 
-The point errors of family f's underlying constraints at the evaluation slot's moment
-factor, into `E` (n_f × (1 + K), real, on the Lagrangian's device): E[i, 1] =
-q_{f,i}(x) and E[i, 1 + k] = −yₖᴴA_{f,i}yₖ with yₖ = μₖŷₖ, by the family's
-errors function on its rows; e_f = E·1 is the gradient of D̆ with respect to
-the collection's underlying multipliers. A separate call per family, since
-n_f differs from family to family. Needs the evaluation slot solved; an `E` on another
-device receives a copy, with a warning.
+The point errors of family f's underlying constraints at the evaluation
+slot's moment factor, into `E` (n_f × (1 + K), real, on the Lagrangian's
+device): E[i, 1] = q_{f,i}(x) and E[i, 1 + k] = −yₖᴴA_{f,i}yₖ with
+yₖ = μₖŷₖ, by the family's errors function on its rows; e_f = E·1 is the
+gradient of D̆ with respect to the collection's underlying multipliers. A
+separate call per family, since n_f differs from family to family. Needs the
+evaluation slot solved; an `E` on another device receives a copy, with a
+warning.
 """
-function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer, f::Integer;
-                 workspace::Integer = 1)::AbstractMatrix
+function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer,
+                 f::Integer; workspace::Integer = 1)::AbstractMatrix
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :solved, "errors!")
     family = _family(L, f)
     size(E) == (family.count, 1 + length(L.μ)) || throw(DimensionMismatch(
-        "E has size $(size(E)); family $f's point errors are $(family.count) × $(1 + length(L.μ))"))
+        "E has size $(size(E)); family $f's point errors are " *
+        "$(family.count) × $(1 + length(L.μ))"))
     x, Y = _familyRows(L, f, s.x, _scaledFields(L, s, ws), ws)
-    _onGPU(E) == _onGPU(s.x) && return family.errors!(E, x, Y)
-    @warn "errors!: E is on another device than the Lagrangian, so the errors are formed there and copied. " *
-          "Copying between host and device on every call degrades performance." _id = :lagrangianErrorsCopy maxlog = 1
+    _sameDevice(E, s.x) && return family.errors!(E, x, Y)
+    _warnDeviceCopy(
+        "errors!",
+        "E is on $(_deviceName(E)) but the Lagrangian is on " *
+        "$(_deviceName(s.x)), so the errors are formed there and copied")
     inner = family.errors!(similar(s.x, eltype(E), size(E)), x, Y)
-    copyto!(E, _onDeviceLike(E, inner))
+    copyto!(E, _copyToDeviceOf(E, inner))
     return E
 end
 
 """
     hessian!(H, L, evalSlot; workspace = 1, method = L.solveMethod)
 
-The Hessian of the penalized dual D̆ with respect to the 2F global multipliers,
-into `H` (2F × 2F, on the host; zero in the rows and columns of inactive
-multipliers):
+The Hessian of the penalized dual D̆ with respect to the 2F global
+multipliers, into `H` (2F × 2F, on the host; zero in the rows and columns of
+inactive multipliers):
 
     H_ij = 2 Re Σ_{k=0}^{K} ĝ_{i,k}ᴴ A_λ⁻¹ ĝ_{j,k}.
 
 Term j is q_j, a representative R_f or an active compressed constraint Q_f,
-and ĝ_{j,k} is the body of Q̂_j f̂_k: with f̂₀ = (1, x), half the gradient of q_j
-at x; with f̂ₖ = (0, μₖŷₖ), −μₖA_jŷₖ. (From A_λx⊛ = b_λ − U_λC_λβ_λ and
-A_λyₖ = wₖ: ∂x⊛/∂λ_j = A_λ⁻¹ĝ_{j,0} and ∂yₖ/∂λ_j = −A_λ⁻¹A_jyₖ.) The columns
-come from `hMul!` on the family's rows, scattered into n rows, 1 + K for each
-active term; one `solve!` takes them all, and H = 2 Re Σₖ GₖᴴZₖ, symmetrized.
-G and Z live in the workspace. H is positive semidefinite where A_λ ≻ 0, and
-singular where a representative is parallel to its compressed constraint
-(when the folded vector is written again, for instance). Needs the evaluation slot
-solved.
+and ĝ_{j,k} is the body of Q̂_j f̂_k: with f̂₀ = (1, x), half the gradient of
+q_j at x; with f̂ₖ = (0, μₖŷₖ), −μₖA_jŷₖ. (From A_λx⊛ = b_λ − U_λC_λβ_λ and
+A_λyₖ = wₖ: ∂x⊛/∂λ_j = A_λ⁻¹ĝ_{j,0} and ∂yₖ/∂λ_j = −A_λ⁻¹A_jyₖ.) The
+columns come from `hMul!` on the family's rows, scattered into n rows, 1 + K
+for each active term; one `solve!` takes them all, and
+H = 2 Re Σₖ GₖᴴZₖ, symmetrized. G and Z live in the workspace. H is positive
+semidefinite where A_λ ≻ 0, and singular where a representative is parallel
+to its compressed constraint (when the folded vector is written again, for
+instance). Needs the evaluation slot solved.
 """
-function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT}, evalSlot::Integer; workspace::Integer = 1,
-                  method::SolveMethod = L.solveMethod)::AbstractMatrix where {T, RealT}
+function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
+                  evalSlot::Integer; workspace::Integer = 1,
+                  method::SolveMethod = L.solveMethod
+                  )::AbstractMatrix where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :solved, "hessian!")
     F, K, n = length(L.families), length(L.μ), L.objective.n
-    size(H) == (2F, 2F) || throw(DimensionMismatch("H has size $(size(H)); the Hessian is $(2F) × $(2F)"))
+    size(H) == (2F, 2F) || throw(DimensionMismatch(
+        "H has size $(size(H)); the Hessian is $(2F) × $(2F)"))
     terms = _activeTerms(L)
     m = length(terms)
     Y = _scaledFields(L, s, ws)
     # Column k·m + j holds ĝ_{j,k}, so Gₖ is a block of contiguous columns.
-    G = fill!(workspaceArray(ws, (:lagrangian, :hessianG), s.x, T, n, m * (1 + K)), 0)
+    G = fill!(workspaceArray(ws, (:lagrangian, :hessianG), s.x, T, n,
+                             m * (1 + K)), 0)
     for (j, (f, term, _)) in enumerate(terms)
-        _scatterRows!(G, L, f, _termColumns(L, f, term, s.x, Y, ws), j:m:j+K*m)
+        _scatterRows!(G, L, f, _termColumns(L, f, term, s.x, Y, ws),
+                      j:m:j+K*m)
     end
     Z = workspaceArray(ws, (:lagrangian, :hessianZ), s.x, T, n, m * (1 + K))
     solve!(Z, s.quadratic, G; method, workspace = ws)
     Hm = zeros(RealT, m, m)
     for k in 0:K
         columns = k*m+1:(k+1)*m
-        Hm .+= 2 .* real.(Array(multiply(view(G, :, columns)', view(Z, :, columns))))
+        Hm .+= 2 .* real.(Array(multiply(view(G, :, columns)',
+                                         view(Z, :, columns))))
     end
     fill!(H, 0)
     indices = [index for (_, _, index) in terms]
@@ -286,21 +325,26 @@ end
 """
     hessianTimes!(Hv, L, evalSlot, v; workspace = 1, method = L.solveMethod)
 
-The product of the Hessian of [`hessian!`](@ref) with the vector `v` (2F, on the
-host), matrix-free, for many global multipliers: Σⱼ vⱼĝ_{j,k} is the body of
-Q̂(v)f̂ₖ, with Q(v) = Σⱼ vⱼqⱼ assembled like an evaluation slot (the objective's weight
-zero) into storage kept per workspace; one `solve!` with 1 + K columns gives the
-zₖ = A_λ⁻¹Σⱼ vⱼĝ_{j,k}, and (Hv)ᵢ = 2 Re Σₖ ĝ_{i,k}ᴴzₖ. Entries of inactive
-multipliers are ignored in `v` and zero in `Hv`. Needs the evaluation slot solved.
+The product of the Hessian of [`hessian!`](@ref) with the vector `v` (2F, on
+the host), matrix-free, for many global multipliers: Σⱼ vⱼĝ_{j,k} is the body
+of Q̂(v)f̂ₖ, with Q(v) = Σⱼ vⱼqⱼ assembled like an evaluation slot (the
+objective's weight zero) into storage kept per workspace; one `solve!` with
+1 + K columns gives the zₖ = A_λ⁻¹Σⱼ vⱼĝ_{j,k}, and
+(Hv)ᵢ = 2 Re Σₖ ĝ_{i,k}ᴴzₖ. Entries of inactive multipliers are ignored in
+`v` and zero in `Hv`. Needs the evaluation slot solved.
 """
-function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT}, evalSlot::Integer, v::AbstractVector{<:Real};
-                       workspace::Integer = 1, method::SolveMethod = L.solveMethod)::AbstractVector where {T, RealT}
+function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
+                       evalSlot::Integer, v::AbstractVector{<:Real};
+                       workspace::Integer = 1,
+                       method::SolveMethod = L.solveMethod
+                       )::AbstractVector where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :solved, "hessianTimes!")
     F, K, n = length(L.families), length(L.μ), L.objective.n
     length(v) == length(Hv) == 2F || throw(DimensionMismatch(
-        "v and Hv have lengths $(length(v)) and $(length(Hv)); the layout has 2F = $(2F)"))
+        "v and Hv have lengths $(length(v)) and $(length(Hv)); the layout " *
+        "has 2F = $(2F)"))
     # Q(v) in the workspace's copy of the evaluation slots' structure.
     scratch = _workspaceScratch(L, workspace)
     α = zeros(RealT, 1 + F)
@@ -308,7 +352,8 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT}, evalSlot::In
         if _isScalar(family)
             α[1 + f] = v[f]
         else
-            family.combine!(scratch.copies[f], v[f], L.representatives[f], L.folded[f] ? v[F+f] : zero(RealT),
+            family.combine!(scratch.copies[f], v[f], L.representatives[f],
+                            L.folded[f] ? v[F+f] : zero(RealT),
                             L.compressed[f])
             α[1 + f] = 1
         end
@@ -316,7 +361,8 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT}, evalSlot::In
     weightedSum!(scratch.quadratic, α, scratch.plan)
     # Σⱼ vⱼĝ_{j,k} for every k at once, then one solve.
     Y = _scaledFields(L, s, ws)
-    Ĝ = _liftedProduct!(ws, (:lagrangian, :direction), scratch.quadratic, s.x, Y)
+    Ĝ = _liftedProduct!(ws, (:lagrangian, :direction), scratch.quadratic,
+                        s.x, Y)
     Z = workspaceArray(ws, (:lagrangian, :hessianTimesZ), s.x, T, n, 1 + K)
     solve!(Z, s.quadratic, Ĝ.body; method, workspace = ws)
     fill!(Hv, 0)
@@ -334,15 +380,18 @@ end
 
 const _STAGES = (multipliers = 1, assembled = 2, solved = 3)
 
-function _needStage(L::Lagrangian, evalSlot::Integer, needed::Symbol, operation::String)::Nothing
+function _needStage(L::Lagrangian, evalSlot::Integer, needed::Symbol,
+                    operation::String)::Nothing
     stage = L.evalSlots[evalSlot].stage
-    _STAGES[stage] >= _STAGES[needed] || throw(StaleEvalSlotError(evalSlot, stage, needed, operation))
+    _STAGES[stage] >= _STAGES[needed] ||
+        throw(StaleEvalSlotError(evalSlot, stage, needed, operation))
     return nothing
 end
 
 function _workspace(L::Lagrangian, k::Integer)::Workspace
     1 <= k <= length(L.workspaces) || throw(ArgumentError(
-        "workspace $k does not exist; the Lagrangian has $(length(L.workspaces))"))
+        "workspace $k does not exist; the Lagrangian has " *
+        "$(length(L.workspaces))"))
     return L.workspaces[k]
 end
 
@@ -353,7 +402,8 @@ function _definitenessLabel(result::EigenResult)::Symbol
     result.status === :singular && return :singular
     lower, upper = result.bracket
     lower > 0 && return :verified
-    (upper < 0 || (result.negativeCount !== nothing && result.negativeCount > 0)) && return :violated
+    negative = result.negativeCount !== nothing && result.negativeCount > 0
+    (upper < 0 || negative) && return :violated
     return :singular
 end
 
@@ -361,69 +411,80 @@ end
 # representative and the folded compressed constraints.
 function _activeTerms(L::Lagrangian)::Vector{Tuple{Int, Quadratic, Int}}
     F = length(L.families)
-    terms = Tuple{Int, Quadratic, Int}[(f, L.representatives[f], f) for f in 1:F]
+    terms = Tuple{Int, Quadratic, Int}[(f, L.representatives[f], f)
+                                       for f in 1:F]
     for f in 1:F
         L.folded[f] && push!(terms, (f, L.compressed[f], F + f))
     end
     return terms
 end
 
-# The fields of the sources, Y = Ŷ diag(μ), in the workspace; an
-# empty block without sources.
-function _scaledFields(L::Lagrangian{T}, s::_EvalSlot, workspace::Workspace)::AbstractMatrix where {T}
+# The fields of the sources, Y = Ŷ diag(μ), in the workspace; an empty block
+# without sources.
+function _scaledFields(L::Lagrangian{T}, s::_EvalSlot,
+                       workspace::Workspace)::AbstractMatrix where {T}
     K = length(L.μ)
-    Y = workspaceArray(workspace, (:lagrangian, :fields), s.x, T, L.objective.n, K)
+    Y = workspaceArray(workspace, (:lagrangian, :fields), s.x, T,
+                       L.objective.n, K)
     K == 0 && return Y
-    # μ as a row reshaped from a copy: on Julia 1.10 a reshape of μ itself (and
-    # permutedims, which is one for a vector) marks μ as sharing its data for
-    # good, and push! and deleteat! on it then throw.
-    Y .= view(s.Ŷ, :, 1:K) .* copyto!(similar(s.x, real(T), 1, K), reshape(copy(L.μ), 1, K))
+    # μ as a row reshaped from a copy: on Julia 1.10 a reshape of μ itself
+    # (and permutedims, which is one for a vector) marks μ as sharing its data
+    # for good, and push! and deleteat! on it then throw.
+    Y .= view(s.Ŷ, :, 1:K) .* copyto!(similar(s.x, real(T), 1, K),
+                                      reshape(copy(L.μ), 1, K))
     return Y
 end
 
-# The rows of x and of the fields (or of any block X) on family f's blocks, in
-# the family's block order: views for a family on one block, and otherwise a
-# gather into the workspace.
-function _familyRows(L::Lagrangian, f::Integer, x::AbstractVector, Y::AbstractMatrix,
-                     workspace::Workspace)::Tuple{AbstractVector, AbstractMatrix}
-    return _familyRows(L, f, x, workspace, :familyX), _familyRows(L, f, Y, workspace, :familyY)
+# The rows of x and of the fields (or of any block X) on family f's blocks,
+# in the family's block order: views for a family on one block, and otherwise
+# a gather into the workspace.
+function _familyRows(L::Lagrangian, f::Integer, x::AbstractVector,
+                     Y::AbstractMatrix, workspace::Workspace
+                     )::Tuple{AbstractVector, AbstractMatrix}
+    return _familyRows(L, f, x, workspace, :familyX),
+           _familyRows(L, f, Y, workspace, :familyY)
 end
 
-function _familyRows(L::Lagrangian, f::Integer, X::AbstractVecOrMat, workspace::Workspace, role::Symbol)::AbstractVecOrMat
+function _familyRows(L::Lagrangian, f::Integer, X::AbstractVecOrMat,
+                     workspace::Workspace, role::Symbol)::AbstractVecOrMat
     blocks, layout = L.into[f], L.objective.layout
-    length(blocks) == 1 && return X isa AbstractVector ? view(X, blockRange(layout, only(blocks))) :
-                                                         view(X, blockRange(layout, only(blocks)), :)
+    length(blocks) == 1 && return _rowView(X, blockRange(layout, only(blocks)))
     R = L.representatives[f]
-    gathered = workspaceArray(workspace, (:lagrangian, role, f), X, eltype(X), R.n, size(X)[2:end]...)
+    gathered = workspaceArray(workspace, (:lagrangian, role, f), X, eltype(X),
+                              R.n, size(X)[2:end]...)
     for (k, target) in enumerate(blocks)
-        rows = blockRange(R.layout, k)
-        X isa AbstractVector ? (view(gathered, rows) .= view(X, blockRange(layout, target))) :
-                               (view(gathered, rows, :) .= view(X, blockRange(layout, target), :))
+        _rowView(gathered, blockRange(R.layout, k)) .=
+            _rowView(X, blockRange(layout, target))
     end
     return gathered
 end
 
 # G[rows of family f, columns] .= the family's rows, block by block.
-function _scatterRows!(G::AbstractMatrix, L::Lagrangian, f::Integer, rows::AbstractMatrix, columns)::AbstractMatrix
+function _scatterRows!(G::AbstractMatrix, L::Lagrangian, f::Integer,
+                       rows::AbstractMatrix, columns)::AbstractMatrix
     blocks, layout, R = L.into[f], L.objective.layout, L.representatives[f]
     for (k, target) in enumerate(blocks)
-        view(G, blockRange(layout, target), columns) .= view(rows, blockRange(R.layout, k), :)
+        view(G, blockRange(layout, target), columns) .=
+            view(rows, blockRange(R.layout, k), :)
     end
     return G
 end
 
 # The bodies ĝ_{j,k} of Q̂_j f̂ₖ for the term q_j of family f, on the family's
 # rows: n_f × (1 + K), in the workspace.
-function _termColumns(L::Lagrangian, f::Integer, term::Quadratic, x::AbstractVector, Y::AbstractMatrix,
+function _termColumns(L::Lagrangian, f::Integer, term::Quadratic,
+                      x::AbstractVector, Y::AbstractMatrix,
                       workspace::Workspace)::AbstractMatrix
     xf, Yf = _familyRows(L, f, x, Y, workspace)
-    return _liftedProduct!(workspace, (:lagrangian, :term, f), term, xf, Yf).body
+    product = _liftedProduct!(workspace, (:lagrangian, :term, f), term, xf, Yf)
+    return product.body
 end
 
-# Q̂ lift(x, Y), the lifted [x Y] built in the workspace (top row (1, 0, …, 0)),
-# into workspace storage under `role`.
-function _liftedProduct!(workspace::Workspace, role, q::Quadratic{T}, x::AbstractVector,
-                         Y::AbstractMatrix)::Lifted where {T}
+# Q̂ lift(x, Y), with the lift [x Y] built in the workspace (top row
+# (1, 0, …, 0)), into workspace storage under `role`.
+function _liftedProduct!(workspace::Workspace, role, q::Quadratic{T},
+                         x::AbstractVector, Y::AbstractMatrix
+                         )::Lifted where {T}
     n, K = length(x), size(Y, 2)
     top = fill!(workspaceArray(workspace, (role..., :top), x, T, 1 + K), 0)
     fill!(view(top, 1:1), 1)
@@ -431,33 +492,40 @@ function _liftedProduct!(workspace::Workspace, role, q::Quadratic{T}, x::Abstrac
     view(body, :, 1) .= x
     K > 0 && (view(body, :, 2:1+K) .= Y)
     Ĝ = Lifted(workspaceArray(workspace, (role..., :productTop), x, T, 1 + K),
-               workspaceArray(workspace, (role..., :productBody), x, T, n, 1 + K))
+               workspaceArray(workspace, (role..., :productBody), x, T, n,
+                              1 + K))
     return hMul!(Ĝ, q, Lifted(top, body))
 end
 
-# The wall-source energy R = Σₖ μₖ² Re(ŵₖᴴŷₖ), source by source: inner products
-# of columns read Ŵ and Ŷ once and form no n × K temporary.
-function _energy(L::Lagrangian{T, RealT}, s::_EvalSlot)::RealT where {T, RealT}
-    return sum(k -> L.μ[k]^2 * RealT(real(innerProduct(view(L.Ŵ, :, k), view(s.Ŷ, :, k)))), eachindex(L.μ);
-               init = zero(RealT))
+# The wall-source energy R = Σₖ μₖ² Re(ŵₖᴴŷₖ), source by source: inner
+# products of columns read Ŵ and Ŷ once and form no n × K temporary.
+function _energy(L::Lagrangian{T, RealT},
+                 s::_EvalSlot)::RealT where {T, RealT}
+    energy(k) = L.μ[k]^2 * RealT(real(innerProduct(view(L.Ŵ, :, k),
+                                                   view(s.Ŷ, :, k))))
+    return sum(energy, eachindex(L.μ); init = zero(RealT))
 end
 
 # The norm ‖e_f‖∞ of family f's point errors, e_f = E·1, with E and e in the
 # workspace (the product with a vector of ones forms no temporary).
-function _pointErrorNorm(L::Lagrangian{T, RealT}, s::_EvalSlot, f::Integer, Y::AbstractMatrix,
+function _pointErrorNorm(L::Lagrangian{T, RealT}, s::_EvalSlot, f::Integer,
+                         Y::AbstractMatrix,
                          workspace::Workspace)::RealT where {T, RealT}
     family = L.families[f]
     columns = 1 + length(L.μ)
-    E = workspaceArray(workspace, (:lagrangian, :errors, f), s.x, RealT, family.count, columns)
+    E = workspaceArray(workspace, (:lagrangian, :errors, f), s.x, RealT,
+                       family.count, columns)
     x, Yf = _familyRows(L, f, s.x, Y, workspace)
     family.errors!(E, x, Yf)
-    ones = fill!(workspaceArray(workspace, (:lagrangian, :ones), s.x, RealT, columns), 1)
-    e = multiply!(workspaceArray(workspace, (:lagrangian, :pointErrors, f), s.x, RealT, family.count), E, ones)
+    ones = fill!(workspaceArray(workspace, (:lagrangian, :ones), s.x, RealT,
+                                columns), 1)
+    e = multiply!(workspaceArray(workspace, (:lagrangian, :pointErrors, f),
+                                 s.x, RealT, family.count), E, ones)
     return RealT(maximum(abs, e))
 end
 
-function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot, Y::AbstractMatrix,
-                    workspace::Workspace)::AbstractVector
+function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot,
+                    Y::AbstractMatrix, workspace::Workspace)::AbstractVector
     F = length(L.families)
     fill!(g, 0)
     for f in 1:F
@@ -469,13 +537,15 @@ function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot, Y::AbstractM
     return g
 end
 
-# Workspace k's copy of the evaluation slots' structure for hessianTimes!, built
-# at its first use (by the task using workspace k only, so concurrent tasks in
-# distinct workspaces do not race).
+# Workspace k's copy of the evaluation slots' structure for hessianTimes!,
+# built at its first use (by the task using workspace k only, so concurrent
+# tasks in distinct workspaces do not race).
 function _workspaceScratch(L::Lagrangian, k::Integer)::_WorkspaceScratch
     _workspace(L, k)
     scratch = L.scratch[k]
     scratch === nothing || return scratch
-    copies, plan, quadratic = _evalSlotStructure(L.objective, L.families, L.representatives, L.into, L.objective.layout)
+    copies, plan, quadratic =
+        _evalSlotStructure(L.objective, L.families, L.representatives, L.into,
+                           L.objective.layout)
     return L.scratch[k] = _WorkspaceScratch(copies, quadratic, plan)
 end

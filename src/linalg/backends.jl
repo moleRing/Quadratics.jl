@@ -1,4 +1,5 @@
-# The linear algebra pipelines: one interface, four implementations.
+# The linear algebra pipelines: one interface, four implementations
+# (developer notes §8). The types are in src/types.jl.
 #
 #   FaerBackend    CPU arrays of Float32, Float64, ComplexF32 or ComplexF64:
 #                  faer, called from Rust (rust/, wrapped in faer.jl); the
@@ -11,14 +12,11 @@
 #   JuliaBackend   everything else, in particular the high-precision tiers
 #                  Double64 (double-double) and BigFloat: plain Julia loops,
 #                  written independently of faer and of LinearAlgebra's
-#                  factorizations, so that it is a reference (julia.jl).
+#                  factorizations, so that they are a reference (julia.jl).
 #
 # Structure comes first: the quadratic type keeps diagonal and factored parts
 # apart, so the dense work handed to these routines is r × n or r × r.
 # Elementwise work (diagonal scalings, weighted sums) stays as broadcasts.
-
-# The types (LinearAlgebraBackend and its four implementations) are in
-# src/types.jl.
 
 # The backend for CPU arrays of machine floats.
 const _cpuBackend = Ref{Union{FaerBackend, LapackBackend}}(FaerBackend())
@@ -31,13 +29,14 @@ const _cpuBackend = Ref{Union{FaerBackend, LapackBackend}}(FaerBackend())
     setCPUBackend!(backend)
 
 Select the backend for CPU arrays of Float32, Float64, ComplexF32 and
-ComplexF64, [`FaerBackend`](@ref) (the default) or [`LapackBackend`](@ref), and
-return the previous one. It is a process-wide setting, read by every call: set
-it once, before computing, not per task. The environment variable
+ComplexF64, [`FaerBackend`](@ref) (the default) or [`LapackBackend`](@ref),
+and return the previous one. It is a process-wide setting, read by every call:
+set it once, before computing, not per task. The environment variable
 `QUADRATICS_CPU_BACKEND` (`faer` or `lapack`) sets it when the package loads;
 [`cpuBackend`](@ref) returns the current one.
 """
-function setCPUBackend!(backend::Union{FaerBackend, LapackBackend})::Union{FaerBackend, LapackBackend}
+function setCPUBackend!(backend::Union{FaerBackend, LapackBackend}
+                        )::Union{FaerBackend, LapackBackend}
     previous = _cpuBackend[]
     _cpuBackend[] = backend
     return previous
@@ -55,16 +54,17 @@ cpuBackend()::Union{FaerBackend, LapackBackend} = _cpuBackend[]
     linearAlgebraBackend(arrays...)
 
 The backend for an operation on `arrays`: [`DeviceBackend`](@ref) if any is a
-GPU array; the selected CPU backend ([`cpuBackend`](@ref): faer, or LAPACK) if
-all are strided CPU arrays (or adjoints and transposes of them) with one of
-the element types Float32, Float64, ComplexF32 and ComplexF64;
-[`JuliaBackend`](@ref) otherwise.
+GPU array; the selected CPU backend ([`cpuBackend`](@ref)) if all are strided
+CPU arrays (or adjoints and transposes of them) of one of the element types
+Float32, Float64, ComplexF32 and ComplexF64; [`JuliaBackend`](@ref)
+otherwise.
 """
 function linearAlgebraBackend(arrays...)::LinearAlgebraBackend
     storages = map(_storage, arrays)
     any(a -> a isa AnyGPUArray, storages) && return DeviceBackend()
     T = eltype(first(storages))
-    if T <: FaerTypes && all(a -> a isa StridedArray && eltype(a) === T, storages)
+    if T <: FaerTypes && all(a -> a isa StridedArray && eltype(a) === T,
+                             storages)
         return _cpuBackend[]
     end
     return JuliaBackend()
@@ -78,9 +78,9 @@ end
     multiply!(C, A, B, α = true, β = false)
     multiply!(backend, C, A, B, α, β)
 
-`C = α·A·B + β·C` for vectors and matrices, where `A` and `B` may be adjoints or
-transposes (`U'`, `transpose(U)`) and `α`, `β` are real. As with `mul!`, `β = 0`
-overwrites `C` without reading it.
+`C = α·A·B + β·C` for vectors and matrices, where `A` and `B` may be adjoints
+or transposes (`U'`, `transpose(U)`) and `α`, `β` are real. As with `mul!`,
+`β = 0` overwrites `C` without reading it.
 """
 multiply!(C::AbstractVecOrMat, A::AbstractVecOrMat, B::AbstractVecOrMat,
           α::Real = true, β::Real = false)::AbstractVecOrMat =
@@ -90,12 +90,14 @@ multiply!(C::AbstractVecOrMat, A::AbstractVecOrMat, B::AbstractVecOrMat,
     multiply(A, B)
     multiply(backend, A, B)
 
-The product `A·B` in a new array on the device of `B`; see [`multiply!`](@ref).
+The product `A·B` in a new array on the device of `B`; see
+[`multiply!`](@ref).
 """
 multiply(A::AbstractVecOrMat, B::AbstractVecOrMat)::AbstractVecOrMat =
     multiply(linearAlgebraBackend(A, B), A, B)
 
-function multiply(backend::LinearAlgebraBackend, A::AbstractVecOrMat, B::AbstractVecOrMat)::AbstractVecOrMat
+function multiply(backend::LinearAlgebraBackend, A::AbstractVecOrMat,
+                  B::AbstractVecOrMat)::AbstractVecOrMat
     T = promote_type(eltype(A), eltype(B))
     C = B isa AbstractVector ? similar(_storage(B), T, size(A, 1)) :
                                similar(_storage(B), T, size(A, 1), size(B, 2))
@@ -108,10 +110,11 @@ end
 
 `aᴴb`, or `Σᵢⱼ conj(aᵢⱼ) bᵢⱼ` for matrices of the same size.
 """
-innerProduct(a::AbstractArray, b::AbstractArray)::Number = innerProduct(linearAlgebraBackend(a, b), a, b)
+innerProduct(a::AbstractArray, b::AbstractArray)::Number =
+    innerProduct(linearAlgebraBackend(a, b), a, b)
 
 # -----------------------------------------------------------------------------
-# Solvers and eigendecomposition
+# Solvers and eigendecompositions
 # -----------------------------------------------------------------------------
 
 """
@@ -121,7 +124,8 @@ innerProduct(a::AbstractArray, b::AbstractArray)::Number = innerProduct(linearAl
 `A⁻¹B` for a square `A`, by LU factorization with partial pivoting, in a new
 array. Throws `SingularException` when `A` is singular to working precision.
 """
-solveLU(A::AbstractMatrix, B::AbstractVecOrMat)::AbstractVecOrMat = solveLU(linearAlgebraBackend(A, B), A, B)
+solveLU(A::AbstractMatrix, B::AbstractVecOrMat)::AbstractVecOrMat =
+    solveLU(linearAlgebraBackend(A, B), A, B)
 
 """
     choleskySolve(A, B)
@@ -141,9 +145,11 @@ choleskySolve(A::AbstractMatrix, B::AbstractVecOrMat)::AbstractVecOrMat =
 Whether the Cholesky factorization of the Hermitian matrix `A` (lower triangle
 read) succeeds: the numerical test for the interior of the PSD cone.
 """
-isPositiveDefinite(A::AbstractMatrix)::Bool = isPositiveDefinite(linearAlgebraBackend(A), A)
+isPositiveDefinite(A::AbstractMatrix)::Bool =
+    isPositiveDefinite(linearAlgebraBackend(A), A)
 
-function isPositiveDefinite(backend::LinearAlgebraBackend, A::AbstractMatrix)::Bool
+function isPositiveDefinite(backend::LinearAlgebraBackend,
+                            A::AbstractMatrix)::Bool
     n = _checkSquare(A)
     rhs = similar(_storage(A), eltype(A), n)
     fill!(rhs, 0)
@@ -161,25 +167,28 @@ end
     hermitianEigen(backend, A)
 
 The eigendecomposition of the Hermitian matrix `A` (lower triangle read):
-`(values, vectors)` with the real eigenvalues in nondecreasing order and the
+`(values, vectors)`, the real eigenvalues in nondecreasing order and the
 orthonormal eigenvectors as the columns of `vectors`, so `values[1]` and
 `vectors[:, 1]` are the minimum eigenpair.
 """
-hermitianEigen(A::AbstractMatrix)::Tuple{AbstractVector, AbstractMatrix} = hermitianEigen(linearAlgebraBackend(A), A)
+hermitianEigen(A::AbstractMatrix)::Tuple{AbstractVector, AbstractMatrix} =
+    hermitianEigen(linearAlgebraBackend(A), A)
 
 """
     hermitianInertia(A)
     hermitianInertia(backend, A)
 
 The inertia `(i₊, i₋, i₀)` of the Hermitian matrix `A` (lower triangle read):
-the numbers of its positive, negative and zero eigenvalues. It comes from a
-Bunch–Kaufman factorization PAPᵀ = LBLᴴ, B block diagonal with 1 × 1 and 2 × 2
-blocks, by Sylvester's law of inertia: each 1 × 1 block counts by its sign and
-each 2 × 2 block by the signs of its two eigenvalues. About a ninth of the work
-of [`hermitianEigen`](@ref), and as reliable: both are backward stable, so the
-inertia is exact for a matrix within a small multiple of ε‖A‖ of `A`.
+the numbers of its positive, negative and zero eigenvalues, from a
+Bunch–Kaufman factorization PAPᵀ = LBLᴴ (B block diagonal with 1 × 1 and
+2 × 2 blocks) by Sylvester's law of inertia: each 1 × 1 block counts by its
+sign and each 2 × 2 block by the signs of its two eigenvalues. About a ninth
+of the work of [`hermitianEigen`](@ref), and as reliable: both are backward
+stable, so the inertia is exact for a matrix within a small multiple of
+ε‖A‖ of `A`.
 """
-hermitianInertia(A::AbstractMatrix)::NTuple{3, Int} = hermitianInertia(linearAlgebraBackend(A), A)
+hermitianInertia(A::AbstractMatrix)::NTuple{3, Int} =
+    hermitianInertia(linearAlgebraBackend(A), A)
 
 # =============================================================================
 # Helpers
@@ -187,7 +196,9 @@ hermitianInertia(A::AbstractMatrix)::NTuple{3, Int} = hermitianInertia(linearAlg
 
 function _cpuBackendFromEnvironment()::Union{FaerBackend, LapackBackend}
     choice = lowercase(get(ENV, "QUADRATICS_CPU_BACKEND", "faer"))
-    choice in ("faer", "lapack") || error("QUADRATICS_CPU_BACKEND must be \"faer\" or \"lapack\"; got \"$choice\"")
+    choice in ("faer", "lapack") || error(
+        "QUADRATICS_CPU_BACKEND must be \"faer\" or \"lapack\"; got " *
+        "\"$choice\"")
     return choice == "lapack" ? LapackBackend() : FaerBackend()
 end
 
@@ -197,17 +208,21 @@ _storage(A)::AbstractArray = A
 
 # A strided vector with the entries of a vector or matrix, in column order.
 _asColumn(v::StridedVector)::AbstractVector = v
-_asColumn(A::AbstractArray)::AbstractVector = A isa DenseArray ? vec(A) : vec(collect(A))
+_asColumn(A::AbstractArray)::AbstractVector =
+    A isa DenseArray ? vec(A) : vec(collect(A))
 
 # The fill-reducing ordering of the sparse factorization, by the selected CPU
 # backend (the two agree; see `_amdOrder` in faer.jl and lapack.jl).
-_amdOrder(n::Integer, colPtr::AbstractVector{<:Integer}, rowIdx::AbstractVector{<:Integer})::Vector{Int} =
+_amdOrder(n::Integer, colPtr::AbstractVector{<:Integer},
+          rowIdx::AbstractVector{<:Integer})::Vector{Int} =
     _amdOrder(cpuBackend(), n, colPtr, rowIdx)
 
 function _checkProduct(C, A, B)::Nothing
-    (size(A, 1) == size(C, 1) && size(A, 2) == size(B, 1) && size(B, 2) == size(C, 2)) ||
-        throw(DimensionMismatch("cannot store the product of a $(size(A, 1))×$(size(A, 2)) and a " *
-                                "$(size(B, 1))×$(size(B, 2)) array in a $(size(C, 1))×$(size(C, 2)) array"))
+    (size(A, 1) == size(C, 1) && size(A, 2) == size(B, 1) &&
+     size(B, 2) == size(C, 2)) || throw(DimensionMismatch(
+        "cannot store the product of a $(size(A, 1))×$(size(A, 2)) and a " *
+        "$(size(B, 1))×$(size(B, 2)) array in a $(size(C, 1))×$(size(C, 2)) " *
+        "array"))
     return nothing
 end
 
@@ -215,19 +230,22 @@ _checkSameSize(a, b)::Bool = size(a) == size(b) || throw(DimensionMismatch(
     "the arrays have sizes $(size(a)) and $(size(b))"))
 
 function _checkSquare(A)::Int
-    size(A, 1) == size(A, 2) || throw(DimensionMismatch("the matrix is $(size(A, 1))×$(size(A, 2)), not square"))
+    size(A, 1) == size(A, 2) || throw(DimensionMismatch(
+        "the matrix is $(size(A, 1))×$(size(A, 2)), not square"))
     return size(A, 1)
 end
 
 function _checkRightHandSide(A, B)::Nothing
     size(B, 1) == size(A, 1) || throw(DimensionMismatch(
-        "the right-hand side has $(size(B, 1)) rows; the matrix is $(size(A, 1))×$(size(A, 2))"))
+        "the right-hand side has $(size(B, 1)) rows; the matrix is " *
+        "$(size(A, 1))×$(size(A, 2))"))
     return nothing
 end
 
 # The inertia of a block diagonal Hermitian B with real diagonal `d` and
 # subdiagonal `s`, a nonzero s[i] marking the 2 × 2 block at (i, i + 1).
-function _blockInertia(d::AbstractVector{<:Real}, s::AbstractVector)::NTuple{3, Int}
+function _blockInertia(d::AbstractVector{<:Real},
+                       s::AbstractVector)::NTuple{3, Int}
     positive = negative = 0
     i = 1
     while i <= length(d)
@@ -243,17 +261,19 @@ function _blockInertia(d::AbstractVector{<:Real}, s::AbstractVector)::NTuple{3, 
     return positive, negative, length(d) - positive - negative
 end
 
-# Bunch and Kaufman's pivoting constant, (1 + √17)/8: it minimizes the bound on
-# element growth per step.
+# Bunch and Kaufman's pivoting constant, (1 + √17)/8: it minimizes the bound
+# on element growth per step.
 (_bunchKaufmanα(::Type{RealT})::RealT) where {RealT} = (1 + sqrt(RealT(17))) / 8
 
-# The eigendecomposition of the Hermitian [a ξ; conj(ξ) c] (a, c real), as the
-# 2 × 2 Jacobi rotation of §8: with ξ = |ξ|φ (|φ| = 1) and τ = (c − a)/(2|ξ|),
-# t the smaller root of t² + 2τt − 1 = 0 gives the eigenvalues a − t|ξ| and
-# c + t|ξ| (Rutishauser's formulas), and the eigenvectors
+# The eigendecomposition of the Hermitian [a ξ; conj(ξ) c] (a, c real), as a
+# 2 × 2 Jacobi rotation: with ξ = |ξ|φ (|φ| = 1) and τ = (c − a)/(2|ξ|), t the
+# smaller root of t² + 2τt − 1 = 0 gives the eigenvalues a − t|ξ| and c + t|ξ|
+# (Rutishauser's formulas), and the eigenvectors
 # Q = [cs sn; −conj(φ)sn conj(φ)cs], cs = 1/√(1 + t²), sn = t·cs.
 # Returns (μ₁, μ₂, cs, sn, φ).
-function _eigen2(a::RealT, c::RealT, ξ::T)::Tuple{RealT, RealT, RealT, RealT, T} where {RealT<:Real, T<:Number}
+function _eigen2(a::RealT, c::RealT,
+                 ξ::T)::Tuple{RealT, RealT, RealT, RealT, T} where {RealT<:Real,
+                                                                   T<:Number}
     h = abs(ξ)
     iszero(h) && return (a, c, one(RealT), zero(RealT), one(T))
     φ = ξ / h

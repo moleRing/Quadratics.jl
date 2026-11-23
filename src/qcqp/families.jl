@@ -1,62 +1,66 @@
 # Constraint families: collections of underlying constraints that share one
-# structure, each with a representative quadratic and the functions that write
-# into it, combine it with its compressed constraint and give the point errors
-# of the underlying constraints. Plan: docs/plans/lagrangian.md (Families);
-# decisions: docs/design-notes.md (The Lagrangian).
+# structure, each with a representative quadratic and the functions that
+# write into it, combine it with its compressed constraint and give the point
+# errors of the underlying constraints (developer notes §10). The types
+# (ConstraintFamily and the built-in structures' callable structs) are in
+# src/types.jl.
 #
 # A family f holds n_f underlying constraints q_{f,i}(x) ≥ 0 (or = 0). Its
 # representative R_f is one quadratic of the family's structure on the
-# family's own blocks; in the Lagrangian it carries one global multiplier λ_f,
-# and its compressed constraint Q_f, of the same structure, another, ν_f. The
-# functions follow any rule within the structure, unchecked, and never change
-# the structure (supports, ranks, coupling patterns), so the Lagrangian's
-# structure is fixed once it is built.
-#
-# The types (ConstraintFamily and the built-in structures' callable structs)
-# are in src/qcqp/types.jl.
+# family's own blocks; in the Lagrangian it carries one global multiplier
+# λ_f, and its compressed constraint Q_f, of the same structure, another,
+# ν_f. The functions follow any rule within the structure, unchecked, and
+# never change the structure (supports, ranks, coupling patterns), so the
+# Lagrangian's structure is fixed once it is built.
 
 """
-    ConstraintFamily(representative, update!, combine!, errors!; count, label, into = nothing,
-                     fixedColumns = nothing)
+    ConstraintFamily(representative, update!, combine!, errors!; count, label,
+                     into = nothing, fixedColumns = nothing)
 
 A family of `count` underlying constraints q_{f,i}(x) ≥ 0 (`label =
-:inequality`) or q_{f,i}(x) = 0 (`label = :equality`) that share one structure,
-for a [`Lagrangian`](@ref):
+:inequality`) or q_{f,i}(x) = 0 (`label = :equality`) that share one
+structure, for a [`Lagrangian`](@ref):
 
 - `representative`: R, one quadratic of the structure on the family's own
   blocks, standing in for the collection with one global multiplier. Its
   compressed constraint Q, of the same structure, starts as a copy.
-- `update!(R, r)` writes the vector `r` into the components of R (the policies
+- `update!(R, r)` writes the vector `r` into the parts of R (the policies
   choose new representatives this way).
-- `combine!(T, λ, R, ν, Q)` writes λR + νQ into T, within the structure: into Q
-  it is the fold, and into an evaluation slot's copy of the structure it is the family's
-  one term in the evaluation slot's quadratic. With `T === Q` the rule must read Q before
-  writing it.
+- `combine!(T, λ, R, ν, Q)` writes λR + νQ into T, within the structure: into
+  Q it is the fold, and into an evaluation slot's copy of the structure it is
+  the family's one term in the slot's quadratic. With `T === Q` the rule must
+  read Q before writing it.
 - `errors!(E, x, Y)` writes the point errors of the underlying constraints,
   `count` × (1 + K), given the rows of x and of the fields Y on the family's
-  blocks, in the family's block order: E[i, 1] = q_{f,i}(x) and E[i, 1 + k] =
-  −yₖᴴA_{f,i}yₖ, the quadratic part at the field yₖ = μₖŷₖ. Then e_f = E·1 is
-  the gradient of the penalized dual with respect to the underlying
-  multipliers; for an inequality eᵢ < 0 means violated.
+  blocks, in the family's block order: E[i, 1] = q_{f,i}(x) and
+  E[i, 1 + k] = −yₖᴴA_{f,i}yₖ, the quadratic part at the field yₖ = μₖŷₖ. Then
+  e_f = E·1 is the gradient of the penalized dual with respect to the
+  underlying multipliers; for an inequality, eᵢ < 0 means violated.
 - `into`: where the family's blocks go in the Lagrangian (as in `place`), by
   default its first blocks.
-- `fixedColumns`: the columns of R's factor groups, and so of Q's and of every
-  copy's, that neither function writes (as for `sumPlan`): `nothing`, `:all`,
-  the columns of R's only group, or one list per group. When an evaluation slot is
-  assembled they merge with equal fixed columns of other terms.
+- `fixedColumns`: the columns of R's factor groups, and so of Q's and of
+  every copy's, that neither function writes (as for `sumPlan`): `nothing`,
+  `:all`, the columns of R's only group, or one list per group. When an
+  evaluation slot is assembled they merge with equal fixed columns of other
+  terms.
 
-The functions may follow any rule within the structure, with no checks; they
-must not change it. Keeping an inequality representative, and every fold of
-one, a valid constraint is the caller's responsibility. Arrays the functions
-hold should be on the Lagrangian's device; the built-in structures
-([`DiagonalFamily`](@ref), [`ProductFamily`](@ref), [`ScalarConstraint`](@ref))
-hold theirs in callable structs that move with the Lagrangian.
+The functions may follow any rule within the structure, unchecked; they must
+not change it. Keeping an inequality representative, and every fold of one, a
+valid constraint is the caller's responsibility. Arrays the functions hold
+should be on the Lagrangian's device; the built-in structures
+([`DiagonalFamily`](@ref), [`ProductFamily`](@ref),
+[`ScalarConstraint`](@ref)) hold theirs in callable structs that move with
+the Lagrangian.
 """
-function ConstraintFamily(representative::Quadratic, update!, combine!, errors!; count::Integer, label::Symbol,
-                          into = nothing, fixedColumns = nothing)::ConstraintFamily
+function ConstraintFamily(representative::Quadratic, update!, combine!,
+                          errors!; count::Integer, label::Symbol,
+                          into = nothing,
+                          fixedColumns = nothing)::ConstraintFamily
     combine! === nothing && throw(ArgumentError(
-        "a family needs a combine function; a single constraint without one is a ScalarConstraint"))
-    return _newFamily(representative, update!, combine!, errors!, count, label, into, fixedColumns)
+        "a family needs a combine function; a single constraint without one " *
+        "is a ScalarConstraint"))
+    return _newFamily(representative, update!, combine!, errors!, count, label,
+                      into, fixedColumns)
 end
 
 """
@@ -70,36 +74,45 @@ The family of n pointwise constraints on one block of n coordinates,
 with c₀ and d₀ real. The representative for a real vector r is Σᵢ rᵢqᵢ: the
 constant Σᵢ rᵢc₀ᵢ, the linear part r ∘ b₀ and the diagonal r ∘ d₀; `weights`
 sets the first r (all ones by default). The combine rule forms the constant,
-the linear part and the diagonal from λ times the representative's and ν times
-the compressed constraint's, so its vector is λr + νr_Q. The family has no
-factored part. Its point errors are E[i, 1] = qᵢ(x) and E[i, 1 + k] =
-−d₀ᵢ|yₖᵢ|².
+the linear part and the diagonal of λR + νQ, so its vector is λr + νr_Q; the
+family has no factored part. Its point errors are E[i, 1] = qᵢ(x) and
+E[i, 1 + k] = −d₀ᵢ|yₖᵢ|².
 
 With `{T}` the representative has the element type T and the data are kept
 in T's precision (real data in real(T), complex data in T); without it, T is
-the floating-point promotion of the data's element types (and the weights').
-`family isa DiagonalFamily` tests for the structure.
+the floating-point promotion of the data's (and the weights') element types.
+`family isa DiagonalFamily` tests for the structure. The binary constraints
+xᵢ(1 − xᵢ) = 0 and the box (xᵢ − l)(u − xᵢ) ≥ 0, for example, are
 
-The binary constraints xᵢ(1 − xᵢ) = 0 of subset sum are `DiagonalFamily(zeros(n),
-fill(0.5, n), ones(n); label = :equality)`, and the box (xᵢ − l)(u − xᵢ) ≥ 0 is
-`DiagonalFamily(fill(-l*u, n), fill((l + u)/2, n), ones(n); label = :inequality)`.
+    DiagonalFamily(zeros(n), fill(0.5, n), ones(n); label = :equality)
+    DiagonalFamily(fill(-l * u, n), fill((l + u) / 2, n), ones(n);
+                   label = :inequality)
 """
-function (::Type{DiagonalFamily{T}})(c₀::AbstractVector, b₀::AbstractVector, d₀::AbstractVector; label::Symbol,
-                                     into = nothing, weights = nothing)::ConstraintFamily where {T}
+function (::Type{DiagonalFamily{T}})(c₀::AbstractVector, b₀::AbstractVector,
+                                     d₀::AbstractVector; label::Symbol,
+                                     into = nothing, weights = nothing
+                                     )::ConstraintFamily where {T}
     n = length(c₀)
     length(b₀) == n == length(d₀) || throw(DimensionMismatch(
-        "c₀, b₀ and d₀ have lengths $(length(c₀)), $(length(b₀)) and $(length(d₀)); they must match"))
-    (all(isreal, c₀) && all(isreal, d₀)) || throw(ArgumentError("c₀ and d₀ must be real (the form is Hermitian)"))
-    c₀, b₀, d₀ = _inPrecision(T, real.(c₀)), _inPrecision(T, b₀), _inPrecision(T, real.(d₀))   # copies
+        "c₀, b₀ and d₀ have lengths $(length(c₀)), $(length(b₀)) and " *
+        "$(length(d₀)); they must match"))
+    (all(isreal, c₀) && all(isreal, d₀)) || throw(ArgumentError(
+        "c₀ and d₀ must be real (the form is Hermitian)"))
+    c₀, b₀, d₀ = _inPrecision(T, real.(c₀)), _inPrecision(T, b₀),
+                 _inPrecision(T, real.(d₀))                     # copies
     r = _familyWeights(weights, n, b₀, real(T))
-    representative = Quadratic{T}(n; c = sum(r .* c₀), b = r .* b₀, D = r .* d₀)
-    return _newFamily(representative, _DiagonalUpdate(c₀, b₀, d₀), _DiagonalCombine(), _DiagonalErrors(c₀, b₀, d₀),
-                      n, label, into, nothing)
+    representative = Quadratic{T}(n; c = sum(r .* c₀), b = r .* b₀,
+                                  D = r .* d₀)
+    return _newFamily(representative, _DiagonalUpdate(c₀, b₀, d₀),
+                      _DiagonalCombine(), _DiagonalErrors(c₀, b₀, d₀), n,
+                      label, into, nothing)
 end
 
-function (::Type{DiagonalFamily})(c₀::AbstractVector, b₀::AbstractVector, d₀::AbstractVector; weights = nothing,
+function (::Type{DiagonalFamily})(c₀::AbstractVector, b₀::AbstractVector,
+                                  d₀::AbstractVector; weights = nothing,
                                   options...)::ConstraintFamily
-    T = float(promote_type(eltype(c₀), eltype(b₀), eltype(d₀), weights === nothing ? Bool : eltype(weights)))
+    T = float(promote_type(eltype(c₀), eltype(b₀), eltype(d₀),
+                           weights === nothing ? Bool : eltype(weights)))
     return DiagonalFamily{T}(c₀, b₀, d₀; weights, options...)
 end
 
@@ -107,44 +120,52 @@ end
     ProductFamily(s, t, a, α; label, into = nothing, weights = nothing)
     ProductFamily{T}(s, t, a, α; label, into = nothing, weights = nothing)
 
-The family of n constraints on one block of n coordinates, each a coordinate's
-affine form times one fixed affine form of the block,
+The family of n constraints on one block of n coordinates, each a
+coordinate's affine form times one fixed affine form of the block,
 
     qᵢ(x) = Re[conj(sᵢxᵢ + tᵢ)(aᴴx + α)],   i = 1, …, n.
 
 The representative for a real vector r is Σᵢ rᵢqᵢ = Re[conj(uᴴx + β)(aᴴx + α)]
 with the written side u = r ∘ conj(s) and β = rᵀt, built as
-`LowRank([((u, β), (a, α))]; weights = [-1])`: rank 2, and the update writes
-one column of U (the first) and one offset; `weights` sets the first r (all
+`LowRank([((u, β), (a, α))]; weights = [-1])`: rank 2, the update writing one
+column of U (the first) and one offset, `weights` setting the first r (all
 ones by default). The combine rule forms that column and its offset from λ
-times the representative's and ν times the compressed constraint's, and copies
-the fixed side (a, α), the family's fixed column, and the core. Its point
-errors are E[i, 1] = qᵢ(x) and E[i, 1 + k] = Re[conj(sᵢyₖᵢ)(aᴴyₖ)].
+times the representative's and ν times the compressed constraint's, and
+copies the fixed side (a, α), the family's fixed column, and the core. Its
+point errors are E[i, 1] = qᵢ(x) and E[i, 1 + k] = Re[conj(sᵢyₖᵢ)(aᴴyₖ)].
+Families with equal fixed sides share one column in an evaluation slot.
 
-The level-one interval families of subsetSum.tex are (s, t, a, α) = (1, 0, 1,
-−l), (1, 0, −1, u), (−1, 1, 1, −l) and (−1, 1, −1, u): xᵢ(1ᵀx − l) ≥ 0,
-xᵢ(u − 1ᵀx) ≥ 0, (1 − xᵢ)(1ᵀx − l) ≥ 0 and (1 − xᵢ)(u − 1ᵀx) ≥ 0. The first and
-third share the fixed side (1, −l), the second and fourth (−1, u), and in a
-Lagrangian's evaluation slots equal fixed sides merge into one column.
-
-The element type T and `{T}` work as for [`DiagonalFamily`](@ref).
+The interval families of subset sum (`subsetSum.tex`, level one), for
+example, are (s, t, a, α) = (1, 0, 1, −l), (1, 0, −1, u), (−1, 1, 1, −l) and
+(−1, 1, −1, u): xᵢ(1ᵀx − l) ≥ 0, xᵢ(u − 1ᵀx) ≥ 0, (1 − xᵢ)(1ᵀx − l) ≥ 0 and
+(1 − xᵢ)(u − 1ᵀx) ≥ 0. The element type T and `{T}` work as for
+[`DiagonalFamily`](@ref).
 """
-function (::Type{ProductFamily{T}})(s::AbstractVector, t::AbstractVector, a::AbstractVector, α::Number;
-                                    label::Symbol, into = nothing, weights = nothing)::ConstraintFamily where {T}
+function (::Type{ProductFamily{T}})(s::AbstractVector, t::AbstractVector,
+                                    a::AbstractVector, α::Number;
+                                    label::Symbol, into = nothing,
+                                    weights = nothing
+                                    )::ConstraintFamily where {T}
     n = length(s)
     length(t) == n == length(a) || throw(DimensionMismatch(
-        "s, t and a have lengths $(length(s)), $(length(t)) and $(length(a)); they must match"))
-    s, t, a, α = _inPrecision(T, s), _inPrecision(T, t), _inPrecision(T, a), _inPrecision(T, α)   # copies
+        "s, t and a have lengths $(length(s)), $(length(t)) and " *
+        "$(length(a)); they must match"))
+    s, t, a, α = _inPrecision(T, s), _inPrecision(T, t), _inPrecision(T, a),
+                 _inPrecision(T, α)                             # copies
     r = _familyWeights(weights, n, s, real(T))
     u = r .* conj.(s)
-    representative = Quadratic{T}(n; lowRank = LowRank{T}([((u, sum(r .* t)), (a, α))]; weights = [-1]))
-    return _newFamily(representative, _ProductUpdate(s, t), _ProductCombine(), _ProductErrors(s, t, a, α),
-                      n, label, into, [2])
+    representative = Quadratic{T}(n; lowRank = LowRank{T}(
+        [((u, sum(r .* t)), (a, α))]; weights = [-1]))
+    return _newFamily(representative, _ProductUpdate(s, t), _ProductCombine(),
+                      _ProductErrors(s, t, a, α), n, label, into, [2])
 end
 
-function (::Type{ProductFamily})(s::AbstractVector, t::AbstractVector, a::AbstractVector, α::Number;
-                                 weights = nothing, options...)::ConstraintFamily
-    T = float(promote_type(eltype(s), eltype(t), eltype(a), typeof(α), weights === nothing ? Bool : eltype(weights)))
+function (::Type{ProductFamily})(s::AbstractVector, t::AbstractVector,
+                                 a::AbstractVector, α::Number;
+                                 weights = nothing,
+                                 options...)::ConstraintFamily
+    T = float(promote_type(eltype(s), eltype(t), eltype(a), typeof(α),
+                           weights === nothing ? Bool : eltype(weights)))
     return ProductFamily{T}(s, t, a, α; weights, options...)
 end
 
@@ -154,37 +175,46 @@ end
 
 One constraint q(x) ≥ 0 (or = 0) as a family of one: n_f = 1. Its update
 changes nothing and it has no compressed constraint, so its compressed
-multiplier stays inactive; it enters an evaluation slot's quadratic as λ_f q, the
-multiplier weighting the core of its factored part, all of whose columns are
-fixed (and merge with equal fixed columns of other terms). Its point errors
-pair q with each column: E[1, 1] = q(x) and E[1, 1 + k] = −yₖᴴAyₖ.
+multiplier stays inactive; it enters an evaluation slot's quadratic as λ_f q,
+the multiplier weighting the core of its factored part, all of whose columns
+are fixed (and merge with equal fixed columns of other terms). Its point
+errors pair q with each column: E[1, 1] = q(x) and E[1, 1 + k] = −yₖᴴAyₖ.
+The family holds a copy of q, in T with `{T}`; a scalar constraint is the
+family without a combine function. The interval constraint
+(1ᵀx − l)(u − 1ᵀx) ≥ 0, for example, is
 
-The level-one interval constraint (1ᵀx − l)(u − 1ᵀx) ≥ 0 of subsetSum.tex is
-`ScalarConstraint(Quadratic(n; lowRank = LowRank([((ones(n), -l), (-ones(n),
-u))]; weights = [-1])); label = :inequality)`; its two sides are the interval
-product families' fixed sides. The family holds a copy of q, in T with
-`{T}`; a scalar constraint is the family without a combine function.
+    ScalarConstraint(Quadratic(n; lowRank = LowRank(
+        [((ones(n), -l), (-ones(n), u))]; weights = [-1])); label = :inequality)
 """
-function (::Type{ScalarConstraint{T}})(q::Quadratic; label::Symbol, into = nothing)::ConstraintFamily where {T}
+function (::Type{ScalarConstraint{T}})(q::Quadratic; label::Symbol,
+                                       into = nothing
+                                       )::ConstraintFamily where {T}
     R = _asEltype(T, q)                                  # a copy
-    return _newFamily(R, _ScalarUpdate(), nothing, _ScalarErrors(R), 1, label, into, :all)
+    return _newFamily(R, _ScalarUpdate(), nothing, _ScalarErrors(R), 1, label,
+                      into, :all)
 end
 
-((::Type{ScalarConstraint})(q::Quadratic{T}; options...)::ConstraintFamily) where {T} = ScalarConstraint{T}(q; options...)
+((::Type{ScalarConstraint})(q::Quadratic{T};
+                            options...)::ConstraintFamily) where {T} =
+    ScalarConstraint{T}(q; options...)
 
 function Base.show(io::IO, family::ConstraintFamily)::Nothing
-    kind = family isa DiagonalFamily ? "DiagonalFamily" : family isa ProductFamily ? "ProductFamily" :
-           family isa ScalarConstraint ? "ScalarConstraint" : "ConstraintFamily"
-    print(io, kind, "{", eltype(family.representative), "}(", family.count, " ", family.label, " constraint",
-          family.count == 1 ? "" : "s",
+    kind = family isa DiagonalFamily ? "DiagonalFamily" :
+           family isa ProductFamily ? "ProductFamily" :
+           family isa ScalarConstraint ? "ScalarConstraint" :
+                                         "ConstraintFamily"
+    print(io, kind, "{", eltype(family.representative), "}(", family.count,
+          " ", family.label, " constraint", family.count == 1 ? "" : "s",
           " on blocks of sizes ", family.representative.layout.sizes)
     family.into === nothing || print(io, " placed into ", family.into)
     print(io, ")")
 end
 
 Adapt.adapt_structure(to, family::ConstraintFamily)::ConstraintFamily =
-    ConstraintFamily(adapt(to, family.representative), adapt(to, family.update!), adapt(to, family.combine!),
-                     adapt(to, family.errors!), family.count, family.into, family.label, family.fixedColumns)
+    ConstraintFamily(adapt(to, family.representative),
+                     adapt(to, family.update!), adapt(to, family.combine!),
+                     adapt(to, family.errors!), family.count, family.into,
+                     family.label, family.fixedColumns)
 
 # =============================================================================
 # The built-in structures' functions
@@ -198,14 +228,16 @@ function (update::_DiagonalUpdate)(R::Quadratic, r::AbstractVector)::Quadratic
     return R
 end
 
-function (::_DiagonalCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real, Q::Quadratic)::Quadratic
-    T.c = λ * R.c + ν * Q.c                              # (reads Q.c before writing T.c, which may be Q's)
+function (::_DiagonalCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real,
+                              Q::Quadratic)::Quadratic
+    T.c = λ * R.c + ν * Q.c      # reads Q.c before writing T.c, which may be it
     T.b .= λ .* R.b .+ ν .* Q.b
     T.D.diag .= λ .* R.D.diag .+ ν .* Q.D.diag
     return T
 end
 
-function (errors::_DiagonalErrors)(E::AbstractMatrix, x::AbstractVector, Y::AbstractMatrix)::AbstractMatrix
+function (errors::_DiagonalErrors)(E::AbstractMatrix, x::AbstractVector,
+                                   Y::AbstractMatrix)::AbstractMatrix
     (; c₀, b₀, d₀) = errors
     view(E, :, 1) .= c₀ .+ 2 .* real.(conj.(b₀) .* x) .- d₀ .* abs2.(x)
     size(Y, 2) > 0 && (view(E, :, 2:size(E, 2)) .= .-d₀ .* abs2.(Y))
@@ -221,23 +253,29 @@ function (update::_ProductUpdate)(R::Quadratic, r::AbstractVector)::Quadratic
     return R
 end
 
-function (::_ProductCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real, Q::Quadratic)::Quadratic
-    target, representative, compressed = only(T.lowRank), only(R.lowRank), only(Q.lowRank)
-    view(target.U, :, 1) .= λ .* view(representative.U, :, 1) .+ ν .* view(compressed.U, :, 1)
-    view(target.β, 1:1) .= λ .* view(representative.β, 1:1) .+ ν .* view(compressed.β, 1:1)
-    view(target.U, :, 2) .= view(representative.U, :, 2)          # copied, never rounded
+function (::_ProductCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real,
+                             Q::Quadratic)::Quadratic
+    target, representative, compressed =
+        only(T.lowRank), only(R.lowRank), only(Q.lowRank)
+    view(target.U, :, 1) .= λ .* view(representative.U, :, 1) .+
+                            ν .* view(compressed.U, :, 1)
+    view(target.β, 1:1) .= λ .* view(representative.β, 1:1) .+
+                           ν .* view(compressed.β, 1:1)
+    # The fixed side and the core, copied, never rounded.
+    view(target.U, :, 2) .= view(representative.U, :, 2)
     view(target.β, 2:2) .= view(representative.β, 2:2)
     target.C .= representative.C
     T.c = λ * R.c + ν * Q.c
     return T
 end
 
-function (errors::_ProductErrors)(E::AbstractMatrix, x::AbstractVector, Y::AbstractMatrix)::AbstractMatrix
+function (errors::_ProductErrors)(E::AbstractMatrix, x::AbstractVector,
+                                  Y::AbstractMatrix)::AbstractMatrix
     (; s, t, a, α) = errors
     fixedSide = sum(conj.(a) .* x) + α                   # aᴴx + α
     view(E, :, 1) .= real.(conj.(s .* x .+ t) .* fixedSide)
     if size(Y, 2) > 0
-        fixedSides = sum(conj.(a) .* Y; dims = 1)        # aᴴyₖ, 1 × K on the device
+        fixedSides = sum(conj.(a) .* Y; dims = 1)        # aᴴyₖ, 1 × K
         view(E, :, 2:size(E, 2)) .= real.(conj.(s .* Y) .* fixedSides)
     end
     return E
@@ -246,26 +284,33 @@ end
 # ScalarConstraint: nothing to write, and the pairing of q with each column.
 (::_ScalarUpdate)(R::Quadratic, r)::Quadratic = R
 
-function (errors::_ScalarErrors)(E::AbstractMatrix, x::AbstractVector, Y::AbstractMatrix)::AbstractMatrix
+function (errors::_ScalarErrors)(E::AbstractMatrix, x::AbstractVector,
+                                 Y::AbstractMatrix)::AbstractMatrix
     q = errors.q
     values = [evaluate(q, x)]
     if size(Y, 2) > 0
-        top = fill!(similar(Y, eltype(Y), 1), 0)         # ŷₖ = (0, yₖ): the quadratic part alone
-        append!(values, [hPair(q, Lifted(top, view(Y, :, k:k))) for k in axes(Y, 2)])
+        # ŷₖ = (0, yₖ): the quadratic part alone.
+        top = fill!(similar(Y, eltype(Y), 1), 0)
+        append!(values, [hPair(q, Lifted(top, view(Y, :, k:k)))
+                         for k in axes(Y, 2)])
     end
     copyto!(E, reshape(values, 1, :))
     return E
 end
 
 Adapt.adapt_structure(to, update::_DiagonalUpdate)::_DiagonalUpdate =
-    _DiagonalUpdate(adapt(to, update.c₀), adapt(to, update.b₀), adapt(to, update.d₀))
+    _DiagonalUpdate(adapt(to, update.c₀), adapt(to, update.b₀),
+                    adapt(to, update.d₀))
 Adapt.adapt_structure(to, errors::_DiagonalErrors)::_DiagonalErrors =
-    _DiagonalErrors(adapt(to, errors.c₀), adapt(to, errors.b₀), adapt(to, errors.d₀))
+    _DiagonalErrors(adapt(to, errors.c₀), adapt(to, errors.b₀),
+                    adapt(to, errors.d₀))
 Adapt.adapt_structure(to, update::_ProductUpdate)::_ProductUpdate =
     _ProductUpdate(adapt(to, update.s), adapt(to, update.t))
 Adapt.adapt_structure(to, errors::_ProductErrors)::_ProductErrors =
-    _ProductErrors(adapt(to, errors.s), adapt(to, errors.t), adapt(to, errors.a), errors.α)
-Adapt.adapt_structure(to, errors::_ScalarErrors)::_ScalarErrors = _ScalarErrors(adapt(to, errors.q))
+    _ProductErrors(adapt(to, errors.s), adapt(to, errors.t),
+                   adapt(to, errors.a), errors.α)
+Adapt.adapt_structure(to, errors::_ScalarErrors)::_ScalarErrors =
+    _ScalarErrors(adapt(to, errors.q))
 
 # =============================================================================
 # Helpers
@@ -273,66 +318,61 @@ Adapt.adapt_structure(to, errors::_ScalarErrors)::_ScalarErrors = _ScalarErrors(
 
 # A family, checked: its label, its count, and its placement (the blocks it
 # goes to, if given: one per block of the representative, distinct).
-function _newFamily(representative::Quadratic, update!, combine!, errors!, count::Integer, label::Symbol, into,
+function _newFamily(representative::Quadratic, update!, combine!, errors!,
+                    count::Integer, label::Symbol, into,
                     fixedColumns)::ConstraintFamily
     label in (:equality, :inequality) || throw(ArgumentError(
         "a family's label is :equality or :inequality; got :$label"))
-    count >= 1 || throw(ArgumentError("a family holds at least one constraint; got count = $count"))
+    count >= 1 || throw(ArgumentError(
+        "a family holds at least one constraint; got count = $count"))
     if into !== nothing
         into = collect(Int, into)
-        place(representative, into)                      # checks the length and that it is injective
+        # Checks the length and that it is injective.
+        place(representative, into)
     end
-    return ConstraintFamily(representative, update!, combine!, errors!, Int(count), into, label, fixedColumns)
+    return ConstraintFamily(representative, update!, combine!, errors!,
+                            Int(count), into, label, fixedColumns)
 end
 
 # The first vector r of a built-in family: the weights (real) in RealT, all
 # ones by default, on the device of the family's data.
-function _familyWeights(weights, n::Integer, like::AbstractVector, ::Type{RealT})::AbstractVector where {RealT}
+function _familyWeights(weights, n::Integer, like::AbstractVector,
+                        ::Type{RealT})::AbstractVector where {RealT}
     weights === nothing && return fill!(similar(like, RealT, n), 1)
-    length(weights) == n || throw(DimensionMismatch("weights has length $(length(weights)); the family has $n"))
-    all(isreal, weights) || throw(ArgumentError("a family's vector r is real"))
-    return _onDeviceLike(like, RealT.(real.(weights)))
+    length(weights) == n || throw(DimensionMismatch(
+        "weights has length $(length(weights)); the family has $n"))
+    all(isreal, weights) || throw(ArgumentError(
+        "a family's vector r is real"))
+    return _movedTo(like, RealT.(real.(weights)))
 end
 
 # A family is a scalar constraint when it has no combine function.
 _isScalar(family::ConstraintFamily)::Bool = family.combine! === nothing
 
-# Arrays and numbers in the precision of T, keeping whether they are real: real
-# ones in real(T), complex ones in T (new arrays, on the arrays' devices).
-(_inPrecision(::Type{T}, A::AbstractArray{<:Real})::AbstractArray) where {T} = real(T).(A)
+# Arrays and numbers in the precision of T, keeping whether they are real:
+# real ones in real(T), complex ones in T (new arrays, on the arrays'
+# devices).
+function _inPrecision(::Type{T},
+                      A::AbstractArray{<:Real})::AbstractArray where {T}
+    return real(T).(A)
+end
 (_inPrecision(::Type{T}, A::AbstractArray)::AbstractArray) where {T} = T.(A)
 (_inPrecision(::Type{T}, a::Real)::Real) where {T} = real(T)(a)
 (_inPrecision(::Type{T}, a::Number)::Number) where {T} = T(a)
 
-# The built-in structures' functions with their data in the precision of T, so
-# that a family adopted by a Lagrangian of another element type mixes no
-# precisions in its updates and point errors; functions that hold no data, and
-# a caller's own, are kept as they are.
+# The built-in structures' functions with their data in the precision of T,
+# so that a family adopted by a Lagrangian of another element type mixes no
+# precisions in its updates and point errors; functions that hold no data,
+# and a caller's own, are kept as they are.
 _inPrecision(::Type, f)::Any = f
 (_inPrecision(::Type{T}, u::_DiagonalUpdate)::_DiagonalUpdate) where {T} =
-    _DiagonalUpdate(_inPrecision(T, u.c₀), _inPrecision(T, u.b₀), _inPrecision(T, u.d₀))
+    _DiagonalUpdate(_inPrecision(T, u.c₀), _inPrecision(T, u.b₀),
+                    _inPrecision(T, u.d₀))
 (_inPrecision(::Type{T}, e::_DiagonalErrors)::_DiagonalErrors) where {T} =
-    _DiagonalErrors(_inPrecision(T, e.c₀), _inPrecision(T, e.b₀), _inPrecision(T, e.d₀))
+    _DiagonalErrors(_inPrecision(T, e.c₀), _inPrecision(T, e.b₀),
+                    _inPrecision(T, e.d₀))
 (_inPrecision(::Type{T}, u::_ProductUpdate)::_ProductUpdate) where {T} =
     _ProductUpdate(_inPrecision(T, u.s), _inPrecision(T, u.t))
 (_inPrecision(::Type{T}, e::_ProductErrors)::_ProductErrors) where {T} =
-    _ProductErrors(_inPrecision(T, e.s), _inPrecision(T, e.t), _inPrecision(T, e.a), _inPrecision(T, e.α))
-
-# -----------------------------------------------------------------------------
-# Devices (the layer keeps every array on the objective's device)
-# -----------------------------------------------------------------------------
-
-# The array behind views, adjoints, reshapes and wrappers, and whether it is on
-# a GPU.
-function _parentmost(X::AbstractArray)::AbstractArray
-    P = parent(X)
-    return P === X ? X : _parentmost(P)
-end
-_onGPU(X::AbstractArray)::Bool = _parentmost(X) isa AbstractGPUArray
-
-# X on the device of `like`: itself when it is there, a copy otherwise.
-function _onDeviceLike(like::AbstractArray, X::AbstractArray)::AbstractArray
-    _onGPU(like) == _onGPU(X) && return X
-    _onGPU(like) && return copyto!(similar(_parentmost(like), eltype(X), size(X)), X isa Array ? X : Array(X))
-    return Array(X)
-end
+    _ProductErrors(_inPrecision(T, e.s), _inPrecision(T, e.t),
+                   _inPrecision(T, e.a), _inPrecision(T, e.α))
