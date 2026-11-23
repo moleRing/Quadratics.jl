@@ -116,3 +116,6 @@ before changing any solver, and keep both documents in step with the code.
   indexing disabled, against references that are independent of the code under
   test: dense matrices, the pure-Julia pipeline in BigFloat or Double64, and
   closed forms.
+- `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
+  that stops running fails the tests; the values its comments quote are
+  checked by hand when the manual changes.

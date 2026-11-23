@@ -38,4 +38,5 @@ JLArrays.allowscalar(false)
     include("test_blockedSolve.jl")
     include("test_lagrangianNeeds.jl") # in-place solves, sum plans, counts
     include("test_lagrangian.jl")      # families and the Lagrangian
+    include("test_manual.jl")          # the manual's examples
 end
