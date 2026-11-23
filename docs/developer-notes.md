@@ -16,7 +16,7 @@ The formulas are written for real data; for complex data read $\mathbf{b}^{\inte
 6. Direct methods: solves, counts and the minimum eigenvalue
 7. Iterative methods: conjugate gradients and preconditioned Lanczos
 8. Linear algebra pipelines
-9. Performance, devices and bit-identity
+9. Performance, devices and reproducibility
 10. The Lagrangian
 11. Planned: dense parts, rules, lifting and the photonic Hessian
 
@@ -385,7 +385,7 @@ Where $\mathbf{P} - \sigma$ must be factored at every shift (components larger t
 $\rho$ is the next shift when it lies inside the bracket, the bisection point otherwise; once it settles, two counts at $\rho\mp\delta$, $2\delta$ within the resolution, close the bracket, and if either disagrees the search goes on from the bracket they leave.
 The certificate is bisection's, and no new solver or shift policy is needed.
 Measured: 13 to 17 factorizations instead of 54 (chains and random maps, $m = 10^{4}$), with $\lambda_{\min}$ within $10^{-16}\lVert\mathbf{A}\rVert$ of the exact value on 72 sparse-coupled instances (real and complex, three shifts each); near $\lambda_{\min}$ the shifts converge cubically ($10^{-3}$, $3\times 10^{-6}$, $10^{-14}$, then the two counts).
-On the shift-invariant paths the same acceleration was measured and not adopted: it cuts the counts from 14 to 46 to 6 or 7, but a count there is a bordered system of $O(nr^{2})$, about the cost of the solve it adds, so the time barely moves (226 against 177 ms on L0 at $10^{6}$, 815 against 822 ms on $10^{6}$ pairs), and bit-identity would go.
+On the shift-invariant paths the same acceleration was measured and not adopted: it cuts the counts from 14 to 46 to 6 or 7, but a count there is a bordered system of $O(nr^{2})$, about the cost of the solve it adds, so the time barely moves (226 against 177 ms on L0 at $10^{6}$, 815 against 822 ms on $10^{6}$ pairs), and it moved results where bit-identity was then promised (§9).
 This replaced the plan of the 2026-11-20 discussion, block shift-invert Lanczos with one factorization certified below $\lambda_{\min}$ (§11 keeps it for the photonic problems).
 
 **`InertiaCount`** (2026-11-22): the definite check by counts alone, one or two counts at $\pm$`singularTolerance`$\cdot d_{\max}$, with the status `:definite`, `:singular` or `:notConcave` and no eigenvector: the cheaper check when no wall direction is needed (a Lagrangian's evaluation slot that only needs its label, §10).
@@ -542,7 +542,7 @@ Of these, the strides and the threads may decide in faer's favour in the long ru
 The checks every backend shares (`_checkProduct`, `_checkSquare`, `_checkRightHandSide`, `_checkSameSize`) and the small helpers (`_blockInertia`, which reads the inertia off a block diagonal with $1\times 1$ and $2\times 2$ blocks; `_hermitianFromLower`; `_bunchKaufmanα`) live there too.
 `faer.jl` passes `_FaerView`s (pointer, shape, strides, conjugation) through `ccall`s generated for each of the four types and checks the status codes; `lapack.jl` copies non-strided operands for BLAS and counts the copies (`_blasCopies`, which the tests read); `device.jl` holds the device route and the copies between host and device (§9); `julia.jl` holds the reference algorithms, written for clarity over speed.
 
-## 9. Performance, devices and bit-identity
+## 9. Performance, devices and reproducibility
 
 Planned on 2026-11-20, once blocked quadratics and the factorization of the pointwise part were in place; three rounds of work followed the same day, the Lagrangian's needs on 2026-11-22, and the review of the split into a package on 2026-11-23.
 The code is `src/workspace.jl` and `src/linalg/device.jl`; the harnesses are in the repository's `experiments/` (their README says how to run them), with their outputs in `experiments/results/`.
@@ -552,7 +552,9 @@ Evidence is marked as measured (Float64, one core, the best of several runs unle
 
 - **Precision before speed.** No change loosens a certificate or changes what a tolerance means.
   A change that moves results is checked against BigFloat on the precision suite (graded subset sum with and without an auxiliary block, diagonals $10^{12}$ apart, the factorization tests), and the size of the move is recorded.
-- **Bit-identity where it is promised.** With one block, or without couplings and with one factor group, results stay bit for bit those of `main`, which the bit-identity harness checks; an optimization that changes the rounding there needs a recorded decision.
+- **Certificates to rounding** (decided 2026-11-23). A change may move results only within the precision of their element type: every certificate (the dual value, $\mathbf{R}$, $\lVert\mathbf{e}\rVert_{\infty}$, $\boldsymbol{\lambda}^{\intercal}\mathbf{e}$, residuals, eigenvalue brackets, factorization errors) stays within a small multiple of its type's $\varepsilon$ times its scale, and statuses and eigenvalue counts change only where the problem is within the method's resolution, the classification of §8's comparison of faer with LAPACK.
+  Pure refactors stay bit for bit, which the bit-identity harness checks exactly, and a change that moves results records the size of its moves here.
+  Until then the promise was bit-identity with `main` for quadratics with one block, or without couplings and with one factor group; the records below were made under it, and the levers it ruled out are open again (the end of this section).
 - **No numerical caches inside a `Quadratic`**, the lesson of the stored eigenbasis (§5).
   Structure-only data (index plans, orderings, symbolic factorizations) may live with the structure; numerical reuse lives in explicit objects that a call or a dual step owns (`_ShiftedSystems`, workspaces, a Lagrangian's evaluation slots).
 - **The GPU rules stay**: broadcasts, reductions and products, and JLArray tests with scalar indexing disabled.
@@ -607,7 +609,7 @@ Across calls the scaling is better (four chains problems, solve, `definiteCheck`
 faer's products stay sequential (`Par::Seq`), so they are reproducible; one large component is a single chunk, so it runs on one thread (parallelism over subtrees, with contributions summed in a fixed child order, would keep results independent of the thread count; estimate).
 A lesson from CI: a test had asked a random instance for several components, and on Julia 1.10, whose random stream differs (`randperm`), the instance is a single component; Julia does not keep its random streams across versions, so a test that needs a structural property asks it only of instances that have it by construction.
 
-### Bit-identity and the harnesses
+### The harnesses
 
 The repository's `experiments/` holds the harnesses, in their own environment with a committed Manifest, so results are reproducible.
 `instances.jl` builds the instances, with fixed seeds and the sizes as knobs: L0 (a subset-sum Lagrangian on one block, $n = 10^{4}$ to $10^{6}$, $\kappa = 0.5$ and 1, multipliers of order one and graded), L1pairs (L0 with an auxiliary block coupled entrywise, up to $10^{6}$ pairs), L1chains and L1random (sparse components: chains of 4 to 5 coordinates, random one-to-one maps with components up to about 22; $10^{5}$ to $4\times 10^{5}$ coordinates) and L2mock (the shape of level-2 lifting, §11: $K = n + 1$ blocks, symmetric-duplicate and idempotence couplings, groups on supports $\lbrace \mathbf{x}, \text{block } i\rbrace$, $n = 20$ to 300).
@@ -617,6 +619,7 @@ Subset sum at $\kappa$ draws weights from $\lbrace 1,\dots,2^{\kappa n}\rbrace$,
   `referenceFrom.sh` records the reference of any commit (in a worktree, with that commit's own environment for old layouts); `bitIdentity.jl backends` compares faer with LAPACK (§8).
   Moves so far, each a recorded decision: the 24 results moved by the counts from Bunch–Kaufman (2026-11-20, `negativeCount` of exactly singular matrices and Float32 graded eigenvalues, now at rounding level); the 274 of completed squares (2026-11-23, §2), with the rewrite off by default for the harness's instances.
   The split into a package and the read-through of 2026-11-23 moved nothing: all 3519 results are bit for bit those of the commit before.
+  Under the promise of certificates to rounding the exact comparison stays the check for pure refactors; a tolerance mode, which would classify each move by its size in units of its type's $\varepsilon$ and its scale and report discrete changes (statuses, counts) apart, as `bitIdentity.jl backends` already does for faer against LAPACK, is the next step, with the lazy sums below.
 - **`benchmarks.jl`** times the structure (constructors with couplings, `copy`, `adapt`, `weightedSum`, `weightedSum!`), the products, the factorization and its maps, the direct methods stage by stage, `solve` with 1, 4 and 16 wall sources, `definiteCheck` with its counts, the iterative methods, and a dual step, with allocations and GC time, and writes one CSV per commit; `compareBenchmarks.jl` compares two.
 - **A/B runs** (`abFrom.sh` with `abFresh.jl`, `abLevelOne.jl`, `abLevelOneReused.jl`): the machine's speed drifts by 20 to 40% between sessions, so before-and-after numbers come from two commits run alternately, call by call, in one window.
   Ratios below about 1.3 between separate sessions are not attributable.
@@ -653,7 +656,7 @@ Where things stood after the third round (one core, a reused workspace):
 ### Lazy sums in `evaluate` and `pair` (2026-11-23)
 
 `evaluate` and `pair` reduce their diagonal part, and `pair` its fields, through a materialized temporary: `sum(d .* abs2.(x))` and `sum(d .* abs2.(Y))`, an $n\times K$ array for $K$ fields.
-Reducing the broadcast lazily avoids the temporary but changes the order of the sum, and so its rounding, where bit-identity is promised.
+Reducing the broadcast lazily avoids the temporary but can change the order of the sum, and so its rounding, which the promise of bit-identity ruled out when these were measured.
 `experiments/lazySums.jl` measures four ways to form these sums (output: `experiments/results/lazySums-<commit>.txt`):
 
 - **materialized**: the code as it is, Base's pairwise sum of the array;
@@ -677,13 +680,13 @@ The materialized sums allocate eight bytes per entry (122 MB at $K = 16$), the o
 - **The share of the calls.** The reductions are 53 to 75% of `evaluate` and `pair` on L0 ($n = 10^{4}$ and $10^{6}$, $K = 4$). With the lazy sum for $\mathbf{x}$ and the chunked one for $\mathbf{Y}$, `evaluate` at $n = 10^{6}$ would take about 3.0 ms instead of 4.1, and `pair` about 11.5 ms instead of 15.7 (estimate from the parts: about 1.35 times faster each).
 - **On JLArrays** the lazy reduction gives the materialized result in 54 of 54 cases (diagonal terms and couplings; Float64, Float32 and ComplexF64; $n$ from 17 to $10^{5}$; 1 to 8 columns): GPUArrays reduces a `Broadcasted` with the same kernel as an array.
 
-**Recommendation** (the decision is open).
-On the CPU, the lazy sum for vectors (`evaluate`, and the point in `pair`) and the chunked replica for matrices (the fields in `pair`): both keep the materialized sum's bits, so the promise of bit-identity and every certificate stand, and together they take a quarter off both calls and all of their $n\times K$ temporaries.
-Both rest on Base's reduction (the block size 1024 and the halving tree, `Base.pairwise_blocksize`, and the leaf loop it vectorizes), so a test should pin them against `sum` of the materialized array: a change in Base then shows up as a failing test, not as a silent move.
+**Recommendation** (under the promise of certificates to rounding; the decision is open).
+On the CPU, the lazy sum for vectors (`evaluate`, and the point in `pair`) and per-column lazy sums for matrices (the fields in `pair`): the vector sums give the materialized sum's bits, and the per-column sums move it only within rounding (their errors stay below 2 in units of $\varepsilon\sum\lvert\text{terms}\rvert$, as the materialized sum's do); they are the fastest forms measured, and neither depends on Base's internals.
+Together they would make `evaluate` about 1.35 and `pair` about 1.5 times faster at $n = 10^{6}$ with four fields (estimate from the parts), and remove every $n\times K$ temporary of both.
+The chunked replica of Base's tree was the way to most of that speed under the old promise, at the cost of depending on Base's block size and tree (`Base.pairwise_blocksize`); it is no longer needed.
 On GPU arrays, the lazy reduction throughout; on CUDA its agreement with the materialized one is to be confirmed with the harness, since a GPU reduction's order is the kernel's.
 Plain lazy reduction of a matrix should not be used anywhere: it is sequential on the CPU, slower than the materialized sum, and its error grows with $nK$.
-Per-column lazy sums are the fastest and as accurate as the materialized sum, but they move results where bit-identity is promised: adopting them would need a recorded decision and new references for the harness.
-Two exact reductions materialize their arguments too, `_pairEigen`'s largest residual (an $N$-vector) and `_kthSmallest`'s masked minima (an $n$-vector per pass); $\max$ and $\min$ are exact, so their lazy forms are bit for bit in any order, a small saving (about 1% of those calls) that goes with the same change.
+Two exact reductions materialize their arguments too, `_pairEigen`'s largest residual (an $N$-vector) and `_kthSmallest`'s masked minima (an $n$-vector per pass); $\max$ and $\min$ are exact, so their lazy forms give the same bits in any order, a small saving (about 1% of those calls) that goes with the same change.
 
 ### A review for the GPU (2026-11-23)
 
@@ -720,6 +723,7 @@ What would cost on a GPU, from the code (no GPU here, so nothing is measured on 
 - **The public quadratic functions** that allocate temporaries of size $n$ (`evaluate`, `pair`, `hPair`, `normBound`) take no workspace; the lazy sums above remove most of what they allocate.
 - **Level 2** ($K = n + 1$), measured on L2mock before lifting: closures at block granularity are dense (every group's closure is every block, so in the factor basis each group's rows fill all $n(n + 1)$ coordinates although only $2n$ are nonzero, and the Gram matrices of the bordered systems cost $O(n^{4})$: 18 ms per bordered system at $n = 100$); `_sharedRuns(layout, support, every block)` is $O(K)$ inside every group's operations, and `_couplingsOn` builds index arrays on every call. Per-group plans precomputed with the structure, batched couplings and groups (above), and for the bordered system either dense blocks with batched Gram matrices or a sparse factorization of §6's $\mathbf{H}$ with the group columns as variables, decided with the L2mock numbers.
 - **Compile time.** The default test tier takes about 30 minutes on this machine (Julia 1.13, two threads), mostly compiling: `Quadratic` has seven type parameters, instantiated by the tests in many combinations of device, element type and parts present. A PrecompileTools workload for Float64 and ComplexF64 on the CPU, and a type-stability pass (JET or `@code_warntype`) over `applyA!`, `_solveErrors!`, `_borderedSystem`, `_transform`, `_sparseFactor` and the Lanczos loop, would also shorten the time to a first solve.
+- **Reopened by the promise of 2026-11-23.** Levers declined because they moved results where bit-identity was promised are candidates again, each to be measured with the harness's tolerance mode: the per-column lazy sums (above); computing Lanczos's confirming shift in the problem's precision, so that a Float32 problem confirms in Float32 (the review for the GPU, above); and the accelerated bisection on the shift-invariant paths (§6), whose time barely moved.
 - **Open questions**: a factorization object owned by the caller for a dual step (combined calls came first and are built, §6); a lazy or an eager pointwise structure; the backward-error probe and the trigger of iterative refinement as parameters; faer or LAPACK in the long run (§8); the bisection floor (§6: keep tolerance$\cdot\max(\lvert\lambda\rvert, d_{\max})$, or split it into a relative and an absolute tolerance); the constants that remain in `src/` (`_RELAXED_COLUMNS = 16`, `_CHUNK_VARIABLES`, `_dependenceThreshold`, inverse iteration's attempts, the fixed seed of the backward-error probe), each to become a documented precision constant or a parameter.
 
 **Where to look hardest** (an audit list, correctness first): the sparse engine's index arithmetic of delayed variables and relaxed amalgamation, the Duff–Reid $2\times 2$ test with complex entries, exact zero pivots and an exactly singular $\mathbf{P} - \sigma$, the root blocks, and the single fixed-seed probe as the backward error (cross-check against an independent dense $\mathbf{L}\mathbf{B}\mathbf{L}^{\dagger}$ on adversarial patterns: stars, size-capped cliques, shifts near eigenvalues, pivots exactly at the threshold); `_widen`, which has no iteration cap and ends in practice only because the step overflows; the coupled branch of Lanczos (the floor on $\lvert\mathbf{D}_{T}\rvert$, the hyperbolic factor, the confirming runs); the aliasing logic of `weightedSum!`, the conjugation of reversed couplings and the re-sorting of placed supports; `traceInner` with couplings; `_sharedRuns`; and the stride and aliasing contracts of the faer bridge.
@@ -828,6 +832,7 @@ The operations on shared state (`updateRepresentative!`, `compress!`, the wall s
 - **Re-factorization at a fold**, for a family whose fold would not keep the structure: a thin QR of the lifted $\hat{\mathbf{U}} = [\boldsymbol{\beta}^{\dagger};\ \mathbf{U}]$, an eigendecomposition of $\mathbf{R}\mathbf{C}\mathbf{R}^{\dagger}$, and truncation at an explicit tolerance, with the dropped part reported. It needs a thin QR in faer, LAPACK, the pure-Julia pipeline and on the device (the alternative, the Gram-based thin decomposition that §6 uses when there is no diagonal, squares the conditioning). Every family now supplies a combine rule that keeps its structure, so this waits for one that cannot.
 - **The Hessian in the underlying multipliers.** For a diagonal family the half-gradient columns are diagonal, $\hat{\mathbf{G}}_{k} = \operatorname{diag}(\mathbf{g}_{k})$, so $\mathbf{H} = 2\thinspace \mathrm{Re}\big[(\sum_{k}\bar{\mathbf{g}}_{k}\mathbf{g}_{k}^{\intercal})\circ\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\big]$. Without couplings $\mathbf{A}_{\boldsymbol{\lambda}}^{-1}$ is diagonal plus rank $r$ (Woodbury), so $\mathbf{H}$ is diagonal plus rank at most $r(1 + K)$: itself a diagonal-plus-low-rank quadratic, and at level zero a Newton step in the underlying multipliers costs $O(n)$. A tool for update policies.
 - **A factorization object per evaluation slot.** `solve!`, `definiteCheck!` and the Hessian's solve at one $\boldsymbol{\lambda}$ could share one factorization (§9, open questions); the combined solve came first.
+  It is the first step of the plan for cheaper Hessians (`docs/plans/hessian.md`), which keeps the slot's factorization for the Hessian's solves and then restricts them to the subspace the Hessian reads.
 
 ## 11. Planned: dense parts, rules, lifting and the photonic Hessian
 

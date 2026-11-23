@@ -22,11 +22,17 @@ before changing any solver, and keep both documents in step with the code.
 - The faer bridge in `rust/` needs Rust's `cargo`; `Pkg.build()` compiles it
   (`deps/build.jl`), and it must be rebuilt after changes to `rust/`. If
   `cargo` is missing, say so instead of working around it.
-- Bit-identity where it is promised: with one block, or without couplings and
-  with one factor group, results stay bit for bit those of `main`, which the
-  repository's bit-identity harness checks (`experiments/bitIdentity.jl`). A
-  change that moves results there needs a recorded decision (developer notes,
-  §9).
+- Certificates to rounding (since 2026-11-23): a change may move results only
+  within the precision of their element type. Every certificate (the dual
+  value, R, ‖e‖∞, λᵀe, residuals, eigenvalue brackets, factorization errors)
+  stays within a small multiple of its type's ε times its scale, and statuses
+  and eigenvalue counts change only where the problem is within the method's
+  resolution. Pure refactors stay bit for bit, which the repository's
+  bit-identity harness checks exactly (`experiments/bitIdentity.jl`); a change
+  that moves results records the size of the moves in the developer notes
+  (§9).
+- Plans for work not yet built go in `docs/plans/`; once a plan is built, its
+  decisions move into the developer notes and the plan is deleted.
 
 ## Structure
 
