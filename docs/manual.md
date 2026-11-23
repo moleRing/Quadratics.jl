@@ -47,14 +47,18 @@ Every type and operation works with GPU arrays (CUDA's `CuArray`, or `JLArray` f
 ### The big picture
 
 A QCQP maximizes a quadratic subject to quadratic constraints,
-$$
+
+```math
   \max_{\mathbf{x}}\; q_{0}(\mathbf{x}) \quad\text{s.t.}\quad q_{j}(\mathbf{x})\geq 0\ \text{(or} = 0\text{)}, \qquad q(\mathbf{x}) = c + 2\operatorname{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}.
-$$
+```
+
 Its Lagrangian $q_{\boldsymbol{\lambda}} = q_{0} + \sum_{j}\lambda_{j}q_{j}$ is again a quadratic.
 Where its quadratic part is concave ($\mathbf{A}_{\boldsymbol{\lambda}}\succ 0$, with $\lambda_{j}\geq 0$ for the inequalities), its maximum is the dual function
-$$
+
+```math
   \mathtt{D}(\boldsymbol{\lambda}) = q_{\boldsymbol{\lambda}}(\mathbf{x}_{\circledast}), \qquad \mathbf{A}_{\boldsymbol{\lambda}}\mathbf{x}_{\circledast} = \mathbf{b}_{\boldsymbol{\lambda}},
-$$
+```
+
 an upper bound on the primal optimum, which a dual solver minimizes over $\boldsymbol{\lambda}$.
 A dual solver needs, at every multiplier point: the Lagrangian assembled from its terms; the stationary point $\mathbf{x}_{\circledast}$ from a solve with $\mathbf{A}_{\boldsymbol{\lambda}}$; whether $\mathbf{A}_{\boldsymbol{\lambda}}\succ 0$, since the bound holds only there; and the derivatives, $\partial\mathtt{D}/\partial\lambda_{j} = q_{j}(\mathbf{x}_{\circledast})$.
 Near the boundary of the feasible multipliers (the PSD wall) it also adds *wall sources* $\mathbf{w}_{k}$, whose fields $\mathbf{y}_{k} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{w}_{k}$ give the primal moment matrix rank (developer notes §1).
@@ -94,9 +98,11 @@ Quad.gradient!(zeros(2), L, best)             # ∂D̆/∂(λ, ν), for the next
 ### 2.1 `Quadratic` and its parts
 
 `Quadratic{T}(n; c, b, D, lowRank, couplings, blockSizes, labels, completeSquares = true)` builds
-$$
+
+```math
   q(\mathbf{x}) = c + 2\operatorname{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \mathbf{x}^{\dagger}\mathbf{D}\mathbf{x} - \sum_{g}\boldsymbol{\zeta}_{g}^{\dagger}\mathbf{C}_{g}\boldsymbol{\zeta}_{g} - \mathbf{x}^{\dagger}\boldsymbol{\Xi}\mathbf{x}, \qquad \boldsymbol{\zeta}_{g} = \mathbf{U}_{g}^{\dagger}\mathbf{x} + \boldsymbol{\beta}_{g},
-$$
+```
+
 so that the quadratic part is $-\mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}$ with $\mathbf{A} = \mathbf{D} + \boldsymbol{\Xi} + \sum_{g}\mathbf{U}_{g}\mathbf{C}_{g}\mathbf{U}_{g}^{\dagger}$.
 Every part is optional: `c` a number, `b` a vector, `D` the diagonal (a vector, a `Diagonal`, or `OffsetDiagonal` parts), `lowRank` the factored part (one `LowRank` or a vector of them, the *factor groups*), `couplings` the pointwise couplings between blocks (§4.2).
 `T` is the element type; without it, it is promoted from the parts.
@@ -107,7 +113,7 @@ x = [1.0, 2.0, 3.0]
 Quad.evaluate(q, x)        # 1 + 2(1 − 3) − (2 + 4 + 9) = -18.0
 ```
 
-`LowRank(U, β, C; support)` is a factor group: directions $\mathbf{U}$ ($n\times r$), offsets $\boldsymbol{\beta}$ (one per direction) and a Hermitian core $\mathbf{C}$ ($r\times r$); `LowRank(u, β = 0, α = 1)` is the rank-one group $\alpha\,\lvert\mathbf{u}^{\dagger}\mathbf{x} + \beta\rvert^{2}$.
+`LowRank(U, β, C; support)` is a factor group: directions $\mathbf{U}$ ($n\times r$), offsets $\boldsymbol{\beta}$ (one per direction) and a Hermitian core $\mathbf{C}$ ($r\times r$); `LowRank(u, β = 0, α = 1)` is the rank-one group $\alpha\thinspace \lvert\mathbf{u}^{\dagger}\mathbf{x} + \beta\rvert^{2}$.
 A square is stored as a square, with its centre in the offsets: the subset-sum objective $-\lvert\mathbf{s}^{\intercal}\mathbf{x} - v\rvert^{2}$ is
 
 ```julia
@@ -159,9 +165,11 @@ Quad.linearTerm(objective)                    # v·s = [30.0, 50.0, 70.0]
 
 `evaluate(q, x)` is $q(\mathbf{x})$, part by part.
 `pair(q, x, Y)` pairs $q$ with the moment matrix of a point and its fields, $\mathbf{X} = \mathbf{x}\mathbf{x}^{\dagger} + \sum_{k}\mathbf{y}_{k}\mathbf{y}_{k}^{\dagger}$ ($\mathbf{y}_{k}$ the columns of `Y`):
-$$
+
+```math
   \operatorname{pair}(q, \mathbf{x}, \mathbf{Y}) = c + 2\operatorname{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \operatorname{Tr}(\mathbf{A}\mathbf{X}).
-$$
+```
+
 For a constraint this is the point error $e_{j}(\mathbf{X})$, the derivative of the penalized dual; for the objective, the Shor value (developer notes §1).
 `pair(q, x, nothing) == evaluate(q, x)`.
 
@@ -427,9 +435,11 @@ Quad.solve(L0).coreRank                       # 1
 ## 6. The Lagrangian
 
 The Lagrangian of an objective $q_{0}$ and $F$ constraint families,
-$$
+
+```math
   \mathcal{L}(\boldsymbol{\lambda}, \boldsymbol{\nu}) = q_{0} + \sum_{f}\left(\lambda_{f}R_{f} + \nu_{f}Q_{f}\right),
-$$
+```
+
 holds the storage for assembling, solving and checking it at several multiplier points at once, with the certificates of the dual (developer notes §10).
 A family holds many underlying constraints of one structure, stood in for by one representative quadratic $R_{f}$ with one global multiplier $\lambda_{f}$; folds accumulate past representatives into a compressed constraint $Q_{f}$ with its own multiplier $\nu_{f}$.
 The multipliers are laid out $\lambda_{1}, \dots, \lambda_{F}, \nu_{1}, \dots, \nu_{F}$.

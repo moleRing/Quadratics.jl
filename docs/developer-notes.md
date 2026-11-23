@@ -23,38 +23,46 @@ The formulas are written for real data; for complex data read $\mathbf{b}^{\inte
 ## 1. The dual and its wall sources
 
 A quadratically constrained program (QCQP) maximizes a quadratic $q_{0}$ subject to quadratic constraints,
-$$
+
+```math
   \max_{\mathbf{x}}\; q_{0}\left(\mathbf{x}\right) \quad\text{s.t.}\quad q_{j}\left(\mathbf{x}\right) \geq 0 \;\text{(or} = 0\text{)}, \qquad q_{j}\left(\mathbf{x}\right) = c_{j} + 2\,\mathbf{b}_{j}^{\intercal}\mathbf{x} - \mathbf{x}^{\intercal}\mathbf{A}_{j}\mathbf{x},
-$$
+```
+
 where the equality case occurs frequently.
 With one multiplier per constraint the Lagrangian is the quadratic $q_{\boldsymbol{\lambda}} = q_{0} + \sum_{j}\lambda_{j}q_{j}$, with parts $c_{\boldsymbol{\lambda}}$, $\mathbf{b}_{\boldsymbol{\lambda}}$ and $\mathbf{A}_{\boldsymbol{\lambda}}$ the same weighted sums of the parts.
 For $\mathbf{A}_{\boldsymbol{\lambda}}\succ 0$ (and $\lambda_{j}\geq 0$ for the inequalities), noting the negative quadratic convention, the dual function is
-$$
+
+```math
   \mathtt{D}\left(\boldsymbol{\lambda}\right) = \max_{\mathbf{x}} q_{\boldsymbol{\lambda}}\left(\mathbf{x}\right) = c_{\boldsymbol{\lambda}} + \mathbf{b}_{\boldsymbol{\lambda}}^{\intercal}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{b}_{\boldsymbol{\lambda}},
-$$
+```
+
 attained at the stationary point $\mathbf{x}_{\circledast} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{b}_{\boldsymbol{\lambda}}$; it bounds the primal from above and is minimized over $\boldsymbol{\lambda}$, and $\partial\mathtt{D}/\partial\lambda_{j} = q_{j}\left(\mathbf{x}_{\circledast}\right)$.
 Everything in Quadratics serves this function and its certificates: forming $\mathbf{A}_{\boldsymbol{\lambda}}$ from structured parts (§2 to §5), solving with it and deciding whether $\mathbf{A}_{\boldsymbol{\lambda}}\succ 0$ (§6 and §7), and the Lagrangian type that holds them together (§10).
 
 ### Wall sources: the identity that separates their two roles
 
 Take wall sources $\mathbf{w}_{1},\dots,\mathbf{w}_{K}$, their fields $\mathbf{y}_{k} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{w}_{k}$, and the penalized dual
-$$
+
+```math
   \breve{\mathtt{D}}\left(\boldsymbol{\lambda}\right) = \mathtt{D}\left(\boldsymbol{\lambda}\right) + \sum_{k} \mathbf{w}_{k}^{\intercal}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{w}_{k}.
-$$
+```
+
 Then, with $\mathbf{X} = \mathbf{x}\mathbf{x}^{\intercal} + \sum_{k}\mathbf{y}_{k}\mathbf{y}_{k}^{\intercal}$ and $\breve{\mathtt{P}}$ the Shor primal objective $c_{0} + 2\mathbf{b}_{0}^{\intercal}\mathbf{x} - \operatorname{Tr}\left(\mathbf{A}_{0}\mathbf{X}\right)$:
-$$
+
+```math
   \frac{\partial\breve{\mathtt{D}}}{\partial\lambda_j} = e_{j}\left(\mathbf{X}\right) := c_{j} + 2\,\mathbf{b}_{j}^{\intercal}\mathbf{x}_{\circledast} - \operatorname{Tr}\left(\mathbf{A}_{j}\mathbf{X}\right),
-$$
-$$
+```
+
+```math
   \breve{\mathtt{D}}\left(\boldsymbol{\lambda}\right) - \breve{\mathtt{P}}\left(\mathbf{X}\right) = \boldsymbol{\lambda}^{\intercal}\mathbf{e}\left(\mathbf{X}\right) + 2\,\mathbf{R}\left(\mathbf{X},\boldsymbol{\lambda}\right), \qquad \mathbf{R}\left(\mathbf{X},\boldsymbol{\lambda}\right) := \sum_{k} \mathbf{w}^{\intercal}_{k}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{w}_{k} = \operatorname{Tr}\!\left[\mathbf{A}_{\boldsymbol{\lambda}}\left(\mathbf{X} -\mathbf{x}_{\circledast}\mathbf{x}_{\circledast}^{\intercal}\right)\right].
-$$
+```
 
 Consequences:
 
 - The gradient of the penalized dual is exactly the vector of Shor point errors of a rank-$(1+K)$ primal matrix.
   A solve that ends with large errors has simply stopped before $\nabla\breve{\mathtt{D}} = 0$.
   For the binary constraints $x_{i}(1 - x_{i}) = 0$, $e_{i} = x_{i} - x_{i}^{2} - \sum_{k} y_{k,i}^{2}$.
-- When $\mathbf{e}\left(\mathbf{X}\right) = \mathbf{0}$, the Shor optimum is bracketed: $\breve{\mathtt{D}}\left(\boldsymbol{\lambda}\right) - 2\,\mathbf{R}\left(\mathbf{X},\boldsymbol{\lambda}\right)\le p^{\circledast}_{\text{Shor}} \le \breve{\mathtt{D}}\left(\boldsymbol{\lambda}\right)$.
+- When $\mathbf{e}\left(\mathbf{X}\right) = \mathbf{0}$, the Shor optimum is bracketed: $\breve{\mathtt{D}}\left(\boldsymbol{\lambda}\right) - 2\thinspace \mathbf{R}\left(\mathbf{X},\boldsymbol{\lambda}\right)\le p^{\circledast}_{\text{Shor}} \le \breve{\mathtt{D}}\left(\boldsymbol{\lambda}\right)$.
 - $\mathbf{R}\left(\mathbf{X},\boldsymbol{\lambda}\right)$ is the SDP's complementary-slackness residual: the wall-source energy plays the role of an interior-point barrier parameter.
 - **The division of roles.** The source magnitude $\lVert\mathbf{w}_{k}\rVert$ is the barrier (the wall) and should go to zero.
   The field $\mathbf{y}_{k}$ is the rank and should persist: since $\mathbf{A}_{\boldsymbol{\lambda}}\succeq 0$, $\mathbf{R}\left(\mathbf{X},\boldsymbol{\lambda}\right)\to 0$ with $\mathbf{y}_{k}$ bounded forces $\mathbf{A}_{\boldsymbol{\lambda}}\mathbf{y}_k \to \mathbf{0}$, so the fields settle into the null space of $\mathbf{A}_{\boldsymbol{\lambda}_{\circledast}}$.
@@ -70,9 +78,11 @@ The division of roles is the storage: a `Lagrangian` keeps its wall sources as u
 
 Adding the wall source to the objective's own linear term ($\mathbf{b}_{0}\to\mathbf{b}_{0} + \mathbf{w}$) cannot build rank.
 Stationarity of the modified dual means $\mathbf{z} = \mathbf{A}^{-1}_{\boldsymbol{\lambda}}\left(\mathbf{b}_{\boldsymbol{\lambda}} + \mathbf{w}\right)$ satisfies every original constraint, so $\mathbf{z}$ is a feasible rank-one point, and
-$$
+
+```math
   \mathtt{D}\left(\boldsymbol{\lambda}\right) - q_{0}\left(\mathbf{z}\right) = \mathbf{w}^{\intercal}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{w}.
-$$
+```
+
 So the objective-modification budget is exactly the duality gap between a realizable rank-one point and the bound, while the copy form spends the same budget on rank.
 The verlan question becomes: what is the smallest $\mathbf{R}$ for which a rank-one stationary point still exists, and past which one must rank up?
 This is the open question of the repository: how far a linear wall-source budget goes before rank is needed.
@@ -84,9 +94,9 @@ The dual programs that will drive a `Lagrangian` (§10 keeps their policy out of
 - **μ, the wall-source magnitude.** Shrink on a schedule, rescaling rather than resetting.
   Stop the outer loop when $\mathbf{R}\left(\mathbf{X},\boldsymbol{\lambda}\right)\le \varepsilon_{\text{gap}} \lvert\mathtt{D}\rvert$.
 - **ε_feas.** The inner solve stops on $\lVert\mathbf{e}\rVert_\infty \le \varepsilon_{\text{feas}}$, unweighted, and also requires $\lvert\boldsymbol{\lambda}^{\intercal}\mathbf{e}\rvert \le \varepsilon_{\text{gap}} \lvert \mathtt{D}\rvert$ so that errors cannot contaminate the gap.
-- **The rank subspace** $\operatorname{span}\{\mathbf{w}_{k}\}$.
+- **The rank subspace** $\operatorname{span}\lbrace \mathbf{w}_{k}\rbrace$.
   Kept across iterations, grown from new minimum eigenvectors at the PSD wall, capped at the Barvinok–Pataki bound (in practice, hopefully, much smaller).
-- **Lock-in.** With the directions fixed, solve the small problem in $\operatorname{span}\{\mathbf{x}_{\circledast}, \mathbf{y}_{1}, \dots, \mathbf{y}_{K}\}$ that zeroes $\mathbf{e}$ exactly, then report the certified bracket $[\,\breve{\mathtt{P}}\left(\mathbf{X}\right), \breve{\mathtt{D}}\left(\boldsymbol{\lambda}\right)\,]$.
+- **Lock-in.** With the directions fixed, solve the small problem in $\operatorname{span}\lbrace \mathbf{x}_{\circledast}, \mathbf{y}_{1}, \dots, \mathbf{y}_{K}\rbrace$ that zeroes $\mathbf{e}$ exactly, then report the certified bracket $[\thinspace \breve{\mathtt{P}}\left(\mathbf{X}\right), \breve{\mathtt{D}}\left(\boldsymbol{\lambda}\right)\thinspace ]$.
 
 ### Wall sources in dolphindes (commit `74b744f`)
 
@@ -111,9 +121,11 @@ Decisions of the second and third design discussions (2026-11-16 and 2026-11-17)
 The code is `src/quadratic.jl`; every struct is in `src/types.jl`.
 
 Every quadratic stores its parts separately,
-$$
+
+```math
   q\left(\mathbf{x}\right) = c + 2\,\mathrm{Re}\left(\mathbf{b}^{\dagger}\mathbf{x}\right) - \sum_{t}\left(\mathbf{x} - \mathbf{o}_{t}\right)^{\dagger}\mathbf{D}_{t}\left(\mathbf{x} - \mathbf{o}_{t}\right) - \sum_{g}\boldsymbol{\zeta}_{g}^{\dagger}\mathbf{C}_{g}\boldsymbol{\zeta}_{g} - \mathbf{x}^{\dagger}\boldsymbol{\Xi}\mathbf{x}, \qquad \boldsymbol{\zeta}_{g} = \mathbf{U}_{g}^{\dagger}\mathbf{x} + \boldsymbol{\beta}_{g},
-$$
+```
+
 so that the quadratic part is $-\mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}$ with $\mathbf{A} = \mathbf{D} + \boldsymbol{\Xi} + \sum_{g}\mathbf{U}_{g}\mathbf{C}_{g}\mathbf{U}_{g}^{\dagger}$ and $\mathbf{D} = \sum_{t}\mathbf{D}_{t}$, as in §1 and in dolphindes.
 $\mathbf{D}$ is real diagonal, with offsets $\mathbf{o}_{t}$ by part (below); each factor group $g$ has an $n\times r_{g}$ matrix of directions $\mathbf{U}_{g}$ (on the rows of its support, §3), one offset per direction in $\boldsymbol{\beta}_{g}$ and a Hermitian $r_{g}\times r_{g}$ core $\mathbf{C}_{g}$, and $\boldsymbol{\zeta}_{g}$ are its measurements; $\boldsymbol{\Xi}$ holds the pointwise couplings between blocks (§3, §5).
 With one block, one group and no offsets or couplings this is the original form $c$, $\mathbf{b}$, $\mathbf{D}$, $(\mathbf{U}, \boldsymbol{\beta}, \mathbf{C})$.
@@ -123,7 +135,7 @@ Rule parts (§11) will be a further part, labelled by block pair; until then a q
 
 - **The offset $\boldsymbol{\beta}$ is a centre, stored along its own directions.**
   The subset-sum objective $-\left|\mathbf{s}^{\intercal}\mathbf{x} - v\right|^{2}$ is $\mathbf{U} = \mathbf{s}$, $\boldsymbol{\beta} = -v$, $\mathbf{C} = 1$.
-  Expanding it instead puts $-v^{2}$ into $c$ and $v\,\mathbf{s}$ into $\mathbf{b}$.
+  Expanding it instead puts $-v^{2}$ into $c$ and $v\thinspace \mathbf{s}$ into $\mathbf{b}$.
   For $n = 40$ and weights up to $2^{40}$, $v\approx 2^{43}$, so Float64 rounds $v^{2}$ by up to $2^{33}$ when it is stored, before any arithmetic.
   At a random $\boldsymbol{\lambda} > 0$ the dual value computed from expanded storage has relative error above 1 for weights above $2^{30}$, even with exact arithmetic on the stored numbers at $2^{40}$; the factored computation stays at machine precision.
 - **Completed squares at construction** (since the second review of the Lagrangian, 2026-11-23).
@@ -152,20 +164,20 @@ Rule parts (§11) will be a further part, labelled by block pair; until then a q
   The constructor merges what it is given, and a sum plan merges its terms' parts once, when it is built, copying the offsets at every sum.
   Centred far from the origin, $-\sum_{i}d_{i}(x_{i} - a_{i})^{2}$ with $a_{i}\approx 2^{40}$ evaluates to $-\sum_{i}d_{i}$ exactly at $\mathbf{x} = \mathbf{a} + 1$, and the solve returns $\mathbf{a}$ to the last bit.
   The rule parts will take offsets the same way once they exist.
-- **Outer products.** The constructor `LowRank(pairs; weights, blockSizes)` converts $\sum_{k}\alpha_{k}\,\tfrac{1}{2}\left(\hat{\mathbf{u}}_{k}\hat{\mathbf{v}}_{k}^{\dagger} + \hat{\mathbf{v}}_{k}\hat{\mathbf{u}}_{k}^{\dagger}\right)$, given as pairs of linear or affine forms, to $\left(\mathbf{U},\boldsymbol{\beta},\mathbf{C}\right)$.
+- **Outer products.** The constructor `LowRank(pairs; weights, blockSizes)` converts $\sum_{k}\alpha_{k}\thinspace \tfrac{1}{2}\left(\hat{\mathbf{u}}_{k}\hat{\mathbf{v}}_{k}^{\dagger} + \hat{\mathbf{v}}_{k}\hat{\mathbf{u}}_{k}^{\dagger}\right)$, given as pairs of linear or affine forms, to $\left(\mathbf{U},\boldsymbol{\beta},\mathbf{C}\right)$.
   Sides that are the same array share a column, so products with a common factor, such as $(\mathbf{r}^{\intercal}\mathbf{x})(\mathbf{1}^{\intercal}\mathbf{x} - l)$, cost one column each plus one shared.
 - **The generic factored solve reproduces closed forms.**
-  Maximizing $c + 2\,\mathrm{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \mathbf{x}^{\dagger}\mathbf{D}\mathbf{x} - \boldsymbol{\zeta}^{\dagger}\mathbf{C}\boldsymbol{\zeta}$ gives $\left(\mathbf{I} + \mathbf{U}^{\dagger}\mathbf{D}^{-1}\mathbf{U}\mathbf{C}\right)\boldsymbol{\zeta} = \mathbf{U}^{\dagger}\mathbf{D}^{-1}\mathbf{b} + \boldsymbol{\beta}$ and $\mathbf{x} = \mathbf{D}^{-1}\left(\mathbf{b} - \mathbf{U}\mathbf{C}\boldsymbol{\zeta}\right)$.
+  Maximizing $c + 2\thinspace \mathrm{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \mathbf{x}^{\dagger}\mathbf{D}\mathbf{x} - \boldsymbol{\zeta}^{\dagger}\mathbf{C}\boldsymbol{\zeta}$ gives $\left(\mathbf{I} + \mathbf{U}^{\dagger}\mathbf{D}^{-1}\mathbf{U}\mathbf{C}\right)\boldsymbol{\zeta} = \mathbf{U}^{\dagger}\mathbf{D}^{-1}\mathbf{b} + \boldsymbol{\beta}$ and $\mathbf{x} = \mathbf{D}^{-1}\left(\mathbf{b} - \mathbf{U}\mathbf{C}\boldsymbol{\zeta}\right)$.
   For subset sum ($\mathbf{D} = \operatorname{diag}(\boldsymbol{\lambda})$, $\mathbf{b} = \boldsymbol{\lambda}/2$) this is the closed form of `subsetSum.tex`, $\left(1 + v_{\boldsymbol{\lambda}}\right)\zeta = h - v$: the gap between the centre of the constraint part and the centre of the objective, with no $v^{2}$.
   Near small entries of $\mathbf{D}$ the factor $\mathbf{D}^{-1}$ needs the regular forms, which the direct solve provides (§6).
 - **The homogeneous form exists only in evaluation methods.**
-  $q\left(\mathbf{x}\right) = \hat{\mathbf{x}}^{\dagger}\hat{\mathbf{Q}}\hat{\mathbf{x}}$ with $\hat{\mathbf{x}} = (1, \mathbf{x})$, $\hat{\mathbf{Q}} = \left[\,c,\ \mathbf{b}^{\dagger};\ \mathbf{b},\ -\mathbf{D}\,\right] - \hat{\mathbf{U}}\mathbf{C}\hat{\mathbf{U}}^{\dagger}$ and $\hat{\mathbf{U}} = \left[\boldsymbol{\beta}^{\dagger};\ \mathbf{U}\right]$.
+  $q\left(\mathbf{x}\right) = \hat{\mathbf{x}}^{\dagger}\hat{\mathbf{Q}}\hat{\mathbf{x}}$ with $\hat{\mathbf{x}} = (1, \mathbf{x})$, $\hat{\mathbf{Q}} = \left[\thinspace c,\ \mathbf{b}^{\dagger};\ \mathbf{b},\ -\mathbf{D}\thinspace \right] - \hat{\mathbf{U}}\mathbf{C}\hat{\mathbf{U}}^{\dagger}$ and $\hat{\mathbf{U}} = \left[\boldsymbol{\beta}^{\dagger};\ \mathbf{U}\right]$.
   Lifted arrays are stored as a pair (`Lifted`: the homogeneous row, the body); `homogeneousMatrix` forms $\hat{\mathbf{Q}}$ densely, for tests only.
 - **Pairing with moment matrices is the primary operation.**
-  `pair(q, x, Y)` is $\operatorname{Tr}(\hat{\mathbf{Q}}\hat{\mathbf{X}}) = c + 2\,\mathrm{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \operatorname{Tr}(\mathbf{A}\mathbf{X})$ with $\mathbf{X} = \mathbf{x}\mathbf{x}^{\dagger} + \sum_{k}\mathbf{y}_{k}\mathbf{y}_{k}^{\dagger}$: the point error $e_{j}\left(\mathbf{X}\right)$ of §1 for a constraint, and $\breve{\mathtt{P}}\left(\mathbf{X}\right)$ for the objective.
+  `pair(q, x, Y)` is $\operatorname{Tr}(\hat{\mathbf{Q}}\hat{\mathbf{X}}) = c + 2\thinspace \mathrm{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \operatorname{Tr}(\mathbf{A}\mathbf{X})$ with $\mathbf{X} = \mathbf{x}\mathbf{x}^{\dagger} + \sum_{k}\mathbf{y}_{k}\mathbf{y}_{k}^{\dagger}$: the point error $e_{j}\left(\mathbf{X}\right)$ of §1 for a constraint, and $\breve{\mathtt{P}}\left(\mathbf{X}\right)$ for the objective.
   It is computed part by part, a factor group as $\boldsymbol{\zeta}^{\dagger}\mathbf{C}\boldsymbol{\zeta}$ from its measurements.
   `hMul!` ($\hat{\mathbf{Q}}\hat{\mathbf{f}}$) is the primitive of the iterative methods; its body at $\hat{\mathbf{f}} = (1,\mathbf{x})$ is half the gradient.
-- **The trace inner product reduces to pairings** whenever one side is factored, $\operatorname{Tr}(\hat{\mathbf{Q}}\,\hat{\mathbf{U}}\mathbf{C}\hat{\mathbf{U}}^{\dagger}) = \operatorname{Tr}(\mathbf{C}\,\hat{\mathbf{U}}^{\dagger}\hat{\mathbf{Q}}\hat{\mathbf{U}})$; the constant, linear and diagonal parts pair in closed form.
+- **The trace inner product reduces to pairings** whenever one side is factored, $\operatorname{Tr}(\hat{\mathbf{Q}}\thinspace \hat{\mathbf{U}}\mathbf{C}\hat{\mathbf{U}}^{\dagger}) = \operatorname{Tr}(\mathbf{C}\thinspace \hat{\mathbf{U}}^{\dagger}\hat{\mathbf{Q}}\hat{\mathbf{U}})$; the constant, linear and diagonal parts pair in closed form.
   Unlike the pairing it depends on coordinates: under $\hat{\mathbf{x}} = \mathbf{T}\hat{\mathbf{z}}$ it is preserved only for unitary $\mathbf{T}$, so the orthogonality of constraints differs between coordinate systems (for subset sum, between $\mathbf{x}$ and $\mathbf{z} = 2\mathbf{x} - \mathbf{1}$).
   The trace inner product of two rule parts will throw rather than estimate.
 - **Arithmetic.** Products and inner products go through the linear algebra pipelines of §8; elementwise work (diagonal scalings, weighted sums) stays as broadcasts.
@@ -307,15 +319,19 @@ The core is compressed first: $\mathbf{C} = \mathbf{Q}\boldsymbol{\Lambda}\mathb
 The compression is per factor group and, within a group, per connected component of the core's pattern (2026-11-22): a column alone is copied exactly, so the objective's column in a Lagrangian's group keeps its stored entries, and a core that is already diagonal is not rotated at all.
 The coordinates split into a small set $S$, $\lvert d_{i} - \sigma\rvert\leq$ `smallDiagonal`$\cdot d_{\max}$ for a shift $\sigma$, and the rest $\bar{S}$, eliminated through the diagonal.
 With $\boldsymbol{\eta} = \boldsymbol{\Lambda}\boldsymbol{\zeta}$ the Woodbury system becomes the Hermitian bordered system
-$$
+
+```math
   \mathbf{B}(\sigma) = \begin{bmatrix} \mathbf{D}_{S} - \sigma & \mathbf{U}_{S} \\ \mathbf{U}_{S}^{\dagger} & -\left(\boldsymbol{\Lambda}^{-1} + \mathbf{U}_{\bar{S}}^{\dagger}(\mathbf{D}_{\bar{S}} - \sigma)^{-1}\mathbf{U}_{\bar{S}}\right)\end{bmatrix},
   \qquad \mathbf{x}_{\bar{S}} = (\mathbf{D}_{\bar{S}} - \sigma)^{-1}(\text{rhs}_{\bar{S}} - \mathbf{U}_{\bar{S}}\boldsymbol{\eta}),
-$$
+```
+
 and no division by a small $d_{i} - \sigma$ ever happens.
 $\mathbf{B}$ is the Schur complement onto $(S, \text{core})$ of $\mathbf{H} = [\mathbf{D} - \sigma,\ \mathbf{U};\ \mathbf{U}^{\dagger},\ -\boldsymbol{\Lambda}^{-1}]$, whose other Schur complement is $\mathbf{A} - \sigma$, so Haynsworth's inertia additivity (`supportingMaterial.tex`) gives
-$$
+
+```math
   \#\{\text{eigenvalues of }\mathbf{A}\text{ below }\sigma\} = \#\{i\in\bar{S}: d_{i} < \sigma\} + i_{-}\left(\mathbf{B}(\sigma)\right) - i_{+}\left(\boldsymbol{\Lambda}\right).
-$$
+```
+
 The same matrix is solved (`solveLU`) and counted (`hermitianInertia`, the inertia of a Bunch–Kaufman factorization by Sylvester's law), after an equilibration by a congruence with powers of two, which is exact and preserves the inertia.
 The counts came from full eigendecompositions until 2026-11-20 (§9): the pivots resolve a small Schur complement relative to itself, where an eigensolver resolves eigenvalues only normwise, so the counts are at least as reliable, at about a ninth of the work.
 `solve` reports `negativeCount` $=$ count$(0)$, and its status from the counts at $\pm$`singularTolerance`$\cdot d_{\max}$: `:notConcave` if an eigenvalue lies below the window, `:singular` if one lies in it.
@@ -406,9 +422,11 @@ With the $\lvert\mathbf{D}\rvert$ preconditioner and $\mathbf{D}\succ 0$, rank 2
 **Preconditioned Lanczos: the reliable iterative definiteness check.**
 Decision of the sixth design discussion (2026-11-17): the iterative check must be reliable, and the structure is enough to make preconditioned Lanczos so.
 For a shift $\sigma$ and a preconditioner $\mathbf{M}_{\sigma}\succ 0$, block Lanczos with full reorthogonalization runs on
-$$
+
+```math
   \mathbf{N}_{\sigma} = \mathbf{M}_{\sigma}^{-1/2}(\mathbf{A} - \sigma)\mathbf{M}_{\sigma}^{-1/2},
-$$
+```
+
 its lowest Ritz vector $\tilde{\mathbf{x}}$ gives $\mathbf{x} = \mathbf{M}_{\sigma}^{-1/2}\tilde{\mathbf{x}}$, the shift moves to the Rayleigh quotient of $\mathbf{A}$ at $\mathbf{x}$, which is $\sigma + \theta_{1}/\lVert\mathbf{x}\rVert^{2}$ since $\mathbf{x}^{\dagger}(\mathbf{A} - \sigma)\mathbf{x} = \tilde{\mathbf{x}}^{\dagger}\mathbf{N}_{\sigma}\tilde{\mathbf{x}} = \theta_{1}$, and Lanczos restarts from the lowest Ritz vectors (after Morgan and Scott 1993).
 Its algorithm, with the proofs it rests on, is in `supportingMaterial.tex` (Sylvester's law of inertia and Haynsworth's inertia additivity).
 Four facts make it reliable, and a fifth says what is reported:
@@ -427,15 +445,15 @@ Four facts make it reliable, and a fifth says what is reported:
   In floating point it happens once the shift has reached what products with $\mathbf{A}$ resolve, and restarting would regenerate the same subspace; with a tolerance below that level (e.g. $10^{-18}$) the loop restarted, and moved the shift by rounding noise, until `maxIterations`.
   A run with $\lambda_{\text{next}} \geq \sigma$ therefore goes straight to the confirming run, which at $\sigma - \max(\tau, 100\varepsilon)\lVert\mathbf{A}\rVert$ finds nothing below; if the returned vector's final residual misses the tolerance the status is `:stagnated` ($\lambda_{\min}$ to rounding, tolerance out of reach).
   The rule is "no decrease", not "decrease below $\varepsilon\lVert\mathbf{A}\rVert$": on graded subset-sum Lagrangians the shift moves by less than $\varepsilon\lVert\mathbf{A}\rVert$ per run while the vector still improves (at $\kappa = 0.5$, $\tau = 10^{-16}$ is reached after 9 runs whose decreases are all below $100\varepsilon\lVert\mathbf{A}\rVert$).
-- **The reported eigenvalue is the Rayleigh quotient of $\mathbf{w}$.** The shifts $\sigma + \theta_{1}/\lVert\mathbf{x}\rVert^{2}$ are the Rayleigh quotients of the iterates in exact arithmetic, but they are computed through the Krylov basis, whose vectors have large components along the factored directions, so they round at $\varepsilon\lVert\mathbf{A}\rVert$ (at most $4\,\varepsilon\lVert\mathbf{A}\rVert$ measured on subset-sum Lagrangians, up to $124\,\varepsilon\lVert\mathbf{A}\rVert$ on one clustered test matrix).
+- **The reported eigenvalue is the Rayleigh quotient of $\mathbf{w}$.** The shifts $\sigma + \theta_{1}/\lVert\mathbf{x}\rVert^{2}$ are the Rayleigh quotients of the iterates in exact arithmetic, but they are computed through the Krylov basis, whose vectors have large components along the factored directions, so they round at $\varepsilon\lVert\mathbf{A}\rVert$ (at most $4\thinspace \varepsilon\lVert\mathbf{A}\rVert$ measured on subset-sum Lagrangians, up to $124\thinspace \varepsilon\lVert\mathbf{A}\rVert$ on one clustered test matrix).
   They steer the iteration; $\lambda$ is reported as the quotient of the returned $\mathbf{w}$, from a product with $\mathbf{w}$, and the confirming residual of each candidate is measured against its own quotient.
-  On one graded subset-sum Lagrangian at each of $\kappa = 0.5$ and $1$, for eigenvalues of order one, the reported shift had been off the quotient of its own vector by up to $4\times 10^{-4}$ and $3.5\times 10^{7}$ in absolute terms (about $0.1$ and $0.01\,\varepsilon\lVert\mathbf{A}\rVert$, with $\lVert\mathbf{A}\rVert\approx 1.4\times 10^{13}$ and $1.9\times 10^{25}$).
-  $\lambda$ is now that quotient to the rounding of one product: for unit $\mathbf{w}$, within a small multiple of $\varepsilon\left(\lvert\mathbf{w}\rvert^{\dagger}\lvert\mathbf{D}\rvert\lvert\mathbf{w}\rvert + \lVert\mathbf{C}\rVert\,\lVert\lvert\mathbf{U}\rvert^{\dagger}\lvert\mathbf{w}\rvert\rVert\left(\lVert\mathbf{U}^{\dagger}\mathbf{w}\rVert + \varepsilon\lVert\lvert\mathbf{U}\rvert^{\dagger}\lvert\mathbf{w}\rvert\rVert\right)\right)$ (at most 1.8 on 90 graded subset-sum runs, and the test allows 10; it grows with the length of the sums in the worst case, up to 15 measured at $n = 10^{5}$ to $10^{6}$), which near the wall, where $\mathbf{U}^{\dagger}\mathbf{w}$ is small, is far below $\varepsilon\lVert\mathbf{A}\rVert$.
+  On one graded subset-sum Lagrangian at each of $\kappa = 0.5$ and $1$, for eigenvalues of order one, the reported shift had been off the quotient of its own vector by up to $4\times 10^{-4}$ and $3.5\times 10^{7}$ in absolute terms (about $0.1$ and $0.01\thinspace \varepsilon\lVert\mathbf{A}\rVert$, with $\lVert\mathbf{A}\rVert\approx 1.4\times 10^{13}$ and $1.9\times 10^{25}$).
+  $\lambda$ is now that quotient to the rounding of one product: for unit $\mathbf{w}$, within a small multiple of $\varepsilon\left(\lvert\mathbf{w}\rvert^{\dagger}\lvert\mathbf{D}\rvert\lvert\mathbf{w}\rvert + \lVert\mathbf{C}\rVert\thinspace \lVert\lvert\mathbf{U}\rvert^{\dagger}\lvert\mathbf{w}\rvert\rVert\left(\lVert\mathbf{U}^{\dagger}\mathbf{w}\rVert + \varepsilon\lVert\lvert\mathbf{U}\rvert^{\dagger}\lvert\mathbf{w}\rvert\rVert\right)\right)$ (at most 1.8 on 90 graded subset-sum runs, and the test allows 10; it grows with the length of the sums in the worst case, up to 15 measured at $n = 10^{5}$ to $10^{6}$), which near the wall, where $\mathbf{U}^{\dagger}\mathbf{w}$ is small, is far below $\varepsilon\lVert\mathbf{A}\rVert$.
   At $\kappa = 0.5$ and $\tau = 10^{-16}$ it agrees with the direct method to $5\times 10^{-22}\lVert\mathbf{A}\rVert$ instead of $6\times 10^{-19}\lVert\mathbf{A}\rVert$; at the default tolerance both agree to $1.7\times 10^{-14}\lVert\mathbf{A}\rVert$, limited by the vector.
   For the same reason a confirmed fixed point whose final residual meets the tolerance is reported `:converged`: the in-loop residual, taken against the shift and through $\mathbf{M}_{\sigma}$, has its own rounding floor (at $\kappa = 1$ and $\tau = 10^{-18}$ it had reported `:stagnated` with a final residual of $1.7\times 10^{-26}$).
   Keeping the previous vector whenever a run finds no decrease was tried and dropped: at that level the quotients cannot rank two vectors, while the newer one comes from the larger space; on a diagonal-plus-rank-3 test matrix with outlying eigenvalues ($n = 60$) it had the residual $6\times 10^{-17}$ against $2\times 10^{-15}$, and the variant stagnated at $\tau = 10^{-16}$ where the loop converges.
 
-The structure enters through $\mathbf{M}_{\sigma} = \lvert\mathbf{D} - \sigma\rvert$ (entries floored at $\sqrt{\varepsilon}\,d_{\max}$): then $\mathbf{N}_{\sigma} = \operatorname{sign}(\mathbf{D} - \sigma) + (\text{rank } r)$ has at most $2r + 2$ distinct eigenvalues, and each Lanczos run terminates within $2r + 2$ steps whatever the shift.
+The structure enters through $\mathbf{M}_{\sigma} = \lvert\mathbf{D} - \sigma\rvert$ (entries floored at $\sqrt{\varepsilon}\thinspace d_{\max}$): then $\mathbf{N}_{\sigma} = \operatorname{sign}(\mathbf{D} - \sigma) + (\text{rank } r)$ has at most $2r + 2$ distinct eigenvalues, and each Lanczos run terminates within $2r + 2$ steps whatever the shift.
 For subset sum on the positive orthant $\mathbf{N}_{\sigma} = \mathbf{I} + \mathbf{s}_{\sigma}\mathbf{s}_{\sigma}^{\intercal}$, $\mathbf{s}_{\sigma} = \mathbf{M}_{\sigma}^{-1/2}\mathbf{s}$ (two steps), on the negative branch four.
 With couplings the congruence is $\mathbf{F}_{\sigma} = \mathbf{T}^{-\dagger}\max(\lvert\mathbf{D}_{T}\rvert, \text{floor})^{-1/2}$ at every shift, with $\mathbf{N}_{\sigma} = \mathbf{F}_{\sigma}^{\dagger}(\mathbf{A} - \sigma)\mathbf{F}_{\sigma} = \operatorname{sign}(\mathbf{D}_{T}) + (\text{rank } r)$, so runs still terminate within $2r + 2$ products; on pairs it is spectral, and on larger components it carries the hyperbolic factor of §11 wherever $\mathbf{P} - \sigma$ is indefinite (5 to 27% more products on chains of five coordinates, 34 to 63% on random sparse components, the same $\lambda$; it never failed to converge).
 Measured on subset-sum Lagrangians ($n = 40$, block size 2, including the confirming run): 11 to 13 products at $\kappa = 0.5$ and $1$, 30 to 50 at $\kappa = 0.25$ (where the multipliers and weights are closer in scale and the floor matters), on both sides of the wall.
@@ -463,7 +481,7 @@ What was learned, for the photonics port:
 - LOBPCG's three-term recurrence keeps no memory of isolated outliers, which the factored part creates; with a bottom gap $g$ and spread $\Delta$ it converges like $1 - 2\sqrt{g/\Delta}$ per iteration (checked: iterations $\approx 20\sqrt{\Delta/g}$ to $10^{-10}$), while a Krylov space deflates the outliers.
 - Polynomial filters fail for the same reason: no moderate degree separates gaps of $10^{-3}$ on an interval of width $10^{3}$ to $10^{7}$.
   Between the two, the Chebyshev window (Zhou, Saad, Tiago and Chelikowsky 2006) beats $e^{-s\mathbf{A}}$: for degree $m$ the exponential damps by $e^{-\text{scale}\cdot g}$ with scale $\lesssim m^{2}/\ln(1/\varepsilon)$, the window grows like $e^{2m\sqrt{g}}$, and the window wins whenever $m\sqrt{g} < 2\ln(1/\varepsilon)$.
-  The exponential filter's cautions held: Chebyshev series with Clenshaw (coefficients $(-1)^{k}\,2e^{-a}I_{k}(a)$ from Miller's recurrence), not Taylor with Horner; subspace iteration, not Jacobi–Davidson.
+  The exponential filter's cautions held: Chebyshev series with Clenshaw (coefficients $(-1)^{k}\thinspace 2e^{-a}I_{k}(a)$ from Miller's recurrence), not Taylor with Horner; subspace iteration, not Jacobi–Davidson.
 - A warm start from the cluster subspace saved 20 to 50% for every method.
 
 **Cost.** Lanczos at $n = 10^{6}$: about 0.4 s uncoupled; with $10^{6}$ pairs 1.3 s; on chains of 4 at $4\times 10^{5}$ coordinates 4.1 s and on random maps at $3\times 10^{5}$ 2.7 s, where every outer iteration factors $\mathbf{P} - \sigma$ anew (§9).
@@ -496,7 +514,7 @@ That remaining work goes through one interface (`multiply!`, `innerProduct`, `so
   The phase is computed as $\operatorname{cis}(\arg a_{pq})$, so that it has unit modulus even when $a_{pq}$ is subnormal; computing it as $a_{pq}/|a_{pq}|$ lost orthogonality for $100\times 100$ ComplexF32 matrices at the PSD wall.
 
 Conventions shared by all: Cholesky and the eigendecomposition read only the lower triangle; eigenvalues are returned in nondecreasing order, so the first eigenpair is the one needed at the PSD wall; singular and indefinite inputs throw `SingularException` and `PosDefException` (faer does not report singular LU factors, so its `solveLU` checks for non-finite entries).
-Every backend also accepts an explicit first argument, `multiply(JuliaBackend(), A, B)`, so the pipelines can be compared on the same input; the tests do this for every routine, and use the BigFloat pipeline to check that Float64 solves are off by about $\operatorname{cond}(\mathbf{A})\,\varepsilon$ and no more.
+Every backend also accepts an explicit first argument, `multiply(JuliaBackend(), A, B)`, so the pipelines can be compared on the same input; the tests do this for every routine, and use the BigFloat pipeline to check that Float64 solves are off by about $\operatorname{cond}(\mathbf{A})\thinspace \varepsilon$ and no more.
 
 **Precision tiers.** Float64 (faer), double-double (pure Julia), BigFloat (pure Julia).
 Double-double is the practical middle tier for grounding tests: at $n = 100$ a Jacobi eigendecomposition takes about 0.3 s (real) or 1.4 s (complex), against 10 s in BigFloat, and LU takes milliseconds.
@@ -506,7 +524,7 @@ With that guard removed, real `fx128` was accurate in our tests but `cx128` drop
 Revisit when faer fixes this; until then double-double never takes the faer route.
 
 **Two CPU routes, compared** (2026-11-20).
-Measured (one thread, the sizes this code uses): the factorizations are within $\pm 20\%$ of each other from $k = 10$ to 1000; faer is 1.2 to 1.5 times faster on tall products with several columns ($\mathbf{U}^{\dagger}\mathbf{X}$ at $n = 10^{6}$) and OpenBLAS 1.3 to 1.6 times faster on matrix-vector products; the pure-Julia references are 3 to 20 times slower than either from $k\approx 40$.
+Measured (one thread, the sizes this code uses): the factorizations are within ±20% of each other from $k = 10$ to 1000; faer is 1.2 to 1.5 times faster on tall products with several columns ($\mathbf{U}^{\dagger}\mathbf{X}$ at $n = 10^{6}$) and OpenBLAS 1.3 to 1.6 times faster on matrix-vector products; the pure-Julia references are 3 to 20 times slower than either from $k\approx 40$.
 Against BigFloat the two are indistinguishable: Bunch–Kaufman counts exact once an eigenvalue is $10^{-15}\lVert\mathbf{A}\rVert$ from zero (all three implementations); eigenvalues of graded matrices accurate to $2\times 10^{-13}$ relative with the large entries first and lost (10% relative) with the small entries first, for both, since both are QR-type methods (the Jacobi reference kept $10^{-3}$ to $2\times 10^{-2}$ there); LU backward errors of $10^{-16}$.
 On the full stack (`experiments/backends.jl`, the two alternating call by call; `results/backends-openblas-7fba64d.txt` and `backends-mkl-7fba64d.txt`) the solver calls of level one took 0.91 to 1.30 times faer's time on OpenBLAS, mostly within 10%, the worst the direct `definiteCheck` on $10^{6}$ pairs, and 0.82 to 1.12 times on MKL, faster where dense factorizations dominate (graded L0's bordered systems of order ~1000, chains' `definiteCheck` and Lanczos).
 They agree: the default test tier passes on either, and the results of the bit-identity harness agree to rounding (`bitIdentity.jl backends`, by element type; relative differences, eigenvectors up to phase): the quadratic operations and the direct methods within $8\times 10^{-15}$ in Float64 and $6\times 10^{-15}$ in ComplexF64 ($1.5\times 10^{-14}$ for one trace inner product) and $4\times 10^{-6}$ in Float32; conjugate gradients within $5\times 10^{-13}$, $3\times 10^{-11}$ unpreconditioned where the two stop an iteration apart, and $6\times 10^{-6}$ in Float32; Lanczos within $10^{-8}$, and $6\times 10^{-4}$ in Float32, where its tolerance on the residual is $\varepsilon^{2/3}\approx 2\times 10^{-5}$.
@@ -592,8 +610,8 @@ A lesson from CI: a test had asked a random instance for several components, and
 ### Bit-identity and the harnesses
 
 The repository's `experiments/` holds the harnesses, in their own environment with a committed Manifest, so results are reproducible.
-`instances.jl` builds the instances, with fixed seeds and the sizes as knobs: L0 (a subset-sum Lagrangian on one block, $n = 10^{4}$ to $10^{6}$, $\kappa = 0.5$ and 1, multipliers of order one and graded), L1pairs (L0 with an auxiliary block coupled entrywise, up to $10^{6}$ pairs), L1chains and L1random (sparse components: chains of 4 to 5 coordinates, random one-to-one maps with components up to about 22; $10^{5}$ to $4\times 10^{5}$ coordinates) and L2mock (the shape of level-2 lifting, §11: $K = n + 1$ blocks, symmetric-duplicate and idempotence couplings, groups on supports $\{\mathbf{x}, \text{block } i\}$, $n = 20$ to 300).
-Subset sum at $\kappa$ draws weights from $\{1,\dots,2^{\kappa n}\}$, which Float64 cannot hold past $n\approx 50$; the large instances keep the magnitudes of $n = 40$ (weights of $40\kappa$ bits).
+`instances.jl` builds the instances, with fixed seeds and the sizes as knobs: L0 (a subset-sum Lagrangian on one block, $n = 10^{4}$ to $10^{6}$, $\kappa = 0.5$ and 1, multipliers of order one and graded), L1pairs (L0 with an auxiliary block coupled entrywise, up to $10^{6}$ pairs), L1chains and L1random (sparse components: chains of 4 to 5 coordinates, random one-to-one maps with components up to about 22; $10^{5}$ to $4\times 10^{5}$ coordinates) and L2mock (the shape of level-2 lifting, §11: $K = n + 1$ blocks, symmetric-duplicate and idempotence couplings, groups on supports $\lbrace \mathbf{x}, \text{block } i\rbrace$, $n = 20$ to 300).
+Subset sum at $\kappa$ draws weights from $\lbrace 1,\dots,2^{\kappa n}\rbrace$, which Float64 cannot hold past $n\approx 50$; the large instances keep the magnitudes of $n = 40$ (weights of $40\kappa$ bits).
 
 - **`bitIdentity.jl`**: 3519 results (every public operation, both direct methods, conjugate gradients and Lanczos, on 25 instances, in Float64, ComplexF64, Float32, Double64 and BigFloat on the CPU and Float64 and ComplexF64 on JLArrays), recorded and compared exactly; each result is marked by whether bit-identity is promised for its instance.
   `referenceFrom.sh` records the reference of any commit (in a worktree, with that commit's own environment for old layouts); `bitIdentity.jl backends` compares faer with LAPACK (§8).
@@ -609,7 +627,7 @@ Subset sum at $\kappa$ draws weights from $\{1,\dots,2^{\kappa n}\}$, which Floa
 The work of 2026-11-20 in three rounds, with the bit-identity harness and the default test tier run on every commit (all 3519 results bit for bit, the 24 moves of the first round apart):
 
 - **Inertia by Bunch–Kaufman** (first round; a decision).
-  On graded L0 at $n = 10^{6}$ `definiteCheck` took 4.1 to 7.9 s, 89% of it in eigendecompositions, eigenvectors included, that only counted signs: graded multipliers put about a thousand coordinates within $\sqrt{\varepsilon}\,d_{\max}$ of the shifts near $\lambda_{\min}$, so the bordered systems had order 1045, where faer's eigendecomposition took 0.21 s and a Bunch–Kaufman factorization 0.024 s.
+  On graded L0 at $n = 10^{6}$ `definiteCheck` took 4.1 to 7.9 s, 89% of it in eigendecompositions, eigenvectors included, that only counted signs: graded multipliers put about a thousand coordinates within $\sqrt{\varepsilon}\thinspace d_{\max}$ of the shifts near $\lambda_{\min}$, so the bordered systems had order 1045, where faer's eigendecomposition took 0.21 s and a Bunch–Kaufman factorization 0.024 s.
   `hermitianInertia` now gives every count: 0.63 s instead of 7.9 s.
   The counts are also more accurate: on the Float32 graded Lagrangians of the harness $\lambda_{\min}$ was off by $10^{-3}$ relative and is now at the rounding level (near $\lambda_{\min}$ the equilibrated bordered system is about $[10^{-11},\ 1.6\times 10^{-4};\ 1.6\times 10^{-4},\ -1]$, whose small eigenvalue $2.6\times 10^{-8}$ lies below $\varepsilon\lVert\mathbf{B}\rVert$ in Float32, so an eigensolver returns its sign at random, while the pivot on $-1$ leaves the Schur complement $10^{-11} + 2.6\times 10^{-8}$, exact to rounding).
 - **The pointwise structure in linear time, shared by copies** (first round): components named by their smallest coordinate, closures by masks, maps checked by a mask, contiguous index sets as ranges, `copy` (and so `scale` and unary minus) sharing the structure; `copy` at $10^{6}$ pairs 11 ms instead of 1.05 s, `weightedSum` 0.22 s instead of 1.0 s.
@@ -808,7 +826,7 @@ The operations on shared state (`updateRepresentative!`, `compress!`, the wall s
 **Postponed.**
 
 - **Re-factorization at a fold**, for a family whose fold would not keep the structure: a thin QR of the lifted $\hat{\mathbf{U}} = [\boldsymbol{\beta}^{\dagger};\ \mathbf{U}]$, an eigendecomposition of $\mathbf{R}\mathbf{C}\mathbf{R}^{\dagger}$, and truncation at an explicit tolerance, with the dropped part reported. It needs a thin QR in faer, LAPACK, the pure-Julia pipeline and on the device (the alternative, the Gram-based thin decomposition that §6 uses when there is no diagonal, squares the conditioning). Every family now supplies a combine rule that keeps its structure, so this waits for one that cannot.
-- **The Hessian in the underlying multipliers.** For a diagonal family the half-gradient columns are diagonal, $\hat{\mathbf{G}}_{k} = \operatorname{diag}(\mathbf{g}_{k})$, so $\mathbf{H} = 2\,\mathrm{Re}\big[(\sum_{k}\bar{\mathbf{g}}_{k}\mathbf{g}_{k}^{\intercal})\circ\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\big]$. Without couplings $\mathbf{A}_{\boldsymbol{\lambda}}^{-1}$ is diagonal plus rank $r$ (Woodbury), so $\mathbf{H}$ is diagonal plus rank at most $r(1 + K)$: itself a diagonal-plus-low-rank quadratic, and at level zero a Newton step in the underlying multipliers costs $O(n)$. A tool for update policies.
+- **The Hessian in the underlying multipliers.** For a diagonal family the half-gradient columns are diagonal, $\hat{\mathbf{G}}_{k} = \operatorname{diag}(\mathbf{g}_{k})$, so $\mathbf{H} = 2\thinspace \mathrm{Re}\big[(\sum_{k}\bar{\mathbf{g}}_{k}\mathbf{g}_{k}^{\intercal})\circ\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\big]$. Without couplings $\mathbf{A}_{\boldsymbol{\lambda}}^{-1}$ is diagonal plus rank $r$ (Woodbury), so $\mathbf{H}$ is diagonal plus rank at most $r(1 + K)$: itself a diagonal-plus-low-rank quadratic, and at level zero a Newton step in the underlying multipliers costs $O(n)$. A tool for update policies.
 - **A factorization object per evaluation slot.** `solve!`, `definiteCheck!` and the Hessian's solve at one $\boldsymbol{\lambda}$ could share one factorization (§9, open questions); the combined solve came first.
 
 ## 11. Planned: dense parts, rules, lifting and the photonic Hessian
@@ -850,12 +868,14 @@ Measured and proposed are kept apart: what was not run says so.
 
 **Setting.**
 With polarization $\mathbf{p}$ and density $\boldsymbol{\rho}$ on the design region $\Omega$ ($n_{\Omega}$ pixels each) and $\mathbf{x} = (\mathbf{p}, \boldsymbol{\rho})$, the quadratic part of the Lagrangian is $-\mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}$, as in §1 and §2 (we call $\mathbf{A}$ the Hessian; strictly it is $-\mathbf{A}$), with
-$$
+
+```math
   \mathbf{A} = \mathbf{A}_{0} + \mathbf{U}\mathbf{C}\mathbf{U}^{\dagger}, \qquad
   \mathbf{A}_{0} = \begin{bmatrix} \mathbf{D}_{p} + \mathbf{P}\mathbf{G}_{0} + \mathbf{G}_{0}^{\dagger}\mathbf{P}^{\dagger} & \mathbf{G}_{0}^{\dagger}\mathbf{P}_{2}^{\dagger} \\ \mathbf{P}_{2}\mathbf{G}_{0} & \mathbf{D}_{\rho}\end{bmatrix},
-$$
+```
+
 $\mathbf{D}_{p}$ and $\mathbf{D}_{\rho}$ real diagonal, $\mathbf{P}$ and $\mathbf{P}_{2}$ complex diagonal (multiplier-weighted projections), the objective factored as in §2, and $\mathbf{G}_{0}$ the vacuum Green function on $\Omega$: dense and complex symmetric ($\mathbf{G}_{0}^{\intercal} = \mathbf{G}_{0}$, reciprocity).
-For FDFD, $\mathbf{G}_{0} = k_{0}^{2}\,\mathbf{I}_{\Omega}\mathbf{L}^{-1}\mathbf{I}_{\Omega}^{\intercal}$, with $k_{0}$ the vacuum wavenumber, $\mathbf{L}$ the discrete Helmholtz operator on a box of $n_{B}$ pixels (absorbing layers included) and $\mathbf{I}_{\Omega}$ the restriction to $\Omega$; for an integral equation it is a convolution.
+For FDFD, $\mathbf{G}_{0} = k_{0}^{2}\thinspace \mathbf{I}_{\Omega}\mathbf{L}^{-1}\mathbf{I}_{\Omega}^{\intercal}$, with $k_{0}$ the vacuum wavenumber, $\mathbf{L}$ the discrete Helmholtz operator on a box of $n_{B}$ pixels (absorbing layers included) and $\mathbf{I}_{\Omega}$ the restriction to $\Omega$; for an integral equation it is a convolution.
 The eigenvalues of $\mathbf{A}$ are $\lambda_{\min} = \lambda_{1}(\mathbf{A})\leq\lambda_{2}(\mathbf{A})\leq\dots$, the gap is $g = \lambda_{2}(\mathbf{A}) - \lambda_{\min}$ (§7's bottom gap) with estimate $\hat{g}$, and inertias are $\operatorname{In}(\mathbf{X}) = (i_{+}, i_{-}, i_{0})$.
 A congruence $\mathbf{F}$ is built at a shift $\sigma_{F}$, and Lanczos runs on $\mathbf{N}_{\sigma} = \mathbf{F}^{\dagger}(\mathbf{A} - \sigma)\mathbf{F}$ at the operator shift $\sigma$; §7's diagonal congruence has $\sigma_{F} = \sigma$.
 
@@ -866,11 +886,13 @@ What carries over is the principle: any nonsingular $\mathbf{F}$ gives $\mathbf{
 Every Green block has $\mathbf{G}_{0}$ to the right of $\mathbf{P}$ or $\mathbf{P}_{2}$ (or $\mathbf{G}_{0}^{\dagger}$ to the left), so the congruence $\operatorname{blockdiag}(\mathbf{G}^{\sharp}, \mathbf{I})$ with a sparse local $\mathbf{G}^{\sharp}$ produces only the right product $\mathbf{G}_{0}\mathbf{G}^{\sharp}$, and diagonal $\mathbf{P}$ and $\mathbf{P}_{2}$ keep the blocks sparse.
 A sparsifier in Ying's sense makes $\mathbf{G}_{0}\mathbf{G}^{\sharp}$ local; by reciprocity, if $\mathbf{G}^{\flat}\mathbf{G}_{0}$ is local (Ying's left sparsifier, his $\mathbf{Q}$), so is $\mathbf{G}_{0}\mathbf{G}^{\flat\intercal}$, and $\mathbf{G}^{\sharp} = \mathbf{G}^{\flat\intercal}$.
 The blocks are then $\mathbf{G}^{\sharp\dagger}(\mathbf{D}_{p} - \sigma)\mathbf{G}^{\sharp} + \mathbf{G}^{\sharp\dagger}\mathbf{P}(\mathbf{G}_{0}\mathbf{G}^{\sharp}) + (\mathbf{G}_{0}\mathbf{G}^{\sharp})^{\dagger}\mathbf{P}^{\dagger}\mathbf{G}^{\sharp}$, $(\mathbf{G}_{0}\mathbf{G}^{\sharp})^{\dagger}\mathbf{P}_{2}^{\dagger}$, $\mathbf{P}_{2}(\mathbf{G}_{0}\mathbf{G}^{\sharp})$ and $\mathbf{D}_{\rho} - \sigma$; for an exact inverse, $\mathbf{G}_{0}\mathbf{G}^{\sharp} = \mathbf{I}$,
-$$
+
+```math
   \mathbf{A}^{\sharp}_{\sigma} = \begin{bmatrix} \mathbf{G}^{\sharp\dagger}(\mathbf{D}_{p} - \sigma)\mathbf{G}^{\sharp} + \mathbf{G}^{\sharp\dagger}\mathbf{P} + \mathbf{P}^{\dagger}\mathbf{G}^{\sharp} & \mathbf{P}_{2}^{\dagger} \\ \mathbf{P}_{2} & \mathbf{D}_{\rho} - \sigma\end{bmatrix},
-$$
+```
+
 with the objective left out as a rank-$r$ remainder.
-The $\pm 1$ part comes from a Bunch–Kaufman factorization of the whole sparse matrix at $\sigma_{F}$, $\boldsymbol{\Pi}^{\intercal}\mathbf{A}^{\sharp}_{\sigma_{F}}\boldsymbol{\Pi} = \mathbf{L}_{\sharp}\boldsymbol{\Theta}\mathbf{L}_{\sharp}^{\dagger}$: $\mathbf{F} = \operatorname{blockdiag}(\mathbf{G}^{\sharp}, \mathbf{I})\,\boldsymbol{\Pi}\mathbf{L}_{\sharp}^{-\dagger}\lvert\boldsymbol{\Theta}\rvert^{-1/2}$, with $\lvert\boldsymbol{\Theta}\rvert$ and $\operatorname{sign}(\boldsymbol{\Theta})$ taken block by block for the $2\times 2$ pivots, gives $\mathbf{N}_{\sigma_{F}} = \operatorname{sign}(\boldsymbol{\Theta}) + (\text{rank } r)$ for an exact sparsifier (the $\mathbf{L}_{\sharp}\lvert\boldsymbol{\Theta}\rvert\mathbf{L}_{\sharp}^{\dagger}$ preconditioner of Gill, Murray, Ponceleón and Saunders 1992; absolute-value preconditioning, Vecharynski and Knyazev 2013).
+The $\pm 1$ part comes from a Bunch–Kaufman factorization of the whole sparse matrix at $\sigma_{F}$, $\boldsymbol{\Pi}^{\intercal}\mathbf{A}^{\sharp}_{\sigma_{F}}\boldsymbol{\Pi} = \mathbf{L}_{\sharp}\boldsymbol{\Theta}\mathbf{L}_{\sharp}^{\dagger}$: $\mathbf{F} = \operatorname{blockdiag}(\mathbf{G}^{\sharp}, \mathbf{I})\thinspace \boldsymbol{\Pi}\mathbf{L}_{\sharp}^{-\dagger}\lvert\boldsymbol{\Theta}\rvert^{-1/2}$, with $\lvert\boldsymbol{\Theta}\rvert$ and $\operatorname{sign}(\boldsymbol{\Theta})$ taken block by block for the $2\times 2$ pivots, gives $\mathbf{N}_{\sigma_{F}} = \operatorname{sign}(\boldsymbol{\Theta}) + (\text{rank } r)$ for an exact sparsifier (the $\mathbf{L}_{\sharp}\lvert\boldsymbol{\Theta}\rvert\mathbf{L}_{\sharp}^{\dagger}$ preconditioner of Gill, Murray, Ponceleón and Saunders 1992; absolute-value preconditioning, Vecharynski and Knyazev 2013).
 Measured just above $\lambda_{\min}$, where $\boldsymbol{\Theta}\succ 0$: 2 of the $2n_{\Omega}$ eigenvalues away from $\pm 1$ in all 14 instances ($r = 2$), and about 6 products per Lanczos run; in general up to $\min(2r, r + i_{-}(\boldsymbol{\Theta}), r + i_{+}(\boldsymbol{\Theta}))$ move off $\pm 1$.
 A factorization is not $\lvert\mathbf{A}_{0} - \sigma_{F}\rvert^{-1/2}$: every $\mathbf{F}$ with $\mathbf{F}^{\dagger}(\mathbf{A}_{0} - \sigma_{F})\mathbf{F} = \operatorname{sign}(\boldsymbol{\Theta})$ is one of them times a $\mathbf{V}$ with $\mathbf{V}^{\dagger}\operatorname{sign}(\boldsymbol{\Theta})\mathbf{V} = \operatorname{sign}(\boldsymbol{\Theta})$, and only $\mathbf{F}\operatorname{sign}(\boldsymbol{\Theta})\mathbf{F}^{\dagger} = (\mathbf{A}_{0} - \sigma_{F})^{-1}$ is fixed.
 When $\boldsymbol{\Theta}\succ 0$, $\mathbf{V}$ is unitary and $\mathbf{F}\mathbf{F}^{\dagger} = (\mathbf{A}_{0} - \sigma_{F})^{-1}$; once it is indefinite, $\mathbf{V}$ can be hyperbolic, which matters for the shift policy below.
@@ -887,7 +909,8 @@ The candidates are a Ying-type sparsifier with absorbing boundary stencils (as i
 
 **Exact counts and solves: the augmented system.**
 Keeping the field $\boldsymbol{\varphi}$ on the whole box as an unknown, with the constraint $\mathbf{L}\boldsymbol{\varphi} = k_{0}^{2}\mathbf{I}_{\Omega}^{\intercal}\mathbf{p}$ (so that $\mathbf{I}_{\Omega}\boldsymbol{\varphi} = \mathbf{G}_{0}\mathbf{p}$) and its multiplier $\boldsymbol{\nu}$, removes $\mathbf{G}_{0}$:
-$$
+
+```math
   \mathbf{H} = \begin{bmatrix}
     \mathbf{D}_{p} - \sigma & \mathbf{P}\mathbf{I}_{\Omega} & \mathbf{0} & -k_{0}^{2}\mathbf{I}_{\Omega} \\
     \mathbf{I}_{\Omega}^{\intercal}\mathbf{P}^{\dagger} & \mathbf{0} & \mathbf{I}_{\Omega}^{\intercal}\mathbf{P}_{2}^{\dagger} & \mathbf{L}^{\dagger} \\
@@ -895,20 +918,23 @@ $$
     -k_{0}^{2}\mathbf{I}_{\Omega}^{\intercal} & \mathbf{L} & \mathbf{0} & \mathbf{0}
   \end{bmatrix}
   \quad\text{in } (\mathbf{p}, \boldsymbol{\varphi}, \boldsymbol{\rho}, \boldsymbol{\nu}),
-$$
+```
+
 with the objective added to the $(\mathbf{p}, \boldsymbol{\varphi}, \boldsymbol{\rho})$ block: on $(\mathbf{p}, \boldsymbol{\rho})$, or on the field for monitors outside $\Omega$, where a dense field objective (a far field) is bordered rather than formed, with $\boldsymbol{\zeta} = \mathbf{U}_{\varphi}^{\dagger}\boldsymbol{\varphi}$ as $r_{b}$ extra unknowns and $r_{b}$ extra constraints.
 Every block is sparse.
 As for the $\mathbf{H}$ of §6, its Schur complement onto $(\mathbf{p}, \boldsymbol{\rho})$ is $\mathbf{A} - \sigma$, and because $\mathbf{L}$ is nonsingular (Gould 1985, with Haynsworth's additivity)
-$$
+
+```math
   \operatorname{In}(\mathbf{H}) = \operatorname{In}(\mathbf{A} - \sigma) + (n_{B} + r_{b}, n_{B} + r_{b}, 0).
-$$
+```
+
 Every count below is that of $\mathbf{A} - \sigma$, read off a factorization of $\mathbf{H}$ as $i_{-}(\mathbf{A} - \sigma) = i_{-}(\mathbf{H}) - n_{B} - r_{b}$ (halved first for the real symmetric form below).
 Checked at every shift tried, with up to 144 eigenvalues below $\sigma$, with the objective on $\mathbf{p}$, on $\boldsymbol{\varphi}$, on both, and bordered.
 Two further conditions: $\sigma$ enters only the $(\mathbf{p}, \boldsymbol{\rho})$ blocks (subtracted on $\boldsymbol{\varphi}$ as well, it counts a different pencil: 18 of 30 counts were wrong), and $\mathbf{L}$ must be nonsingular, which the absorbing layer ensures.
 One factorization of $\mathbf{H}$ therefore gives exact counts (the photonic form of §6's bordered counts), exact solves with $\mathbf{A} - \sigma$ (shift-invert), and the eigenvector as its null vector at $\sigma = \lambda_{\min}$ (overlap with the true eigenvector 1 within $10^{-15}$, residual $10^{-15}$ to $10^{-14}\lVert\mathbf{A}\rVert$; at a shift away from $\lambda_{\min}$ it is one step of inverse iteration).
 With a dense Bunch–Kaufman factorization of $\mathbf{H}$ (a sparse one is untested) the counts were nearly as precise as those of a dense factorization of $\mathbf{A} - \sigma$, at toy sizes ($\operatorname{cond}(\mathbf{L})\leq 530$): in Float64 they flipped within $2\times 10^{-16}\lVert\mathbf{A}\rVert$ of $\lambda_{\min}$, against $3\times 10^{-17}$; in Float32 they resolved $10^{-8}$ to $10^{-7}\lVert\mathbf{A}\rVert$ at every detuning tested, down to $10^{-6}$ from a resonance, against $10^{-10}$ to $3\times 10^{-9}$.
 The error analysis gives one power of $\operatorname{cond}(\mathbf{L})$, which grows like the square of the pixels per wavelength; that dependence is untested.
-Counting through $\mathbf{A}^{\sharp}_{\sigma}$ instead squares the conditioning of $\mathbf{G}^{\sharp}$ (from $\mathbf{G}^{\sharp\dagger}(\cdot)\,\mathbf{G}^{\sharp}$).
+Counting through $\mathbf{A}^{\sharp}_{\sigma}$ instead squares the conditioning of $\mathbf{G}^{\sharp}$ (from $\mathbf{G}^{\sharp\dagger}(\cdot)\thinspace \mathbf{G}^{\sharp}$).
 With the exact inverse its Float64 counts were correct only down to $3\times 10^{-15}\lVert\mathbf{A}\rVert$ at 8 pixels per wavelength and $6\times 10^{-13}\lVert\mathbf{A}\rVert$ at 20, within the bound $\varepsilon\operatorname{cond}(\mathbf{G}^{\sharp})^{2}$; with a Dirichlet-closed stencil approaching a resonance they were wrong up to $2\times 10^{-4}\lVert\mathbf{A}\rVert$ (Float64) and $0.1\lVert\mathbf{A}\rVert$ (Float32), while an impedance-closed one resolved $10^{-7}$ to $10^{-6}$ in Float32.
 The inertia of $\mathbf{A}^{\sharp}_{\sigma}$ itself differs from that of $\mathbf{A} - \sigma$ by up to $2n_{\partial} + r$ for an interior-exact stencil, and certifies nothing.
 Without an exact count a confirming run must reach invariance, which an approximate congruence does not provide, and "nothing lower found" is only probable: on a synthetic diagonal test matrix (order 2000, shift at $\lambda_{2}$ with $\lambda_{2} - \lambda_{1} = 10^{-8}$), runs started on the second eigenvector and capped at Krylov dimension 40 missed the negative direction in 20 of 20 trials, where a run to dimension 1200 found it.
@@ -931,13 +957,13 @@ What worked is the rule proposed in the discussion: factor again only after enou
   With this guard the lazy rule converged in all 320 cold starts (12 instances, order-one and graded multipliers, $\Omega$ of 8 to 24 pixels on a side).
   Accepting $i_{-}(\mathbf{A} - \sigma_{F}) = 1$ as well, harmless with a spectral congruence, also converged in its 160 runs but let the shift creep through $(\lambda_{\min}, \lambda_{2}(\mathbf{A}))$, at up to 455 products and 118 factorizations: held fixed at a shift with $i_{-} = 1$, a factorization took 11 to 14 outer iterations (106 to 200 products) where the spectral congruence took 3 to 5.
   In the port only solves with $\mathbf{H}$ would be needed, through the Euclidean extraction below; this is proposed, not measured (the experiments factored $\mathbf{A} - \sigma_{F}$ densely and applied $\mathbf{F}^{-1}$).
-  - **Place it a fraction of the gap below a converged estimate.** $\sigma_{F} = \hat{\lambda} - \gamma$ with $\gamma\approx 0.1\,\hat{g}$, where $\hat{g}$ is the difference of the Rayleigh quotients of the two lowest mapped Ritz vectors (block size at least 2), floored at $10^{-8}\lVert\mathbf{A}\rVert$.
-  The margin matters only mildly: on the toy one factorization at $\lambda_{\min} - c\,g$ cost 60 to 66, 70 to 84 and 82 to 130 products for $c = 0.1$, 1 and 10; on a dense test matrix ($n = 300$) it cost 56 to 146 for $(\lambda_{\min} - \sigma_{F})/(\lambda_{2}(\mathbf{A}) - \sigma_{F})$ from 0.01 to 0.99, against 194 unpreconditioned.
+  - **Place it a fraction of the gap below a converged estimate.** $\sigma_{F} = \hat{\lambda} - \gamma$ with $\gamma\approx 0.1\thinspace \hat{g}$, where $\hat{g}$ is the difference of the Rayleigh quotients of the two lowest mapped Ritz vectors (block size at least 2), floored at $10^{-8}\lVert\mathbf{A}\rVert$.
+  The margin matters only mildly: on the toy one factorization at $\lambda_{\min} - c\thinspace g$ cost 60 to 66, 70 to 84 and 82 to 130 products for $c = 0.1$, 1 and 10; on a dense test matrix ($n = 300$) it cost 56 to 146 for $(\lambda_{\min} - \sigma_{F})/(\lambda_{2}(\mathbf{A}) - \sigma_{F})$ from 0.01 to 0.99, against 194 unpreconditioned.
   Closer than about $10^{-3}\hat{g}$ cost more on one toy instance (102 to 106 products against 72 to 76) but not on a graded one; the cause is not established.
   The real risk is factoring from an estimate whose error exceeds the margin: on the dense test matrix, placed after 2 or 5 plain Lanczos steps, the factorization sat above 55 or 12 eigenvalues, and the loop failed or stagnated.
   On a cold start, run the first outer iteration with $\mathbf{F} = \mathbf{I}$ (no factorization), factor at $\hat{\lambda} - 0.01\lVert\mathbf{A}\rVert$, and double the margin while $i_{-}(\mathbf{A} - \sigma_{F}) > 0$, down to a lower bound on $\lambda_{\min}$ (Weyl or Gershgorin in the port; the experiments used $-\lVert\mathbf{A}\rVert$), recording the lowest rejected shift $\sigma_{\text{up}}$, above which nothing is placed later.
   This took one factorization in 12 of 12 cold starts (the doubling never fired), at 68 to 86 products with order-one multipliers and 138 to 152 with graded ones, against 60 to 66 for an oracle placement.
-  A step-down leaves $\sigma_{F}$ up to $2^{j}\gamma$ below $\hat{\lambda}$, and a drift test then places it closer once the estimate has converged; it did so in 130 of the 160 runs guarded by $i_{-} = 0$ without an identity run, and the full sequence (the identity run, $0.01\lVert\mathbf{A}\rVert$, then $0.1\,\hat{g}$ with a drift threshold of $3\gamma$) made two factorizations on 3 of 4 instances, at 116 to 120 products with graded multipliers.
+  A step-down leaves $\sigma_{F}$ up to $2^{j}\gamma$ below $\hat{\lambda}$, and a drift test then places it closer once the estimate has converged; it did so in 130 of the 160 runs guarded by $i_{-} = 0$ without an identity run, and the full sequence (the identity run, $0.01\lVert\mathbf{A}\rVert$, then $0.1\thinspace \hat{g}$ with a drift threshold of $3\gamma$) made two factorizations on 3 of 4 instances, at 116 to 120 products with graded multipliers.
   - **Refactor when it has degraded, not when the estimate has drifted.** Across dual iterates a kept factorization stays a valid congruence by Sylvester's law; the question is when it has become slow.
   Drift of $\hat{\lambda}$ is the wrong signal: a shift $\mathbf{A}\to\mathbf{A} + \xi\mathbf{I}$ leaves the factorization exact (relabel $\sigma_{F}\to\sigma_{F} + \xi$), while a change of shape with no drift ruins it.
   With the multipliers perturbed by 10% per step, a drift-only rule cost 1.6 to 1.7 times the products of refactoring at every step on the toy, and 1.3 times with graded multipliers (never refactoring, 1.7 to 2.0 times).
@@ -956,9 +982,11 @@ The study also exposed a reliability defect of the confirming run, fixed in §7.
 
 **A factorization-free congruence: absorb $\mathbf{P}$ into a solve with $\boldsymbol{\Gamma}$.**
 Completing the square in the polarization block, with $\tilde{\mathbf{D}} = \mathbf{D}_{p} - \sigma_{F}$ and $\boldsymbol{\Gamma} = \tilde{\mathbf{D}} + \mathbf{P}\mathbf{G}_{0}$,
-$$
+
+```math
   \tilde{\mathbf{D}} + \mathbf{P}\mathbf{G}_{0} + \mathbf{G}_{0}^{\dagger}\mathbf{P}^{\dagger} = \boldsymbol{\Gamma}^{\dagger}\tilde{\mathbf{D}}^{-1}\boldsymbol{\Gamma} - \mathbf{G}_{0}^{\dagger}\left(\mathbf{P}^{\dagger}\tilde{\mathbf{D}}^{-1}\mathbf{P}\right)\mathbf{G}_{0},
-$$
+```
+
 so $\mathbf{F} = \operatorname{blockdiag}\left(\boldsymbol{\Gamma}^{-1}\lvert\tilde{\mathbf{D}}\rvert^{1/2}, \lvert\mathbf{D}_{\rho} - \sigma_{F}\rvert^{-1/2}\right)$ is an exact congruence that needs only solves with $\boldsymbol{\Gamma}$, an operator of the form inverted in the polarization-formulation scattering solves (called W there; not the wall-source block $\mathbf{W}$ of §6; $\boldsymbol{\Gamma} = \mathbf{P}(\mathbf{P}^{-1}\tilde{\mathbf{D}} + \mathbf{G}_{0})$ for invertible $\mathbf{P}$).
 It leaves $\operatorname{sign}(\tilde{\mathbf{D}})$ plus a term second order in $\mathbf{G}_{0}$ in the polarization block while the spectral radius of $\tilde{\mathbf{D}}^{-1}\mathbf{P}\mathbf{G}_{0}$ is below 1 (its norm was 0.35 to 0.74 on the toy, and the remainder was still small at 1.47 with graded multipliers); for strong coupling the polarization block of $\mathbf{N}$ collapses toward 0 on the strongly coupled modes.
 The $\rho p$ coupling stays first order, about as large as with the multiplier-diagonal scaling; eliminating $\boldsymbol{\rho}$ as well, $\mathbf{F}_{2} = \left[\mathbf{I},\ \mathbf{0};\ -(\mathbf{D}_{\rho} - \sigma_{F})^{-1}\mathbf{P}_{2}\mathbf{G}_{0},\ \mathbf{I}\right]\mathbf{F}$, at one more product with $\mathbf{G}_{0}$ per application, makes the whole remainder second order: on $\Omega$ one wavelength on a side (16 pixels per wavelength) 13 eigenvalues of $\mathbf{N}$ lay farther than 0.01 from $\pm 1$, against 146 without the elimination and 250 with the multiplier-diagonal scaling.
@@ -987,7 +1015,7 @@ In three dimensions, and in two for in-plane (TE) fields, the dyadic $\mathbf{G}
   `PreconditionedLanczos` would take a congruence kind and a shift policy in place of the `preconditioner` symbol, with subset sum keeping the diagonal congruence rebuilt at every shift.
   - **The shift policy** is its own object, holding the parameters above, $\sigma_{F}$, $\sigma_{\text{up}}$ and the running $\hat{g}$.
   The loop asks it before every run whether to refactor, and it reads the inertia of every new factorization.
-  - **Factorizations.** A sparse Hermitian indefinite factorization $\boldsymbol{\Pi}^{\intercal}\mathbf{H}\boldsymbol{\Pi} = \mathbf{L}_{\mathbf{H}}\boldsymbol{\Theta}\mathbf{L}_{\mathbf{H}}^{\dagger}$ ($\mathbf{L}_{\mathbf{H}}$ unit lower triangular, not the Helmholtz $\mathbf{L}$ inside $\mathbf{H}$) with Bunch–Kaufman or rook pivoting, and its inertia. faer 0.24.4 does not provide it reliably (§5: its sparse $\mathbf{L}\mathbf{B}\mathbf{L}^{\intercal}$ pivots only within supernodes, and not at all when it picks the simplicial form). The candidates are this repository's multifrontal $\mathbf{L}\mathbf{B}\mathbf{L}^{\dagger}$ with delayed pivots (`src/pointwise.jl`, which factors the pointwise part of the Lagrangians), MUMPS on the real symmetric form $\left[\mathrm{Re}\,\mathbf{H},\ -\mathrm{Im}\,\mathbf{H};\ \mathrm{Im}\,\mathbf{H},\ \mathrm{Re}\,\mathbf{H}\right]$, which has the eigenvalues of $\mathbf{H}$, each twice; on GPUs cuDSS (inertia to check).
+  - **Factorizations.** A sparse Hermitian indefinite factorization $\boldsymbol{\Pi}^{\intercal}\mathbf{H}\boldsymbol{\Pi} = \mathbf{L}_{\mathbf{H}}\boldsymbol{\Theta}\mathbf{L}_{\mathbf{H}}^{\dagger}$ ($\mathbf{L}_{\mathbf{H}}$ unit lower triangular, not the Helmholtz $\mathbf{L}$ inside $\mathbf{H}$) with Bunch–Kaufman or rook pivoting, and its inertia. faer 0.24.4 does not provide it reliably (§5: its sparse $\mathbf{L}\mathbf{B}\mathbf{L}^{\intercal}$ pivots only within supernodes, and not at all when it picks the simplicial form). The candidates are this repository's multifrontal $\mathbf{L}\mathbf{B}\mathbf{L}^{\dagger}$ with delayed pivots (`src/pointwise.jl`, which factors the pointwise part of the Lagrangians), MUMPS on the real symmetric form $\left[\mathrm{Re}\thinspace \mathbf{H},\ -\mathrm{Im}\thinspace \mathbf{H};\ \mathrm{Im}\thinspace \mathbf{H},\ \mathrm{Re}\thinspace \mathbf{H}\right]$, which has the eigenvalues of $\mathbf{H}$, each twice; on GPUs cuDSS (inertia to check).
   PARDISO replaces tiny pivots by perturbed ones, so its reported inertia can be that of a nearby matrix (from its documentation; not checked here).
   A pure-Julia Bunch–Kaufman in Double64 and BigFloat, dense at test sizes, is the reference, as in §8.
   - **Certificates.** `negativeCount` keeps its §6 meaning, $i_{-}(\mathbf{A})$, the count at 0 (from the dual solve's own factorization, or one at $\sigma = 0$).
@@ -1001,5 +1029,5 @@ In three dimensions, and in two for in-plane (TE) fields, the dyadic $\mathbf{G}
   - Real densities: if $\boldsymbol{\rho}$ is real, the relevant matrix is a principal part of the realified form, for which $\mathbf{A}\succeq 0$ is sufficient but not necessary.
   - Three dimensions: the augmented factorization costs a direct 3D Maxwell solve; whether an incomplete one keeps enough clustering for a fixed shift, and what then certifies.
   - With multipliers of order one the toy is easy for plain Lanczos ($\lambda_{\min}$ isolated; the best congruence saved 11 to 36% of the products); the payoff has to be measured with graded multipliers and clustered bottoms, as the dual converges.
-  - The cost ratio of a factorization to a product decides between one factorization after an identity run (68 to 152 products) and about ten when the first one is already placed $0.1\,\hat{g}$ below $\hat{\lambda}$ (70 to 98).
+  - The cost ratio of a factorization to a product decides between one factorization after an identity run (68 to 152 products) and about ten when the first one is already placed $0.1\thinspace \hat{g}$ below $\hat{\lambda}$ (70 to 98).
   - The convergence-ratio trigger across dual iterates has not been run inside the dual loop.
