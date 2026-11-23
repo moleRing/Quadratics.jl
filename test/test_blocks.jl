@@ -1,0 +1,687 @@
+# Tests for blocked quadratics: the layout, rule labels, factor groups with
+# block support, pointwise couplings and placement (docs/plans/blocked-quadratic.md).
+# The reference for every operation is the dense homogeneous matrix Q̂ of a
+# BigFloat copy, as in test_quadratic.jl.
+
+# =============================================================================
+# The layout and rule labels
+# =============================================================================
+
+@testset "block layout" begin
+    layout = BlockLayout([2, 3, 1])
+    @test blockCount(layout) == 3
+    @test layout.offsets == [0, 2, 5]
+    @test blockRange(layout, 1) == 1:2 && blockRange(layout, 2) == 3:5 && blockRange(layout, 3) == 6:6
+    @test_throws BoundsError blockRange(layout, 4)
+    @test_throws ArgumentError BlockLayout([2, 0])
+    @test_throws ArgumentError BlockLayout([-1])
+    @test BlockLayout([2, 3]) == BlockLayout([2, 3]) && BlockLayout([2, 3]) != BlockLayout([3, 2])
+    @test isempty(BlockLayout(Int[]).offsets)
+
+    q = Quadratic(6; b = collect(1.0:6), blockSizes = [2, 3, 1])
+    @test blockCount(q) == 3 && q.layout == layout
+    @test blockRange(q, 2) == 3:5
+    x = collect(1.0:6)
+    @test blockView(x, q, 2) == [3.0, 4, 5]
+    blockView(x, q, 3) .= 0                              # a view, not a copy
+    @test x[6] == 0
+    X = reshape(collect(1.0:12), 6, 2)
+    @test blockView(X, q, 1) == X[1:2, :]
+
+    # Defaults: one block, or none for n = 0.
+    @test blockCount(Quadratic(4)) == 1 && blockRange(Quadratic(4), 1) == 1:4
+    @test blockCount(Quadratic(0; c = 1)) == 0
+    @test_throws DimensionMismatch Quadratic(6; blockSizes = [2, 3])
+    @test_throws ArgumentError Quadratic(6; blockSizes = [6, 0])
+
+    # On the device the layout stays on the host and the arrays move.
+    qd = adapt(JLArray, q)
+    @test qd.layout == q.layout && qd.b isa JLArray
+    @test Array(blockView(qd.b, qd, 2)) == [3.0, 4, 5]
+end
+
+@testset "rule labels" begin
+    @test Quadratic(4; blockSizes = [2, 2]).labels == fill(:matrix, 2, 2)
+    labels = [:matrix :rule; :rule :matrix]
+    q = Quadratic(4; blockSizes = [2, 2], labels)
+    @test q.labels == labels
+    labels[1, 1] = :rule
+    @test q.labels[1, 1] === :matrix                     # copied
+    @test_throws ArgumentError Quadratic(4; blockSizes = [2, 2], labels = [:matrix :rule; :matrix :matrix])
+    @test_throws ArgumentError Quadratic(4; blockSizes = [2, 2], labels = [:matrix :dense; :dense :matrix])
+    @test_throws DimensionMismatch Quadratic(4; blockSizes = [2, 2], labels = fill(:matrix, 3, 3))
+    @test_throws ArgumentError Quadratic(4; blockSizes = [2, 2], labels = "rule")
+end
+
+# Every operation on a quadratic with a rule label, as a function of (q, a term
+# without rules on the same layout). Each must throw RuleUndefinedError.
+function ruleOperations(T)
+    n = 5
+    x, Y, W = rnd(Xoshiro(1), T, n), rnd(Xoshiro(2), T, n, 2), rnd(Xoshiro(3), T, n, 2)
+    F̂ = lift(x, Y)
+    return [
+        "evaluate" => (q, p) -> evaluate(q, x),
+        "pair" => (q, p) -> pair(q, x, Y),
+        "pair with nothing" => (q, p) -> pair(q, x, nothing),
+        "hPair" => (q, p) -> hPair(q, F̂),
+        "hMul" => (q, p) -> hMul(q, F̂),
+        "hMul!" => (q, p) -> hMul!(similar(F̂, T), q, F̂),
+        "applyA" => (q, p) -> applyA(q, W),
+        "applyA!" => (q, p) -> applyA!(similar(W), q, W),
+        "normBound" => (q, p) -> normBound(q),
+        "traceInner, left" => (q, p) -> traceInner(q, p),
+        "traceInner, right" => (q, p) -> traceInner(p, q),
+        "homogeneousMatrix" => (q, p) -> homogeneousMatrix(q),
+        "weightedSum" => (q, p) -> weightedSum([1, 1], [p, q]),
+        "weightedSum! into" => (q, p) -> weightedSum!(q, [1], [p]),
+        "weightedSum! from" => (q, p) -> weightedSum!(p, [1], [q]),
+        "scale!" => (q, p) -> scale!(2, q),
+        "scale" => (q, p) -> scale(2, q),
+        "+" => (q, p) -> q + p,
+        "-" => (q, p) -> p - q,
+        "unary -" => (q, p) -> -q,
+        "*" => (q, p) -> 2 * q,
+        "solve" => (q, p) -> solve(q),
+        "solve with wall sources" => (q, p) -> solve(q, W),
+        "solve by CG" => (q, p) -> solve(q; method = ConjugateGradient(T)),
+        "definiteCheck" => (q, p) -> definiteCheck(q),
+        "definiteCheck by Lanczos" => (q, p) -> definiteCheck(q; method = PreconditionedLanczos(T)),
+    ]
+end
+
+@testset "rules: every operation throws ($T)" for T in (EXTENDED ? (Float64, ComplexF64) : (Float64,))   # the throw comes first
+    n = 5
+    rng = Xoshiro(4)
+    plain = Quadratic{T}(n; c = 1, b = rnd(rng, T, n), D = Diagonal(1 .+ rand(rng, n)),
+                         lowRank = LowRank(rnd(rng, T, n, 2), Matrix{real(T)}(I, 2, 2)), blockSizes = [2, 3])
+    for ruleBlock in ((1, 2), (2, 2))
+        labels = fill(:matrix, 2, 2)
+        labels[ruleBlock...] = labels[reverse(ruleBlock)...] = :rule
+        q = Quadratic{T}(n; c = plain.c, b = plain.b, D = plain.D, lowRank = plain.lowRank,
+                         blockSizes = [2, 3], labels)
+        for (name, operation) in ruleOperations(T)
+            err = try
+                operation(q, plain)
+                nothing
+            catch caught
+                caught
+            end
+            @test err isa RuleUndefinedError
+            if err isa RuleUndefinedError
+                @test (err.k, err.l) == ruleBlock
+                @test occursin("block $ruleBlock has a rule part; rule-based operations must be user defined",
+                               sprint(showerror, err))
+            else
+                @info "no RuleUndefinedError" name ruleBlock err
+            end
+        end
+        # Constructors, accessors, copy, adapt and show do not throw.
+        @test copy(q).labels == q.labels
+        @test adapt(JLArray, q).labels == q.labels
+        @test occursin("rule part in block $ruleBlock", sprint(show, q))
+        @test blockCount(q) == 2 && blockRange(q, 2) == 3:5
+        @test q.lowRank !== nothing
+    end
+end
+
+@testset "show with blocks" begin
+    q = Quadratic(5; b = ones(5), blockSizes = [2, 3])
+    @test sprint(show, q) == "Quadratic{Float64}(n = 5 in 2 blocks of sizes [2, 3]: c + linear)"
+    @test sprint(show, Quadratic(5; b = ones(5))) == "Quadratic{Float64}(n = 5: c + linear)"
+end
+
+@testset "different layouts do not combine" begin
+    q1 = Quadratic(4; b = ones(4), blockSizes = [2, 2])
+    q2 = Quadratic(4; b = ones(4), blockSizes = [1, 3])
+    @test_throws DimensionMismatch q1 + q2
+    @test_throws DimensionMismatch weightedSum([1, 1], [q1, q2])
+    @test_throws DimensionMismatch weightedSum!(copy(q1), [1], [q2])
+    @test_throws DimensionMismatch q1 - Quadratic(4; b = ones(4))
+end
+
+# =============================================================================
+# Factor groups with block support
+# =============================================================================
+
+# The dense homogeneous matrix Q̂ in BigFloat, built entry by entry from the
+# stored components: an independent reference for homogeneousMatrix and, through
+# it, for every operation.
+function denseHomogeneous(q)
+    qc = adapt(Array, q)
+    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
+    n = qc.n
+    Q = zeros(T, n + 1, n + 1)
+    Q[1, 1] = qc.c
+    if qc.b !== nothing
+        Q[2:end, 1] .= qc.b
+        Q[1, 2:end] .= conj.(qc.b)
+    end
+    if qc.D !== nothing
+        for i in 1:n
+            Q[i+1, i+1] -= qc.D.diag[i]
+        end
+    end
+    if qc.couplings !== nothing
+        for x in qc.couplings, i in eachindex(x.rows)
+            r, c = blockRange(qc, x.k)[x.rows[i]], blockRange(qc, x.l)[x.cols[i]]
+            Q[r+1, c+1] -= x.ξ[i]
+            Q[c+1, r+1] -= conj(x.ξ[i])
+        end
+    end
+    if qc.lowRank !== nothing
+        for group in qc.lowRank
+            rows = reduce(vcat, [collect(blockRange(qc, k)) for k in group.support]; init = Int[])
+            Û = zeros(T, n + 1, size(group.U, 2))
+            Û[1, :] .= conj.(group.β)
+            Û[rows .+ 1, :] .= group.U
+            Q .-= Û * T.(group.C) * Û'
+        end
+    end
+    return Q
+end
+
+# A random quadratic on the layout `sizes`, with one factor group of rank
+# `rank` on each support (nothing for every block).
+function randomBlocked(rng, T, sizes, supports; linear = true, diagonal = true, rank = 2)
+    n = sum(sizes)
+    groups = map(supports) do support
+        rows = sum(sizes[something(support, eachindex(sizes))])
+        M = rnd(rng, T, rank, rank)
+        LowRank(rnd(rng, T, rows, rank), rnd(rng, T, rank), M + M'; support)
+    end
+    return Quadratic{T}(n; c = rnd(rng, real(T)), b = linear ? rnd(rng, T, n) : nothing,
+                        D = diagonal ? Diagonal(rnd(rng, real(T), n)) : nothing,
+                        lowRank = isempty(groups) ? nothing : groups, blockSizes = sizes)
+end
+
+# Layouts and supports exercised below: disjoint, overlapping and nested
+# supports, a support with two runs of blocks, and every block.
+const GROUP_CASES = [
+    (sizes = [3, 2, 4], supports = [[1, 3], [2, 3], [2], nothing]),
+    (sizes = [2, 3], supports = [[1], [2]]),
+    (sizes = [1, 1, 1, 2], supports = [[2, 4], [1, 2, 3, 4], [1], [3]]),
+    (sizes = [6], supports = [nothing]),
+]
+
+@testset "factor groups: construction" begin
+    rng = Xoshiro(5)
+    sizes = [2, 3, 1]
+    U13, U2 = randn(rng, 3, 2), randn(rng, 3, 1)
+    q = Quadratic(6; lowRank = [LowRank(U13, [1.0, 2.0], [1.0 0; 0 2]; support = [1, 3]),
+                                LowRank(U2, [0.5], fill(3.0, 1, 1); support = [2])], blockSizes = sizes)
+    @test length(q.lowRank) == 2 && [g.support for g in q.lowRank] == [[1, 3], [2]]
+    @test Quadratics._rank(q.lowRank) == 3
+    @test sprint(show, q) == "Quadratic{Float64}(n = 6 in 3 blocks of sizes [2, 3, 1]: c + rank-3 factored in 2 groups)"
+    # Every block by default, also with one block.
+    @test only(Quadratic(6; lowRank = LowRank(randn(rng, 6)), blockSizes = sizes).lowRank).support == [1, 2, 3]
+    @test only(Quadratic(4; lowRank = LowRank(randn(rng, 4))).lowRank).support == [1]
+
+    # Groups with the same support merge: columns concatenate, cores join
+    # block-diagonally, in order of first appearance; U and β are copied exactly.
+    a = LowRank(U13, [1.0, 2.0], [1.0 0.5; 0.5 2]; support = [1, 3])
+    b = LowRank(U2, [0.5], fill(3.0, 1, 1); support = [2])
+    c = LowRank(U13[:, 1], -1.0, 4.0; support = [1, 3])
+    merged = Quadratic(6; lowRank = [a, b, c], blockSizes = sizes)
+    @test [g.support for g in merged.lowRank] == [[1, 3], [2]]
+    first13 = merged.lowRank[1]
+    @test first13.U == hcat(U13, U13[:, 1]) && first13.β == [1.0, 2.0, -1.0]
+    @test first13.C == [1.0 0.5 0; 0.5 2 0; 0 0 4.0]
+    @test homogeneousMatrix(merged) ≈ Float64.(denseHomogeneous(merged)) rtol = 1e-14
+    # Groups without columns are dropped.
+    empty = LowRank(zeros(6, 0), zeros(0), zeros(0, 0))
+    @test Quadratic(6; lowRank = empty).lowRank === nothing
+    @test length(Quadratic(6; lowRank = [empty, b], blockSizes = sizes).lowRank) == 1
+
+    # Construction errors.
+    @test_throws ArgumentError LowRank(U13, [1.0 0; 0 2]; support = [3, 1])      # not increasing
+    @test_throws ArgumentError LowRank(U13, [1.0 0; 0 2]; support = [1, 1])
+    @test_throws ArgumentError LowRank(U13, [1.0 0; 0 2]; support = [0, 1])
+    @test_throws ArgumentError Quadratic(6; lowRank = LowRank(U13, [1.0 0; 0 2]; support = [1, 4]), blockSizes = sizes)
+    @test_throws DimensionMismatch Quadratic(6; lowRank = LowRank(U13, [1.0 0; 0 2]; support = [1, 2]), blockSizes = sizes)
+    @test_throws DimensionMismatch Quadratic(6; lowRank = LowRank(randn(rng, 5)), blockSizes = sizes)
+    @test_throws ArgumentError Quadratic(6; lowRank = [a, "not a group"], blockSizes = sizes)
+end
+
+@testset "factor groups: every operation against dense BigFloat: $(B.name), $T" for B in BACKENDS,
+        T in (B.name == "CPU" && EXTENDED ? (Float64, ComplexF64, Double64) : (Float64, ComplexF64))
+    rng = Xoshiro(6)
+    tol = tolerance(T)
+    for (sizes, supports) in GROUP_CASES, structure in ((linear = true, diagonal = true), (linear = false, diagonal = false))
+        n = sum(sizes)
+        qc = randomBlocked(rng, T, sizes, supports; structure...)
+        q = B.to(qc)
+        Q = denseHomogeneous(qc)
+        A = -Q[2:end, 2:end]
+        scaleQ = Float64(norm(Q))
+
+        @test Array(homogeneousMatrix(q)) ≈ Q rtol = tol
+        xc, Yc = rnd(rng, T, n), rnd(rng, T, n, 3)
+        F = vcat(hcat(1, zeros(1, 3)), hcat(xc, Yc))
+        x, Y = B.to(xc), B.to(Yc)
+        x̂ = vcat(1, xc)
+        @test agree(evaluate(q, x), real(x̂' * Q * x̂), scaleQ * norm(x̂)^2, T)
+        @test agree(pair(q, x, Y), real(tr(Q * F * F')), scaleQ * norm(F)^2, T)
+        tc, Bc = rnd(rng, T, 2), rnd(rng, T, n, 2)
+        F̂ = Lifted(B.to(tc), B.to(Bc))
+        Fd = vcat(transpose(tc), Bc)
+        @test agree(hPair(q, F̂), real(tr(Q * Fd * Fd')), scaleQ * norm(Fd)^2, T)
+        Ĝ = hMul(q, F̂)
+        @test dense(Ĝ) ≈ Q * Fd rtol = tol
+        @test B.name == "CPU" || Ĝ.body isa JLArray
+        V = rnd(rng, T, n, 2)
+        AV = applyA(q, B.to(V))
+        @test Array(AV) ≈ A * V rtol = tol
+        @test Array(applyA(q, B.to(V[:, 1]))) ≈ A * V[:, 1] rtol = tol
+
+        # normBound bounds ‖A‖₂, and is the bound of the zero-padded single group.
+        @test normBound(q) >= Float64(maximum(abs, hermitianEigen(JuliaBackend(), A)[1])) * (1 - 1e-12)
+
+        # The trace inner product against another blocked quadratic, and its symmetry.
+        q2c = randomBlocked(rng, T, sizes, reverse(supports))
+        Q2 = denseHomogeneous(q2c)
+        q2 = B.to(q2c)
+        traceScale = scaleQ * Float64(norm(Q2))
+        @test agree(traceInner(q, q2), real(tr(Q * Q2)), traceScale, T)
+        @test agree(traceInner(q2, q), traceInner(q, q2), traceScale, T)
+        @test agree(traceInner(q, q), real(tr(Q * Q)), scaleQ^2, T)
+
+        # Weighted sums: one group per distinct support, in order of first appearance.
+        α = [0.7, -1.3]
+        s = weightedSum(α, [q, q2])
+        @test Array(homogeneousMatrix(s)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
+        expectedSupports = unique([g.support for g in vcat(qc.lowRank, q2c.lowRank)])
+        @test [g.support for g in s.lowRank] == expectedSupports
+        @test B.name == "CPU" || first(s.lowRank).U isa JLArray
+        dest = weightedSum([1.0, 1.0], [q, q2])
+        @test weightedSum!(dest, α, [q, q2]) === dest
+        @test Array(homogeneousMatrix(dest)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
+        @test Array(homogeneousMatrix(scale(-2.5, q))) ≈ -2.5 * Q rtol = tol
+    end
+end
+
+@testset "factor groups: weightedSum! checks the groups" begin
+    rng = Xoshiro(7)
+    sizes = [2, 3]
+    q1 = randomBlocked(rng, Float64, sizes, [[1], [2]])
+    q2 = randomBlocked(rng, Float64, sizes, [[2], [1]])
+    dest = weightedSum([1, 1], [q1, q2])                 # groups [1] and [2], rank 4 each
+    @test [(g.support, size(g.U, 2)) for g in dest.lowRank] == [([1], 4), ([2], 4)]
+    before = homogeneousMatrix(dest)
+    # The same ranks on different supports, or the groups in another order, are refused.
+    @test_throws ArgumentError weightedSum!(dest, [1, 1], [q2, q1])
+    @test_throws ArgumentError weightedSum!(dest, [1], [q1])
+    @test homogeneousMatrix(dest) == before
+    # dest may be one of the terms when its groups line up with the sum's.
+    q3 = randomBlocked(rng, Float64, sizes, [])
+    expected = 2 * homogeneousMatrix(q1) - homogeneousMatrix(q3)
+    weightedSum!(q1, [2, -1], [q1, q3])
+    @test homogeneousMatrix(q1) ≈ expected rtol = 1e-14
+end
+
+@testset "factor groups: normBound is today's value for one group" begin
+    rng = Xoshiro(8)
+    for T in (Float64, ComplexF64)
+        M = rnd(rng, T, 3, 3)
+        U, d = rnd(rng, T, 7, 3), rnd(rng, real(T), 7)
+        q = Quadratic{T}(7; D = Diagonal(d), lowRank = LowRank(U, Hermitian(M + M')), blockSizes = [3, 4])
+        # The formula and the calls of the code before blocks: max|dᵢ| + ‖C‖₂·λ_max(UᴴU).
+        C = only(q.lowRank).C
+        today = maximum(abs, d) +
+                maximum(abs, hermitianEigen(Array(C))[1]) * max(last(hermitianEigen(Array(multiply(U', U)))[1]), 0)
+        @test normBound(q) == today
+    end
+end
+
+@testset "outer products with sides on blocks: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(9)
+    sizes = [3, 2, 4]
+    n = sum(sizes)
+    u1, u3, v2 = (B.to(rnd(rng, T, k)) for k in (3, 4, 2))
+    full = B.to(rnd(rng, T, n))
+    l = rnd(rng, real(T))
+    # Block sides only: the support is the union of their blocks.
+    pairs = [(1 => u1, 3 => u3), ((2 => v2, l), (2 => v2, l)), (3 => u3, 3 => u3)]
+    α = [0.5, -2.0, 1.5]
+    lowRank = LowRank(pairs; weights = α)
+    @test lowRank.support == [1, 2, 3] && size(lowRank.U) == (n, 3)   # u1, (v2, l), u3
+    @test B.name == "CPU" || lowRank.U isa JLArray
+    onlyTwo = LowRank([(1 => u1, 3 => u3)])
+    @test onlyTwo.support == [1, 3] && size(onlyTwo.U) == (7, 2)
+    # (Uᴴx + β)ᴴ C (Uᴴx + β) = Σₖ αₖ Re[conj(aₖ) bₖ] for the affine forms aₖ, bₖ.
+    xc = rnd(rng, T, n)
+    blockOf(k) = xc[blockRange(BlockLayout(sizes), k)]
+    form(side) = side isa Tuple ? form(side[1]) + side[2] : dot(Array(side.second), blockOf(side.first))
+    expected = sum(α[k] * real(conj(form(pairs[k][1])) * form(pairs[k][2])) for k in eachindex(pairs))
+    q = Quadratic{T}(n; lowRank, blockSizes = sizes)
+    @test evaluate(q, B.to(xc)) ≈ -expected rtol = tolerance(T)
+    expectedTwo = real(conj(form(pairs[1][1])) * form(pairs[1][2]))
+    @test evaluate(Quadratic{T}(n; lowRank = onlyTwo, blockSizes = sizes), B.to(xc)) ≈ -expectedTwo rtol = tolerance(T)
+
+    # Full vectors mixed with block sides need the layout; the support is every block.
+    mixed = LowRank([(full, 2 => v2)]; blockSizes = sizes)
+    @test mixed.support == [1, 2, 3]
+    qm = Quadratic{T}(n; lowRank = mixed, blockSizes = sizes)
+    @test evaluate(qm, B.to(xc)) ≈ -real(conj(dot(Array(full), xc)) * form(2 => v2)) rtol = tolerance(T)
+    @test_throws ArgumentError LowRank([(full, 2 => v2)])
+    @test_throws DimensionMismatch LowRank([(1 => u1, 1 => u3)])          # two sizes for block 1
+    @test_throws DimensionMismatch LowRank([(1 => u1, 3 => u3)]; blockSizes = [3, 2, 5])
+    @test_throws ArgumentError LowRank([(1 => u1, 3 => u3)]; blockSizes = [3, 2])
+    @test_throws ArgumentError LowRank([(0 => u1, 1 => u1)])
+    @test_throws ArgumentError LowRank([(1 => "not a vector", 1 => u1)])
+end
+
+@testset "one block or two: bit-identical ($(B.name), $T)" for B in (EXTENDED ? BACKENDS : BACKENDS[1:1]),
+        T in (Float64, ComplexF64)
+    # Splitting [n] into [n₁, n₂] without couplings, with the factored part on
+    # every block, changes no operation, solve or definiteCheck by a single bit.
+    rng = Xoshiro(10)
+    n = 12
+    M = rnd(rng, T, 3, 3)
+    lowRank = LowRank(rnd(rng, T, n, 3), rnd(rng, T, 3), Hermitian(M * M'))
+    b, D = rnd(rng, T, n), Diagonal(2 .+ rand(rng, n))
+    one = B.to(Quadratic{T}(n; c = 0.7, b, D, lowRank))
+    two = B.to(Quadratic{T}(n; c = 0.7, b, D, lowRank, blockSizes = [5, 7]))
+    x, Y, W = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 3)), B.to(rnd(rng, T, n, 2))
+    F̂ = Lifted(B.to(rnd(rng, T, 2)), B.to(rnd(rng, T, n, 2)))
+    same(a, b) = Array(a) == Array(b)
+    @test evaluate(one, x) == evaluate(two, x)
+    @test pair(one, x, Y) == pair(two, x, Y)
+    @test hPair(one, F̂) == hPair(two, F̂)
+    @test same(hMul(one, F̂).body, hMul(two, F̂).body) && same(hMul(one, F̂).top, hMul(two, F̂).top)
+    @test same(applyA(one, W), applyA(two, W))
+    @test normBound(one) == normBound(two)
+    @test traceInner(one, one) == traceInner(two, two)
+    @test same(homogeneousMatrix(one), homogeneousMatrix(two))
+    @test same(homogeneousMatrix(weightedSum([0.3, -1.2], [one, one])),
+               homogeneousMatrix(weightedSum([0.3, -1.2], [two, two])))
+    for (r1, r2) in ((solve(one), solve(two)), (solve(one, W), solve(two, W)),
+                     (solve(one; method = ConjugateGradient(T)), solve(two; method = ConjugateGradient(T))))
+        @test same(r1.x, r2.x) && r1.residual == r2.residual && r1.status === r2.status &&
+              r1.negativeCount == r2.negativeCount && r1.products == r2.products
+    end
+    for method in (DirectEigen(T), PreconditionedLanczos(T))
+        e1, e2 = definiteCheck(one; method), definiteCheck(two; method)
+        @test e1.λ == e2.λ && same(e1.w, e2.w) && e1.residual == e2.residual && e1.products == e2.products
+    end
+end
+
+# =============================================================================
+# Pointwise couplings
+# =============================================================================
+
+# A random one-to-one partial map of m indices from 1:nk to 1:nl.
+randomMap(rng, nk, nl, m) = (randperm(rng, nk)[1:m], randperm(rng, nl)[1:m])
+
+# Coupling cases: a layout, factor groups, and couplings given as
+# (k, l, kind) with kind :identity (equal sizes), :partial, :empty or a length m.
+# Reversed pairs (k > l), several couplings on one pair, and chains across three
+# blocks are all present.
+const COUPLING_CASES = [
+    (sizes = [5], supports = [nothing], couplings = []),
+    (sizes = [4, 4], supports = [[1]], couplings = [(1, 2, :identity), (2, 1, 2)]),
+    (sizes = [3, 2, 4], supports = [[1, 3], [2]],
+     couplings = [(1, 2, :partial), (2, 3, :partial), (1, 2, 1), (3, 1, :partial), (1, 3, :empty)]),
+    (sizes = [2, 3, 2, 3], supports = [[1, 3], [2, 4], nothing],
+     couplings = [(1, 2, 2), (2, 3, 2), (3, 4, 2), (4, 1, 2), (2, 4, :identity), (3, 2, 1)]),
+]
+
+function randomCouplings(rng, T, sizes, specs)
+    return map(specs) do (k, l, kind)
+        nk, nl = sizes[k], sizes[l]
+        m = kind === :identity ? nk : kind === :partial ? rand(rng, 1:min(nk, nl)) : kind === :empty ? 0 : kind
+        kind === :identity && return PointwiseCoupling(k, l, rnd(rng, T, m))
+        rows, cols = randomMap(rng, nk, nl, m)
+        return PointwiseCoupling(k, l, rows, cols, rnd(rng, T, m))
+    end
+end
+
+function randomCoupled(rng, T, case; linear = true, diagonal = true)
+    q = randomBlocked(rng, T, case.sizes, case.supports; linear, diagonal)
+    couplings = randomCouplings(rng, T, case.sizes, case.couplings)
+    return Quadratic{T}(q.n; c = q.c, b = q.b, D = q.D, lowRank = q.lowRank, blockSizes = case.sizes,
+                        couplings = isempty(couplings) ? nothing : couplings)
+end
+
+@testset "couplings: construction" begin
+    ξ = [1.0 + 2im, 3.0 - 1im]
+    x = PointwiseCoupling(1, 2, [2, 1], [3, 4], ξ)
+    @test (x.k, x.l, x.rows, x.cols, x.ξ) == (1, 2, [2, 1], [3, 4], ξ)
+    ξ[1] = 0
+    @test x.ξ[1] == 1.0 + 2im                            # copied
+    # Given with k > l: the maps swap and ξ is conjugated, the same entries of A.
+    y = PointwiseCoupling(2, 1, [3, 4], [2, 1], [1.0 - 2im, 3.0 + 1im])
+    @test (y.k, y.l, y.rows, y.cols) == (1, 2, [2, 1], [3, 4]) && y.ξ == [1.0 + 2im, 3.0 - 1im]
+    # The identity map.
+    z = PointwiseCoupling(3, 1, [0.5, 0.25])
+    @test (z.k, z.l, z.rows, z.cols, z.ξ) == (1, 3, [1, 2], [1, 2], [0.5, 0.25])
+
+    sizes = [2, 4, 2]
+    q = ComplexQuadratic(8; couplings = [x, y, z], blockSizes = sizes)
+    @test length(q.couplings) == 2                       # x and y have one pattern and merge
+    @test q.couplings[1].ξ == [2.0 + 4im, 6.0 - 2im]
+    @test Array(q.couplings[1].globalRows) == [2, 1] && Array(q.couplings[1].globalCols) == [3 + 2, 4 + 2]
+    @test Array(q.couplings[2].globalCols) == [7, 8]
+    @test sprint(show, q) ==
+          "Quadratic{ComplexF64}(n = 8 in 3 blocks of sizes [2, 4, 2]: c + 2 pointwise couplings (largest component 3))"
+    @test eltype(Quadratic(8; couplings = z, blockSizes = sizes)) == Float64
+    @test eltype(Quadratic(8; couplings = x, blockSizes = sizes)) == ComplexF64
+
+    # Construction errors.
+    @test_throws ArgumentError PointwiseCoupling(2, 2, [1.0])                         # k = l
+    @test_throws ArgumentError PointwiseCoupling(1, 2, [1, 1], [1, 2], [1.0, 2.0])    # repeated rows
+    @test_throws ArgumentError PointwiseCoupling(1, 2, [1, 2], [2, 2], [1.0, 2.0])    # repeated cols
+    @test_throws DimensionMismatch PointwiseCoupling(1, 2, [1, 2], [1], [1.0, 2.0])
+    @test_throws DimensionMismatch PointwiseCoupling(1, 2, [1, 2], [1, 2], [1.0])
+    @test_throws ArgumentError PointwiseCoupling(0, 2, [1.0])
+    @test_throws ArgumentError PointwiseCoupling(1, 2, [0], [1], [1.0])
+    @test_throws ArgumentError Quadratic(8; couplings = PointwiseCoupling(1, 4, [1.0]), blockSizes = sizes)
+    @test_throws ArgumentError Quadratic(8; couplings = PointwiseCoupling(1, 2, [3], [1], [1.0]), blockSizes = sizes)
+    @test_throws ArgumentError Quadratic(8; couplings = PointwiseCoupling(1, 3, [1], [3], [1.0]), blockSizes = sizes)
+    @test_throws ArgumentError Quadratic{Float64}(8; couplings = x, blockSizes = sizes)   # complex values
+    @test_throws ArgumentError Quadratic(8; couplings = [z, "not a coupling"], blockSizes = sizes)
+    @test_throws ArgumentError Quadratic(8; couplings = z)                             # one block
+end
+
+@testset "couplings: every operation against dense BigFloat: $(B.name), $T" for B in BACKENDS,
+        T in (B.name == "CPU" && EXTENDED ? (Float64, ComplexF64, Double64) : (Float64, ComplexF64))
+    rng = Xoshiro(11)
+    tol = tolerance(T)
+    for case in COUPLING_CASES, structure in ((linear = true, diagonal = true), (linear = false, diagonal = false))
+        n = sum(case.sizes)
+        qc = randomCoupled(rng, T, case; structure...)
+        q = B.to(qc)
+        Q = denseHomogeneous(qc)
+        A = -Q[2:end, 2:end]
+        scaleQ = Float64(norm(Q))
+        # Coupling indices live on the device, or are ranges (contiguous maps), which serve any device.
+        @test B.name == "CPU" || qc.couplings === nothing ||
+              all(x -> x.globalRows isa Union{JLArray, UnitRange{Int}}, q.couplings)
+
+        @test Array(homogeneousMatrix(q)) ≈ Q rtol = tol
+        xc, Yc = rnd(rng, T, n), rnd(rng, T, n, 3)
+        F = vcat(hcat(1, zeros(1, 3)), hcat(xc, Yc))
+        x̂ = vcat(1, xc)
+        @test agree(evaluate(q, B.to(xc)), real(x̂' * Q * x̂), scaleQ * norm(x̂)^2, T)
+        @test agree(pair(q, B.to(xc), B.to(Yc)), real(tr(Q * F * F')), scaleQ * norm(F)^2, T)
+        tc, Bc = rnd(rng, T, 2), rnd(rng, T, n, 2)
+        F̂ = Lifted(B.to(tc), B.to(Bc))
+        Fd = vcat(transpose(tc), Bc)
+        @test agree(hPair(q, F̂), real(tr(Q * Fd * Fd')), scaleQ * norm(Fd)^2, T)
+        @test dense(hMul(q, F̂)) ≈ Q * Fd rtol = tol
+        V = rnd(rng, T, n, 2)
+        @test Array(applyA(q, B.to(V))) ≈ A * V rtol = tol
+        @test Array(applyA(q, B.to(V[:, 1]))) ≈ A * V[:, 1] rtol = tol
+        @test normBound(q) >= Float64(maximum(abs, hermitianEigen(JuliaBackend(), A)[1])) * (1 - 1e-12)
+
+        # Trace inner products, against a second coupled quadratic on the layout
+        # (its couplings share some patterns and entries with the first).
+        q2c = randomCoupled(rng, T, case)
+        Q2 = denseHomogeneous(q2c)
+        q2 = B.to(q2c)
+        traceScale = scaleQ * Float64(norm(Q2))
+        @test agree(traceInner(q, q2), real(tr(Q * Q2)), traceScale, T)
+        @test agree(traceInner(q2, q), traceInner(q, q2), traceScale, T)
+        @test agree(traceInner(q, q), real(tr(Q * Q)), scaleQ^2, T)
+
+        # Weighted sums merge equal patterns and keep the others.
+        α = [0.7, -1.3]
+        s = weightedSum(α, [q, q2])
+        @test Array(homogeneousMatrix(s)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
+        patterns(q) = q.couplings === nothing ? [] : [Quadratics._pattern(x) for x in q.couplings]
+        @test patterns(s) == unique(vcat(patterns(qc), patterns(q2c)))
+        dest = weightedSum([1.0, 1.0], [q, q2])
+        weightedSum!(dest, α, [q, q2])
+        @test Array(homogeneousMatrix(dest)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
+        @test Array(homogeneousMatrix(scale(-2.5, q))) ≈ -2.5 * Q rtol = tol
+        @test Array(homogeneousMatrix(copy(q))) == Array(homogeneousMatrix(q))
+    end
+end
+
+@testset "couplings: weightedSum! checks the patterns" begin
+    rng = Xoshiro(12)
+    sizes = [3, 3]
+    q1 = Quadratic(6; D = ones(6), couplings = PointwiseCoupling(1, 2, randn(rng, 3)), blockSizes = sizes)
+    q2 = Quadratic(6; D = ones(6), couplings = PointwiseCoupling(1, 2, [1], [2], randn(rng, 1)), blockSizes = sizes)
+    dest = weightedSum([1, 1], [q1, q2])
+    @test length(dest.couplings) == 2
+    before = homogeneousMatrix(dest)
+    @test_throws ArgumentError weightedSum!(dest, [1, 1], [q2, q1])     # patterns in another order
+    @test_throws ArgumentError weightedSum!(dest, [1], [q1])
+    @test homogeneousMatrix(dest) == before
+    # dest among the terms.
+    expected = 2 * homogeneousMatrix(q1) - homogeneousMatrix(q1)
+    weightedSum!(q1, [2, -1], [q1, q1])
+    @test homogeneousMatrix(q1) ≈ expected rtol = 1e-15
+end
+
+# =============================================================================
+# Placement and weighted sums
+# =============================================================================
+
+# The dense homogeneous matrix of a term placed into a container: the term's
+# Q̂ scattered to the container's rows (the homogeneous row stays first).
+function denseEmbedding(Q, source::BlockLayout, container::BlockLayout, into)
+    indices = vcat(1, 1 .+ reduce(vcat, [collect(blockRange(container, into[k])) for k in 1:blockCount(source)]))
+    out = zeros(eltype(Q), sum(container.sizes) + 1, sum(container.sizes) + 1)
+    out[indices, indices] .= Q
+    return out
+end
+
+@testset "placement: place, embed and weightedSum against dense embeddings: $(B.name), $T" for B in BACKENDS,
+        T in (B.name == "CPU" ? (Float64, ComplexF64) : (Float64, ComplexF64))
+    rng = Xoshiro(13)
+    tol = tolerance(T)
+    container = BlockLayout([2, 3, 4, 2, 3])
+    # Terms on two and three blocks, with groups on every block and on parts,
+    # and couplings; the maps reorder blocks, so supports re-sort and pairs reverse.
+    small = (sizes = [3, 2], supports = [nothing, [2]], couplings = [(1, 2, 2)])
+    large = (sizes = [4, 3, 2], supports = [[1, 3], [2]], couplings = [(1, 2, 2), (3, 2, :partial)])
+    t1, t2, t3 = randomCoupled(rng, T, small), randomCoupled(rng, T, large), randomCoupled(rng, T, small)
+    maps = ([2, 1], [3, 5, 4], [5, 4])
+    terms = [B.to(t1), B.to(t2), B.to(t3)]
+    placed = [place(term, map) for (term, map) in zip(terms, maps)]
+    Qs = [denseEmbedding(denseHomogeneous(t), t.layout, container, map) for (t, map) in zip((t1, t2, t3), maps)]
+
+    # embed is exact: copies only.
+    for (term, map, Q) in zip(terms, maps, Qs)
+        e = embed(term, container.sizes, map)
+        @test e.layout == container
+        @test Array(homogeneousMatrix(e)) ≈ Q rtol = tol
+        @test B.name == "CPU" || first(e.lowRank).U isa JLArray
+    end
+    e1 = embed(terms[1], container.sizes, maps[1])
+    # Block 1 (size 3) went to container block 2 and block 2 (size 2) to block 1:
+    # the group on every block re-sorts its rows exactly, and the coupling reverses.
+    g = only(group for group in e1.lowRank if group.support == [1, 2])
+    source = only(group for group in t1.lowRank if group.support == [1, 2])
+    @test Array(g.U) == vcat(source.U[4:5, :], source.U[1:3, :]) && Array(g.β) == source.β && Array(g.C) == source.C
+    x = only(e1.couplings)
+    @test (x.k, x.l) == (1, 2) && x.rows == only(t1.couplings).cols && x.cols == only(t1.couplings).rows
+    @test Array(x.ξ) == conj.(only(t1.couplings).ξ)
+
+    # A plain term on the container joins the placed ones.
+    plainCase = (sizes = container.sizes, supports = [[2, 4], [1]], couplings = [(4, 5, 2), (2, 3, 1)])
+    t4 = randomCoupled(rng, T, plainCase)
+    Q4 = denseHomogeneous(t4)
+    α = [0.5, -1.25, 2.0, 0.75]
+    all4 = [placed..., B.to(t4)]
+    s = weightedSum(α, all4)
+    expected = sum(α[k] * Q for (k, Q) in enumerate([Qs..., Q4]))
+    @test Array(homogeneousMatrix(s)) ≈ expected rtol = tol
+    @test s.layout == container
+    # Equal supports and patterns merge across terms (t1 and t3 share the support
+    # [4] of their group on block 2; t3's coupling joins t4's on blocks (4, 5)).
+    supports = [group.support for group in s.lowRank]
+    @test allunique(supports)
+    patterns = [Quadratics._pattern(x) for x in s.couplings]
+    @test allunique(patterns)
+    # Without blockSizes the container is the plain term's layout; all placed needs it.
+    @test Array(homogeneousMatrix(weightedSum(α, all4; blockSizes = container.sizes))) ≈ expected rtol = tol
+    @test_throws ArgumentError weightedSum(α[1:3], placed)
+    @test Array(homogeneousMatrix(weightedSum(α[1:3], placed; blockSizes = container.sizes))) ≈
+          sum(α[k] * Qs[k] for k in 1:3) rtol = tol
+
+    # weightedSum! reproduces weightedSum.
+    dest = weightedSum(ones(4), all4)
+    @test weightedSum!(dest, α, all4) === dest
+    @test Array(homogeneousMatrix(dest)) ≈ expected rtol = tol
+    # A wrong structure is refused before anything is written.
+    before = Array(homogeneousMatrix(dest))
+    @test_throws ArgumentError weightedSum!(dest, α[[2, 1, 3, 4]], all4[[2, 1, 3, 4]])
+    @test_throws ArgumentError weightedSum!(dest, α[1:3], placed)
+    @test Array(homogeneousMatrix(dest)) == before
+end
+
+@testset "placement: dest among the terms" begin
+    rng = Xoshiro(14)
+    case = (sizes = [3, 3], supports = [nothing, [2]], couplings = [(1, 2, :identity)])
+    q = randomCoupled(rng, Float64, case)
+    other = randomCoupled(rng, Float64, (sizes = [3], supports = [nothing], couplings = []))
+    # The sum's structure equals q's when the other term adds a new group only
+    # if q's groups come first; here the other term's group lands on block 2,
+    # which q already has, so the structure differs from q's and is refused.
+    @test_throws ArgumentError weightedSum!(q, [1, 1], [q, place(other, [2])])
+    # With zero-rank extras (no groups), dest = q works, also reading itself.
+    plainOther = Quadratic(3; b = randn(rng, 3), D = Diagonal(rand(rng, 3)))
+    expected = 2 * homogeneousMatrix(q) + denseEmbedding(homogeneousMatrix(plainOther), plainOther.layout, q.layout, [2])
+    weightedSum!(q, [2, 1], [q, place(plainOther, [2])])
+    @test homogeneousMatrix(q) ≈ expected rtol = 1e-14
+end
+
+@testset "placement: weightedSum! refuses a complex sum into a real dest before writing" begin
+    rng = Xoshiro(15)
+    real₀ = Quadratic(4; b = randn(rng, 4), D = Diagonal(rand(rng, 4)), lowRank = LowRank(randn(rng, 4), 0.5, 1.0),
+                      blockSizes = [2, 2])
+    dest = weightedSum([1.0], [real₀])
+    before = homogeneousMatrix(dest)
+    complex₀ = ComplexQuadratic(4; b = randn(rng, ComplexF64, 4), D = Diagonal(rand(rng, 4)),
+                                lowRank = LowRank(randn(rng, ComplexF64, 4), 0.5, 1.0), blockSizes = [2, 2])
+    @test_throws ArgumentError weightedSum!(dest, [1.0], [complex₀])
+    @test homogeneousMatrix(dest) == before
+end
+
+@testset "placement: checks" begin
+    q = Quadratic(5; b = ones(5), blockSizes = [3, 2])
+    @test_throws DimensionMismatch place(q, [1])
+    @test_throws ArgumentError place(q, [1, 1])                    # not injective
+    @test_throws ArgumentError place(q, [0, 1])
+    @test_throws ArgumentError weightedSum([1], [place(q, [1, 4])]; blockSizes = [3, 2, 1])
+    @test_throws DimensionMismatch weightedSum([1], [place(q, [1, 2])]; blockSizes = [2, 3])   # sizes differ
+    @test_throws DimensionMismatch weightedSum([1, 1], [q, place(q, [2, 1])]; blockSizes = [2, 3])
+    @test_throws ArgumentError weightedSum([1], ["not a term"])
+    @test occursin("place(", sprint(show, place(q, [2, 1])))
+    # One layout for the operators; the error points to place and weightedSum.
+    err = try
+        q + Quadratic(5; b = ones(5))
+    catch caught
+        caught
+    end
+    @test err isa DimensionMismatch && occursin("place", sprint(showerror, err)) &&
+          occursin("weightedSum", sprint(showerror, err))
+    @test_throws DimensionMismatch q - Quadratic(5; b = ones(5), blockSizes = [2, 3])
+    @test (2 * q).layout == q.layout && scale(2, q).layout == q.layout && (-q).layout == q.layout
+    # Rules cannot be weighted.
+    ruled = Quadratic(5; b = ones(5), blockSizes = [3, 2], labels = [:matrix :rule; :rule :matrix])
+    @test_throws RuleUndefinedError weightedSum([1], [place(ruled, [2, 1])]; blockSizes = [2, 3])
+    @test_throws RuleUndefinedError embed(ruled, [2, 3], [2, 1])
+end

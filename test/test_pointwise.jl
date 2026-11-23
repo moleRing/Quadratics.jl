@@ -1,0 +1,256 @@
+# Tests for src/pointwise.jl: the structure of the pointwise part P = D + Ξ and
+# its factorization P − σ = T D_T Tᴴ. The references are the dense P (from
+# denseHomogeneous, in BigFloat) and its eigenvalues; every case checks the
+# reconstruction T D_T Tᴴ = P − σ, the inertia, and the transforms by T.
+
+
+# The dense pointwise part D + Ξ (BigFloat).
+densePointwise(q) = -denseHomogeneous(
+    Quadratic{eltype(q)}(q.n; D = adapt(Array, q).D, couplings = adapt(Array, q).couplings,
+                         blockSizes = q.layout.sizes))[2:end, 2:end]
+
+# The dense T of a factorization, from applying it to the identity.
+function denseT(q, factor)
+    device = first(q.couplings).ξ isa JLArray ? JLArray : Array
+    return Array(Quadratics._transform(factor, q.pointwise, device(Matrix{eltype(q)}(I, q.n, q.n)), :multiply))
+end
+
+# Structures: pairs; chains across four blocks (components of 4, through the
+# sparse factorization); a star (one block coupled to three others); random
+# partial maps on three blocks, several on one pair (larger components, and
+# some pairs); and all of them at once on a mixed layout.
+function pointwiseCase(rng, T, kind)
+    if kind === :pairs
+        n = 12
+        return Quadratic{T}(2n; D = Diagonal(randn(rng, 2n)), couplings = PointwiseCoupling(1, 2, rnd(rng, T, n)),
+                            blockSizes = [n, n])
+    elseif kind === :chains
+        w = 6
+        return Quadratic{T}(4w; D = Diagonal(randn(rng, 4w)), blockSizes = fill(w, 4),
+                            couplings = [PointwiseCoupling(k, k + 1, rnd(rng, T, w)) for k in 1:3])
+    elseif kind === :star
+        w = 5
+        return Quadratic{T}(4w; D = Diagonal(randn(rng, 4w)), blockSizes = fill(w, 4),
+                            couplings = [PointwiseCoupling(1, k, rnd(rng, T, w)) for k in 2:4])
+    else
+        m = 14
+        couplings = [PointwiseCoupling(k, l, randperm(rng, m)[1:9], randperm(rng, m)[1:9], rnd(rng, T, 9))
+                     for (k, l) in ((1, 2), (2, 3), (1, 3), (1, 2))]
+        return Quadratic{T}(3m; D = Diagonal(randn(rng, 3m)), blockSizes = fill(m, 3), couplings)
+    end
+end
+
+# The shifts to test: 0, outside the spectrum, between eigenvalues, and within
+# 1e-9 of eigenvalues (resolvable, but with tiny pivots); a sample of them in
+# the default tier.
+function testShifts(P)
+    λ = eigvals(Hermitian(ComplexF64.(P)))
+    gaps = (λ[1:end-1] .+ λ[2:end]) ./ 2
+    EXTENDED && return vcat(0.0, λ[1] - 1, λ[end] + 1, gaps[1:3:end], λ[2:5:end] .+ 1e-9)
+    return vcat(0.0, λ[1] - 1, λ[end] + 1, gaps[[1, end]], λ[[2, end ÷ 2]] .+ 1e-9)
+end
+
+# Check a factorization at σ against the dense P: reconstruction, inertia (at
+# shifts resolvable at tolerance·‖P‖), and the four transforms.
+function checkFactorization(q, σ; method = PointwiseFactorization(), tolerance = 100 * eps(real(eltype(q))))
+    P = densePointwise(q) - big(σ) * I
+    factor = Quadratics._factorPointwise(q, σ, method)
+    Tm = denseT(q, factor)
+    d = Array(factor.d)
+    scale = Float64(opnorm(Float64.(real.(P)) + im * Float64.(imag.(P))))
+    @test Float64(norm(big.(Tm) * Diagonal(big.(d)) * big.(Tm)' - P)) <= tolerance * max(scale, 1)
+    @test factor.backwardError <= tolerance
+    exact = eigvals(Hermitian(ComplexF64.(P)))
+    if minimum(abs, exact) > 1e3 * tolerance * scale
+        @test count(<(0), d) == count(<(0), exact)
+        @test Quadratics._inertia(factor) == (count(>(0), exact), count(<(0), exact), 0)
+    end
+    rng = Xoshiro(1)
+    device = first(q.couplings).ξ isa JLArray ? JLArray : Array
+    X = rnd(rng, eltype(q), q.n, 2)
+    Xd = device(X)
+    for (which, expected) in ((:inverse, Tm \ X), (:inverseAdjoint, Tm' \ X), (:multiply, Tm * X), (:adjoint, Tm' * X))
+        Y = Quadratics._transform(factor, q.pointwise, Xd, which)
+        @test device === Array || Y isa JLArray
+        @test Array(Y) ≈ expected rtol = 1e4 * tolerance
+    end
+    # Vectors go through the same paths as matrices.
+    @test Array(Quadratics._transform(factor, q.pointwise, device(X[:, 1]), :inverse)) ≈ Tm \ X[:, 1] rtol = 1e4 * tolerance
+    return factor
+end
+
+@testset "pointwise: structure" begin
+    rng = Xoshiro(30)
+    # Components {1, 4, 6} (a chain across three blocks, closed by a second
+    # coupling on one pair) and the pair {2, 5}; coordinate 3 is uncoupled.
+    sizes = [3, 2, 1]
+    couplings = [PointwiseCoupling(1, 2, [1, 2], [1, 2], [0.5, 0.25]),     # 1–4, 2–5
+                 PointwiseCoupling(2, 3, [1], [1], [0.125])]               # 4–6
+    q = Quadratic(6; D = Diagonal(collect(1.0:6)), couplings, blockSizes = sizes,
+                  lowRank = [LowRank(randn(rng, 3), 1.0, 1.0; support = [1]),
+                             LowRank(randn(rng, 1), 1.0, 1.0; support = [3])])
+    structure = q.pointwise
+    @test structure isa PointwiseStructure && structure.largest == 3
+    @test Array(structure.pairs.first) == [2] && Array(structure.pairs.second) == [5]
+    @test sort(structure.sparse.coordinates) == [1, 4, 6] && structure.sparse.components == 1
+    @test sprint(show, structure) == "PointwiseStructure(1 pairs, 1 larger components; largest 3)"
+    @test occursin("2 pointwise couplings (largest component 3)", sprint(show, q))
+    # Every variable is eliminated in exactly one front, children before parents.
+    fronts = structure.sparse.fronts
+    @test sort(reduce(vcat, [f.columns for f in fronts])) == 1:3
+    @test all(f.parent == 0 || f.parent > i for (i, f) in enumerate(fronts))
+    # Closures: block 1 shares components with blocks 2 and 3; block 3 with 1 and 2.
+    @test [c.support for c in structure.closures] == [[1, 2, 3], [1, 2, 3]]
+    @test !structure.closures[1].trivial
+    # Without couplings there is no structure; a group away from them is trivial.
+    @test Quadratic(4; D = ones(4), blockSizes = [2, 2]).pointwise === nothing
+    apart = Quadratic(7; D = ones(7), couplings = PointwiseCoupling(1, 2, [0.5, 0.5]),
+                      lowRank = LowRank(randn(rng, 3), 1.0, 1.0; support = [3]), blockSizes = [2, 2, 3])
+    @test only(apart.pointwise.closures).trivial && only(apart.pointwise.closures).support == [3]
+    # The method's threshold.
+    @test PointwiseFactorization().pivotThreshold ≈ (1 + sqrt(17)) / 8
+    @test_throws ArgumentError PointwiseFactorization(; pivotThreshold = 0)
+    @test_throws ArgumentError PointwiseFactorization(; pivotThreshold = 1.5)
+end
+
+@testset "pointwise: factorization against dense references ($(B.name), $T)" for B in BACKENDS,
+        T in (Float64, ComplexF64)
+    rng = Xoshiro(31)
+    for kind in (:pairs, :chains, :star, :random)
+        q = B.to(pointwiseCase(rng, T, kind))
+        for σ in testShifts(densePointwise(q))
+            checkFactorization(q, σ)
+        end
+    end
+end
+
+@testset "pointwise: groups in the factor basis" begin
+    # T⁻¹E_gU_g on the closure of supp(g), against the dense T.
+    rng = Xoshiro(32)
+    for T in (Float64, ComplexF64), kind in (:pairs, :random)
+        base = pointwiseCase(rng, T, kind)
+        K = blockCount(base)
+        groups = [LowRank(rnd(rng, T, base.layout.sizes[1], 2), rnd(rng, T, 2), Matrix{T}(I, 2, 2); support = [1]),
+                  LowRank(rnd(rng, T, base.n, 1), rnd(rng, T, 1), ones(T, 1, 1))]
+        q = Quadratic{T}(base.n; D = base.D, couplings = base.couplings, lowRank = groups, blockSizes = base.layout.sizes)
+        factor = Quadratics._factorPointwise(q, 0.3, PointwiseFactorization())
+        Tm = denseT(q, factor)
+        for (group, closure) in zip(q.lowRank, q.pointwise.closures)
+            E = zeros(T, q.n, size(group.U, 2))
+            E[Quadratics._globalRows(q.layout, group.support), :] .= group.U
+            expected = (Tm \ E)[Quadratics._globalRows(q.layout, closure.support), :]
+            onPairs = Quadratics._groupOnPairs(factor.pairs, closure, group, q.layout)
+            @test Quadratics._groupInFactorBasis(factor, closure, onPairs) ≈ expected rtol = 1e-12
+        end
+        @test q.pointwise.closures[2].support == collect(1:K)
+    end
+end
+
+@testset "pointwise: 2 × 2 pivots, delays, roots and zero pivots" begin
+    rng = Xoshiro(33)
+    # A zero diagonal: every 1 × 1 pivot fails, so the sparse part pivots 2 × 2.
+    w = 5
+    hollow = Quadratic(3w; D = Diagonal(zeros(3w)), blockSizes = fill(w, 3),
+                       couplings = [PointwiseCoupling(1, 2, 1 .+ rand(rng, w)), PointwiseCoupling(2, 3, 1 .+ rand(rng, w))])
+    factor = checkFactorization(hollow, 0.0)
+    @test any(chunk -> !isempty(chunk.rotations), factor.sparse.chunks)
+    # The strictest threshold (u = 1) delays pivots, up to the roots, where the
+    # blocks left over are diagonalized: still exact. In triangles with a small
+    # diagonal (P = [0.1 1 1; 1 0.1 1; 1 1 0.1]) no 1 × 1 pivot passes and every
+    # 2 × 2 one fails Duff and Reid's test (|P⁻¹|γ = 1.11 > 1), so each component
+    # reaches its root whole; random components delay some pivots.
+    strict = PointwiseFactorization(; pivotThreshold = 1.0)
+    w = 4
+    triangles = Quadratic(3w; D = Diagonal(fill(0.1, 3w)), blockSizes = fill(w, 3),
+                          couplings = [PointwiseCoupling(k, l, ones(w)) for (k, l) in ((1, 2), (2, 3), (1, 3))])
+    @test sum(chunk -> length(chunk.blocks), checkFactorization(triangles, 0.0; method = strict).sparse.chunks) == w
+    random = pointwiseCase(rng, Float64, :random)
+    for σ in testShifts(densePointwise(random))
+        checkFactorization(random, σ; method = strict)
+    end
+    # An exactly singular P − σ: a coordinate with dᵢ = σ whose couplings are zero
+    # gives an exact zero pivot (and i₀ = 1).
+    zeroColumn = Quadratic(6; D = Diagonal([1.0, 2.0, 0.5, 3.0, 4.0, 5.0]), blockSizes = [2, 2, 2],
+                           couplings = [PointwiseCoupling(1, 2, [1, 2], [1, 2], [0.0, 0.3]),
+                                        PointwiseCoupling(2, 3, [1, 2], [1, 2], [0.0, 0.2])])
+    singular = Quadratics._factorPointwise(zeroColumn, 0.5, PointwiseFactorization())
+    @test Quadratics._inertia(singular)[3] == 1
+end
+
+@testset "pointwise: chunks change nothing" begin
+    # The factorization and its maps run chunk by chunk (runs of whole
+    # components), on threads when Julia has them: every component its own
+    # chunk, or all of them in one, gives the same factor and maps, bit for bit.
+    rng = Xoshiro(35)
+    for T in (Float64, ComplexF64), kind in (:chains, :random)
+        q = pointwiseCase(rng, T, kind)
+        entryRows = [q.layout.offsets[x.k] .+ x.rows for x in q.couplings]
+        entryCols = [q.layout.offsets[x.l] .+ x.cols for x in q.couplings]
+        root = Quadratics._componentRoots(q.n, entryRows, entryCols)
+        sizes = [count(==(r), root) for r in 1:q.n]
+        larger = [i for i in 1:q.n if root[i] > 0 && sizes[root[i]] >= 3]
+        many, one = (Quadratics._sparseStructure(q.layout, q.couplings, larger, root, Int[]; chunkVariables)
+                     for chunkVariables in (1, typemax(Int)))
+        @test length(many.chunks) == many.components && length(one.chunks) == 1
+        # The chains always split into several chunks (six components of four
+        # coordinates); the random maps' components follow the random stream,
+        # which Julia does not keep across versions (on Julia 1.10 one of
+        # these instances is a single component).
+        kind === :chains && @test many.components == 6
+        @test many.coordinates == one.coordinates
+        d, ξ = q.D.diag[many.coordinates], [x.ξ for x in q.couplings]
+        for σ in (0.0, 0.7)
+            fMany, fOne = (Quadratics._sparseFactor(s, d, ξ, σ, PointwiseFactorization().pivotThreshold, T) for s in (many, one))
+            @test isequal(fMany.d, fOne.d)
+            Y = rnd(rng, T, length(d), 3)
+            for map! in (Quadratics._sparseForward!, Quadratics._sparseBackward!, Quadratics._sparseMultiply!, Quadratics._sparseMultiplyAdjoint!)
+                @test isequal(map!(fMany, copy(Y)), map!(fOne, copy(Y)))
+            end
+        end
+    end
+end
+
+@testset "pointwise: pairs in closed form agree with the sparse factorization" begin
+    # The same pairs through the multifrontal path. The two may pivot
+    # differently, but the product of a pair's two entries of D_T is its
+    # determinant either way, and the inertia is the same.
+    rng = Xoshiro(34)
+    for T in (Float64, ComplexF64)
+        q = pointwiseCase(rng, T, :pairs)
+        pairs = permutedims(hcat(Array(q.pointwise.pairs.first), Array(q.pointwise.pairs.second)))
+        root = zeros(Int, q.n)                               # each pair named by its first coordinate
+        for (i, j) in eachcol(pairs)
+            root[i] = root[j] = i
+        end
+        sparse = Quadratics._sparseStructure(q.layout, q.couplings, sort(vec(pairs)), root, Int[])
+        localOf = Dict(c => v for (v, c) in enumerate(sparse.coordinates))
+        P = Float64.(real.(densePointwise(q))) + im * Float64.(imag.(densePointwise(q)))
+        for σ in testShifts(P)
+            closed = Array(Quadratics._factorPointwise(q, σ, PointwiseFactorization()).d)
+            general = Quadratics._sparseFactor(sparse, q.D.diag[sparse.coordinates], [Array(x.ξ) for x in q.couplings],
+                                        σ, PointwiseFactorization().pivotThreshold, T)
+            @test count(<(0), general.d) == count(<(0), closed[sparse.coordinates])
+            for (i, j) in eachcol(pairs)
+                a, c, ξ = real(P[i, i]) - σ, real(P[j, j]) - σ, P[i, j]
+                scale = max(abs(a), abs(c), abs(ξ))^2
+                @test abs(closed[i] * closed[j] - general.d[localOf[i]] * general.d[localOf[j]]) <= 1e-13 * scale
+                @test abs(closed[i] * closed[j] - (a * c - abs2(ξ))) <= 1e-13 * scale
+            end
+        end
+    end
+end
+
+@testset "pointwise: high-precision tiers" begin
+    # One structure with pairs and larger components, in the pure-Julia tiers:
+    # reconstruction at their own precision, and root blocks diagonalized by the
+    # Julia eigensolver (u = 1 forces them).
+    rng = Xoshiro(35)
+    for T in (Double64, BigFloat, Complex{Double64})
+        q = pointwiseCase(rng, T, :random)
+        for σ in testShifts(densePointwise(q))[EXTENDED ? (1:4) : (1:2)]
+            checkFactorization(q, σ; tolerance = 100 * eps(real(T)))
+            checkFactorization(q, σ; method = PointwiseFactorization(; pivotThreshold = 1.0),
+                               tolerance = 100 * eps(real(T)))
+        end
+    end
+end

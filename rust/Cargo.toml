@@ -1,0 +1,16 @@
+[package]
+name = "faer_bridge"
+version = "0.1.0"
+edition = "2021"
+description = "C-ABI wrappers around faer for Quadratics.jl"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Sequential (no rayon) so that results are reproducible run to run.
+faer = { version = "0.24.4", default-features = false, features = ["std", "linalg"] }
+
+[profile.release]
+debug = false

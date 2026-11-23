@@ -1,0 +1,762 @@
+# Tests for the Lagrangian (src/qcqp/): constraint families, the Lagrangian
+# and its evaluation slots, and embedding it into a larger layout. References:
+# the underlying constraints built one by one, plain weighted sums without
+# combining or merging, and central differences in Double64 and BigFloat. The
+# instances are the level-zero and level-one Lagrangians of subset sum
+# (subsetSum.tex), which have every kind of family; the subset-sum checks
+# themselves (closed forms, exact answers, weak duality) are the tests of
+# SubsetSumPlayground, in the repository's test/. Helpers (rnd, BACKENDS,
+# exactSystem, exactEigen, …) come from the files included before this one;
+# internal names are reached as Quadratics._name.
+
+using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
+    ScalarConstraint, StaleEvalSlotError, DualCertificates, assemble!,
+    certificates, gradient!, errors!, hessian!, hessianTimes!, setMultipliers!,
+    updateRepresentative!, compress!, addWallSource!, removeWallSource!,
+    setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,
+    multipliers, activeMultipliers, labels, definiteness, wallDirection,
+    wallSources
+
+# -----------------------------------------------------------------------------
+# Instances
+# -----------------------------------------------------------------------------
+
+# The binary constraints xᵢ(1 − xᵢ) = 0 as a family with vector r.
+binaryFamily(T, n; weights = nothing, into = nothing) =
+    DiagonalFamily(zeros(real(T), n), fill(T(1 // 2), n), ones(real(T), n); label = :equality, weights, into)
+
+# The subset-sum objective −|sᵀx − v|² (sᴴx for complex T).
+subsetSumObjective(T, s, v; blockSizes = nothing) =
+    Quadratic{T}(length(s); lowRank = LowRank(T.(s), T(-v)), blockSizes)
+
+# Level one of subsetSum.tex: the objective, the binary family, the four
+# interval product families with vectors r₁, …, r₄, and the scalar interval
+# constraint (1ᵀx − l)(u − 1ᵀx) ≥ 0. Returns the objective and the families.
+function levelOne(rng, T, s, v; l, u)
+    n = length(s)
+    allOnes, zero = ones(T, n), zeros(T, n)
+    product(side, t, a, α) = ProductFamily(side, t, a, α; label = :inequality, weights = rand(rng, n))
+    families = [binaryFamily(T, n; weights = 0.5 .+ rand(rng, n)),
+                product(allOnes, zero, allOnes, T(-l)), product(allOnes, zero, -allOnes, T(u)),
+                product(-allOnes, allOnes, allOnes, T(-l)), product(-allOnes, allOnes, -allOnes, T(u)),
+                ScalarConstraint(Quadratic{T}(n; lowRank = LowRank([((allOnes, T(-l)), (-allOnes, T(u)))]; weights = [-1]));
+                                 label = :inequality)]
+    return subsetSumObjective(T, s, v), families
+end
+
+# Solve the evaluation slot's quadratic and return the certificates.
+function solved!(L, evalSlot; kwargs...)
+    assemble!(L, evalSlot)
+    solve!(L, evalSlot; kwargs...)
+    return certificates(L, evalSlot)
+end
+
+# =============================================================================
+# Constraint families
+# =============================================================================
+
+@testset "families: construction, representatives and checks" begin
+    rng = Xoshiro(302)
+    n = 5
+    c₀, b₀, d₀, r = randn(rng, n), randn(rng, n), randn(rng, n), randn(rng, n)
+    family = DiagonalFamily(c₀, b₀, d₀; label = :inequality, weights = r)
+    R = family.representative
+    @test R.c ≈ sum(r .* c₀) && R.b == r .* b₀ && R.D.diag == r .* d₀
+    @test family.count == n && family.label === :inequality && !Quadratics._isScalar(family) && family.fixedColumns === nothing
+    @test family isa DiagonalFamily{Float64} && !(family isa ProductFamily) && !(family isa ScalarConstraint)
+    @test occursin("DiagonalFamily{Float64}(5 inequality constraints", sprint(show, family))
+    # The representative is Σᵢ rᵢqᵢ: at a point, against the constraints one by one.
+    x = randn(rng, n)
+    @test evaluate(R, x) ≈ sum(r[i] * (c₀[i] + 2b₀[i] * x[i] - d₀[i] * x[i]^2) for i in 1:n)
+
+    s, t, a, α = randn(rng, n), randn(rng, n), randn(rng, n), 0.7
+    product = ProductFamily(s, t, a, α; label = :inequality, weights = r)
+    P = product.representative
+    @test size(only(P.lowRank).U, 2) == 2 && product.fixedColumns == [2]
+    @test Array(only(P.lowRank).U[:, 2]) == a                                 # the fixed side, stored as given
+    @test evaluate(P, x) ≈ sum(r[i] * (s[i] * x[i] + t[i]) * (dot(a, x) + α) for i in 1:n)
+
+    q = Quadratic(n; b = randn(rng, n), D = rand(rng, n))
+    scalar = ScalarConstraint(q; label = :equality)
+    @test scalar isa ScalarConstraint{Float64} && Quadratics._isScalar(scalar) && scalar.count == 1 && scalar.fixedColumns === :all
+    @test scalar.representative !== q && evaluate(scalar.representative, x) == evaluate(q, x)    # a copy
+    @test occursin("ScalarConstraint{Float64}(1 equality constraint", sprint(show, scalar))
+
+    # Checks.
+    @test_throws ArgumentError DiagonalFamily(c₀, b₀, d₀; label = :lessThan)
+    @test_throws DimensionMismatch DiagonalFamily(c₀, b₀[1:4], d₀; label = :equality)
+    @test_throws ArgumentError DiagonalFamily(c₀, b₀, d₀ .+ 1im; label = :equality)
+    @test_throws ArgumentError DiagonalFamily(c₀, b₀, d₀; label = :equality, weights = r .+ 1im)
+    @test_throws DimensionMismatch ProductFamily(s, t, a[1:4], α; label = :equality)
+    @test_throws ArgumentError ConstraintFamily(R, identity, nothing, identity; count = n, label = :equality)
+    @test_throws ArgumentError ConstraintFamily(R, identity, identity, identity; count = 0, label = :equality)
+    @test_throws DimensionMismatch DiagonalFamily(c₀, b₀, d₀; label = :equality, into = [1, 2])
+    two = Quadratic(4; D = ones(4), blockSizes = [2, 2])
+    @test_throws ArgumentError ConstraintFamily(two, identity, identity, identity; count = 4, label = :equality, into = [3, 3])
+end
+
+@testset "families: element types, and a Lagrangian adopts its families in its own" begin
+    rng = Xoshiro(320)
+    n = 6
+    c₀, b₀, d₀, r = randn(rng, n), randn(rng, n), rand(rng, n), rand(rng, n)
+    # {T}: the representative in T, the data in T's precision (real data in real(T)).
+    f32 = DiagonalFamily{Float32}(c₀, b₀, d₀; label = :inequality, weights = r)
+    @test f32 isa DiagonalFamily{Float32} && eltype(f32.representative) === Float32
+    @test f32.update!.c₀ isa Vector{Float32} && f32.update!.b₀ isa Vector{Float32} && f32.errors!.d₀ isa Vector{Float32}
+    @test f32.representative.b == Float32.(r) .* Float32.(b₀)
+    fc = DiagonalFamily{ComplexF64}(c₀, b₀, d₀; label = :inequality)
+    @test eltype(fc.representative) === ComplexF64 && fc.update!.b₀ isa Vector{Float64}       # real data stay real
+    @test eltype(DiagonalFamily(1:n, 1:n, 1:n; label = :equality).representative) === Float64  # the promotion
+    s, t, a = randn(rng, n), randn(rng, n), randn(rng, n)
+    p32 = ProductFamily{Float32}(s, t, a, 0.3; label = :inequality)
+    @test p32 isa ProductFamily{Float32} && p32.errors!.α isa Float32 && p32.update!.s isa Vector{Float32}
+    q = Quadratic(n; b = randn(rng, n), D = rand(rng, n))
+    @test eltype(ScalarConstraint{Float32}(q; label = :equality).representative) === Float32
+    @test_throws InexactError DiagonalFamily{Float64}(c₀, b₀ .+ 1im, d₀; label = :equality)
+
+    # A Lagrangian converts a family of another element type completely: the
+    # representative and the data its update and point errors use.
+    set = rand(rng, 1:2n, n)
+    objective = Quadratic{Float32}(n; lowRank = LowRank(Float32.(set), -Float32(sum(set) ÷ 2)))
+    host = DiagonalFamily(zeros(n), fill(0.5, n), ones(n); label = :equality)        # Float64
+    native = DiagonalFamily{Float32}(zeros(n), fill(0.5, n), ones(n); label = :equality)
+    for B in BACKENDS
+        L64, L32 = (Lagrangian(B.to(objective), family; multipliers = [1.0], wallCapacity = 1) for family in (host, native))
+        family = L64.families[1]
+        @test family isa DiagonalFamily{Float32} && eltype(family.update!.b₀) === Float32
+        @test eltype(family.errors!.c₀) === Float32 && Quadratics._onGPU(family.update!.b₀) == (B.name == "JLArray")
+        foreach(L -> addWallSource!(L, B.to(Float32.(randn(Xoshiro(1), n)))), (L64, L32))
+        c64, c32 = solved!(L64, 1), solved!(L32, 1)
+        @test all(name -> isequal(getfield(c64, name), getfield(c32, name)),
+                  (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors, :defect))   # exact data: bit for bit
+        # One family alone, or a tuple, is the vector of one.
+        for families in (native, (native,))
+            @test isequal(solved!(Lagrangian(B.to(objective), families; multipliers = [1.0]), 1).dual,
+                          solved!(Lagrangian(B.to(objective), [native]; multipliers = [1.0]), 1).dual)
+        end
+    end
+
+    # The review's script: a Float32 objective built from integers, the family in
+    # Float32 from a Float64 vector (0.5 .* ones(Float32, n) is Float64), Float64
+    # multipliers, two evaluation slots, one workspace.
+    m = 32
+    set = rand(Xoshiro(321), 1:2m, m)
+    value = sum(set .* rand(Xoshiro(322), [0, 1], m))
+    objective = Quadratic{Float32}(m; c = value^2, b = set, lowRank = LowRank([(set, set)]))
+    selector = DiagonalFamily{Float32}(zeros(Float32, m), 0.5 .* ones(Float32, m), ones(Float32, m); label = :equality)
+    @test selector.update!.b₀ isa Vector{Float32}
+    for B in BACKENDS
+        L = Lagrangian(B.to(objective), [selector], multipliers = [1.0], evalSlots = 2, workspaces = 1, wallCapacity = 5)
+        @test occursin("Lagrangian{Float32}(n = 32, 1 family, 2 evaluation slots, 1 workspace", sprint(show, L))
+        assemble!(L, 2)
+        solve!(L, 2)
+        definiteCheck!(L, 2)
+        c = certificates(L, 2)
+        @test c.status === :converged && c.definiteness === :verified && c.certified
+        @test c.defect <= 1e3 * eps(Float32) * (abs(c.dual) + abs(c.shor))
+    end
+end
+
+@testset "families: update, combine rules against weightedSum, point errors ($(B.name), $T)" for B in BACKENDS,
+                                                                                               T in B.eltypes
+    rng = Xoshiro(303)
+    n = 6
+    RealT = real(T)
+    c₀, b₀, d₀ = B.to(rnd(rng, RealT, n)), B.to(rnd(rng, T, n)), B.to(rnd(rng, RealT, n))
+    s, t, a, α = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n)), rnd(rng, T)
+    families = [DiagonalFamily(c₀, b₀, d₀; label = :inequality), ProductFamily(s, t, a, α; label = :inequality)]
+    for family in families
+        R = family.representative
+        r₁, r₂ = B.to(rnd(rng, RealT, n)), B.to(rnd(rng, RealT, n))
+        # update! writes the vector: the representative of r₁ built afresh.
+        fresh(r) = (family isa ConstraintFamily && family.combine! isa Quadratics._DiagonalCombine) ?
+                   DiagonalFamily(c₀, b₀, d₀; label = :inequality, weights = r).representative :
+                   ProductFamily(s, t, a, α; label = :inequality, weights = r).representative
+        Rq = copy(R)
+        family.update!(R, r₁)
+        family.update!(Rq, r₂)
+        @test Array(homogeneousMatrix(R)) ≈ Array(homogeneousMatrix(fresh(r₁))) rtol = 10 * eps(RealT)
+        # combine! is λR + νQ within the structure: the weighted sum's quadratic
+        # (which appends the columns), at the structure's rank.
+        λ, ν = rnd(rng, RealT), rnd(rng, RealT)
+        target = copy(R)
+        family.combine!(target, λ, R, ν, Rq)
+        summed = weightedSum([λ, ν], [R, Rq])
+        @test norm(Array(homogeneousMatrix(target) - homogeneousMatrix(summed))) <=
+              100 * eps(RealT) * norm(Array(homogeneousMatrix(summed)))
+        target.lowRank === nothing || @test size(only(target.lowRank).U, 2) == 2 < size(only(summed.lowRank).U, 2)
+        @test Array(homogeneousMatrix(target)) ≈ Array(homogeneousMatrix(fresh(λ .* r₁ .+ ν .* r₂))) rtol = 100 * eps(RealT)
+        # Into Q itself (a fold): Q is read before it is written.
+        family.combine!(Rq, λ, R, ν, Rq)
+        @test isequal(Array(homogeneousMatrix(Rq)), Array(homogeneousMatrix(target)))
+        # The point errors against the underlying constraints built one by one
+        # (LowRank pairs for the products) and paired, and g = rᵀ(E·1).
+        x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
+        E = B.to(zeros(RealT, n, 3))
+        family.errors!(E, x, Y)
+        Ehost = Array(E)
+        for i in 1:n
+            eᵢ = zeros(T, n)
+            eᵢ[i] = 1
+            qᵢ = family.combine! isa Quadratics._DiagonalCombine ?
+                 Quadratic{T}(n; c = Array(c₀)[i], b = Array(b₀)[i] .* eᵢ, D = Array(d₀)[i] .* real.(eᵢ)) :
+                 Quadratic{T}(n; lowRank = LowRank([((conj(Array(s)[i]) .* eᵢ, Array(t)[i]), (Array(a), α))]; weights = [-1]))
+            xh, Yh = Array(x), Array(Y)
+            @test Ehost[i, 1] ≈ evaluate(qᵢ, xh) rtol = 1e3 * eps(RealT) atol = 1e3 * eps(RealT)
+            @test Ehost[i, 1] + Ehost[i, 2] + Ehost[i, 3] ≈ pair(qᵢ, xh, Yh) rtol = 1e3 * eps(RealT) atol = 1e3 * eps(RealT)
+        end
+        @test pair(R, x, Y) ≈ dot(Array(r₁), vec(sum(Ehost; dims = 2))) rtol = 1e3 * eps(RealT)
+    end
+    # The scalar constraint pairs q with each column.
+    q = B.to(randomQuadratic(rng, T, n))
+    scalar = ScalarConstraint(q; label = :inequality)
+    x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
+    E = B.to(zeros(RealT, 1, 3))
+    scalar.errors!(E, x, Y)
+    @test sum(Array(E)) ≈ pair(q, x, Y) rtol = 1e3 * eps(RealT)
+    @test Array(E)[1] ≈ evaluate(q, x) rtol = 1e3 * eps(RealT)
+    @test scalar.update!(q, nothing) === q
+end
+
+# =============================================================================
+# Assembly and folding
+# =============================================================================
+
+
+@testset "assembly: the evaluation slot's quadratic is the plain weighted sum, with 7 columns ($(B.name), $T)" for B in BACKENDS,
+                                                                                                       T in B.eltypes
+    rng = Xoshiro(305)
+    n, l, u = 8, 3.0, 5.0
+    s = Float64.(rand(rng, 1:50, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l, u)
+    L = Lagrangian(B.to(objective), families; multipliers = [1.0, 0.3, 0.2, 0.4, 0.1, 0.6], evalSlots = 2)
+    F = length(families)
+    # A fold, so that the compressed constraints are active and differ.
+    compress!(L; families = [2, 4])
+    m = multipliers(L, 1)
+    m[1:F] .= [1.2, 0.5, 0.25, 0.3, 0.15, 0.7]
+    setMultipliers!(L, 1, m)
+    assemble!(L, 1)
+    q = quadratic(L, 1)
+    # The plain weighted sum, neither combined nor merged: 1 + 2·4·2 + 2 = 19
+    # columns against the evaluation slot's 7 (the objective, four written columns, the
+    # two fixed sides).
+    terms = Any[L.objective]
+    α = [1.0]
+    for f in 1:F
+        push!(terms, place(L.representatives[f], L.into[f])); push!(α, m[f])
+        L.compressed[f] === nothing && continue
+        push!(terms, place(L.compressed[f], L.into[f])); push!(α, m[F + f])
+    end
+    plain = weightedSum(α, terms; blockSizes = [n])
+    @test size(only(plain.lowRank).U, 2) == 19 && size(only(q.lowRank).U, 2) == 7
+    x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
+    scale = norm(Array(homogeneousMatrix(plain))) * (1 + norm(Array(x)))^2
+    @test abs(evaluate(q, x) - evaluate(plain, x)) <= 100 * eps(real(T)) * scale
+    @test abs(pair(q, x, Y) - pair(plain, x, Y)) <= 100 * eps(real(T)) * scale * (1 + norm(Array(Y)))^2
+    @test norm(Array(homogeneousMatrix(q) - homogeneousMatrix(plain))) <= 100 * eps(real(T)) * norm(Array(homogeneousMatrix(plain)))
+    # The objective's column and offset are copied, never rounded.
+    @test Array(only(q.lowRank).U[:, 1]) == T.(s) && Array(only(q.lowRank).β)[1] == T(-(floor(sum(s) / 2) + 1))
+end
+
+@testset "assembly: fixed columns untouched, nothing rebuilt or reallocated" begin
+    rng = Xoshiro(306)
+    n = 6
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, Float64, s, floor(sum(s) / 2) + 1; l = 2.0, u = 4.0)
+    L = Lagrangian(objective, families; multipliers = [1.0, 0.3, 0.2, 0.4, 0.1, 0.6], evalSlots = 2)
+    evalSlot = L.evalSlots[1]
+    plan, q, U = evalSlot.plan, evalSlot.quadratic, only(evalSlot.quadratic.lowRank).U
+    fixedSides() = ([Array(only(L.representatives[f].lowRank).U[:, 2]) for f in 2:5],
+                    [Array(only(L.representatives[f].lowRank).β)[2] for f in 2:5],
+                    [Array(only(evalSlot.copies[f].lowRank).U[:, 2]) for f in 2:5])
+    before = fixedSides()
+    for step in 1:3
+        updateRepresentative!(L, 2, rand(rng, n))
+        updateRepresentative!(L, 1, 0.5 .+ rand(rng, n))
+        compress!(L; families = [step + 1])
+        setMultipliers!(L, 1, vcat([1.0, 0.3, 0.2, 0.4, 0.1, 0.6] .* (1 + 0.1step), multipliers(L, 1)[7:12]))
+        assemble!(L, 1)
+        solve!(L, 1)
+    end
+    @test fixedSides() == before                         # exactly
+    @test evalSlot.plan === plan && evalSlot.quadratic === q && only(q.lowRank).U === U
+    # Merged fixed columns in the evaluation slot: (1, −l) and (−1, u), copied exactly.
+    Uq = Array(U)
+    @test Uq[:, 3] == ones(n) && Uq[:, 5] == -ones(n)
+end
+
+@testset "folding: the dual unchanged, the multipliers moved ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(307)
+    n = 7
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0, u = 5.0)
+    L = Lagrangian(B.to(objective), families; multipliers = [1.0, 0.3, 0.0, 0.4, 0.1, 0.6], evalSlots = 2, wallCapacity = 1)
+    addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.25)
+    F = length(families)
+    reference = solved!(L, 1)
+    tolerance(c) = 1e3 * eps(real(T)) * (abs(c.dual) + abs(c.energy) + 1)
+    # A sub-selection: family 3 has λ = 0 and an inactive Q (skipped), the scalar
+    # constraint 6 is skipped, 2 and 4 fold.
+    compress!(L; families = [2, 3, 4, 6])
+    m = multipliers(L, 1)
+    @test m[[2, 4]] == [0, 0] && m[F .+ [2, 4]] == [1, 1] && m[3] == 0 && m[F + 3] == 0 && m[6] == 0.6 && m[F + 6] == 0
+    @test activeMultipliers(L) == vcat(trues(F), [false, true, false, true, false, false])
+    @test all(evalSlot -> evalSlot.stage === :multipliers && evalSlot.definiteness === :unverified, L.evalSlots)
+    @test multipliers(L, 2) == m                          # copied into the other evaluation slots
+    folded = solved!(L, 1)
+    @test abs(folded.dual - reference.dual) <= tolerance(reference)
+    @test abs(folded.penalizedDual - reference.penalizedDual) <= tolerance(reference)
+    # Every family, then again: the second fold scales Q by ν (= 1) and adds λR (= 0 after the first).
+    compress!(L)
+    @test activeMultipliers(L) == vcat(trues(F), [true, true, false, true, true, false])
+    again = solved!(L, 1)
+    @test abs(again.penalizedDual - reference.penalizedDual) <= tolerance(reference)
+    # A compressed constraint is the fold's rule: ν_f Q_f + λ_f R_f.
+    @test_throws ArgumentError setMultipliers!(L, 1, vcat(ones(F), [1.0, 1, 1, 1, 1, 1]))   # ν₃ and ν₆ inactive
+end
+
+@testset "the identity of design notes §2, and g = rᵀe ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(308)
+    n = 7
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0, u = 5.0)
+    r = [0.5 .+ rand(rng, n), rand(rng, n), rand(rng, n), rand(rng, n), rand(rng, n)]
+    L = Lagrangian(B.to(objective), families; multipliers = [1.5, 0.3, 0.2, 0.4, 0.1, 0.05], evalSlots = 1,
+                   wallCapacity = 2)
+    for f in 1:5
+        updateRepresentative!(L, f, B.to(r[f]))
+    end
+    compress!(L; families = [1, 3])                      # Q₁ = 1.5 R₁(r₁), Q₃ = 0.2 R₃(r₃)
+    m = multipliers(L, 1)
+    m[1:6] .= [0.8, 0.3, 0.25, 0.4, 0.1, 0.05]
+    setMultipliers!(L, 1, m)
+    addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.3)
+    addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.1)
+    c = solved!(L, 1)
+    scale = abs(c.dual) + abs(c.shor) + abs(c.gap) + abs(c.energy)
+    @test c.defect <= 1e3 * eps(real(T)) * scale
+    @test c.penalizedDual - c.shor - c.gap - 2c.energy ≈ 0 atol = 1e3 * eps(real(T)) * scale
+    @test c.energy > 0 && c.penalizedDual == c.dual + c.energy
+    # g_f = rᵀe_f and g_{F+f} = r_Qᵀe_f for the built-in structures.
+    g = gradient!(zeros(real(T), 12), L, 1)
+    rQ = Dict(1 => 1.5 .* r[1], 3 => 0.2 .* r[3])
+    for f in 1:5
+        E = B.to(zeros(real(T), n, 3))
+        errors!(E, L, 1, f)
+        e = vec(sum(Array(E); dims = 2))
+        @test g[f] ≈ dot(r[f], e) rtol = 1e3 * eps(real(T))
+        haskey(rQ, f) && @test g[6 + f] ≈ dot(rQ[f], e) rtol = 1e3 * eps(real(T))
+        haskey(rQ, f) || @test g[6 + f] == 0
+    end
+    E = B.to(zeros(real(T), 1, 3))
+    errors!(E, L, 1, 6)
+    @test g[6] ≈ sum(Array(E)) rtol = 1e3 * eps(real(T))
+    # The gap term is λᵀg, and the point errors the largest |eᵢ|.
+    @test c.gap ≈ dot(m, g) rtol = 1e3 * eps(real(T))
+    @test c.pointErrors ≈ maximum(f -> maximum(abs, sum(Array(errors!(B.to(zeros(real(T), L.families[f].count, 3)), L, 1, f)); dims = 2)), 1:6)
+end
+
+# =============================================================================
+# Derivatives and weak duality
+# =============================================================================
+
+@testset "derivatives: the gradient and the Hessian against central differences ($T)" for T in (Double64, BigFloat)
+    rng = Xoshiro(309)
+    n = T === BigFloat ? 5 : 7
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0, u = 4.0)
+    L = Lagrangian(objective, families; multipliers = T[1.5, 0.3, 0.2, 0.4, 0.1, 0.05], evalSlots = 3, wallCapacity = 2)
+    compress!(L; families = [1, 2])                      # two compressed multipliers active
+    m = multipliers(L, 1)
+    m[1:6] .= T[0.9, 0.2, 0.3, 0.35, 0.12, 0.04]
+    setMultipliers!(L, 1, m)
+    addWallSource!(L, rnd(rng, T, n); μ = T(0.2))
+    addWallSource!(L, rnd(rng, T, n); μ = T(0.1))
+    c = solved!(L, 1)
+    @test c.status === :converged && definiteCheck!(L, 1).status === :converged && definiteness(L, 1) === :verified
+    g = gradient!(zeros(T, 12), L, 1)
+    H = hessian!(zeros(T, 12, 12), L, 1)
+    D̆(mm) = (setMultipliers!(L, 2, mm); solved!(L, 2).penalizedDual)
+    gradientAt(mm) = (setMultipliers!(L, 3, mm); solved!(L, 3); gradient!(zeros(T, 12), L, 3))
+    h, tolerance = T === BigFloat ? (T(1e-30), T(1e-40)) : (T(1e-12), T(1e-16))
+    active = findall(activeMultipliers(L))
+    @test active == [1, 2, 3, 4, 5, 6, 7, 8]
+    for i in active
+        e = zeros(T, 12)
+        e[i] = h
+        @test abs(g[i] - (D̆(m + e) - D̆(m - e)) / 2h) <= tolerance * max(1, abs(g[i]))
+        Hcolumn = (gradientAt(m + e) - gradientAt(m - e)) / 2h
+        @test maximum(abs, H[:, i] - Hcolumn) <= tolerance * max(1, maximum(abs, H[:, i]))
+    end
+    # Inactive multipliers: zero rows and columns, zero gradient entries.
+    @test all(iszero, g[9:12]) && all(iszero, H[9:12, :]) && all(iszero, H[:, 9:12])
+    # Symmetric, and positive semidefinite where A_λ ≻ 0 (D̆ is convex).
+    @test H == H'
+    @test eigmin(Symmetric(Float64.(H[active, active]))) >= -1e-12 * norm(Float64.(H))
+    # Matrix-free, against the matrix (inactive entries of v are ignored).
+    for trial in 1:3
+        v = rnd(rng, T, 12)
+        Hv = hessianTimes!(zeros(T, 12), L, 1, v)
+        expected = H * ifelse.(activeMultipliers(L), v, zero(T))
+        @test maximum(abs, Hv - expected) <= 1e3 * eps(T) * norm(H) * norm(v)
+    end
+end
+
+@testset "level one: point errors one by one" begin
+    rng = Xoshiro(311)
+    for n in (6, 9)
+        s = Float64.(rand(rng, 1:60, n))
+        v = floor(sum(s) / 2) + 1
+        l, u = 2.0, n - 2.0
+        objective, families = levelOne(rng, Float64, s, v; l, u)
+        L = Lagrangian(objective, families; multipliers = [2.0, 0.3, 0.2, 0.4, 0.1, 0.05], evalSlots = 1, wallCapacity = 1)
+        addWallSource!(L, randn(rng, n); μ = 0.3)
+        solved!(L, 1)
+        x, Ŷ = moments(L, 1)
+        Y = Ŷ .* 0.3
+        allOnes = ones(n)
+        # The interval product families' underlying constraints, built one by
+        # one with LowRank pairs and paired: e.g. xᵢ(1ᵀx − l) ≥ 0.
+        sides = [(1.0, 0.0, allOnes, -l), (1.0, 0.0, -allOnes, u), (-1.0, 1.0, allOnes, -l), (-1.0, 1.0, -allOnes, u)]
+        for (f, (σ, t, a, α)) in zip(2:5, sides)
+            E = errors!(zeros(n, 2), L, 1, f)
+            for i in 1:n
+                eᵢ = zeros(n)
+                eᵢ[i] = σ
+                qᵢ = Quadratic(n; lowRank = LowRank([((eᵢ, t), (a, α))]; weights = [-1]))
+                @test E[i, 1] ≈ evaluate(qᵢ, x) atol = 1e-12 * (1 + abs(E[i, 1]))
+                @test E[i, 1] + E[i, 2] ≈ pair(qᵢ, x, Y) atol = 1e-12 * (1 + abs(E[i, 1]))
+            end
+        end
+        # The binary constraints and the scalar interval constraint.
+        E = errors!(zeros(n, 2), L, 1, 1)
+        @test E[:, 1] ≈ x .- x .^ 2 && E[:, 2] ≈ -Y[:, 1] .^ 2
+        scalar = Quadratic(n; lowRank = LowRank([((allOnes, -l), (-allOnes, u))]; weights = [-1]))
+        @test sum(errors!(zeros(1, 2), L, 1, 6)) ≈ pair(scalar, x, Y)
+    end
+end
+
+# =============================================================================
+# Definite checks, evaluation slots, stages and labels
+# =============================================================================
+
+@testset "definite checks on evaluation slots: labels from each method, and the wall ($(B.name))" for B in BACKENDS
+    # Level zero on the negative branch: λ₁ = λ⋆(1 + δ) with λ⋆ = −s₁²/(1 + v⁽¹⁾)
+    # the wall, inside for δ < 0 (|λ₁| smaller) and beyond for δ > 0. Far from
+    # it every method decides; at δ = ±10⁻⁶ (λ_min ≈ ±10⁻⁷, far above the
+    # counts' window of 100ε·d_max but below Lanczos's resolution
+    # tolerance·‖A‖ ≈ 10⁻⁴) the direct methods do; on it, InertiaCount calls it
+    # singular, and DirectEigen, whose count at zero sees the sign of the
+    # stored matrix to rounding, never verifies.
+    rng = Xoshiro(312)
+    n = 10
+    s = Float64.(rand(rng, 1:2^10, n))
+    λ = 0.5 .+ rand(rng, n)
+    wall = -s[1]^2 / (1 + sum(s[2:end] .^ 2 ./ λ[2:end]))
+    direct, lanczos, counts = DirectEigen(), PreconditionedLanczos(), InertiaCount()
+    for (δ, methods, expected) in ((-0.5, (direct, lanczos, counts), :verified), (0.5, (direct, lanczos, counts), :violated),
+                                   (-1e-6, (direct, counts), :verified), (1e-6, (direct, counts), :violated),
+                                   (0.0, (counts,), :singular))
+        r = copy(λ)
+        r[1] = wall * (1 + δ)
+        L = Lagrangian(B.to(subsetSumObjective(Float64, s, floor(sum(s) / 2) + 1)),
+                       [binaryFamily(Float64, n; weights = B.to(r))]; multipliers = [1.0], evalSlots = 1)
+        assemble!(L, 1)
+        for method in methods
+            definiteCheck!(L, 1; method)
+            @test definiteness(L, 1) === expected
+            @test (wallDirection(L, 1) === nothing) == (method isa InertiaCount)
+            wallDirection(L, 1) === nothing || @test norm(Array(wallDirection(L, 1))) ≈ 1
+        end
+        δ == 0 && (definiteCheck!(L, 1; method = direct); @test definiteness(L, 1) !== :verified)
+        # The evaluation slot's direct solve sees the negative direction beyond the wall.
+        solve!(L, 1)
+        δ > 0 && @test definiteness(L, 1) === :violated
+    end
+    # Verdicts of InertiaCount and DirectEigen agree on a level-one evaluation slot.
+    objective, families = levelOne(rng, Float64, s, floor(sum(s) / 2) + 1; l = 3.0, u = 7.0)
+    L = Lagrangian(B.to(objective), families; multipliers = [3.0, 0.01, 0.02, 0.01, 0.03, 0.001], evalSlots = 1)
+    assemble!(L, 1)
+    definiteCheck!(L, 1; method = InertiaCount())
+    counted = definiteness(L, 1)
+    definiteCheck!(L, 1)
+    @test definiteness(L, 1) === counted === :verified
+end
+
+@testset "evaluation slots and stages: stale use throws, labels reset, accept! moves an index" begin
+    rng = Xoshiro(313)
+    n = 6
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, Float64, s, floor(sum(s) / 2) + 1; l = 2.0, u = 4.0)
+    L = Lagrangian(objective, families; multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001], evalSlots = 3,
+                   wallCapacity = 2)
+    @test occursin("Lagrangian{Float64}(n = 6, 6 families, 3 evaluation slots, 1 workspace, 0 of 2 wall sources", sprint(show, L))
+    @test labels(L) == repeat([:equality, :inequality, :inequality, :inequality, :inequality, :inequality], 2)
+    # Every operation that needs a later stage throws.
+    stale(f) = try f(); false catch err; err isa StaleEvalSlotError end
+    @test stale(() -> solve!(L, 1)) && stale(() -> definiteCheck!(L, 1))
+    assemble!(L, 1)
+    @test stale(() -> certificates(L, 1)) && stale(() -> gradient!(zeros(12), L, 1))
+    @test stale(() -> errors!(zeros(n, 1), L, 1, 1)) && stale(() -> hessian!(zeros(12, 12), L, 1))
+    @test stale(() -> hessianTimes!(zeros(12), L, 1, zeros(12)))
+    @test occursin("needs evaluation slot 1 to be solved", sprint(showerror, StaleEvalSlotError(1, :assembled, :solved, "certificates")))
+    solve!(L, 1)
+    definiteCheck!(L, 1)
+    @test definiteness(L, 1) === :verified && certificates(L, 1).certified
+    # The wall sources: a new one sends the solved evaluation slot back to :assembled, no label moves.
+    addWallSource!(L, randn(rng, n); μ = 0.5)
+    @test L.evalSlots[1].stage === :assembled && definiteness(L, 1) === :verified && stale(() -> certificates(L, 1))
+    solve!(L, 1)
+    setWallMagnitudes!(L, [0.25])
+    removeWallSource!(L, 1)
+    @test L.evalSlots[1].stage === :solved && definiteness(L, 1) === :verified
+    # Every change to the multipliers, a representative or a compressed
+    # constraint resets the label (and drops the wall direction) and the stage.
+    for change! in (() -> setMultipliers!(L, 1, multipliers(L, 1) .* [1.01; ones(11)]),
+                    () -> updateRepresentative!(L, 2, rand(rng, n)),
+                    () -> compress!(L; families = [3]))
+        assemble!(L, 1); solve!(L, 1); definiteCheck!(L, 1)
+        @test definiteness(L, 1) !== :unverified && wallDirection(L, 1) !== nothing
+        change!()
+        @test definiteness(L, 1) === :unverified && wallDirection(L, 1) === nothing && L.evalSlots[1].stage === :multipliers
+    end
+    # accept! changes only the index: nothing is copied.
+    setMultipliers!(L, 2, multipliers(L, 1) .* [1.1; ones(11)])
+    assemble!(L, 2)
+    solve!(L, 2)
+    x₂, before = moments(L, 2)[1], copy(moments(L, 2)[1])
+    accept!(L, 2)
+    @test currentEvalSlot(L) == 2 && moments(L, 2)[1] === x₂ && moments(L, 2)[1] == before
+    @test_throws BoundsError accept!(L, 4)
+    # Shared-state operations copy the current evaluation slot's multipliers into the others.
+    compress!(L; families = [4])
+    @test multipliers(L, 1) == multipliers(L, 2) == multipliers(L, 3)
+    # Checks.
+    @test_throws DimensionMismatch setMultipliers!(L, 1, ones(5))
+    @test_throws ArgumentError setMultipliers!(L, 1, fill(NaN, 12))
+    @test_throws ArgumentError solve!(L, 1; workspace = 2)
+    @test_throws DimensionMismatch Lagrangian(objective, families; multipliers = [1.0])
+    @test_throws ArgumentError Lagrangian(objective, families; multipliers = ones(6), evalSlots = 0)
+    @test_throws ArgumentError Lagrangian(objective, [objective]; multipliers = [1.0])
+    @test_throws ArgumentError Lagrangian(objective, [ProductFamily(ones(ComplexF64, n), zeros(n), ones(n), -1.0;
+                                                                    label = :inequality)]; multipliers = [1.0])
+    @test_throws DimensionMismatch Lagrangian(objective, [binaryFamily(Float64, n + 1)]; multipliers = [1.0])
+end
+
+@testset "a solve sees negative directions, and never verifies" begin
+    # Beyond the wall: the direct solve's count at zero, and conjugate
+    # gradients' negative curvature, mark the evaluation slot violated; inside, a solve
+    # leaves it unverified.
+    n = 2
+    for (r, expected) in (([-80.0, 8.0], :unverified), ([-200.0, 8.0], :violated))
+        for method in (DirectSolve(statusCounts = false), DirectSolve(), ConjugateGradient(; preconditioner = :none))
+            L = Lagrangian(subsetSumObjective(Float64, [10.0, 1.0], 5.0), [binaryFamily(Float64, n; weights = r)];
+                           multipliers = [1.0], evalSlots = 1, solveMethod = method)
+            assemble!(L, 1)
+            stationary, fields = solve!(L, 1)
+            @test fields === nothing
+            if method isa ConjugateGradient && expected === :violated
+                @test stationary.status === :negativeCurvature && wallDirection(L, 1) !== nothing
+            end
+            @test definiteness(L, 1) === (method isa ConjugateGradient && stationary.status !== :negativeCurvature ?
+                                          :unverified : expected)
+        end
+    end
+end
+
+@testset "evaluation slots in tasks, each with its workspace: the sequential results bit for bit" begin
+    rng = Xoshiro(314)
+    n = 1200                                             # large enough to be worth threads, small to test
+    s = Float64.(rand(rng, 1:2^20, n))
+    objective, families = levelOne(rng, Float64, s, floor(sum(s) / 2) + 1; l = n / 3, u = 2n / 3)
+    function run!(L, evalSlot, workspace)
+        assemble!(L, evalSlot)
+        solve!(L, evalSlot; workspace)
+        check = definiteCheck!(L, evalSlot; workspace)
+        return (certificates(L, evalSlot; workspace), gradient!(zeros(12), L, evalSlot; workspace),
+                hessian!(zeros(12, 12), L, evalSlot; workspace), hessianTimes!(zeros(12), L, evalSlot, collect(1.0:12); workspace),
+                Array(moments(L, evalSlot)[1]), Array(moments(L, evalSlot)[2]), check.λ)
+    end
+    for (evalSlots, workspaces) in ((3, 1), (2, 4), (4, 4))
+        L = Lagrangian(objective, families; multipliers = [3.0, 0.002, 0.001, 0.003, 0.001, 1e-5], evalSlots, workspaces,
+                       wallCapacity = 2)
+        compress!(L; families = [2, 5])
+        addWallSource!(L, randn(rng, n); μ = 0.1)
+        addWallSource!(L, randn(rng, n); μ = 0.05)
+        points = [multipliers(L, 1) .* (1 .+ 0.01 .* (k - 1) .* [ones(6); zeros(6)]) for k in 1:evalSlots]
+        foreach(k -> setMultipliers!(L, k, points[k]), 1:evalSlots)
+        sequential = [run!(L, k, 1) for k in 1:evalSlots]
+        foreach(k -> setMultipliers!(L, k, points[k]), 1:evalSlots)
+        # Concurrent tasks, evaluation slot k in workspace W + 1 − k: any workspace
+        # serves any evaluation slot, and the numbers do not depend on which.
+        concurrent = workspaces >= evalSlots ?
+                     fetch.([Threads.@spawn run!(L, k, workspaces + 1 - k) for k in 1:evalSlots]) :
+                     [run!(L, k, 1) for k in 1:evalSlots]           # one workspace: in turn
+        for (a, b) in zip(sequential, concurrent)
+            @test all(fieldnames(DualCertificates)) do name
+                x, y = getfield(a[1], name), getfield(b[1], name)
+                name in (:stationary, :fields, :definiteCheck) || isequal(x, y)
+            end
+            @test all(isequal(a[i], b[i]) for i in 2:7)
+        end
+    end
+end
+
+# =============================================================================
+# Walls
+# =============================================================================
+
+@testset "walls: magnitudes without a solve, removal keeps the rest ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(315)
+    n = 7
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0, u = 5.0)
+    build(μ, sources) = (L = Lagrangian(B.to(objective), families; multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001],
+                                        evalSlots = 1, wallCapacity = 3);
+                         foreach(((w, m),) -> addWallSource!(L, B.to(w); μ = m), zip(sources, μ)); L)
+    sources = [rnd(rng, T, n) for _ in 1:3]
+    L = build([0.3, 0.2, 0.1], sources)
+    c = solved!(L, 1)
+    Ŵ, μ = Array(wallSources(L)[1]), wallSources(L)[2]       # (a copy: removal shifts the storage)
+    @test μ == [0.3, 0.2, 0.1] && all(k -> norm(Ŵ[:, k]) ≈ 1, 1:3)
+    # New magnitudes: R and the pairings follow without a solve.
+    setWallMagnitudes!(L, [0.05, 0.4, 0.2])
+    fresh = solved!(build([0.05, 0.4, 0.2], sources), 1)
+    after = certificates(L, 1)
+    for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+        @test getfield(after, name) ≈ getfield(fresh, name) rtol = 1e3 * eps(real(T)) atol = 1e3 * eps(real(T))
+    end
+    @test after.defect <= 1e3 * eps(real(T)) * (abs(after.dual) + abs(after.shor) + after.energy)
+    # Removing a source keeps the other columns exactly.
+    Ŷ = Array(moments(L, 1)[2])
+    removeWallSource!(L, 2)
+    @test Array(moments(L, 1)[2]) == Ŷ[:, [1, 3]] && wallSources(L)[2] == [0.05, 0.2]
+    @test Array(wallSources(L)[1]) == Ŵ[:, [1, 3]]
+    remaining = solved!(build([0.05, 0.2], sources[[1, 3]]), 1)
+    @test certificates(L, 1).penalizedDual ≈ remaining.penalizedDual rtol = 1e3 * eps(real(T))
+    # Checks: the capacity, a zero direction, magnitudes.
+    addWallSource!(L, B.to(rnd(rng, T, n)))                # the third of three
+    @test_throws ArgumentError addWallSource!(L, B.to(rnd(rng, T, n)))
+    L = build(Float64[], [])
+    @test_throws ArgumentError addWallSource!(L, B.to(zeros(T, n)))
+    @test_throws ArgumentError addWallSource!(L, B.to(rnd(rng, T, n)); μ = -1)
+    @test_throws DimensionMismatch setWallMagnitudes!(L, [1.0])
+    @test_throws BoundsError removeWallSource!(L, 1)
+end
+
+@testset "embedding: a Lagrangian in a larger layout, as when new moments enter ($(B.name), $T)" for B in BACKENDS,
+                                                                                                   T in B.eltypes
+    # Level one with folds, an updated representative, distinct multipliers in
+    # three evaluation slots and three wall sources, embedded with an auxiliary
+    # block placed first and a decoupled family on it, −|x_aux|² at λ = 1.
+    rng = Xoshiro(360)
+    n, RealT = 7, real(T)
+    s = Float64.(rand(rng, 1:30, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0, u = 5.0)
+    F = length(families)
+    L = Lagrangian(B.to(objective), families; multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001], evalSlots = 3,
+                   wallCapacity = 3)
+    foreach(μ -> addWallSource!(L, B.to(rnd(rng, T, n)); μ), (0.3, 0.2, 0.1))
+    compress!(L; families = [2, 5])
+    updateRepresentative!(L, 1, rand(rng, n) .+ 0.5)
+    for k in 1:3
+        setMultipliers!(L, k, multipliers(L, k) .* (1 .+ 0.1 .* k .* [ones(F); zeros(F)]))
+    end
+    accept!(L, 2)
+    aux = DiagonalFamily(zeros(RealT, 3), zeros(T, 3), ones(RealT, 3); label = :equality, into = [1])
+    E = embed(L, [3, n], [2]; families = [aux], multipliers = [1.0], evalSlots = [3, 2, 2], wallSources = [3, 1],
+              solveMethod = DirectSolve(T; statusCounts = true), eigenMethod = InertiaCount(T), workspaces = 2)
+
+    # What was carried, and what was asked for.
+    @test length(E.evalSlots) == 3 && currentEvalSlot(E) == 2 && length(E.workspaces) == 2
+    @test E.solveMethod isa DirectSolve && E.eigenMethod isa InertiaCount && size(E.Ŵ, 2) == 3
+    for (j, k) in enumerate([3, 2, 2])
+        m = multipliers(L, k)
+        @test multipliers(E, j) == [m[1:F]; 1; m[F+1:2F]; 0] && definiteness(E, j) === :unverified
+    end
+    @test E.folded == [L.folded; false] && [f.into for f in E.families[1:F]] == [[2] for _ in 1:F]
+    for f in 1:F
+        R, RL = E.representatives[f], L.representatives[f]
+        @test R.c == RL.c && (R.b === nothing || Array(R.b) == Array(RL.b))
+        L.folded[f] && @test E.compressed[f].c == L.compressed[f].c
+    end
+    (Ŵ, μ), (ŴL, μL) = wallSources(E), wallSources(L)
+    @test μ == μL[[3, 1]] && Array(Ŵ)[4:end, :] == Array(ŴL)[:, [3, 1]] && all(iszero, Array(Ŵ)[1:3, :])
+
+    # The auxiliary block is decoupled (its stationary point and fields are
+    # zero there), so every certificate is that of the original with the same
+    # wall sources (it keeps sources 1 and 3; their order does not matter).
+    removeWallSource!(L, 2)
+    for (j, k) in enumerate([3, 2, 2])
+        embedded, original = solved!(E, j), solved!(L, k)
+        for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+            @test isapprox(getfield(embedded, name), getfield(original, name);
+                           rtol = tolerance(T), atol = tolerance(T) * (abs(original.dual) + abs(original.shor)))
+        end
+    end
+
+    # The checks.
+    @test_throws DimensionMismatch embed(L, [3, n], [1])                    # block 1 has 3 coordinates, not n
+    @test_throws DimensionMismatch embed(L, [3, n], [2]; families = [aux])  # no λ for the new family
+    @test_throws DimensionMismatch embed(L, [3, n], [2]; objective = Quadratic{T}(n + 3; c = 1))
+    @test_throws BoundsError embed(L, [3, n], [2]; evalSlots = [4])
+    @test_throws BoundsError embed(L, [3, n], [2]; wallSources = [4])
+    @test_throws ArgumentError embed(L, [3, n], [2]; wallCapacity = 1)
+end
+
+# =============================================================================
+# Devices and tiers
+# =============================================================================
+
+@testset "every operation on the device and in every tier ($T)" for T in (Float64, ComplexF64, Double64, BigFloat)
+    # A level-one Lagrangian with walls through its whole life, on the CPU and
+    # (for machine floats) on JLArrays with scalar indexing disabled: the
+    # results agree, §2's identity holds, and in ComplexF64 one family is
+    # complex.
+    rng = Xoshiro(316)
+    n = T === BigFloat ? 5 : 7
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0, u = 5.0)
+    if T <: Complex
+        families[2] = ProductFamily(rnd(rng, T, n), rnd(rng, T, n), ones(T, n), T(-2); label = :inequality,
+                                    weights = rand(rng, n))
+    end
+    sources = [rnd(rng, T, n) for _ in 1:2]
+    function life(to)
+        L = Lagrangian(to(objective), families; multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001], evalSlots = 2,
+                       workspaces = 2, wallCapacity = 2)
+        updateRepresentative!(L, 3, rand(Xoshiro(1), n))
+        compress!(L; families = [1, 3])
+        setMultipliers!(L, 2, multipliers(L, 1) .+ [0.5, 0.01, 0.005, 0.01, 0.0, 0.0, 0.1, 0, 0.2, 0, 0, 0])
+        foreach(w -> addWallSource!(L, to(w); μ = 0.2), sources)
+        c = solved!(L, 2)
+        checks = [definiteCheck!(L, 2; method) for method in (DirectEigen(T), InertiaCount(T))]
+        g = gradient!(zeros(real(T), 12), L, 2)
+        H = hessian!(zeros(real(T), 12, 12), L, 2; workspace = 2)
+        Hv = hessianTimes!(zeros(real(T), 12), L, 2, collect(real(T), 1:12))
+        E = errors!(to(zeros(real(T), n, 3)), L, 2, 2)
+        return (; c, checks, g, H, Hv, E = Array(E), x = Array(moments(L, 2)[1]), label = definiteness(L, 2))
+    end
+    host = life(identity)
+    RealT = real(T)
+    @test host.c.status === :converged && host.label === :verified && host.checks[2].status === :definite
+    @test host.c.defect <= 1e3 * eps(RealT) * (abs(host.c.dual) + abs(host.c.shor) + abs(host.c.gap) + host.c.energy)
+    @test host.H == host.H'
+    @test host.Hv ≈ host.H * ifelse.(vcat(trues(6), [true, false, true, false, false, false]), collect(RealT, 1:12),
+                                     zero(RealT)) rtol = 1e3 * eps(RealT)
+    if T in (Float64, ComplexF64)
+        device = life(q -> adapt(JLArray, q))
+        # On the scale of the terms: the gap and the point errors can cancel far below it.
+        scale = abs(host.c.dual) + abs(host.c.shor) + abs(host.c.gap) + host.c.energy
+        for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+            @test getfield(device.c, name) ≈ getfield(host.c, name) rtol = 1e-12 atol = 1e-12 * scale
+        end
+        @test device.g ≈ host.g rtol = 1e-12
+        @test device.H ≈ host.H rtol = 1e-10
+        @test device.Hv ≈ host.Hv rtol = 1e-10
+        @test device.E ≈ host.E rtol = 1e-12
+        @test device.x ≈ host.x rtol = 1e-12
+        @test device.label === host.label
+    end
+end

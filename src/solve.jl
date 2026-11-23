@@ -1,0 +1,1959 @@
+# Solving with A and checking its definiteness. Design: docs/design-notes.md §9;
+# the plan that fixed the methods: docs/plans/solve-and-definiteCheck.md.
+#
+# For a quadratic q(x) = c + 2 Re(bᴴx) − xᴴDx − (Uᴴx + β)ᴴC(Uᴴx + β), whose
+# quadratic part is −xᴴAx with A = D + UCUᴴ:
+#
+#   solve(q)           the stationary point x⊛ = A⁻¹(b − UCβ), the maximizer of
+#                      q when A ≻ 0;
+#   solve(q, W)        A⁻¹W, the fields yₖ = A⁻¹wₖ of the wall sources wₖ;
+#   definiteCheck(q)   the minimum eigenvalue of A and its eigenvector (q is
+#                      concave exactly when A ⪰ 0; the eigenvector is the wall
+#                      direction, the candidate wall source).
+#
+# Each has direct methods, which use the structure of A and are the ground
+# truth, and iterative methods, which touch A only through `applyA!` and so
+# carry over to rule-based operators. Methods and their tolerances are explicit
+# arguments, and every result carries its certificates. Throughout, ‖A‖ means
+# `normBound(q)`.
+#
+# Couplings. With pointwise couplings A = D + Ξ + UCUᴴ, and the direct methods
+# work in the factor basis of the pointwise part P = D + Ξ: for each shift σ
+# they need, they factor P − σ = T D_T Tᴴ (src/pointwise.jl), and in z = Tᴴx
+# the quadratic is again diagonal plus factored, with D_T for D − σ and
+# T⁻¹E_gU_g for U_g on the closure of supp(g), so everything below applies to it
+# unchanged. Results map back by x = T⁻ᴴz, and the certificates are computed on
+# the raw q in x. The iterative methods stay in x and use the factorization only
+# in their preconditioners.
+#
+# GPU arrays. Everything of size n stays on the device and is handled with
+# broadcasts, reductions, gathers by index vectors and products. What goes to
+# the host is small: the r × r cores, the (|S| + r)-sized bordered systems of
+# the direct methods, the projected matrices of Rayleigh–Ritz, and one scalar per
+# column.
+
+# The file runs from the entry points and the methods' options through the four
+# methods to the helpers they share; the types are in src/types.jl.
+
+# =============================================================================
+# Entry points
+# =============================================================================
+
+"""
+    solve(q; method = DirectSolve(eltype(q)), workspace = Workspace())
+    solve(q, W; method = DirectSolve(eltype(q)), workspace = Workspace())
+
+`solve(q)` is the stationary point x⊛ = A⁻¹(b − UCβ) of q, its maximizer when
+A ≻ 0; `solve(q, W)` is A⁻¹W, the fields yₖ = A⁻¹wₖ of the wall sources wₖ
+given as the columns of `W` (a vector or a matrix). Returns a
+[`SolveResult`](@ref) with the solution and its certificates; `q` is not
+modified. See [`DirectSolve`](@ref) and [`ConjugateGradient`](@ref); pass a
+[`Workspace`](@ref) to reuse storage across calls. The solution lives on the
+quadratic's device; a `W` elsewhere is copied there, with a warning (the first
+time in a session). `solve` is [`solve!`](@ref) into new arrays.
+"""
+function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)), workspace::Workspace = Workspace())::SolveResult
+    _checkNoRules(q, "solve")
+    return _solve!(method, q, similar(_prototype(q), eltype(q), q.n), nothing, workspace)
+end
+
+function solve(q::Quadratic, W::AbstractVecOrMat; method::SolveMethod = DirectSolve(eltype(q)),
+               workspace::Workspace = Workspace())::SolveResult
+    _checkNoRules(q, "solve")
+    size(W, 1) == q.n || throw(DimensionMismatch("W has $(size(W, 1)) rows; expected n = $(q.n)"))
+    W = _matchDevice(_deviceArray(q), W, "solve", "W")
+    return _solve!(method, q, similar(W, promote_type(eltype(q), eltype(W)), size(W)), W, workspace)
+end
+
+"""
+    solve!(x, q; method = DirectSolve(eltype(q)), workspace = Workspace())
+    solve!(Y, q, W; method = DirectSolve(eltype(q)), workspace = Workspace())
+    solve!(x, Y, q, W; method = DirectSolve(eltype(q)), workspace = Workspace())
+
+[`solve`](@ref) into the caller's arrays. `solve!(x, q)` writes x⊛ into the
+vector `x`, and `solve!(Y, q, W)` writes A⁻¹W into `Y`, of the shape of `W`;
+each returns its [`SolveResult`](@ref). `solve!(x, Y, q, W)` does both from one
+setup and returns the pair `(stationary, fields)`. The `x` of every result is
+the caller's array, and the results are bit for bit those of `solve(q)` and
+`solve(q, W)`.
+
+The combined call builds once what both solves need: for the direct solve the
+compression, the factorization of the pointwise part, the partition, the
+bordered system and the counts (so the two results share `negativeCount`, the
+status that the counts decide and `factorizationError`), each right-hand side
+then keeping its own refinement; for conjugate gradients the preconditioner,
+with its factorization where there are couplings, the two solves running one
+after the other.
+
+The arrays must have the solution's element type, `eltype(q)` for x⊛ and
+`promote_type(eltype(q), eltype(W))` for the fields, and share no memory with
+each other, with `W` or with the linear part and the diagonal of `q`. They
+should live on the quadratic's device: an array elsewhere receives a copy of
+the solution, formed there, with a warning (the first time in a session).
+"""
+function solve!(x::AbstractVector, q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
+                workspace::Workspace = Workspace())::SolveResult
+    _checkNoRules(q, "solve!")
+    _checkSolution(q, x, nothing, "x")
+    _checkUnaliased(q, nothing, x)
+    return _intoCallerArrays(q, "solve!", x) do X
+        _solve!(method, q, X, nothing, workspace)
+    end
+end
+
+function solve!(Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat; method::SolveMethod = DirectSolve(eltype(q)),
+                workspace::Workspace = Workspace())::SolveResult
+    _checkNoRules(q, "solve!")
+    _checkSolution(q, Y, W, "Y")
+    _checkUnaliased(q, W, Y)
+    W = _matchDevice(_deviceArray(q), W, "solve!", "W")
+    return _intoCallerArrays(q, "solve!", Y) do X
+        _solve!(method, q, X, W, workspace)
+    end
+end
+
+function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat;
+                method::SolveMethod = DirectSolve(eltype(q)), workspace::Workspace = Workspace())::Tuple{SolveResult, SolveResult}
+    _checkNoRules(q, "solve!")
+    _checkSolution(q, x, nothing, "x")
+    _checkSolution(q, Y, W, "Y")
+    _checkUnaliased(q, W, x, Y)
+    W = _matchDevice(_deviceArray(q), W, "solve!", "W")
+    return _intoCallerArrays(q, "solve!", x, Y) do X, Z
+        _solveBoth!(method, q, X, Z, W, workspace)
+    end
+end
+
+"""
+    definiteCheck(q; method = DirectEigen(eltype(q)), warmStart = nothing, rng = Xoshiro(0),
+                  workspace = Workspace())
+
+The minimum eigenvalue of A and a unit eigenvector, with the convention that a
+positive definite A has positive eigenvalues (q is concave exactly when A ⪰ 0).
+The eigenvector is the wall direction, the candidate wall source. Returns an
+[`EigenResult`](@ref); see [`DirectEigen`](@ref) and [`PreconditionedLanczos`](@ref).
+
+`warmStart` is a vector or a block of vectors (e.g. `[x⊛ Y]`) that the
+iterative method starts from, filled up with random vectors from `rng` to the
+block size; a larger block is first reduced by Rayleigh–Ritz. The direct
+method starts inverse iteration from a random vector and ignores `warmStart`.
+A [`Workspace`](@ref) reuses storage across calls. The eigenvector lives on the
+quadratic's device; a warm start elsewhere is copied there, with a warning
+(the first time in a session).
+"""
+function definiteCheck(q::Quadratic; method::EigenMethod = DirectEigen(eltype(q)),
+                       warmStart = nothing, rng::AbstractRNG = Xoshiro(0), workspace::Workspace = Workspace())::EigenResult
+    _checkNoRules(q, "definiteCheck")
+    q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
+    warmStart === nothing || size(warmStart, 1) == q.n || throw(DimensionMismatch(
+        "the warm start has $(size(warmStart, 1)) rows; expected n = $(q.n)"))
+    warmStart = _matchDevice(_deviceArray(q), warmStart, "definiteCheck", "warmStart")
+    return _definiteCheck(method, q, warmStart, rng, workspace)
+end
+
+"""
+    definiteCheck!(w, q; method = DirectEigen(eltype(q)), warmStart = nothing, rng = Xoshiro(0),
+                   workspace = Workspace())
+
+[`definiteCheck`](@ref) with the unit eigenvector written into the caller's
+vector `w`, of length n and element type `eltype(q)`, and returned as the
+result's `w`; the result is otherwise that of `definiteCheck`, bit for bit.
+`w` may be part of the warm start, which is read first. On another device than
+the quadratic, `w` receives a copy, with a warning (the first time in a
+session).
+"""
+function definiteCheck!(w::AbstractVector, q::Quadratic; method::EigenMethod = DirectEigen(eltype(q)),
+                        warmStart = nothing, rng::AbstractRNG = Xoshiro(0), workspace::Workspace = Workspace())::EigenResult
+    length(w) == q.n || throw(DimensionMismatch("w has length $(length(w)); expected n = $(q.n)"))
+    eltype(w) == eltype(q) || throw(ArgumentError(
+        "w has element type $(eltype(w)); the eigenvector has the quadratic's, $(eltype(q))"))
+    result = definiteCheck(q; method, warmStart, rng, workspace)
+    result.w === nothing && return result
+    like = _deviceArray(q)
+    like === nothing || _sameDevice(like, w) || _warnDeviceCopy("definiteCheck!",
+        "w is on $(_deviceName(w)) but the quadratic is on $(_deviceName(like)), so the eigenvector is copied into w")
+    copyto!(w, _sameDevice(w, result.w) ? result.w : _copyToDeviceOf(w, result.w))
+    return _withEigenvector(result, w)
+end
+
+# =============================================================================
+# Methods: options and defaults
+# =============================================================================
+
+"""
+    DirectSolve(T = Float64; smallDiagonal, coreTolerance, singularTolerance, refinementSteps, statusCounts)
+
+The direct solve (design notes §9): the core C is compressed to an invertible
+diagonal Λ₊, the coordinates whose diagonal entry is not small are eliminated
+through D (Woodbury), and the rest stay, with the core, in one small Hermitian
+system. That system also gives the inertia of A (Haynsworth), so the result
+reports how many eigenvalues of A are negative.
+
+The defaults scale with the precision of the element type `T` (`solve(q)` uses
+`DirectSolve(eltype(q))`); ε below is `eps(real(T))`. Two tolerances are
+relative to the diagonal scale d_max = max|dᵢ| = ‖D‖ (‖A‖ = `normBound(q)` when
+D is zero or absent), not to ‖A‖: the factored part can dominate ‖A‖ by many orders
+of magnitude without making the structured solve any less accurate (subset sum
+at κ = 1 has ‖ssᵀ‖ ≈ 2⁸⁴ against multipliers of order one), and a threshold
+relative to ‖A‖ would then move every coordinate into the small system.
+
+- `smallDiagonal = √ε`: coordinates with |dᵢ| ≤ smallDiagonal·d_max form the
+  small set S and join the small system instead of being divided by: the
+  removable singularity λₖ → 0 of subsetSum.tex. Eliminating a coordinate
+  through a small dᵢ amplifies rounding errors by up to about d_max/|dᵢ|; the threshold caps this at 1/smallDiagonal,
+  which one refinement step removes. The cost is O(n r²) plus a dense solve of
+  size |S| + r. `smallDiagonal = Inf` keeps every coordinate in the small
+  system: the dense bordered solve, as a reference.
+- `coreTolerance = 100ε`: core eigenvalues with |Λᵢ| ≤ coreTolerance·‖C‖ are
+  dropped. `weightedSum` keeps the columns of zero-weight terms, so C can be
+  singular; dropping its null space is exact.
+- `singularTolerance = 100ε`: A counts as singular when it has an eigenvalue in
+  [−singularTolerance·d_max, singularTolerance·d_max), decided by inertia
+  counts.
+- `refinementSteps = 1`: at most this many steps of iterative refinement,
+  taken only while the residual is above ε. Each computes the errors
+  e = rhs − Ax from the components of q (in the factored form, so the offset β
+  is never expanded) and solves for a correction with the same system; a step
+  is kept only for the columns whose residual it reduces.
+- `pointwise = PointwiseFactorization()`: with couplings, the solve runs in the
+  factor basis of P − σ = T D_T Tᴴ ([`PointwiseFactorization`](@ref)), with
+  D_T in place of D − σ above and the scale d_max bounded by ‖D + Ξ‖ (row
+  sums). It factors at σ = 0 for the solve and the count of negative
+  eigenvalues, and once more at ∓singularTolerance·d_max for the status. The
+  errors e, the residual and the refinement use the raw q in x, so they cover
+  any error in T.
+- `statusCounts = true`: decide the status by the counts at
+  ±singularTolerance·d_max. With `false` the solve keeps only its count at
+  zero, `negativeCount`, which comes from the systems it solves (the
+  factorization of the pointwise part at 0 and a Bunch–Kaufman factorization of
+  the same small bordered system), and skips the counts that classify the
+  status: two more bordered systems, or one more factorization of the
+  pointwise part where it has components larger than pairs. The status is then
+  `:converged`, or `:singular` for a breakdown, and, as for conjugate
+  gradients, certifies nothing about definiteness; `negativeCount`, near the
+  wall, can count rounding. x is bit for bit the same either way. This is the
+  solve of a dual loop that checks definiteness only when it asks for it
+  ([`InertiaCount`](@ref) gives the classification on its own).
+
+Woodbury elimination is accurate whenever the right-hand side does not force
+cancellation between D⁻¹rhs and the factored correction. A right-hand side
+along a dominant factored direction of a strongly graded problem (w ∥ s at
+κ = 1) can lose digits; the reported `residual` shows it, and
+`smallDiagonal = Inf` avoids it.
+"""
+DirectSolve(T::Type{<:Number} = Float64; smallDiagonal = sqrt(eps(real(T))),
+            coreTolerance = 100 * eps(real(T)), singularTolerance = 100 * eps(real(T)),
+            refinementSteps = 1, pointwise = PointwiseFactorization(), statusCounts = true)::DirectSolve =
+    DirectSolve(smallDiagonal, coreTolerance, singularTolerance, refinementSteps, pointwise, statusCounts)
+
+"""
+    ConjugateGradient(T = Float64; tolerance, maxIterations, curvatureTolerance, preconditioner)
+
+Preconditioned conjugate gradients on A x = rhs, every column of the
+right-hand side run independently (the products with A are taken for all
+columns at once). Three outcomes, not two:
+
+- `:converged`: ‖Ax − rhs‖ ≤ tolerance·‖rhs‖ in every column. CG can also
+  converge on an indefinite A, so this is **not** a certificate of definiteness;
+  use [`definiteCheck`](@ref) for that.
+- `:negativeCurvature`: a search direction p with pᴴAp ≤ curvatureTolerance·‖A‖·‖p‖².
+  For pᴴAp < 0 its Rayleigh quotient proves that A is not positive definite,
+  and p, normalized, is returned as `direction`: a candidate wall source, the
+  same role as the minimum eigenvector at the wall, found for free. The solve
+  stops there.
+- `:maxIterations`: ambiguous. A is near the wall or badly conditioned, not
+  proven indefinite; the caller decides (`definiteCheck`, or add a wall source).
+
+Fields, with defaults for the precision of `T` (ε = `eps(real(T))`):
+
+- `tolerance = ε^(2/3)`: the relative residual ‖Ax − rhs‖/‖rhs‖ to reach, as
+  tracked by the CG recurrence. The reported `residual` is recomputed afterwards
+  from the components of q.
+- `maxIterations = 1000`.
+- `curvatureTolerance = 100ε`: curvature at or below this, relative to ‖A‖,
+  counts as negative.
+- `preconditioner = :diagonal`: `:none`, or `:diagonal` for |D| (entries where
+  dᵢ = 0 use ‖A‖ instead). With |D|, A = D + (rank r) converges in at most
+  r + 1 iterations in exact arithmetic when D ≻ 0, so subset sum becomes
+  trivial; to learn about photonics-like behaviour, use `:none`. With
+  couplings the preconditioner is T⁻ᴴ|D_T|⁻¹T⁻¹, from the factorization
+  P = T D_T Tᴴ at σ = 0: symmetric positive definite, and congruent to
+  sign(D_T) on the pointwise part, as |D|⁻¹ is (the absolute-value
+  preconditioner of Gill, Murray, Ponceleón and Saunders).
+- `pointwise = PointwiseFactorization()`: how that factorization is computed.
+
+For `solve(q)` the right-hand side b − UCβ is formed explicitly, which loses
+the precision that the factored offset keeps when β is large (subset sum near
+κ = 1); the direct method avoids this.
+"""
+ConjugateGradient(T::Type{<:Number} = Float64; tolerance = eps(real(T))^(2 / 3),
+                  maxIterations = 1000, curvatureTolerance = 100 * eps(real(T)),
+                  preconditioner = :diagonal, pointwise = PointwiseFactorization())::ConjugateGradient =
+    ConjugateGradient(tolerance, maxIterations, curvatureTolerance, preconditioner, pointwise)
+
+"""
+    DirectEigen(T = Float64; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance)
+
+The direct eigenvalue method (design notes §9): Haynsworth inertia counts
+`count(σ)`, the number of eigenvalues of A below the shift σ, computed from
+the same bordered system as [`DirectSolve`](@ref); bisection on `count` for the
+minimum eigenvalue from Weyl and Rayleigh-quotient bounds; inverse iteration
+for its eigenvector. `negativeCount = count(0)` decides definiteness exactly up
+to rounding in the small system, which the sign of a computed λ_min cannot.
+
+The bracket starts from Weyl's lower bound and, above, the smaller of the
+best coordinate Rayleigh quotient and the (1 + p₊)-th smallest dᵢ
+(interlacing, p₊ the number of positive core eigenvalues). Bisection tests
+σ = 0 first when the bracket contains it, takes geometric midpoints while the
+bracket spans more than a factor of two, and arithmetic ones after.
+
+Defaults for the precision of `T` (ε = `eps(real(T))`; d_max = max|dᵢ| as in
+[`DirectSolve`](@ref)):
+
+- `tolerance = 4ε`: bisection stops when the bracket is below
+  tolerance·max(|λ|, d_max): relative accuracy, with the diagonal scale as the
+  floor near zero. The counts are accurate in this structured sense (for
+  graded problems a tolerance relative to ‖A‖ would not resolve λ at all).
+- `maxBisections = 2⌈log₂(2/tolerance)⌉ + 100`: a safeguard.
+- `inverseIterations = 3`: at most this many steps of inverse iteration, with
+  the shift just below the bracket; stops early once
+  ‖Aw − λw‖ ≤ tolerance·max(|λ|, d_max).
+- `smallDiagonal = √ε`, `coreTolerance = 100ε`: as in [`DirectSolve`](@ref),
+  for the shifted diagonal dᵢ − σ.
+- `pointwise = PointwiseFactorization()`: with couplings, every count factors
+  P − σ = T D_T Tᴴ and runs in that factor basis (D_T in place of D − σ, d_max
+  bounded by ‖D + Ξ‖ through row sums); the bracket starts from Gershgorin's
+  bound for D + Ξ and the coordinate Rayleigh quotients, and inverse iteration
+  maps its iterates back, w = T⁻ᴴw_T, with the residual on the raw q.
+
+When the couplings form components larger than pairs, so that every count is a
+new factorization, bisection is accelerated by Rayleigh quotient iteration:
+each factorization also solves (A − σ)y = w for the next vector, whose
+Rayleigh quotient σ + Re(yᴴw)/‖y‖² (from the structured solve, not from a
+product with A) is the next shift when it lies inside the bracket. Once the
+quotient settles, two counts within the resolution around it close the bracket;
+the certificate is that of bisection, with about a quarter of the counts.
+"""
+function DirectEigen(T::Type{<:Number} = Float64; tolerance = 4 * eps(real(T)),
+                     maxBisections = 2 * ceil(Int, log2(2 / tolerance)) + 100, inverseIterations = 3,
+                     smallDiagonal = sqrt(eps(real(T))), coreTolerance = 100 * eps(real(T)),
+                     pointwise = PointwiseFactorization())::DirectEigen
+    return DirectEigen(tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)
+end
+
+"""
+    PreconditionedLanczos(T = Float64; blockSize, tolerance, krylovDimension, maxIterations,
+                          innerTolerance, preconditioner, smallDiagonal)
+
+Preconditioned block Lanczos with shift updates (after Morgan and Scott 1993),
+through `applyA!` only. For a shift σ and a positive definite preconditioner
+M_σ, block Lanczos with full reorthogonalization runs on the Hermitian operator
+
+    N_σ = M_σ^(−1/2) (A − σ) M_σ^(−1/2),
+
+and its lowest Ritz vector x̃ gives x = M_σ^(−1/2) x̃; the shift is then updated
+to the Rayleigh quotient of A at x, and Lanczos restarts from the lowest Ritz
+vectors. Why this is reliable:
+
+- By Sylvester's law of inertia N_σ has exactly as many negative eigenvalues as
+  A − σ, and the same null vectors (mapped by M_σ^(1/2)), for any M_σ ≻ 0. The
+  preconditioner changes the speed, never the answer.
+- The restart block contains the previous x, whose Rayleigh quotient is σ, so
+  the lowest Ritz value of the next run is ≤ 0 and the shifts decrease
+  monotonically from above λ_min. A shift can only stop decreasing where
+  N_σ has no negative eigenvalue, that is at λ_min. Near it the update is
+  Rayleigh-quotient-like and converges quadratically.
+- The starting block contains random directions, so the iteration does not
+  lock onto a higher eigenvector.
+- Convergence is confirmed by an inertia test: a run at σ − resolvable, where
+  resolvable is the tolerance or, if that is smaller, 100ε‖A‖ (the worst-case
+  rounding of a Rayleigh quotient computed from products), from the current
+  vector and fresh random directions, carried to invariance, that finds no
+  negative eigenvalue of N. By Sylvester's law no eigenvalue of A then lies
+  below σ − resolvable. (Testing the decrease at σ itself was fooled by warm
+  starts on higher eigenvectors: the congruence mapped θ₁ ≈ −1 to a decrease
+  below the tolerance.) A run that finds no decrease at all (θ ≥ 0, possible
+  only through rounding) is confirmed the same way rather than restarted,
+  since a restart would regenerate the same subspace. If the confirmed fixed
+  point still misses the residual tolerance, the status is `:stagnated`: λ is
+  λ_min as far as products with A resolve, but the tolerance is out of reach.
+- The returned λ is the Rayleigh quotient of the returned vector, from a
+  product with A, and the residual is measured against it: its error is the
+  rounding of that product. The shifts σ + θ₁/‖x‖² steer the iteration but
+  are not reported: they are the same quotients in exact arithmetic, computed
+  through the Krylov basis, and round at ε‖A‖. A confirmed fixed point whose
+  final residual meets the tolerance is `:converged`, even if the in-loop
+  residual, measured through M_σ, could not show it.
+
+The structure enters through the preconditioner. With `:diagonal`,
+M_σ = |D − σ|, so N_σ = sign(D − σ) + (rank r): at most 2r + 2 distinct
+eigenvalues, and Lanczos terminates in at most 2r + 2 steps for any shift (two
+for subset sum on the positive orthant, where N_σ = I + ttᵀ). Entries with
+|dᵢ − σ| below smallDiagonal·d_max (d_max = max|dᵢ|) are raised to that floor; each
+adds at most one eigenvalue. With `:none`, M = I, the pencil is A − σ itself and
+the method is restarted block Lanczos on A, whose Krylov space deflates
+isolated outliers (a three-term method such as LOBPCG cannot; design notes §9).
+
+With couplings and `:diagonal`, M_σ^(−1/2) becomes F_σ = T⁻ᴴ max(|D_T|, floor)^(−1/2)
+from the factorization P − σ = T D_T Tᴴ at each shift (floor relative to the
+row-sum bound of ‖D + Ξ‖), and N_σ = F_σᴴ(A − σ)F_σ, x = F_σx̃. N_σ is still
+sign(D_T) + (rank r), with the same termination. F_σ is not Hermitian, and
+where P − σ is indefinite its negative directions are not eigenvectors of P,
+unlike those of |P − σ|^(−1/2): the factorization carries a hyperbolic factor
+that can shorten the shift updates (design notes §10).
+
+Defaults (ε = `eps(real(T))`):
+
+- `blockSize = 2`: columns per block; restarts keep this many Ritz vectors.
+- `tolerance = ε^(2/3)`: the target for ‖Aw − λw‖/‖A‖, checked against a fresh
+  product before convergence is declared.
+- `krylovDimension = 40`: the largest basis (columns) before a restart; the
+  basis and its image under N are stored, 2·n·krylovDimension numbers.
+- `maxIterations = 200`: shift updates (outer iterations).
+- `innerTolerance = 1e-2`: a Lanczos run ends, and the shift is updated, once
+  the lowest Ritz pair of N_σ has ‖N x̃ − θ x̃‖ ≤ innerTolerance·|θ|.
+- `preconditioner = :diagonal`, or `:none`.
+- `smallDiagonal = √ε`: the floor of |dᵢ − σ|, relative to d_max (relative to
+  ‖A‖ for a zero diagonal).
+- `pointwise = PointwiseFactorization()`: with couplings, how P − σ is factored.
+"""
+PreconditionedLanczos(T::Type{<:Number} = Float64; blockSize = 2, tolerance = eps(real(T))^(2 / 3),
+                      krylovDimension = 40, maxIterations = 200, innerTolerance = 1e-2,
+                      preconditioner = :diagonal, smallDiagonal = sqrt(eps(real(T))),
+                      pointwise = PointwiseFactorization())::PreconditionedLanczos =
+    PreconditionedLanczos(blockSize, tolerance, krylovDimension, maxIterations, innerTolerance,
+                          preconditioner, smallDiagonal, pointwise)
+
+"""
+    InertiaCount(T = Float64; singularTolerance, smallDiagonal, coreTolerance, pointwise)
+
+The definite check by inertia counts alone: the classification that
+[`DirectSolve`](@ref) makes for its status, without the solve, and the cheaper
+check when no wall direction is needed. It counts the eigenvalues of A below
++singularTolerance·d_max and, when there are some, below
+−singularTolerance·d_max (d_max = max|dᵢ| as for `DirectSolve`, the row-sum
+bound on ‖D + Ξ‖ with couplings), each count from the bordered system of
+`DirectEigen` at its shift (Haynsworth's inertia additivity), plus a
+factorization of the pointwise part at the shift where it has components
+larger than pairs. The [`EigenResult`](@ref) has no eigenpair (λ and w are
+`nothing`, the residual `NaN`, and [`definiteCheck!`](@ref) leaves its vector
+untouched); its status is
+
+- `:definite`: no eigenvalue below +singularTolerance·d_max (one count), so
+  A ≻ 0, certified;
+- `:notConcave`: some below −singularTolerance·d_max, `negativeCount` of them,
+  so A has a negative eigenvalue, certified;
+- `:singular`: some below +singularTolerance·d_max, none below
+  −singularTolerance·d_max: the sign of λ_min is not resolved at the tolerance
+  (A = 0 counts here too);
+
+and its bracket says the same in numbers. Defaults, with ε = `eps(real(T))`:
+`singularTolerance = 100ε`, `smallDiagonal = √ε` and `coreTolerance = 100ε`
+as in `DirectSolve`, and `pointwise = PointwiseFactorization()`. Without a
+diagonal (and without couplings) every coordinate is small and each count is
+a dense bordered system, as in `DirectSolve`.
+"""
+InertiaCount(T::Type{<:Number} = Float64; singularTolerance = 100 * eps(real(T)), smallDiagonal = sqrt(eps(real(T))),
+             coreTolerance = 100 * eps(real(T)), pointwise = PointwiseFactorization())::InertiaCount =
+    InertiaCount(singularTolerance, smallDiagonal, coreTolerance, pointwise)
+
+function Base.show(io::IO, result::SolveResult)::Nothing
+    print(io, "SolveResult(status = :", result.status, ", residual = ", result.residual,
+          ", iterations = ", result.iterations, ", products = ", result.products)
+    result.negativeCount === nothing || print(io, ", negativeCount = ", result.negativeCount)
+    result.direction === nothing || print(io, ", direction found")
+    iszero(result.factorizationError) || print(io, ", factorizationError = ", result.factorizationError)
+    result.coreRank === nothing || print(io, ", coreRank = ", result.coreRank)
+    print(io, ")")
+end
+
+function Base.show(io::IO, result::EigenResult)::Nothing
+    if result.λ === nothing                              # InertiaCount: counts, no eigenpair
+        print(io, "EigenResult(status = :", result.status, ", negativeCount = ", result.negativeCount,
+              ", bracket = ", result.bracket, ", counts = ", result.iterations)
+        iszero(result.factorizationError) || print(io, ", factorizationError = ", result.factorizationError)
+        print(io, ")")
+        return nothing
+    end
+    print(io, "EigenResult(λ = ", result.λ, ", status = :", result.status, ", residual = ",
+          result.residual, ", iterations = ", result.iterations, ", products = ", result.products)
+    result.negativeCount === nothing || print(io, ", negativeCount = ", result.negativeCount)
+    iszero(result.factorizationError) || print(io, ", factorizationError = ", result.factorizationError)
+    print(io, ")")
+end
+
+# =============================================================================
+# Direct solve
+# =============================================================================
+
+# One right-hand side (x⊛ for W = nothing, or the fields of W) into X, the
+# solution in the shape the caller asked for; both from one setup.
+function _solve!(method::DirectSolve, q::Quadratic, X, W, workspace::Workspace)::SolveResult
+    return _directSolve!(X, _directSetup(method, q, workspace), method, q, W, workspace)
+end
+
+function _solveBoth!(method::DirectSolve, q::Quadratic, x, Y, W, workspace::Workspace)::Tuple{SolveResult, SolveResult}
+    setup = _directSetup(method, q, workspace)
+    return _directSolve!(x, setup, method, q, nothing, workspace), _directSolve!(Y, setup, method, q, W, workspace)
+end
+
+# What every right-hand side of a direct solve shares, at σ = 0 (with
+# couplings, in the factor basis of P = T D_T Tᴴ): the shifted systems, the
+# factorization and compression, the bordered system that the solves use, the
+# count of negative eigenvalues and the status from the counts.
+function _directSetup(method::DirectSolve, q::Quadratic{T}, workspace::Workspace)::NamedTuple where {T}
+    RealT = real(T)
+    systems = _ShiftedSystems(q, method, workspace)
+    factor, compressed, _ = _shifted(systems, zero(RealT))
+    threshold = _threshold(systems)
+    part = _partition(compressed, zero(RealT), threshold)
+    system = _borderedSystem(compressed, zero(RealT), part, workspace)
+
+    # Definiteness from inertia counts: below −window, below 0 and below
+    # +window. The partition at 0 serves ±window too while window < threshold
+    # (then |dᵢ ∓ window| > 0 on S̄), and so does the compression when it holds
+    # at every shift. Otherwise each count needs its own factorization, and one
+    # suffices besides the one at 0: below −window when A has a negative
+    # eigenvalue (:notConcave if it is below −window, :singular if not), below
+    # +window when it has none (:singular or :converged).
+    negativeCount = _inertiaCount(compressed, system)
+    window = method.singularTolerance * compressed.dMax
+    if !method.statusCounts                              # the count at 0 only: no status from counts
+        status = :converged
+    elseif systems.fixed !== nothing
+        countBelow = σ -> _inertiaCount(compressed, _borderedSystem(compressed, σ,
+            window < threshold ? part : _partition(compressed, σ, threshold), workspace; forSolving = false))
+        status = countBelow(-window) > 0 ? :notConcave : countBelow(window) > 0 ? :singular : :converged
+    else
+        count = _countBelow(systems, negativeCount > 0 ? -window : window)
+        status = negativeCount > 0 ? (count > 0 ? :notConcave : :singular) : (count > 0 ? :singular : :converged)
+    end
+    return (; systems, factor, compressed, system, negativeCount, status)
+end
+
+# The solve of one right-hand side from the setup, into Xout (a vector for x⊛
+# or a vector W, otherwise a matrix), with its own refinement.
+function _directSolve!(Xout::AbstractVecOrMat, setup::NamedTuple, method::DirectSolve, q::Quadratic{T}, W,
+                       workspace::Workspace)::SolveResult where {T}
+    RealT = real(T)
+    (; systems, factor, compressed, system, negativeCount) = setup
+    status = setup.status
+    Wmatrix = _columns(q, W)
+    if W === nothing                                     # rhs b, with the offsets β kept apart
+        b = _explicitLinear(q)                           # b, with the diagonal's offsets as D_t o_t
+        rhs = _asMatrix(b === nothing ? _zerosLike(_prototype(q), T, q.n) : b)
+        offsets = true
+        rhsNorms = [norm(_stationaryRightHandSide!(_scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q))]
+    else
+        rhs, offsets, rhsNorms = Wmatrix, false, _columnNorms(Wmatrix)
+    end
+
+    X = _asMatrix(Xout)                                  # the caller's array, the only one returned
+    try
+        _shiftedSolve!(X, factor, compressed, system, q, rhs, offsets, workspace)
+    catch err
+        err isa SingularException || rethrow()
+        fill!(X, NaN)
+        return SolveResult(Xout, :singular, Inf, 0, 0, nothing, negativeCount, systems.factorizationError[],
+                           length(compressed.Λhost))
+    end
+
+    # Iterative refinement, column by column, keeping only improvements. The
+    # errors come from the raw q in x, so refinement also corrects the
+    # rounding of the factorization.
+    TE = promote_type(T, eltype(X))
+    E = _solveErrors!(_scratch(workspace, :errors, X, TE, size(X)...), q, X, Wmatrix)
+    residuals = _residuals(E, X, compressed.normA, rhsNorms)
+    products = size(X, 2)
+    steps = 0
+    for step in 1:method.refinementSteps
+        maximum(residuals) <= eps(RealT) && break        # already at the rounding level
+        correction = _scratch(workspace, :correction, E, _shiftedEltype(factor, compressed, E), size(E)...)
+        try                                              # A·correction = E
+            _shiftedSolve!(correction, factor, compressed, system, q, E, false, workspace)
+        catch err
+            err isa SingularException || rethrow()
+            break                                        # keep the solution we have
+        end
+        candidate = _scratch(workspace, :candidate, X, promote_type(eltype(X), eltype(correction)), size(X)...)
+        candidate .= X .+ correction
+        candidateE = _solveErrors!(_scratch(workspace, :candidateErrors, X, TE, size(X)...), q, candidate, Wmatrix)
+        candidateResiduals = _residuals(candidateE, candidate, compressed.normA, rhsNorms)
+        products += size(X, 2)
+        steps += 1
+        better = candidateResiduals .< residuals
+        any(better) || break
+        betterRow = _deviceRow(X, better)
+        X .= ifelse.(betterRow, candidate, X)
+        E .= ifelse.(betterRow, candidateE, E)
+        residuals = min.(residuals, candidateResiduals)
+    end
+    any(!isfinite, residuals) && (status = :singular)
+    return SolveResult(Xout, status, Float64(maximum(residuals)), steps, products, nothing,
+                       negativeCount, systems.factorizationError[], length(compressed.Λhost))
+end
+
+# =============================================================================
+# Direct eigenvalue method
+# =============================================================================
+
+# Bisection on the counts for λ_min, then inverse iteration for its
+# eigenvector. With couplings every count runs in the factor basis of
+# P − σ = T D_T Tᴴ at its shift (and factors P − σ anew unless the components
+# are all pairs), and the largest backward error of the factorizations is
+# reported.
+function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng, workspace::Workspace)::EigenResult where {T}
+    RealT = real(T)
+    systems = _ShiftedSystems(q, method, workspace)
+    if systems.fixed !== nothing                         # the trivial structures
+        factor, compressed = systems.fixed
+        isempty(compressed.Λhost) && return _diagonalEigen(q, compressed, factor, systems.factorizationError[])
+        (q.D === nothing && q.couplings === nothing) && return _factoredEigen(q, compressed, method, rng)
+    end
+    tolerance = RealT(method.tolerance)
+    below(σ)::Int = _countBelow(systems, σ)
+    # The bracket is resolved when it is below tolerance·max(|λ|, d_max):
+    # relative accuracy for λ, with the diagonal scale as the floor near zero.
+    resolved(lo, hi)::Bool = hi - lo <= tolerance * max(abs(lo), abs(hi), systems.dMax)
+
+    # The bracket, widened where rounding in the counts disagrees (count(lo)
+    # must be 0 and count(hi) at least 1).
+    lo, hi = _bracket(systems)
+    step = max(tolerance * systems.dMax, floatmin(RealT))
+    lo = _widen(lo, -step, σ -> below(σ) > 0)
+    hi = _widen(hi, step, σ -> below(σ) == 0)
+
+    if systems.fixed === nothing                         # every count factors P − σ: accelerate
+        lo, hi, bisections, start = _acceleratedBisection(systems, lo, hi, rng)
+    else
+        bisections, start = 0, nothing
+        while !resolved(lo, hi) && bisections < method.maxBisections
+            σ = _bisectionPoint(lo, hi)
+            (σ <= lo || σ >= hi) && break                # no representable point inside
+            below(σ) >= 1 ? (hi = σ) : (lo = σ)
+            bisections += 1
+        end
+    end
+    σ = _bisectionPoint(lo, hi)
+    status = (resolved(lo, hi) || σ <= lo || σ >= hi) ? :converged : :maxIterations
+    λ = (lo + hi) / 2
+    # With count 0 at lo ≥ 0 no eigenvalue is negative (and P − σ need not be
+    # factored at 0).
+    negativeCount = (systems.fixed === nothing && lo >= 0) ? 0 : below(zero(RealT))
+
+    w, residual, products = _inverseIteration(systems, λ, lo, hi, rng; start)
+    return EigenResult(λ, w, residual, status, bisections, products, negativeCount, systems.factorizationError[],
+                       systems.coreRank[], (lo, hi))
+end
+
+# =============================================================================
+# The definite check by inertia counts
+# =============================================================================
+
+# One count below +window, and a second below −window when the first finds
+# eigenvalues (window = singularTolerance·d_max).
+function _definiteCheck(method::InertiaCount, q::Quadratic{T}, warmStart, rng, workspace::Workspace)::EigenResult where {T}
+    RealT = real(T)
+    systems = _ShiftedSystems(q, method, workspace)
+    if iszero(systems.dMax)                              # A = 0: every eigenvalue is zero
+        return EigenResult(nothing, nothing, NaN, :singular, 0, 0, 0, systems.factorizationError[],
+                           max(systems.coreRank[], 0), (zero(RealT), zero(RealT)))
+    end
+    window = RealT(method.singularTolerance) * systems.dMax
+    if _countBelow(systems, window) == 0
+        counts, negativeCount, status, bracket = 1, 0, :definite, (window, RealT(Inf))
+    else
+        negativeCount = _countBelow(systems, -window)
+        counts = 2
+        status, bracket = negativeCount > 0 ? (:notConcave, (RealT(-Inf), -window)) : (:singular, (-window, window))
+    end
+    return EigenResult(nothing, nothing, NaN, status, counts, 0, negativeCount, systems.factorizationError[],
+                       systems.coreRank[], bracket)
+end
+
+# =============================================================================
+# Conjugate gradients
+# =============================================================================
+
+function _solve!(method::ConjugateGradient, q::Quadratic, X, W, workspace::Workspace)::SolveResult
+    return _cgSolve!(X, _cgSetup(method, q, workspace), method, q, W, workspace)
+end
+
+# The two solves of solve!(x, Y, q, W) share the preconditioner (and its
+# factorization, with couplings), and run one after the other.
+function _solveBoth!(method::ConjugateGradient, q::Quadratic, x, Y, W, workspace::Workspace)::Tuple{SolveResult, SolveResult}
+    setup = _cgSetup(method, q, workspace)
+    return _cgSolve!(x, setup, method, q, nothing, workspace), _cgSolve!(Y, setup, method, q, W, workspace)
+end
+
+# What the right-hand sides share: ‖A‖, and the preconditioner, with couplings
+# T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization at 0.
+function _cgSetup(method::ConjugateGradient, q::Quadratic{T}, workspace::Workspace)::NamedTuple where {T}
+    RealT = real(T)
+    normA = normBound(q)
+    factor = (method.preconditioner === :diagonal && q.pointwise !== nothing) ?
+             _factorPointwise(q, zero(RealT), method.pointwise; workspace) : nothing
+    Minv = _diagonalPreconditioner(q, method.preconditioner, normA, factor)
+    return (; normA, factor, Minv)
+end
+
+function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple, method::ConjugateGradient, q::Quadratic{T}, W,
+                   workspace::Workspace)::SolveResult where {T}
+    RealT = real(T)
+    (; normA, factor, Minv) = setup
+    Wmatrix = _columns(q, W)
+    rhs = W === nothing ?
+          _asMatrix(_stationaryRightHandSide!(_scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)) : Wmatrix
+    m = size(rhs, 2)
+    TZ = Minv === nothing ? eltype(rhs) : factor === nothing ? promote_type(eltype(Minv), eltype(rhs)) :
+         _transformEltype(factor, _transformEltype(factor, rhs))     # Minv is real: it keeps the eltype
+    function precondition!(Z, E)::AbstractMatrix
+        Minv === nothing && return (Z .= E)
+        factor === nothing && return (Z .= Minv .* E)
+        inner = _scratch(workspace, :preconditionerInner, E, _transformEltype(factor, E), size(E)...)
+        inner .= Minv .* _transform!(inner, factor, q.pointwise, E, :inverse, workspace)
+        return _transform!(Z, factor, q.pointwise, inner, :inverseAdjoint, workspace)
+    end
+
+    # Every column runs its own CG; E holds the errors rhs − AX of the recurrence,
+    # which drift from the true errors and are recomputed for the certificate.
+    # X, the caller's array, is the result; the rest is workspace storage.
+    X = fill!(_asMatrix(Xout), 0)
+    E = copyto!(_scratch(workspace, :recurrenceErrors, rhs, eltype(rhs), size(rhs)...), rhs)
+    Z = precondition!(_scratch(workspace, :preconditioned, rhs, TZ, size(rhs)...), E)
+    P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...), Z)
+    AP = _scratch(workspace, :directionProducts, rhs, TZ, size(rhs)...)
+    ez = real.(_columnDots(E, Z))                        # eᴴM⁻¹e per column
+    rhsNorms = _columnNorms(rhs)
+    active = rhsNorms .> 0
+    status = any(active) ? :maxIterations : :converged
+    direction = nothing
+    iterations = products = 0
+    while any(active) && iterations < method.maxIterations
+        iterations += 1
+        applyA!(AP, q, P)
+        products += m
+        curvature = real.(_columnDots(P, AP))
+        lengths² = _columnNorms(P) .^ 2
+        j = findfirst(k -> active[k] && curvature[k] <= method.curvatureTolerance * normA * lengths²[k], 1:m)
+        if j !== nothing
+            status = :negativeCurvature
+            direction = vec(P[:, j:j]) ./ sqrt(lengths²[j])
+            break
+        end
+        stepLength = _deviceRow(X, [active[k] ? ez[k] / curvature[k] : zero(RealT) for k in 1:m])
+        X .+= P .* stepLength
+        E .-= AP .* stepLength
+        active .&= _columnNorms(E) .> method.tolerance .* rhsNorms
+        if !any(active)
+            status = :converged
+            break
+        end
+        precondition!(Z, E)
+        ezNext = real.(_columnDots(E, Z))
+        conjugation = [active[k] ? ezNext[k] / ez[k] : zero(RealT) for k in 1:m]
+        P .= Z .+ P .* _deviceRow(X, conjugation)
+        ez = ezNext
+    end
+
+    # Certificates from the true errors, not the recurrence.
+    errors = _solveErrors!(_scratch(workspace, :errors, X, promote_type(T, eltype(X)), size(X)...), q, X, Wmatrix)
+    residuals = _residuals(errors, X, normA, rhsNorms)
+    products += m
+    return SolveResult(Xout, status, Float64(maximum(residuals)), iterations, products,
+                       direction, nothing, factor === nothing ? 0.0 : factor.backwardError, nothing)
+end
+
+# =============================================================================
+# Preconditioned Lanczos
+# =============================================================================
+
+function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T}, warmStart, rng,
+                        workspace::Workspace)::EigenResult where {T}
+    RealT = real(T)
+    normA = normBound(q)
+    target = method.tolerance * normA
+    # Decreases of the shift below this may be rounding: 100ε‖A‖ bounds the
+    # error of a Rayleigh quotient computed from products with A.
+    resolvable = max(target, _dependenceThreshold(RealT) * normA)
+    # With couplings the congruence comes from the factorization of P − σ at
+    # every shift; without, from D.
+    coupled = method.preconditioner === :diagonal && q.pointwise !== nothing
+    pairs = coupled ? _pairEigen(q, workspace) : nothing  # the same for every shift
+    d = (method.preconditioner === :diagonal && q.D !== nothing && !coupled) ? q.D.diag : nothing
+    # The floor's scale is d_max (with couplings the row-sum bound on ‖D + Ξ‖),
+    # or ‖A‖ for a zero diagonal, or 1 for A = 0 (where a zero floor would make
+    # M_σ^(−1/2) infinite).
+    scale = coupled ? (_pointwiseNorm(q) > 0 ? _pointwiseNorm(q) : normA > 0 ? normA : one(RealT)) :
+            d === nothing ? zero(RealT) : _maxAbs(d) > 0 ? _maxAbs(d) : normA > 0 ? normA : one(RealT)
+    floor = RealT(method.smallDiagonal) * scale
+    factorizationError = 0.0
+
+    # The start: the lowest Ritz vectors of the start block, and the Rayleigh
+    # quotient of the first as the first shift.
+    start, θ, products = _startBlock(q, method.blockSize, warmStart, rng)
+    σ = RealT(first(θ))
+    best, bestResidual = start[:, 1:1], RealT(Inf)
+    status = :maxIterations
+    confirming = false
+    lowerBound = RealT(-Inf)                             # the shift of a confirming run that found nothing below
+    iterations = 0
+    while iterations < method.maxIterations
+        iterations += 1
+        # The run's shift: σ, or for a confirming run σ − resolvable, where
+        # Sylvester's law turns "no negative Ritz value" into "no eigenvalue
+        # below σ − resolvable" (see the exit test below).
+        σRun = confirming ? σ - resolvable : σ
+        if coupled
+            factor = _factorPointwise(q, σRun, method.pointwise; pairs, workspace)
+            factorizationError = max(factorizationError, factor.backwardError)
+            F = _Congruence(q, factor, inv.(sqrt.(max.(abs.(factor.d), floor))), σRun)
+        else
+            F = _Congruence(q, nothing, d === nothing ? nothing : inv.(sqrt.(max.(abs.(d .- σRun), floor))), σRun)
+        end
+
+        θ₁, x̃, Nx̃, ritzVectors, runProducts = _lanczosRun(X̃ -> _applyN(F, X̃, workspace), _toTilde(F, start),
+                                                           method, workspace; exhaustive = confirming)
+        products += runProducts
+        # xᴴ(A − σRun)x = x̃ᴴNx̃ = θ₁, so the Rayleigh quotient of A at x is
+        # σRun + θ₁/‖x‖². Outside a confirming run (σRun = σ) it is ≤ σ, since
+        # the start block contains the previous x, whose quotient is σ.
+        x = _fromTilde(F, x̃)
+        x² = sum(abs2, x)
+        λNext = σRun + θ₁ / x²
+        xNext = x ./ sqrt(x²)
+        # (A − σRun)x = F⁻ᴴNx̃, so the residual of A needs no new product.
+        residual = norm(_residualMap(F, Nx̃) .+ (σRun - λNext) .* x) / sqrt(x²)
+        if residual <= target
+            # Confirm with a fresh product, against the Rayleigh quotient of
+            # xNext that it gives: the quotient minimizes the residual, and it
+            # rounds at the scale of xNext's own product. The shift λNext is the
+            # same quotient in exact arithmetic but is computed through the
+            # Krylov basis, whose products with A round at ε‖A‖; it steers the
+            # iteration and is never reported.
+            AxNext = applyA(q, xNext)
+            residual = norm(AxNext .- _rayleighQuotient(xNext, AxNext) .* xNext)
+            products += 1
+        end
+        if confirming && λNext >= σRun
+            # A run at σ − resolvable, carried to invariance from fresh random
+            # directions, found no negative eigenvalue of N (θ₁ ≥ 0): by
+            # Sylvester's law no eigenvalue of A lies below σ − resolvable, so σ
+            # is λ_min to within resolvable (the tolerance, or what products
+            # with A resolve). It has converged if some vector met the residual
+            # tolerance; otherwise the tolerance is out of reach. Run at σ
+            # itself, the test accepted a decrease of up to resolvable, which a
+            # congruence can produce from far above λ_min: warm-started on a
+            # higher eigenvector, it returned that eigenvalue as converged.
+            residual <= target && ((best, bestResidual) = (xNext, residual))
+            status = bestResidual <= target ? :converged : :stagnated
+            lowerBound = σRun
+            break
+        end
+        # The new vector replaces the best one even when λNext ≥ σ: that is
+        # rounding, at which the quotients cannot rank the two vectors, while
+        # the new one, from the larger space, usually has the smaller residual
+        # (keeping the old one instead stagnated where this converges).
+        best, bestResidual = xNext, residual
+        # Confirm that the vector is the lowest, with a run from fresh random
+        # directions, once it is an eigenpair to the tolerance, or once a run
+        # finds no decrease: θ₁ ≥ 0 is impossible in exact arithmetic (the start
+        # block contains x, whose pencil quotient is 0), so it means rounding
+        # dominates and a restart would only regenerate the same subspace.
+        # Otherwise restart from the lowest Ritz vectors at the new shift.
+        confirming = residual <= target || λNext >= σ
+        start = confirming ? hcat(best, _randomBlock(rng, _prototype(q), T, q.n, method.blockSize)) :
+                             _fromTilde(F, ritzVectors)
+        σ = λNext
+    end
+    # λ is reported as the Rayleigh quotient of w, from a product with w (for a
+    # converged result it repeats the in-loop product), not as the last shift,
+    # which rounds at ε‖A‖: on graded subset-sum Lagrangians the shift was off
+    # the quotient of its own vector by up to 4e-4 at κ = 0.5 and 3.5e7 at
+    # κ = 1, both below ε‖A‖ but far above the rounding of the quotient.
+    Aw = applyA(q, best)
+    λ = _rayleighQuotient(best, Aw)
+    residual = normA > 0 ? Float64(norm(Aw .- λ .* best) / normA) : 0.0
+    # A confirmed fixed point whose final residual meets the tolerance has
+    # converged. The in-loop test measures the residual through M_σ, whose
+    # rounding can stay above a residual the final product resolves (graded
+    # problems at tolerances below ε: 1e-26 against a tolerance of 1e-18).
+    status === :stagnated && residual <= method.tolerance && (status = :converged)
+    # The bracket in a common precision: promotion only widens, so the lower
+    # end stays a lower bound (a Float32 problem confirms, and here returns
+    # its quotient, in Float64).
+    return EigenResult(λ, vec(best), residual, status, iterations, products + 1, nothing, factorizationError, nothing,
+                       promote(lowerBound, λ))
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# The checks of the methods' options.
+function _checkNonnegative(; fields...)::Nothing
+    for (name, value) in fields
+        value >= 0 || throw(ArgumentError("$name must be nonnegative; got $value"))
+    end
+end
+
+_checkPreconditioner(kind::Symbol)::Bool = kind in (:none, :diagonal) || throw(ArgumentError(
+    "preconditioner must be :none or :diagonal; got :$kind"))
+
+# The checks of an output of solve!: the solution's shape (x⊛ for W =
+# nothing: a vector of length n; otherwise the shape of W) and element type.
+function _checkSolution(q::Quadratic, X::AbstractVecOrMat, W, name::String)::Nothing
+    shape = W === nothing ? (q.n,) : size(W)
+    W === nothing || size(W, 1) == q.n || throw(DimensionMismatch("W has $(size(W, 1)) rows; expected n = $(q.n)"))
+    size(X) == shape || throw(DimensionMismatch("$name has size $(size(X)); the solution has size $shape"))
+    T = W === nothing ? eltype(q) : promote_type(eltype(q), eltype(W))
+    eltype(X) == T || throw(ArgumentError("$name has element type $(eltype(X)); the solution has $T"))
+    return nothing
+end
+
+# The outputs of solve! must not share memory with each other, with the wall
+# sources W, or with the parts of q that the solve reads as right-hand sides.
+function _checkUnaliased(q::Quadratic, W, outputs::AbstractArray...)::Nothing
+    read = Any[W, q.b, q.D === nothing ? nothing : q.D.diag]
+    foreach(part -> push!(read, part.d, part.o), something(q.offsets, ()))
+    for (i, X) in enumerate(outputs)
+        any(other -> other !== nothing && Base.mightalias(X, other), read) && throw(ArgumentError(
+            "an output of solve! shares memory with W or with the quadratic"))
+        any(j -> Base.mightalias(X, outputs[j]), 1:i-1) && throw(ArgumentError(
+            "the outputs of solve! share memory"))
+    end
+    return nothing
+end
+
+# Run `solveInto` (outputs → results) on the quadratic's device: into the
+# caller's arrays when they live there, and otherwise into arrays there, copied
+# into the caller's afterwards (with a warning), the results then naming the
+# caller's arrays.
+function _intoCallerArrays(solveInto, q::Quadratic, operation::String, outputs::AbstractArray...)::Union{SolveResult, Tuple}
+    like = _deviceArray(q)
+    (like === nothing || all(X -> _sameDevice(like, X), outputs)) && return solveInto(outputs...)
+    _warnDeviceCopy(operation, "an output is on $(_deviceName(first(X for X in outputs if !_sameDevice(like, X)))) " *
+                               "but the quadratic is on $(_deviceName(like)), so the solution is formed there and copied")
+    inner = map(X -> _sameDevice(like, X) ? X : _similarOnDeviceOf(like, X), outputs)
+    results = solveInto(inner...)
+    for (X, Xinner) in zip(outputs, inner)
+        X === Xinner || copyto!(X, _copyToDeviceOf(X, Xinner))
+    end
+    return results isa SolveResult ? _withSolution(results, only(outputs)) :
+           Tuple(_withSolution(result, X) for (result, X) in zip(results, outputs))
+end
+
+# A result with another array holding the same solution (or eigenvector).
+_withSolution(r::SolveResult, X)::SolveResult =
+    SolveResult(X, r.status, r.residual, r.iterations, r.products, r.direction, r.negativeCount, r.factorizationError,
+                r.coreRank)
+_withEigenvector(r::EigenResult, w)::EigenResult =
+    EigenResult(r.λ, w, r.residual, r.status, r.iterations, r.products, r.negativeCount, r.factorizationError,
+                r.coreRank, r.bracket)
+
+# =============================================================================
+# Shared helpers (GPU safe)
+# =============================================================================
+
+(_zerosLike(proto, ::Type{T}, dims...)::AbstractArray{T}) where {T} = fill!(similar(proto, T, dims...), 0)
+
+_asMatrix(V::AbstractVector)::AbstractMatrix = reshape(V, :, 1)
+_asMatrix(V::AbstractMatrix)::AbstractMatrix = V
+
+# The wall sources W as a dense matrix of the solve's element type (nothing for
+# solve(q)): W itself when it is one, since it is only read, a converted copy
+# otherwise.
+function _columns(q::Quadratic, W)::Union{Nothing, AbstractMatrix}
+    W === nothing && return nothing
+    T = promote_type(eltype(q), eltype(W))
+    return (W isa DenseArray && eltype(W) === T) ? _asMatrix(W) : _copyAs(T, _asMatrix(W))
+end
+
+# The eigenpair certificate ‖Aw − λw‖/‖A‖ for a unit vector w.
+_eigenResidual(q::Quadratic, w, λ, normA)::Float64 = normA > 0 ? Float64(norm(applyA(q, w) .- λ .* w) / normA) : 0.0
+
+# Column norms and column inner products, one scalar per column on the host.
+_columnNorms(X::AbstractMatrix)::Vector{<:Real} = vec(Array(sqrt.(sum(abs2, X; dims = 1))))
+_columnDots(X::AbstractMatrix, Y::AbstractMatrix)::Vector = vec(Array(sum(conj.(X) .* Y; dims = 1)))
+
+# The Rayleigh quotient xᴴ(Ax) of a unit column x, from x and the product Ax.
+_rayleighQuotient(x::AbstractMatrix, Ax::AbstractMatrix)::Real = real(only(_columnDots(x, Ax)))
+
+# A host vector as a 1 × m row on the device of `like`, for scaling columns.
+_deviceRow(like, v::AbstractVector)::AbstractMatrix = _onDeviceOf(like, reshape(collect(v), 1, :))
+
+# Random starting vectors: drawn on the host (in Float64, then converted, so
+# that every precision sees the same numbers) and copied to the device.
+(_randomBlock(rng, proto, ::Type{T}, n, k)::AbstractMatrix{T}) where {T} =
+    _onDeviceOf(proto, T.(randn(rng, T <: Complex ? ComplexF64 : Float64, n, k)))
+
+# The residual of each column, its normwise backward error ‖eⱼ‖/(‖A‖‖xⱼ‖ + ‖rhsⱼ‖).
+function _residuals(E, X, normA, rhsNorms)::Vector{<:Real}
+    errorNorms = _columnNorms(E)
+    scales = normA .* _columnNorms(X) .+ rhsNorms
+    # A zero error is exact even when the scale is zero too (a zero column);
+    # non-finite solutions stay non-finite and are reported as singular.
+    return [iszero(e) ? zero(e) : e / scale for (e, scale) in zip(errorNorms, scales)]
+end
+
+# The errors E = rhs − A·X, computed from the components of q into E (which
+# must not alias X), of element type promote_type(eltype(q), eltype(X)). For
+# `solve(q)` (W = nothing) this is b − Dx − UC(Uᴴx + β), half the gradient of
+# q, in the factored form that keeps squared residuals exact, with the
+# diagonal's offsets as −D_t(x − o_t); for `solve(q, W)` it is W − AX.
+function _solveErrors!(E::AbstractMatrix, q::Quadratic, X::AbstractMatrix, W)::AbstractMatrix
+    W === nothing || return (applyA!(E, q, X); E .= W .- E)
+    if q.offsets !== nothing                             # −D_t(x − o_t): the offsets kept with x
+        fill!(E, 0)
+        foreach(part -> (E .-= part.d .* (X .- part.o)), q.offsets)
+    else
+        q.D === nothing ? fill!(E, 0) : (E .= .-q.D.diag .* X)
+    end
+    q.couplings === nothing || _applyCouplings!(E, q, X, -1)
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            ζ = _measure(q.layout, group, X) .+ group.β
+            _addFactorProduct!(E, q.layout, group, multiply(group.C, ζ), -1)
+        end
+    end
+    q.b === nothing || (E .+= q.b)
+    return E
+end
+
+# The right-hand side b − UCβ of solve(q), formed explicitly (iterative methods
+# and the scale of the residual only), into `rhs`.
+function _stationaryRightHandSide!(rhs::AbstractVector, q::Quadratic)::AbstractVector
+    q.b === nothing ? fill!(rhs, 0) : copyto!(rhs, q.b)
+    foreach(part -> (rhs .+= part.d .* part.o), something(q.offsets, ()))
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            _addFactorProduct!(rhs, q.layout, group, multiply(group.C, group.β), -1)
+        end
+    end
+    return rhs
+end
+
+# The |D| preconditioner as the vector of its inverse entries, or nothing.
+# With couplings these are the inverse entries of |D_T| from the factorization
+# P = T D_T Tᴴ at σ = 0, the preconditioner being T⁻ᴴ|D_T|⁻¹T⁻¹.
+function _diagonalPreconditioner(q::Quadratic, kind::Symbol, normA, factor = nothing)::Union{Nothing, AbstractVector}
+    (kind === :none || iszero(normA)) && return nothing
+    if factor === nothing
+        q.D === nothing && return nothing
+        magnitudes = abs.(q.D.diag)
+    else
+        magnitudes = abs.(factor.d)
+    end
+    return ifelse.(iszero.(magnitudes), inv(normA), inv.(magnitudes))
+end
+
+# Rank-dropping threshold of the orthonormalizations: a precision constant (the
+# level at which directions are numerically dependent), not a tolerance.
+(_dependenceThreshold(::Type{RealT})::RealT) where {RealT} = 100 * eps(RealT)
+
+# Orthonormalize the columns of X by SVQB (Stathopoulos and Wu 2002): scale the
+# columns to unit length, then with XᴴX = QΣQᴴ set X ← XQΣ^(−1/2), twice, for
+# orthogonality to working precision. Directions with Σᵢ ≤ threshold·max Σ are
+# numerically dependent and are dropped, so the result may have fewer columns.
+function _orthonormalize(X::AbstractMatrix)::AbstractMatrix
+    RealT = real(eltype(X))
+    threshold = _dependenceThreshold(RealT)
+    for pass in 1:2
+        size(X, 2) == 0 && break
+        norms = _columnNorms(X)
+        maximum(norms) > 0 || return X[:, 1:0]
+        scaling = [ν > 0 ? inv(ν) : zero(ν) for ν in norms]
+        σ, Q = hermitianEigen(Array(multiply(X', X)) .* scaling .* transpose(scaling))
+        keep = findall(>(threshold * maximum(σ)), σ)
+        X = multiply(X, _onDeviceOf(X, scaling .* Q[:, keep] ./ transpose(sqrt.(σ[keep]))))
+    end
+    return X
+end
+
+# Rayleigh–Ritz on a block V with orthonormal columns: the eigenpairs of the
+# projected matrix Vᴴ(AV), on the host.
+function _rayleighRitz(V::AbstractMatrix, AV::AbstractMatrix)::Tuple{Vector, Matrix}
+    H = Array(multiply(V', AV))
+    return hermitianEigen((H + H') / 2)
+end
+
+# =============================================================================
+# Direct methods: compression, the bordered system, inertia
+# =============================================================================
+
+# The structure the direct methods work with: the diagonal as a real vector
+# (zeros when absent) and the factored part with its core compressed to an
+# invertible diagonal, A = D + U Λ Uᴴ, from C = QΛQᴴ with the negligible
+# eigenvalues dropped: U ← UQ₊, β ← Q₊ᴴβ (design notes §9). This is exact:
+# (Uᴴx + β)ᴴC(Uᴴx + β) = (U₊ᴴx + β₊)ᴴΛ₊(U₊ᴴx + β₊). The core is block diagonal
+# over the factor groups, so each group is compressed on its own and keeps its
+# support; Λ stacks the groups' eigenvalues. Within a group the core is
+# decomposed per connected component of its pattern (`_coreDecomposition`): a
+# column that no off-diagonal entry joins to another needs no rotation, so U
+# keeps its stored entries exactly there, as for a core that is diagonal (one
+# term, or a weighted sum of rank-one terms) and for an objective's column that
+# shares a group with the terms of a Lagrangian.
+function _compress(q::Quadratic{T}, coreTolerance::Real)::_Compressed where {T}
+    RealT = real(T)
+    d = q.D === nothing ? _zerosLike(_prototype(q), RealT, q.n) : q.D.diag      # read only
+    # The compressed groups live where the factored part does.
+    like = q.lowRank === nothing ? _prototype(q) : first(q.lowRank).U
+    return _compress(q.layout, d, q.lowRank, _maxAbs(d), coreTolerance, _zerosLike(like, T, q.n, 0))
+end
+
+# The structure of q in the factor basis of P − σ = T D_T Tᴴ (design notes §9):
+# the diagonal is D_T (already shifted, so the bordered systems take σ = 0), and
+# group g's directions are T⁻¹E_gU_g on the closure of supp(g), with β_g and
+# C_g unchanged, so everything below applies unchanged. `normA` = normBound(q)
+# and `scale`, the row-sum bound on ‖D + Ξ‖ that serves as d_max, do not
+# depend on σ and are passed in, and so can the groups' rows rotated on the
+# pairs (`_groupOnPairs`), which do not depend on σ either.
+function _compress(q::Quadratic{T}, coreTolerance::Real, factor::_PointwiseFactor, normA, scale,
+                   onPairs = _groupsOnPairs(q, factor.pairs), workspace::Workspace = Workspace())::_Compressed where {T}
+    like = q.lowRank === nothing ? _prototype(q) : first(q.lowRank).U
+    groups = q.lowRank === nothing ? nothing :
+             [(U = _groupInFactorBasis(factor, closure, rows, workspace, g), β = group.β, C = group.C,
+               support = closure.support)
+              for (g, (group, closure, rows)) in enumerate(zip(q.lowRank, q.pointwise.closures, onPairs))]
+    return _compress(q.layout, factor.d, groups, scale, coreTolerance, _zerosLike(like, T, q.n, 0);
+                     normA, dMax = scale > 0 ? scale : normA, workspace)
+end
+
+# The compression of the groups (anything with fields U, β, C and support) next
+# to the real diagonal d. `pointwiseNorm` is the bound on the pointwise part that
+# enters normBound(q). `normA` and `dMax`, when given, replace the values
+# computed here (in the factor basis the Gram matrix of the transformed groups
+# is not that of the raw ones, and d_max is the scale of D + Ξ).
+function _compress(layout::BlockLayout, d, groups, pointwiseNorm, coreTolerance::Real,
+                   prototype::AbstractMatrix{T}; normA = nothing, dMax = nothing,
+                   workspace::Union{Nothing, Workspace} = nothing)::_Compressed where {T}
+    RealT = real(T)
+    TU = typeof(prototype)
+    if groups === nothing || sum(group -> size(group.U, 2), groups; init = 0) == 0
+        normA = something(normA, pointwiseNorm)
+        dMax = something(dMax, normA)
+        return _Compressed(layout, d, prototype, _CompressedGroup{TU, typeof(_zerosLike(prototype, T, 0))}[],
+                           _zerosLike(prototype, RealT, 0), RealT[], zero(RealT), normA, dMax)
+    end
+    # The same quantities as normBound(q), with the Gram matrix of the stacked U formed once.
+    decompositions = [_coreDecomposition(Array(group.C)) for group in groups]
+    normC = maximum(maximum(abs, values; init = zero(RealT)) for (values, _) in decompositions)
+    gram = _stackedGram(layout, groups)
+    normA = something(normA, pointwiseNorm + normC * max(RealT(last(hermitianEigen(gram)[1])), zero(RealT)))
+    dMax = something(dMax, _maxAbs(d) > 0 ? _maxAbs(d) : normA)
+
+    keeps = [findall(λ -> abs(λ) > coreTolerance * normC, values) for (values, _, _) in decompositions]
+    rawColumns = _groupColumns(groups)
+    compressedGroups = _CompressedGroup{TU, typeof(_zerosLike(prototype, T, 0))}[]
+    kept = Int[]                                         # the groups that keep columns
+    Λhost = RealT[]
+    for (g, group) in enumerate(groups)
+        (values, Q, pieces), keep = decompositions[g], keeps[g]
+        isempty(keep) && continue
+        if pieces !== nothing                            # several components, some rotated
+            U, β = _compressByPieces(group, pieces, keep, workspace, g)
+        elseif Q === nothing
+            U = length(keep) == length(values) ? group.U : group.U[:, keep]
+            β = length(keep) == length(values) ? group.β : group.β[keep]
+        else
+            Q₊device = _onDeviceOf(group.U, Q[:, keep])
+            U = workspace === nothing ? multiply(group.U, Q₊device) :       # into the caller's storage, per shift
+                multiply!(_scratch(workspace, (:compressedU, g), group.U, promote_type(eltype(group.U), eltype(Q₊device)),
+                                   size(group.U, 1), length(keep)), group.U, Q₊device)
+            β = multiply(Q₊device', group.β)
+        end
+        columns = length(Λhost)+1:length(Λhost)+length(keep)
+        append!(Λhost, RealT.(values[keep]))
+        push!(compressedGroups, _CompressedGroup(group.support, U, β, columns))
+        push!(kept, g)
+    end
+    # The Gram matrix of the stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block (Q₊ is block
+    # diagonal: a selection of columns for a diagonal core).
+    p = length(Λhost)
+    gram₊ = zeros(eltype(gram), p, p)
+    for (g, gk) in enumerate(kept), (h, hk) in enumerate(kept)
+        block = gram[rawColumns[gk], rawColumns[hk]]
+        Qh = decompositions[hk][2]
+        block = Qh === nothing ? block[:, keeps[hk]] : multiply(block, Qh[:, keeps[hk]])
+        Qg = decompositions[gk][2]
+        block = Qg === nothing ? block[keeps[gk], :] : multiply(Qg[:, keeps[gk]]', block)
+        gram₊[compressedGroups[g].columns, compressedGroups[h].columns] .= block
+    end
+    normU² = p == 0 ? zero(RealT) : max(RealT(last(hermitianEigen((gram₊ + gram₊') / 2)[1])), zero(RealT))
+    return _Compressed(layout, d, prototype, compressedGroups, _onDeviceOf(prototype, Λhost), Λhost,
+                       normU², normA, dMax)
+end
+
+# The eigendecomposition of a group's core per connected component of its
+# pattern (two columns are joined by a nonzero off-diagonal entry), as (values,
+# Q, pieces). A diagonal core, every column alone, gives (its diagonal,
+# nothing, nothing), and a connected one hermitianEigen's (values, Q, nothing),
+# both as before the components. Otherwise the values follow the components in
+# order of their first columns: the diagonal entry of a column alone, the
+# eigenvalues of a larger component in nondecreasing order. Q is then the
+# block-structured eigenvector matrix (unit columns for the columns alone), and
+# `pieces` lists, for each component, its columns, its eigenvectors (nothing
+# for a column alone) and the positions of its values.
+function _coreDecomposition(core::AbstractMatrix)::Tuple
+    RealT = real(eltype(core))
+    components = _coreComponents(core)
+    length(components) == size(core, 1) && return (real.(diag(core)), nothing, nothing)
+    length(components) == 1 && return (hermitianEigen(core)..., nothing)
+    values = RealT[]
+    Q = zeros(eltype(core), size(core)...)
+    pieces = Tuple{Vector{Int}, Union{Nothing, Matrix}, UnitRange{Int}}[]
+    for columns in components
+        positions = length(values)+1:length(values)+length(columns)
+        if length(columns) == 1
+            j = only(columns)
+            push!(values, real(core[j, j]))
+            Q[j, first(positions)] = 1
+            push!(pieces, (columns, nothing, positions))
+        else
+            λ, V = hermitianEigen(core[columns, columns])
+            append!(values, RealT.(λ))
+            Q[columns, positions] .= V
+            push!(pieces, (columns, Matrix(V), positions))
+        end
+    end
+    return values, Q, pieces
+end
+
+# The connected components of the pattern of a Hermitian core (on the host),
+# each a sorted list of columns, in order of their first columns.
+function _coreComponents(core::AbstractMatrix)::Vector{Vector{Int}}
+    r = size(core, 1)
+    root = collect(1:r)
+    function find(i)::Int
+        while root[i] != i
+            root[i] = root[root[i]]                      # path halving
+            i = root[i]
+        end
+        return i
+    end
+    for j in 1:r, i in j+1:r
+        iszero(core[i, j]) && continue
+        a, b = find(i), find(j)
+        a == b || (root[max(a, b)] = min(a, b))          # the smaller column stays the root
+    end
+    roots = [find(i) for i in 1:r]
+    return [findall(==(k), roots) for k in unique(roots)]
+end
+
+# U₊ and β₊ of a group whose core has several components (`_coreDecomposition`),
+# for the kept values `keep`: the column of a component of one column is
+# copied, exactly, and a larger component's columns are rotated by its kept
+# eigenvectors. U₊ goes into the caller's storage when there is a workspace.
+function _compressByPieces(group, pieces, keep, workspace, g)::Tuple{AbstractMatrix, AbstractVector}
+    T = promote_type(eltype(group.U), eltype(group.C))
+    rows = size(group.U, 1)
+    U = workspace === nothing ? similar(group.U, T, rows, length(keep)) :
+        _scratch(workspace, (:compressedU, g), group.U, T, rows, length(keep))
+    β = similar(group.β, T, length(keep))
+    kept = 0
+    for (columns, V, positions) in pieces
+        here = [i - first(positions) + 1 for i in keep if i in positions]
+        isempty(here) && continue
+        out = kept+1:kept+length(here)
+        if V === nothing
+            j = only(columns)
+            view(U, :, out) .= view(group.U, :, j:j)
+            view(β, out) .= view(group.β, j:j)
+        else
+            V₊ = _onDeviceOf(group.U, V[:, here])
+            multiply!(view(U, :, out), group.U[:, columns], V₊)
+            view(β, out) .= multiply(V₊', group.β[columns])
+        end
+        kept += length(here)
+    end
+    return U, β
+end
+
+# The stacked U₊ times a block of host coefficients (p × m), into `out` (n × m).
+function _factorTimes!(out::AbstractMatrix, compressed::_Compressed, coefficients::AbstractMatrix)::AbstractMatrix
+    (; layout, groups, d) = compressed
+    if length(groups) == 1 && size(only(groups).U, 1) == length(d)
+        return multiply!(out, only(groups).U, _onDeviceOf(out, coefficients))
+    end
+    fill!(out, 0)
+    for group in groups
+        _addFactorProduct!(out, layout, group, _onDeviceOf(out, coefficients[group.columns, :]), true)
+    end
+    return out
+end
+
+# The diagonal of U₊ΛU₊ᴴ, on the device.
+function _factorDiagonal(compressed::_Compressed)::AbstractVector
+    (; layout, groups, d, Λ) = compressed
+    diagonalOf(group)::AbstractVector = vec(sum(abs2.(group.U) .* transpose(view(Λ, group.columns)); dims = 2))
+    if length(groups) == 1 && size(only(groups).U, 1) == length(d)
+        return vec(sum(abs2.(only(groups).U) .* transpose(Λ); dims = 2))
+    end
+    out = _zerosLike(d, eltype(d), length(d))
+    for group in groups
+        part = diagonalOf(group)
+        for (rowsU, rows) in _sharedRuns(layout, group.support, _allBlocks(layout))
+            view(out, rows) .+= view(part, rowsU)
+        end
+    end
+    return out
+end
+
+# The rows S (global indices, on the host) of the stacked U₊, |S| × p on the host.
+function _factorRows(compressed::_Compressed, S)::Matrix
+    (; layout, groups, d) = compressed
+    if length(groups) == 1 && size(only(groups).U, 1) == length(d)
+        return Array(only(groups).U[S, :])
+    end
+    Shost = Array(S)
+    rows = zeros(eltype(compressed.prototype), length(Shost), length(compressed.Λhost))
+    for group in groups
+        positions, local₀ = _localRows(layout, group.support, Shost)
+        isempty(positions) && continue
+        rows[positions, group.columns] .= Array(group.U[local₀, :])
+    end
+    return rows
+end
+
+# For global indices on the host: the positions of those that lie in the
+# support's blocks, and their rows in the support's stacking.
+function _localRows(layout::BlockLayout, support, indices)::Tuple{Vector{Int}, Vector{Int}}
+    start = Dict{Int, Int}()
+    rows = 0
+    for k in support
+        start[k] = rows
+        rows += layout.sizes[k]
+    end
+    positions, local₀ = Int[], Int[]
+    for (position, i) in enumerate(indices)
+        k = searchsortedlast(layout.offsets, i - 1)
+        haskey(start, k) || continue
+        push!(positions, position)
+        push!(local₀, start[k] + i - layout.offsets[k])
+    end
+    return positions, local₀
+end
+
+# U₊ᴴ diag(w) U₊ over the stacked groups, on the host (p × p), from the scratch
+# blocks work_h = w .* U_h; blocks of groups with disjoint supports are zero.
+function _weightedGram(compressed::_Compressed, work)::Matrix
+    (; layout, groups, d) = compressed
+    if length(groups) == 1 && size(only(groups).U, 1) == length(d)
+        return Array(multiply(only(groups).U', only(work)))
+    end
+    p = length(compressed.Λhost)
+    G = zeros(eltype(compressed.prototype), p, p)
+    for g in eachindex(groups), h in g:length(groups)
+        runs = _sharedRuns(layout, groups[g].support, groups[h].support)
+        isempty(runs) && continue
+        block = fill!(similar(work[h], size(groups[g].U, 2), size(work[h], 2)), 0)
+        for (rowsG, rowsH) in runs
+            multiply!(block, view(groups[g].U, rowsG, :)', view(work[h], rowsH, :), true, true)
+        end
+        blockHost = Array(block)
+        G[groups[g].columns, groups[h].columns] .= blockHost
+        g == h || (G[groups[h].columns, groups[g].columns] .= blockHost')
+    end
+    return G
+end
+
+function _partition(compressed::_Compressed{RealT}, center::Real, threshold::Real)::_Partition where {RealT}
+    (; d) = compressed
+    small = abs.(d .- RealT(center)) .<= threshold
+    S = findall(small)
+    isempty(S) && return _Partition(small, S, zeros(eltype(compressed.prototype), 0, length(compressed.Λhost)),
+                                    RealT[])
+    return _Partition(small, S, _factorRows(compressed, S), Array(d[S]))
+end
+
+# The bordered system B of A − σI. The coordinates of S stay in the system;
+# those of S̄ are eliminated through the diagonal. With η = Λζ, stationarity
+# (D − σ)x + Uη = rhs and ζ = Uᴴx + β become
+#
+#     [ D_S − σ   U_S                          ] [ x_S ]   [ rhs_S                      ]
+#     [ U_Sᴴ      −(Λ⁻¹ + U_S̄ᴴ(D_S̄ − σ)⁻¹U_S̄)  ] [ η   ] = [ −(U_S̄ᴴ(D_S̄ − σ)⁻¹rhs_S̄ + β) ]
+#
+# and x_S̄ = (D_S̄ − σ)⁻¹(rhs_S̄ − U_S̄ η): the system of the plan, made Hermitian.
+# U is the stacked U₊ of the factor groups; its weighted Gram matrix is formed
+# from the pairs of groups whose supports share blocks.
+# B is the Schur complement onto (S, core) of H = [D − σ, U; Uᴴ, −Λ⁻¹], whose
+# other Schur complement is A − σI, so by Haynsworth's inertia additivity
+# (supportingMaterial.tex)
+#
+#     #{eigenvalues of A below σ} = #{i ∈ S̄: dᵢ < σ} + i₋(B) − i₊(Λ),
+#
+# and A − σI is singular exactly when B is. No division by a small dᵢ − σ ever
+# happens. B is equilibrated by a congruence with a diagonal of powers of two,
+# which introduces no rounding and changes neither the solution (rescaled back)
+# nor the inertia.
+_borderedSystem(compressed::_Compressed, σ::Real, threshold::Real, workspace::Workspace = Workspace();
+                forSolving::Bool = true)::_BorderedSystem =
+    _borderedSystem(compressed, σ, _partition(compressed, σ, threshold), workspace; forSolving)
+
+function _borderedSystem(compressed::_Compressed{RealT}, σ::Real, part::_Partition,
+                         workspace::Workspace = Workspace(); forSolving::Bool = true)::_BorderedSystem where {RealT}
+    (; layout, d, groups, Λhost) = compressed
+    T = eltype(compressed.prototype)
+    σ = RealT(σ)
+    inverseDiagonal = forSolving ? _scratch(workspace, :inverseDiagonal, d, RealT, length(d)) : nothing
+    forSolving && (inverseDiagonal .= ifelse.(part.small, zero(RealT), inv.(d .- σ)))
+    negativeRest = mapreduce((dᵢ, inS) -> !inS & (dᵢ < σ), +, d, part.small; init = 0)
+    m, p = length(part.S), length(Λhost)
+    B = zeros(T, m + p, m + p)
+    for i in 1:m
+        B[i, i] = part.dS[i] - σ
+    end
+    if p > 0
+        B[1:m, m+1:m+p] .= part.US
+        B[m+1:m+p, 1:m] .= part.US'
+        # U_S̄ᴴ(D_S̄ − σ)⁻¹U_S̄ through the scratch blocks (D_S̄ − σ)⁻¹U_S̄.
+        work = [_scratch(workspace, (:weightedGroup, g), group.U, eltype(group.U), size(group.U)...)
+                for (g, group) in enumerate(groups)]
+        for (group, scratch) in zip(groups, work)
+            if forSolving
+                scratch .= _supportRows(inverseDiagonal, layout, group.support) .* group.U
+            else
+                scratch .= ifelse.(_supportRows(part.small, layout, group.support), zero(T),
+                                   group.U ./ (_supportRows(d, layout, group.support) .- σ))
+            end
+        end
+        weightedGram = _weightedGram(compressed, work)
+        core = view(B, m+1:m+p, m+1:m+p)
+        core .= .-(weightedGram .+ weightedGram') ./ 2
+        for i in 1:p
+            core[i, i] -= inv(Λhost[i])
+        end
+    end
+    equilibration = _equilibration(B)
+    B .= equilibration .* B .* transpose(equilibration)
+    return _BorderedSystem(inverseDiagonal, part.S, B, equilibration, negativeRest)
+end
+
+# Powers of two ≈ 1/√(maxⱼ |Bᵢⱼ|), so that the equilibrated B has entries of order one.
+function _equilibration(B::AbstractMatrix{T})::Vector{real(T)} where {T}
+    RealT = real(T)
+    scaling = ones(RealT, size(B, 1))
+    for i in axes(B, 1)
+        largest = maximum(abs, view(B, i, :))
+        if largest > 0 && isfinite(largest)
+            scaling[i] = RealT(2)^(-fld(exponent(largest), 2))
+        end
+    end
+    return scaling
+end
+
+# The number of eigenvalues of A below the shift of `system`, with i₋(B) from a
+# Bunch–Kaufman factorization of B (Sylvester's law of inertia).
+function _inertiaCount(compressed::_Compressed, system::_BorderedSystem)::Int
+    negativeB = isempty(system.B) ? 0 : hermitianInertia(system.B)[2]
+    return system.negativeRest + negativeB - count(>(0), compressed.Λhost)
+end
+
+_inertiaCount(compressed::_Compressed, σ::Real, threshold::Real, workspace::Workspace = Workspace())::Int =
+    _inertiaCount(compressed, _borderedSystem(compressed, σ, threshold, workspace; forSolving = false))
+
+# Solve (A − σI) X = rhs (offsets = false), or the stationarity system with the
+# groups' offsets β (offsets = true, solve(q)), through the bordered system of
+# the shift, into X (which must not alias rhs; element type that of rhs and the
+# factored part promoted), with the factored correction formed in workspace
+# storage. Throws SingularException when the small system is singular.
+function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed, system::_BorderedSystem,
+                         rhs::AbstractMatrix, offsets::Bool, workspace::Workspace)::AbstractMatrix
+    (; layout, groups, Λhost) = compressed
+    (; inverseDiagonal, S, B, equilibration) = system
+    m, p = length(S), length(Λhost)
+    X .= inverseDiagonal .* rhs                          # (D_S̄ − σ)⁻¹ rhs_S̄, zero on S
+    m + p == 0 && return X
+    smallRhs = zeros(promote_type(eltype(rhs), eltype(B)), m + p, size(rhs, 2))
+    m > 0 && (smallRhs[1:m, :] .= Array(rhs[S, :]))
+    for group in groups
+        top = _measure(layout, group, X)
+        offsets && (top .+= group.β)
+        smallRhs[m .+ group.columns, :] .= .-Array(top)
+    end
+    solution = equilibration .* solveLU(B, equilibration .* smallRhs)
+    if p > 0
+        correction = _scratch(workspace, :factorTimes, X, promote_type(eltype(compressed.prototype),
+                                                                       eltype(solution)), size(X)...)
+        X .= X .- inverseDiagonal .* _factorTimes!(correction, compressed, solution[m+1:m+p, :])
+    end
+    m > 0 && (view(X, S, :) .+= _onDeviceOf(rhs, solution[1:m, :]))
+    return X
+end
+
+# The maps of the factor basis of P − σ = T D_T Tᴴ: right-hand sides go in by
+# T⁻¹, solutions come back by T⁻ᴴ (x = T⁻ᴴz); T and Tᴴ serve the Lanczos
+# congruence. Each is the identity without couplings (no factorization).
+_applyTInverse(::Nothing, q, X)::AbstractVecOrMat = X
+_applyTInverse(factor::_PointwiseFactor, q, X)::AbstractVecOrMat = _transform(factor, q.pointwise, X, :inverse)
+_applyTInverseAdjoint(::Nothing, q, Z)::AbstractVecOrMat = Z
+_applyTInverseAdjoint(factor::_PointwiseFactor, q, Z)::AbstractVecOrMat = _transform(factor, q.pointwise, Z, :inverseAdjoint)
+_applyT(factor::_PointwiseFactor, q, Z)::AbstractVecOrMat = _transform(factor, q.pointwise, Z, :multiply)
+_applyTAdjoint(factor::_PointwiseFactor, q, X)::AbstractVecOrMat = _transform(factor, q.pointwise, X, :adjoint)
+
+# Σⱼ|Ξᵢⱼ| for every row: Gershgorin radii of the pointwise part.
+function _couplingRadii(q::Quadratic{T})::AbstractVector{real(T)} where {T}
+    radii = fill!(similar(_prototype(q), real(T), q.n), 0)
+    for x in something(q.couplings, ())
+        view(radii, x.globalRows) .+= abs.(x.ξ)
+        view(radii, x.globalCols) .+= abs.(x.ξ)
+    end
+    return radii
+end
+
+# =============================================================================
+# The shifted systems of the direct methods
+# =============================================================================
+
+# The shifted systems A − σ of one call of a direct method (design notes §9),
+# from which its counts, brackets and solves come. What does not depend on the
+# shift is computed once: the compression, the scales, and with couplings the
+# pairs' eigendecompositions and the groups' rows rotated on the pairs. Three
+# cases, by the pointwise part P = D + Ξ:
+#
+# - no couplings: q's compression holds at every shift, the bordered systems
+#   take the shift σ, and T is the identity (no factorization);
+# - pairs only: the factorization at 0 gives P − σ = T(D_T − σ)Tᴴ at every
+#   shift, so q is compressed once, in its factor basis, and the bordered
+#   systems take σ;
+# - larger components: P − σ is factored at each shift and q compressed in that
+#   factor basis, where the bordered systems take 0 (D_T is already shifted).
+#
+# In the first two cases `fixed` holds the factorization (nothing without
+# couplings) and the compression. `method` is a DirectSolve or a DirectEigen,
+# for smallDiagonal, coreTolerance and pointwise; `workspace` holds the storage
+# of the bordered systems and solves.
+function _ShiftedSystems(q::Quadratic{T}, method, workspace::Workspace)::_ShiftedSystems where {T}
+    RealT = real(T)
+    if q.pointwise === nothing
+        compressed = _compress(q, method.coreTolerance)
+        return _ShiftedSystems(q, method, workspace, nothing, nothing, (nothing, compressed), compressed.normA,
+                               zero(RealT), compressed.dMax, Ref(0.0), Ref(length(compressed.Λhost)))
+    end
+    pairs = _pairEigen(q, workspace)
+    onPairs = _groupsOnPairs(q, pairs, workspace)
+    normA, scale = normBound(q), _pointwiseNorm(q)
+    factorizationError = Ref(0.0)
+    fixed = nothing
+    coreRank = Ref(-1)                                   # known at the first compression
+    if _shiftInvariant(q)
+        factor = _factorPointwise(q, zero(RealT), method.pointwise; pairs, workspace)
+        factorizationError[] = factor.backwardError
+        fixed = (factor, _compress(q, method.coreTolerance, factor, normA, scale, onPairs, workspace))
+        coreRank[] = length(last(fixed).Λhost)
+    end
+    return _ShiftedSystems(q, method, workspace, pairs, onPairs, fixed, normA, scale, scale > 0 ? scale : normA,
+                           factorizationError, coreRank)
+end
+
+# Coordinates with |dᵢ − σ| below this stay in the bordered systems (S).
+_threshold(systems::_ShiftedSystems)::Real = systems.method.smallDiagonal * systems.dMax
+
+# The structure at the shift σ: the factorization (nothing without couplings),
+# the compression in its factor basis, and the shift its bordered systems take.
+# Where P − σ is factored at every shift, both live in `workspace` until the
+# next shift that uses it: the systems' own for the shifts that are solved
+# with, a workspace of its own for the counts (`_countBelow`), which happen
+# while such a shift is still in use.
+function _shifted(systems::_ShiftedSystems, σ,
+                  workspace::Workspace = systems.workspace)::Tuple{Union{Nothing, _PointwiseFactor}, _Compressed, Real}
+    systems.fixed === nothing || return (systems.fixed..., σ)
+    (; q, method) = systems
+    factor = _factorPointwise(q, σ, method.pointwise; pairs = systems.pairs, workspace)
+    systems.factorizationError[] = max(systems.factorizationError[], factor.backwardError)
+    compressed = _compress(q, method.coreTolerance, factor, systems.normA, systems.scale, systems.onPairs, workspace)
+    systems.coreRank[] = length(compressed.Λhost)
+    return factor, compressed, zero(σ)
+end
+
+# The number of eigenvalues of A below σ.
+function _countBelow(systems::_ShiftedSystems, σ)::Int
+    _, compressed, σᵦ = _shifted(systems, σ, _subWorkspace(systems.workspace, :count))
+    return _inertiaCount(compressed, σᵦ, _threshold(systems), systems.workspace)
+end
+
+# The bordered system of `compressed` at the shift σᵦ, for solving.
+_solvingSystem(systems::_ShiftedSystems, compressed, σᵦ)::_BorderedSystem =
+    _borderedSystem(compressed, σᵦ, _threshold(systems), systems.workspace)
+
+# (A − σ)X = rhs into X (which must not alias rhs) through the bordered system
+# of `compressed` at the shift, with the groups' offsets β when `offsets`
+# (solve(q)): right-hand sides go into the factor basis by T⁻¹ and solutions
+# come back by T⁻ᴴ, both in workspace storage.
+function _shiftedSolve!(X, factor, compressed, system, q, rhs, offsets::Bool, workspace::Workspace)::AbstractMatrix
+    factor === nothing && return _borderedSolve!(X, compressed, system, rhs, offsets, workspace)
+    Z = _transform!(_scratch(workspace, :factorBasisRhs, rhs, _transformEltype(factor, rhs), size(rhs)...),
+                    factor, q.pointwise, rhs, :inverse, workspace)
+    Zsolution = _scratch(workspace, :factorBasisSolution, Z, _solveEltype(compressed, Z), size(Z)...)
+    return _transform!(X, factor, q.pointwise, _borderedSolve!(Zsolution, compressed, system, Z, offsets, workspace),
+                       :inverseAdjoint, workspace)
+end
+
+# The element types of a bordered solve and of a shifted solve with the
+# right-hand side `rhs`.
+_solveEltype(compressed::_Compressed, T::Type)::Type = promote_type(T, eltype(compressed.prototype))
+_solveEltype(compressed::_Compressed, rhs::AbstractArray)::Type = _solveEltype(compressed, eltype(rhs))
+_shiftedEltype(factor, compressed, rhs)::Type = factor === nothing ? _solveEltype(compressed, rhs) :
+    _transformEltype(factor, _solveEltype(compressed, _transformEltype(factor, rhs)))
+
+# The initial bracket of λ_min. Below: Weyl, min dᵢ − max(0, −min Λ)·‖U‖², with
+# Gershgorin for D + Ξ in place of min dᵢ where P is factored at each shift.
+# Above: the smallest Rayleigh quotient of a coordinate vector, dᵢ + (UΛUᴴ)ᵢᵢ
+# (Ξ has no diagonal), and, where the compression holds at every shift, by
+# interlacing the (1 + p₊)-th smallest dᵢ, p₊ the number of positive Λᵢ.
+function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
+    q = systems.q
+    RealT = real(eltype(q))
+    if systems.fixed !== nothing
+        compressed = last(systems.fixed)
+        (; d, Λhost, normU²) = compressed
+        lo = minimum(d) - max(zero(RealT), -minimum(Λhost)) * normU²
+        hi = minimum(d .+ _factorDiagonal(compressed))
+        positiveCore = count(>(0), Λhost)
+        positiveCore < q.n && (hi = min(hi, _kthSmallest(d, positiveCore + 1)))
+        return lo, hi
+    end
+    raw = _compress(q, systems.method.coreTolerance)
+    d = q.D === nothing ? _zerosLike(_prototype(q), RealT, q.n) : q.D.diag
+    lo = minimum(d .- _couplingRadii(q)) - max(zero(RealT), -minimum(raw.Λhost; init = zero(RealT))) * raw.normU²
+    hi = minimum(d .+ _factorDiagonal(raw))
+    return lo, hi
+end
+
+# =============================================================================
+# Helpers of the direct eigenvalue method: bisection, inverse iteration
+# =============================================================================
+
+# Bisection where every count factors P − σ (components larger than pairs),
+# accelerated by Rayleigh quotient iteration (design notes, Performance and
+# audit, Phase 1). Each factorization serves twice: its count moves the
+# bracket [lo, hi] (count 0 at lo, at least 1 at hi), and a solve with it,
+# y = (A − σ)⁻¹w, gives the next vector w ← y/‖y‖ and the next shift, the
+# Rayleigh quotient ρ = σ + Re(yᴴw)/‖y‖² of y. That quotient comes from the
+# structured solve, since (A − σ)y = w, rather than from a product with A,
+# which rounds at ε‖A‖ (10⁹ on graded subset sum). ρ is the next shift when it
+# lies inside the bracket, and the bisection point otherwise. Once ρ settles,
+# two counts at ρ ∓ δ, 2δ within the resolution, close the bracket bisection
+# would end with; if either disagrees, the search carries on from the bracket
+# they leave. The certificate is bisection's: count 0 below and at least 1
+# above, within the resolution. Returns the bracket, the number of counts and
+# the last vector, a start for inverse iteration.
+function _acceleratedBisection(systems::_ShiftedSystems, lo, hi, rng)::Tuple{Real, Real, Int, AbstractMatrix}
+    (; q, method, workspace) = systems
+    T, RealT = eltype(q), real(eltype(q))
+    tolerance = RealT(method.tolerance)
+    resolution(x...)::Real = tolerance * max(maximum(abs, x), systems.dMax)
+    w = _randomBlock(rng, _prototype(q), T, q.n, 1)
+    w ./= norm(w)
+    ρ = nothing
+    counts = 0
+    while hi - lo > resolution(lo, hi) && counts < method.maxBisections
+        σ = (ρ !== nothing && lo < ρ < hi) ? ρ : _bisectionPoint(lo, hi)
+        (σ <= lo || σ >= hi) && break                    # no representable point inside
+        factor, compressed, σᵦ = _shifted(systems, σ)
+        system = _solvingSystem(systems, compressed, σᵦ)
+        _inertiaCount(compressed, system) == 0 ? (lo = σ) : (hi = σ)
+        counts += 1
+        y = try
+            next = _otherIterate(workspace, :rayleighIterate, w, _shiftedEltype(factor, compressed, w))
+            _shiftedSolve!(next, factor, compressed, system, q, w, false, workspace)
+        catch err
+            err isa SingularException || rethrow()
+            nothing                                      # σ is an eigenvalue to rounding
+        end
+        yNorm = y === nothing ? zero(RealT) : RealT(norm(y))      # (scaled: ‖y‖² can under- or overflow)
+        if !(isfinite(yNorm) && yNorm > 0)
+            ρ = nothing
+            continue
+        end
+        y ./= yNorm
+        ρ = σ + real(only(_columnDots(y, w))) / yNorm             # yᴴw/‖y‖², y now normalized
+        w = y
+        δ = RealT(0.45) * resolution(ρ)
+        abs(ρ - σ) <= δ || continue
+        for σc in (ρ - δ, ρ + δ)                         # settled: certify around ρ
+            lo < σc < hi || continue
+            _countBelow(systems, σc) == 0 ? (lo = σc) : (hi = σc)
+            counts += 1
+        end
+    end
+    return lo, hi, counts, w
+end
+
+# Of the two workspace arrays that `role` alternates between for the iterates
+# of a method, the one that is not `current`: the next iterate is solved from
+# the current one into it.
+function _otherIterate(workspace::Workspace, role, current, ::Type{T})::AbstractArray{T} where {T}
+    first = _scratch(workspace, (role, 1), current, T, size(current)...)
+    return first === current ? _scratch(workspace, (role, 2), current, T, size(current)...) : first
+end
+
+# Move x by step, doubling the step, while `wrong(x)` holds.
+function _widen(x, step, wrong)::Real
+    while wrong(x)
+        x += step
+        step *= 2
+    end
+    return x
+end
+
+# The next point to test in the bracket [lo, hi]: zero first when the bracket
+# contains it (the sign of λ_min is what matters most), geometric midpoints
+# while the bracket spans more than a factor of two (so eigenvalues of any
+# magnitude take a similar number of steps), and arithmetic midpoints after.
+function _bisectionPoint(lo, hi)::Real
+    lo < 0 < hi && return zero(lo)
+    0 < lo && 2lo < hi && return sqrt(lo) * sqrt(hi)
+    hi < 0 && 2hi > lo && return -(sqrt(-lo) * sqrt(-hi))
+    return (lo + hi) / 2
+end
+
+# The k-th smallest entry of a real vector (counting multiplicity), by k masked
+# minima: reductions only, so it runs on the device.
+function _kthSmallest(d::AbstractVector{RealT}, k::Integer)::RealT where {RealT}
+    value = minimum(d)
+    while count(<=(value), d) < k
+        value = minimum(ifelse.(d .> value, d, RealT(Inf)))
+    end
+    return value
+end
+
+# Inverse iteration with the shift σ just below the bracket, through the
+# bordered system of A − σI (so a σ close to some dᵢ is handled like a small
+# diagonal entry), from `start` or a random vector. After the first step the
+# contamination by other eigenvectors is about (λ − σ)/(λ₂ − σ), which can be
+# well above ε for close eigenvalues; each further step multiplies it by the
+# same factor. The shift is lowered further if the system is exactly singular.
+# With couplings each step solves in the factor basis at the shift,
+# w′ = T⁻ᴴ(bordered solve)(T⁻¹w), and the residual is taken on the raw q.
+function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng; start = nothing)::Tuple{AbstractVector, Float64, Int}
+    (; q, method, workspace) = systems
+    T, RealT = eltype(q), real(eltype(q))
+    target = RealT(method.tolerance) * max(abs(λ), systems.dMax)
+    gap = max(hi - lo, target, floatmin(RealT))
+    if start === nothing                                 # a random unit start
+        start = _randomBlock(rng, _prototype(q), T, q.n, 1)
+        start ./= norm(start)
+    end
+    products = 0
+    for attempt in 0:20
+        σ = lo - gap * RealT(4)^attempt
+        factor, compressed, σᵦ = _shifted(systems, σ)
+        system = _solvingSystem(systems, compressed, σᵦ)
+        w = start
+        residual = RealT(Inf)
+        try
+            for step in 1:max(method.inverseIterations, 1)
+                next = _otherIterate(workspace, :inverseIterate, w, _shiftedEltype(factor, compressed, w))
+                w = _shiftedSolve!(next, factor, compressed, system, q, w, false, workspace)
+                w ./= norm(w)
+                all(isfinite, w) || throw(SingularException(0))
+                Aw = applyA!(_scratch(workspace, :product, w, promote_type(T, eltype(w)), size(w)...), q, w)
+                residual = norm(Aw .= Aw .- λ .* w)                # ‖Aw − λw‖
+                products += 1
+                residual <= target && break
+            end
+        catch err
+            err isa SingularException || rethrow()
+            continue
+        end
+        # The last iterate: inverse iteration does not get worse, and on graded
+        # problems every residual sits at the ε‖A‖ floor of applyA, so residuals
+        # cannot rank the iterates. (Copied out of the workspace.)
+        return copy(vec(w)), Float64(residual / systems.normA), products
+    end
+    error("inverse iteration failed: the shifted systems stayed singular")
+end
+
+# No factored part: A = D, so λ = min dᵢ with the coordinate vector δᵢ; or, with
+# pairs only, A = P = T D_T Tᴴ with T unitary, so λ = min of D_T with T⁻ᴴδᵢ.
+function _diagonalEigen(q::Quadratic{T}, compressed::_Compressed{RealT}, factor = nothing,
+                        factorizationError = 0.0)::EigenResult where {T, RealT}
+    (; d, normA) = compressed
+    λ, i = findmin(d)
+    w = _zerosLike(_prototype(q), T, q.n)
+    fill!(view(w, i:i), 1)
+    if factor !== nothing                                # the eigenvector of the pair: T⁻ᴴδᵢ = Qδᵢ
+        w = _applyTInverseAdjoint(factor, q, w)
+        w ./= norm(w)
+    end
+    return EigenResult(λ, w, _eigenResidual(q, w, λ, normA), :converged, 0, 1, count(<(0), d), factorizationError, 0,
+                       (λ, λ))
+end
+
+# No diagonal: A = UΛUᴴ has rank at most p. With the thin decomposition
+# U = QΓVᴴ (from the Gram matrix UᴴU = VΓ²Vᴴ), A = Q(ΓVᴴΛVΓ)Qᴴ, so the nonzero
+# eigenvalues are those of the small matrix ΓVᴴΛVΓ; if rank(U) < n, zero is
+# an eigenvalue too, with eigenvectors orthogonal to the range of U.
+function _factoredEigen(q::Quadratic{T}, compressed::_Compressed{RealT}, method::DirectEigen,
+                        rng)::EigenResult where {T, RealT}
+    (; Λhost, normA) = compressed
+    γ², V = hermitianEigen(_stackedGram(compressed.layout, compressed.groups))
+    keep = findall(>(RealT(method.coreTolerance) * maximum(γ²)), γ²)
+    γ = sqrt.(γ²[keep])
+    Vk = V[:, keep]
+    coefficients = Vk ./ transpose(γ)
+    Q = _factorTimes!(similar(compressed.prototype, promote_type(eltype(compressed.prototype), eltype(coefficients)),
+                              q.n, size(coefficients, 2)), compressed, coefficients)
+    core = multiply(Vk', Λhost .* Vk)
+    θ, Y = hermitianEigen(γ .* ((core + core') / 2) .* transpose(γ))
+    negativeCount = count(<(0), θ)
+    if length(keep) < q.n && first(θ) >= 0
+        λ = zero(RealT)
+        w = _projectOut(_randomBlock(rng, _prototype(q), T, q.n, 1), Q)
+    else
+        λ = RealT(first(θ))
+        w = multiply(Q, _onDeviceOf(Q, Y[:, 1:1]))
+    end
+    w = vec(w ./ norm(w))
+    return EigenResult(λ, w, _eigenResidual(q, w, λ, normA), :converged, 0, 1, negativeCount, 0.0, length(Λhost),
+                       (λ, λ))
+end
+
+# =============================================================================
+# Helpers of preconditioned Lanczos
+# =============================================================================
+
+# The start: an orthonormal block of `blockSize` columns (at most n), the warm
+# start when given, filled up with random vectors orthogonal to it, rotated to
+# its Ritz vectors by Rayleigh–Ritz (a larger warm start is reduced to its
+# lowest `blockSize` Ritz vectors). Returns the Ritz vectors, their Ritz values
+# and the number of products taken.
+function _startBlock(q::Quadratic{T}, blockSize, warmStart, rng)::Tuple{AbstractMatrix, AbstractVector, Int} where {T}
+    proto = _prototype(q)
+    target = min(blockSize, q.n)
+    X = warmStart === nothing ? _zerosLike(proto, T, q.n, 0) :
+        _orthonormalize(_copyAs(T, _asMatrix(warmStart)))
+    for attempt in 1:5
+        size(X, 2) >= target && break
+        X = hcat(X, _orthonormalize(_projectOut(_randomBlock(rng, proto, T, q.n, target - size(X, 2)), X)))
+    end
+    θ, Y = _rayleighRitz(X, applyA(q, X))
+    keep = min(target, size(Y, 2))
+    return multiply(X, _onDeviceOf(X, Y[:, 1:keep])), θ[1:keep], size(X, 2)
+end
+
+# Project the columns of V out of the span of the orthonormal block X (twice).
+function _projectOut(V, X)::AbstractMatrix
+    for pass in 1:2
+        V = V .- multiply(X, multiply(X', V))
+    end
+    return V
+end
+
+# The congruence F of a Lanczos run at the shift σ (σRun below): x = F x̃ and
+# N = Fᴴ(A − σ)F, with the residual mapped back by (A − σ)x = F⁻ᴴNx̃. Without
+# couplings F = M^(−1/2) is a diagonal, `scaling` (nothing for M = I), so
+# Fᴴ = F and F⁻ᴴ = F⁻¹. With couplings F = T⁻ᴴ max(|D_T|, floor)^(−1/2) from
+# the factorization P − σ = T D_T Tᴴ, `scaling` being that inverse square root.
+_scaled(::Nothing, X)::AbstractVecOrMat = X
+_scaled(s, X)::AbstractVecOrMat = s .* X
+_unscaled(::Nothing, X)::AbstractVecOrMat = X
+_unscaled(s, X)::AbstractVecOrMat = X ./ s
+
+# x = F x̃, x̃ = F⁻¹x, and F⁻ᴴ.
+_fromTilde(F::_Congruence, X̃)::AbstractMatrix =
+    F.factor === nothing ? _scaled(F.scaling, X̃) : _applyTInverseAdjoint(F.factor, F.q, F.scaling .* X̃)
+_toTilde(F::_Congruence, X)::AbstractMatrix =
+    F.factor === nothing ? _unscaled(F.scaling, X) : _applyTAdjoint(F.factor, F.q, X) ./ F.scaling
+_residualMap(F::_Congruence, Ỹ)::AbstractMatrix =
+    F.factor === nothing ? _unscaled(F.scaling, Ỹ) : _applyT(F.factor, F.q, Ỹ ./ F.scaling)
+
+# N X̃ = Fᴴ(A − σ)F X̃ (one product with A per column). The intermediate blocks
+# live in the workspace; the result is new, as it joins the basis's image NV.
+function _applyN(F::_Congruence, X̃, workspace::Workspace)::AbstractMatrix
+    if F.factor === nothing
+        X = F.scaling === nothing ? X̃ :
+            (_scratch(workspace, :lanczosX, X̃, promote_type(eltype(F.scaling), eltype(X̃)), size(X̃)...) .=
+                 F.scaling .* X̃)
+    else
+        scaled = _scratch(workspace, :lanczosScaled, X̃, promote_type(eltype(F.scaling), eltype(X̃)), size(X̃)...)
+        scaled .= F.scaling .* X̃
+        X = _transform!(_scratch(workspace, :lanczosX, X̃, _transformEltype(F.factor, scaled), size(X̃)...),
+                        F.factor, F.q.pointwise, scaled, :inverseAdjoint, workspace)
+    end
+    AX = applyA!(_scratch(workspace, :lanczosProduct, X, promote_type(eltype(F.q), eltype(X)), size(X)...), F.q, X)
+    F.factor === nothing || return _shiftedInFactorBasis(F, AX, X, workspace)
+    return F.scaling === nothing ? AX .- F.σ .* X : F.scaling .* (AX .- F.σ .* X)
+end
+
+# F.scaling .* T⁻¹(AX − σX), the coupled case of `_applyN`.
+function _shiftedInFactorBasis(F::_Congruence, AX, X, workspace::Workspace)::AbstractMatrix
+    shifted = _scratch(workspace, :lanczosShifted, AX, promote_type(eltype(AX), typeof(F.σ), eltype(X)), size(AX)...)
+    shifted .= AX .- F.σ .* X
+    Z = _transform!(_scratch(workspace, :lanczosFactorBasis, AX, _transformEltype(F.factor, shifted), size(AX)...),
+                    F.factor, F.q.pointwise, shifted, :inverse, workspace)
+    return F.scaling .* Z
+end
+
+# One run of block Lanczos with full reorthogonalization on the Hermitian
+# operator `applyN`, from the block X̃₀: the basis V, its image NV and the
+# projected matrix VᴴNV are extended block by block. The run ends when the
+# lowest Ritz pair has converged (‖Nx̃ − θx̃‖ ≤ innerTolerance·|θ|, or to the
+# rounding level), when the Krylov space is invariant (the next block vanishes
+# to the rounding level), or at krylovDimension. With `exhaustive`, only the
+# last two end it. Returns the lowest Ritz pair (θ, x̃, Nx̃), the lowest
+# blockSize Ritz vectors, and the number of products. V and NV grow in
+# workspace buffers, exactly as `hcat` would form them.
+function _lanczosRun(applyN, X̃₀, method::PreconditionedLanczos, workspace::Workspace = Workspace();
+                     exhaustive::Bool)::Tuple{Real, AbstractMatrix, AbstractMatrix, AbstractMatrix, Int}
+    RealT = real(eltype(X̃₀))
+    V = _orthonormalize(X̃₀)
+    NV = applyN(V)
+    products = size(V, 2)
+    projected = Array(multiply(V', NV))
+    projected = (projected + projected') / 2
+    newest = NV
+    while true
+        values, G = hermitianEigen(projected)                # Ritz values and coefficients
+        θ₁ = values[1]
+        g = _onDeviceOf(V, G[:, 1:1])
+        x̃, Nx̃ = multiply(V, g), multiply(NV, g)
+        rounding = _dependenceThreshold(RealT) * maximum(abs, values)    # relative to ‖N‖
+        converged = norm(Nx̃ .- θ₁ .* x̃) <= max(method.innerTolerance * abs(θ₁), rounding)
+        full = size(V, 2) + method.blockSize > method.krylovDimension
+        # The next block: N times the newest block, orthogonal to the basis;
+        # columns that vanish to the rounding level mean an invariant subspace.
+        next = nothing
+        if !full && (exhaustive || !converged)
+            next = _projectOut(newest, V)
+            alive = findall(>(rounding), _columnNorms(next))
+            next = isempty(alive) ? nothing : _orthonormalize(next[:, alive])
+            next !== nothing && size(next, 2) == 0 && (next = nothing)
+        end
+        if next === nothing
+            ritzVectors = multiply(V, _onDeviceOf(V, G[:, 1:min(method.blockSize, size(G, 2))]))
+            return θ₁, x̃, Nx̃, ritzVectors, products
+        end
+        Nnext = applyN(next)
+        products += size(next, 2)
+        VᴴNnext = Array(multiply(V', Nnext))
+        nextᴴNnext = Array(multiply(next', Nnext))
+        projected = [projected VᴴNnext; VᴴNnext' (nextᴴNnext + nextᴴNnext') / 2]
+        V = _appendColumns(workspace, :krylovBasis, V, next)
+        NV = _appendColumns(workspace, :krylovImage, NV, Nnext)
+        newest = Nnext
+    end
+end
+
+# [V next] as `hcat` forms it (the promoted element type, the same values), as
+# a view of a workspace buffer that `role` keeps per element type and grows by
+# doubling: V is the run's first block, which is copied in, or already a view
+# of that buffer. Its columns are contiguous, so products read the view as
+# they would the matrix.
+function _appendColumns(workspace::Workspace, role, V::AbstractMatrix, next::AbstractMatrix)::AbstractMatrix
+    T = promote_type(eltype(V), eltype(next))
+    n, k, b = size(V, 1), size(V, 2), size(next, 2)
+    key = (role, T, typeof(_storage(next)).name.wrapper)
+    buffer = get(workspace.arrays, key, nothing)
+    inBuffer = buffer !== nothing && V isa SubArray && parent(V) === buffer
+    if buffer === nothing || size(buffer, 1) != n || size(buffer, 2) < k + b
+        grown = similar(_storage(next), T, n, max(k + b, 2 * (buffer === nothing ? 0 : size(buffer, 2))))
+        copyto!(view(grown, :, 1:k), V)
+        workspace.arrays[key] = buffer = grown
+    elseif !inBuffer
+        copyto!(view(buffer, :, 1:k), V)
+    end
+    copyto!(view(buffer, :, k+1:k+b), next)
+    return view(buffer, :, 1:k+b)
+end

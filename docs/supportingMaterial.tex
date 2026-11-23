@@ -1,0 +1,373 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{bm}
+\usepackage{mathtools}
+\usepackage{enumitem}
+\usepackage[colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue]{hyperref}
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newtheorem{example}{Example}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\DeclareMathOperator{\In}{In}
+\DeclareMathOperator{\sign}{sign}
+\DeclareMathOperator{\spn}{span}
+\DeclareMathOperator{\diag}{diag}
+\newcommand{\C}{\mathbb{C}}
+
+\title{Supporting Material: Sylvester's Law of Inertia}
+\author{Companion to \texttt{subsetSum.tex}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent
+The definiteness checks of the dual solvers never need eigenvalues themselves, only their signs: whether $\bm{A}_{\bm{\lambda}}\succeq\bm{0}$, and how many eigenvalues lie below a shift $\sigma$.
+They obtain these signs from transformed matrices: the preconditioned operator $\bm{M}^{-1/2}(\bm{A} - \sigma)\bm{M}^{-1/2}$ of the Lanczos method, and the Schur complements of the direct method.
+Both transformations are congruences, $\bm{A}\mapsto\bm{T}^{\dagger}\bm{A}\bm{T}$, and Sylvester's law of inertia says that congruence preserves exactly the signs of the eigenvalues.
+Section~\ref{sec:sylvester} builds up to the law from two lemmas of linear algebra; Section~\ref{sec:lanczos} applies it to preconditioned Lanczos, and Section~\ref{sec:haynsworth} derives Haynsworth's inertia additivity, the basis of the direct count.
+Throughout, $\bm{x}^{\dagger}$ is the conjugate transpose; for real data read $\bm{x}^{\intercal}$ and ``symmetric'' for ``Hermitian''.
+
+\section{Sylvester's law of inertia}
+\label{sec:sylvester}
+
+\begin{definition}[Inertia]
+Let $\bm{A}\in\C^{n\times n}$ be Hermitian, $\bm{A} = \bm{A}^{\dagger}$.
+Its quadratic form $\bm{x}\mapsto\bm{x}^{\dagger}\bm{A}\bm{x}$ is real-valued.
+The \emph{inertia} of $\bm{A}$ is the triple
+$$
+  \In\left(\bm{A}\right) = \left(i_{+}\left(\bm{A}\right), i_{-}\left(\bm{A}\right), i_{0}\left(\bm{A}\right)\right)
+$$
+of the numbers of positive, negative and zero eigenvalues of $\bm{A}$, counted with multiplicity, so $i_{+} + i_{-} + i_{0} = n$.
+\end{definition}
+
+\noindent
+We use one fact without proof, the spectral theorem: a Hermitian $\bm{A}$ factors as $\bm{A} = \bm{Q}\bm{\Lambda}\bm{Q}^{\dagger}$ with $\bm{Q}$ unitary and $\bm{\Lambda} = \diag\left(\lambda_{1}, \dots, \lambda_{n}\right)$ real.
+Writing $\bm{z} = \bm{Q}^{\dagger}\bm{x}$ for the coordinates of $\bm{x}$ in the orthonormal eigenvector basis $\bm{q}_{1}, \dots, \bm{q}_{n}$,
+\begin{equation}
+  \bm{x}^{\dagger}\bm{A}\bm{x} = \sum_{i}\lambda_{i}\left|z_{i}\right|^{2},
+  \qquad
+  \lVert\bm{x}\rVert^{2} = \sum_{i}\left|z_{i}\right|^{2}.
+  \label{eq:spectralForm}
+\end{equation}
+
+\begin{definition}[Congruence]
+Hermitian matrices $\bm{A}$ and $\tilde{\bm{A}}$ are \emph{congruent} if $\tilde{\bm{A}} = \bm{T}^{\dagger}\bm{A}\bm{T}$ for an invertible $\bm{T}$.
+Congruence is the change of variables $\bm{x} = \bm{T}\bm{z}$ in the quadratic form: $\bm{x}^{\dagger}\bm{A}\bm{x} = \bm{z}^{\dagger}\tilde{\bm{A}}\bm{z}$.
+\end{definition}
+
+\noindent
+Unlike a similarity $\bm{T}^{-1}\bm{A}\bm{T}$, a congruence changes the eigenvalues: $\bm{T} = 2\bm{I}$ multiplies them all by four.
+What it keeps is the subject of this section.
+The first lemma is pure linear algebra.
+
+\begin{lemma}[Dimension of an intersection]
+\label{lem:intersection}
+Subspaces $\mathcal{V}, \mathcal{W}\subseteq\C^{n}$ satisfy $\dim\left(\mathcal{V}\cap\mathcal{W}\right)\geq\dim\mathcal{V} + \dim\mathcal{W} - n$.
+In particular, if $\dim\mathcal{V} + \dim\mathcal{W} > n$, then $\mathcal{V}\cap\mathcal{W}$ contains a nonzero vector.
+\end{lemma}
+
+\begin{proof}
+Take a basis $\bm{f}_{1}, \dots, \bm{f}_{k}$ of $\mathcal{V}\cap\mathcal{W}$ and extend it to a basis $\bm{f}_{1}, \dots, \bm{f}_{k}, \bm{g}_{1}, \dots, \bm{g}_{p}$ of $\mathcal{V}$ and to a basis $\bm{f}_{1}, \dots, \bm{f}_{k}, \bm{h}_{1}, \dots, \bm{h}_{m}$ of $\mathcal{W}$.
+The $k + p + m$ vectors together span $\mathcal{V} + \mathcal{W}$, and they are independent: if $\sum\xi_{i}\bm{f}_{i} + \sum\psi_{j}\bm{g}_{j} + \sum\omega_{l}\bm{h}_{l} = \bm{0}$, then $\sum\omega_{l}\bm{h}_{l}$ lies in $\mathcal{V}$ and in $\mathcal{W}$, so it is a combination of the $\bm{f}_{i}$, and since the $\bm{f}_{i}$ and $\bm{h}_{l}$ are independent all $\omega_{l} = 0$; then all $\xi_{i}$ and $\psi_{j}$ vanish because the $\bm{f}_{i}$ and $\bm{g}_{j}$ are independent.
+Hence $\dim\mathcal{V} + \dim\mathcal{W} - \dim\left(\mathcal{V}\cap\mathcal{W}\right) = \left(k + p\right) + \left(k + m\right) - k = \dim\left(\mathcal{V} + \mathcal{W}\right)\leq n$.
+\end{proof}
+
+\noindent
+The second lemma counts positive eigenvalues using the quadratic form alone, without mentioning eigenvalues; this is what lets the count survive a change of variables.
+
+\begin{definition}
+A subspace $\mathcal{V}$ is \emph{positive} for $\bm{A}$ if $\bm{x}^{\dagger}\bm{A}\bm{x} > 0$ for every nonzero $\bm{x}\in\mathcal{V}$, and \emph{negative} if $\bm{x}^{\dagger}\bm{A}\bm{x} < 0$ for every nonzero $\bm{x}\in\mathcal{V}$.
+\end{definition}
+
+\begin{lemma}[Positive subspaces count positive eigenvalues]
+\label{lem:positive}
+For Hermitian $\bm{A}$,
+$$
+  i_{+}\left(\bm{A}\right) = \max\left\{\dim\mathcal{V} : \mathcal{V}\text{ is positive for }\bm{A}\right\}.
+$$
+\end{lemma}
+
+\begin{proof}
+Order the eigenvalues so that $\lambda_{1}, \dots, \lambda_{p} > 0\geq\lambda_{p+1}, \dots, \lambda_{n}$, with $p = i_{+}\left(\bm{A}\right)$.
+
+\emph{The maximum is at least $p$.}
+Let $\mathcal{V}_{+} = \spn\left\{\bm{q}_{1}, \dots, \bm{q}_{p}\right\}$.
+A nonzero $\bm{x}\in\mathcal{V}_{+}$ has coordinates $z_{i} = 0$ for $i > p$ and some $z_{i}\neq 0$ with $i\leq p$, so by Eq.~\eqref{eq:spectralForm} $\bm{x}^{\dagger}\bm{A}\bm{x} = \sum_{i\leq p}\lambda_{i}\left|z_{i}\right|^{2} > 0$.
+So $\mathcal{V}_{+}$ is positive, of dimension $p$.
+
+\emph{The maximum is at most $p$.}
+Let $\mathcal{V}$ be positive, and let $\mathcal{W} = \spn\left\{\bm{q}_{p+1}, \dots, \bm{q}_{n}\right\}$, of dimension $n - p$.
+Every $\bm{x}\in\mathcal{W}$ has $\bm{x}^{\dagger}\bm{A}\bm{x} = \sum_{i > p}\lambda_{i}\left|z_{i}\right|^{2}\leq 0$.
+If $\dim\mathcal{V} > p$, then $\dim\mathcal{V} + \dim\mathcal{W} > n$, and Lemma~\ref{lem:intersection} gives a nonzero $\bm{x}\in\mathcal{V}\cap\mathcal{W}$, for which $\bm{x}^{\dagger}\bm{A}\bm{x}$ would be both positive and nonpositive.
+Hence $\dim\mathcal{V}\leq p$.
+\end{proof}
+
+\begin{corollary}
+\label{cor:negative}
+$i_{-}\left(\bm{A}\right)$ is the largest dimension of a negative subspace for $\bm{A}$, and $i_{0}\left(\bm{A}\right) = \dim\ker\bm{A}$.
+\end{corollary}
+
+\begin{proof}
+The eigenvalues of $-\bm{A}$ are those of $\bm{A}$ with signs flipped, so $i_{-}\left(\bm{A}\right) = i_{+}\left(-\bm{A}\right)$, and a subspace is negative for $\bm{A}$ exactly when it is positive for $-\bm{A}$; apply Lemma~\ref{lem:positive} to $-\bm{A}$.
+The kernel of $\bm{A} = \bm{Q}\bm{\Lambda}\bm{Q}^{\dagger}$ is spanned by the $\bm{q}_{i}$ with $\lambda_{i} = 0$.
+\end{proof}
+
+\noindent
+The third lemma is the only place where the congruence enters.
+
+\begin{lemma}[Congruence carries positive subspaces]
+\label{lem:carry}
+Let $\bm{T}$ be invertible and $\tilde{\bm{A}} = \bm{T}^{\dagger}\bm{A}\bm{T}$.
+If $\mathcal{V}$ is positive for $\tilde{\bm{A}}$, then $\bm{T}\mathcal{V} = \left\{\bm{T}\bm{x} : \bm{x}\in\mathcal{V}\right\}$ is positive for $\bm{A}$, and $\dim\bm{T}\mathcal{V} = \dim\mathcal{V}$.
+\end{lemma}
+
+\begin{proof}
+A nonzero vector of $\bm{T}\mathcal{V}$ is $\bm{T}\bm{x}$ with $\bm{x}\in\mathcal{V}$ nonzero (if $\bm{x} = \bm{0}$ then $\bm{T}\bm{x} = \bm{0}$), and $\left(\bm{T}\bm{x}\right)^{\dagger}\bm{A}\left(\bm{T}\bm{x}\right) = \bm{x}^{\dagger}\tilde{\bm{A}}\bm{x} > 0$.
+An invertible $\bm{T}$ maps a basis of $\mathcal{V}$ to independent vectors, so $\dim\bm{T}\mathcal{V} = \dim\mathcal{V}$.
+\end{proof}
+
+\begin{theorem}[Sylvester's law of inertia \cite{sylvester1852,hornJohnson2013}]
+\label{thm:sylvester}
+If $\bm{A}$ is Hermitian and $\bm{T}$ is invertible, then
+$$
+  \In\left(\bm{T}^{\dagger}\bm{A}\bm{T}\right) = \In\left(\bm{A}\right).
+$$
+\end{theorem}
+
+\begin{proof}
+Let $\tilde{\bm{A}} = \bm{T}^{\dagger}\bm{A}\bm{T}$, which is Hermitian.
+Take a positive subspace $\mathcal{V}$ for $\tilde{\bm{A}}$ of the largest dimension, $i_{+}(\tilde{\bm{A}})$ by Lemma~\ref{lem:positive}.
+By Lemma~\ref{lem:carry}, $\bm{T}\mathcal{V}$ is positive for $\bm{A}$ with the same dimension, so Lemma~\ref{lem:positive} for $\bm{A}$ gives $i_{+}(\tilde{\bm{A}})\leq i_{+}\left(\bm{A}\right)$.
+The relation is symmetric, $\bm{A} = \left(\bm{T}^{-1}\right)^{\dagger}\tilde{\bm{A}}\,\bm{T}^{-1}$, so the same argument gives $i_{+}\left(\bm{A}\right)\leq i_{+}(\tilde{\bm{A}})$, and the two are equal.
+Since $-\tilde{\bm{A}} = \bm{T}^{\dagger}\left(-\bm{A}\right)\bm{T}$, the same holds for $i_{-} = i_{+}\left(-\,\cdot\,\right)$, and then $i_{0} = n - i_{+} - i_{-}$ agrees too.
+\end{proof}
+
+\begin{corollary}[Kernels]
+\label{cor:kernel}
+$\ker\left(\bm{T}^{\dagger}\bm{A}\bm{T}\right) = \bm{T}^{-1}\ker\bm{A}$.
+\end{corollary}
+
+\begin{proof}
+$\bm{T}^{\dagger}$ is invertible, so $\bm{T}^{\dagger}\bm{A}\bm{T}\bm{x} = \bm{0}$ exactly when $\bm{A}\left(\bm{T}\bm{x}\right) = \bm{0}$, that is when $\bm{T}\bm{x}\in\ker\bm{A}$.
+\end{proof}
+
+\noindent
+Inertia is in fact everything congruence keeps:
+
+\begin{proposition}
+\label{prop:complete}
+Hermitian $\bm{A}$ and $\tilde{\bm{A}}$ are congruent if and only if $\In(\bm{A}) = \In(\tilde{\bm{A}})$.
+\end{proposition}
+
+\begin{proof}
+``Only if'' is Theorem~\ref{thm:sylvester}.
+For ``if'', write $\bm{A} = \bm{Q}\bm{\Lambda}\bm{Q}^{\dagger}$ with the eigenvalues ordered positive, negative, zero, and let $\bm{G} = \diag\left(g_{i}\right)$ with $g_{i} = \left|\lambda_{i}\right|^{-1/2}$ for $\lambda_{i}\neq 0$ and $g_{i} = 1$ otherwise.
+Then $\left(\bm{Q}\bm{G}\right)^{\dagger}\bm{A}\left(\bm{Q}\bm{G}\right) = \bm{G}\bm{\Lambda}\bm{G} = \diag\left(\bm{I}_{i_{+}}, -\bm{I}_{i_{-}}, \bm{0}_{i_{0}}\right)$, a matrix determined by the inertia alone.
+Doing the same for $\tilde{\bm{A}}$ gives the same matrix, and composing one congruence with the inverse of the other shows $\bm{A}$ and $\tilde{\bm{A}}$ congruent.
+\end{proof}
+
+\begin{remark}[Magnitudes]
+Congruence keeps the signs but not the sizes of the eigenvalues; Ostrowski's theorem \cite{ostrowski1959} bounds the change: ordering eigenvalues increasingly, $\lambda_{k}\left(\bm{T}^{\dagger}\bm{A}\bm{T}\right) = \omega_{k}\lambda_{k}\left(\bm{A}\right)$ with $\omega_{k}$ between the smallest and largest eigenvalues of $\bm{T}^{\dagger}\bm{T}$.
+For the preconditioner of Section~\ref{sec:lanczos}, $\bm{T} = \bm{M}^{-1/2}$ and $\bm{T}^{\dagger}\bm{T} = \bm{M}^{-1}$, so each eigenvalue is rescaled by a factor between $1/\lambda_{\max}\left(\bm{M}\right)$ and $1/\lambda_{\min}\left(\bm{M}\right)$: the sign is exact, the size only bounded, which is why the algorithm recovers the eigenvalue of $\bm{A}$ by a Rayleigh quotient.
+\end{remark}
+
+\begin{example}[The negative branch of subset sum]
+\label{ex:twoByTwo}
+For $\bm{s} = \left(10, 1\right)$ and $\bm{\lambda} = \left(-80, 8\right)$, the example of \texttt{subsetSum.tex} with dual value $-16$,
+$$
+  \bm{A}_{\bm{\lambda}} = \left[\bm{\lambda}\right] + \bm{s}\bm{s}^{\intercal} = \begin{bmatrix} 20 & 10 \\ 10 & 9\end{bmatrix},
+$$
+with $\det\bm{A}_{\bm{\lambda}} = 80$ and trace $29$, hence eigenvalues $\left(29\pm\sqrt{521}\right)/2\approx 3.09,\ 25.91$ and inertia $\left(2, 0, 0\right)$, although $\left[\bm{\lambda}\right]$ itself has inertia $\left(1, 1, 0\right)$.
+Take the preconditioner $\bm{M} = \left|\left[\bm{\lambda}\right]\right| = \diag\left(80, 8\right)$ and $\bm{T} = \bm{M}^{-1/2}$:
+$$
+  \bm{N} = \bm{M}^{-1/2}\bm{A}_{\bm{\lambda}}\bm{M}^{-1/2} = \begin{bmatrix} 1/4 & \sqrt{10}/8 \\ \sqrt{10}/8 & 9/8\end{bmatrix}
+  = \begin{bmatrix} -1 & 0 \\ 0 & 1\end{bmatrix} + \bm{s}_{0}\bm{s}_{0}^{\intercal},
+  \quad \bm{s}_{0} = \bm{M}^{-1/2}\bm{s} = \left(\tfrac{\sqrt{5}}{2}, \tfrac{1}{2\sqrt{2}}\right).
+$$
+Now $\det\bm{N} = 9/32 - 10/64 = 1/8 > 0$ and the trace is $11/8 > 0$, so both eigenvalues are positive (about $0.098$ and $1.277$): the same inertia as $\bm{A}_{\bm{\lambda}}$, as Theorem~\ref{thm:sylvester} requires, with different eigenvalues.
+Lowering $\lambda_{1}$ past the wall $\lambda_{1}^{\ast} = -s_{1}^{2}/\left(1 + s_{2}^{2}/\lambda_{2}\right) = -800/9$ makes $\det\bm{A}_{\bm{\lambda}} = \lambda_{2}\left(\left(1 + s_{2}^{2}/\lambda_{2}\right)\lambda_{1} + s_{1}^{2}\right)$ negative, and $\det\bm{N} = \det\bm{A}_{\bm{\lambda}}/\det\bm{M}$ changes sign with it.
+\end{example}
+
+\section{Application: preconditioned Lanczos}
+\label{sec:lanczos}
+
+\noindent
+The algorithm follows Morgan and Scott \cite{morganScott1993}.
+Let $\bm{A}$ be Hermitian with eigenvalues $\lambda_{1}\leq\dots\leq\lambda_{n}$, let $\bm{M}\succ 0$ be Hermitian (in the code, the diagonal $\left|\bm{D} - \sigma\right|$), and let $\rho\left(\bm{x}\right) = \bm{x}^{\dagger}\bm{A}\bm{x}/\bm{x}^{\dagger}\bm{x}$ be the Rayleigh quotient.
+By the spectral theorem $\bm{M} = \bm{Q}_{\bm{M}}\bm{\Gamma}\bm{Q}_{\bm{M}}^{\dagger}$ with $\bm{\Gamma}\succ 0$, so $\bm{M}^{\pm 1/2} = \bm{Q}_{\bm{M}}\bm{\Gamma}^{\pm 1/2}\bm{Q}_{\bm{M}}^{\dagger}$ are Hermitian and invertible.
+By Eq.~\eqref{eq:spectralForm}, $\rho\left(\bm{x}\right) = \sum\lambda_{i}\left|z_{i}\right|^{2}/\sum\left|z_{i}\right|^{2}$ is a weighted average of the eigenvalues, so $\lambda_{1}\leq\rho\left(\bm{x}\right)\leq\lambda_{n}$.
+Vectors in the preconditioned coordinates carry a tilde, $\tilde{\bm{x}} = \bm{M}^{1/2}\bm{x}$.
+
+\begin{proposition}[The preconditioned operator]
+\label{prop:preconditioned}
+Let $\sigma$ be real and $\bm{N}_{\sigma} = \bm{M}^{-1/2}\left(\bm{A} - \sigma\bm{I}\right)\bm{M}^{-1/2}$. Then
+\begin{gather*}
+  i_{-}\left(\bm{N}_{\sigma}\right) = \#\left\{i : \lambda_{i} < \sigma\right\},
+  \qquad
+  i_{0}\left(\bm{N}_{\sigma}\right) = \#\left\{i : \lambda_{i} = \sigma\right\},
+  \\
+  \ker\bm{N}_{\sigma} = \bm{M}^{1/2}\ker\left(\bm{A} - \sigma\bm{I}\right).
+\end{gather*}
+\end{proposition}
+
+\begin{proof}
+$\bm{N}_{\sigma} = \bm{T}^{\dagger}\left(\bm{A} - \sigma\bm{I}\right)\bm{T}$ with $\bm{T} = \bm{M}^{-1/2}$ invertible, and the eigenvalues of $\bm{A} - \sigma\bm{I}$ are $\lambda_{i} - \sigma$.
+Apply Theorem~\ref{thm:sylvester} and Corollary~\ref{cor:kernel}, with $\bm{T}^{-1} = \bm{M}^{1/2}$.
+\end{proof}
+
+\noindent
+The preconditioner can therefore change how fast the lowest eigenvector of $\bm{N}_{\sigma}$ is found, but never how many eigenvalues of $\bm{A}$ lie below $\sigma$.
+The shift update of the algorithm moves $\sigma$ to the Rayleigh quotient of $\bm{A}$ at the vector the Lanczos run returns.
+
+\begin{proposition}[The shift update]
+\label{prop:update}
+Let $\bm{x}_{0}\neq\bm{0}$, $\sigma = \rho\left(\bm{x}_{0}\right)$, and let $\mathcal{X}$ be a subspace containing $\tilde{\bm{x}}_{0} = \bm{M}^{1/2}\bm{x}_{0}$.
+Let $\theta = \min\left\{\tilde{\bm{x}}^{\dagger}\bm{N}_{\sigma}\tilde{\bm{x}} : \tilde{\bm{x}}\in\mathcal{X}, \lVert\tilde{\bm{x}}\rVert = 1\right\}$, attained at $\tilde{\bm{x}}$, and $\bm{x} = \bm{M}^{-1/2}\tilde{\bm{x}}$. Then:
+\begin{enumerate}[label=(\roman*)]
+  \item $\theta\leq 0$ and $\rho\left(\bm{x}\right) = \sigma + \theta/\lVert\bm{x}\rVert^{2}\leq\sigma$: the shifts never increase;
+  \item $\rho\left(\bm{x}\right)\geq\lambda_{1}$: they never pass the minimum eigenvalue;
+  \item if $\mathcal{X} = \C^{n}$, then $\theta = 0$ if and only if $\sigma = \lambda_{1}$: the minimum eigenvalue is the only fixed point.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+(i) Since $\tilde{\bm{x}}_{0}\in\mathcal{X}$,
+$$
+  \theta\leq\frac{\tilde{\bm{x}}_{0}^{\dagger}\bm{N}_{\sigma}\tilde{\bm{x}}_{0}}{\lVert\tilde{\bm{x}}_{0}\rVert^{2}}
+  = \frac{\bm{x}_{0}^{\dagger}\left(\bm{A} - \sigma\bm{I}\right)\bm{x}_{0}}{\lVert\tilde{\bm{x}}_{0}\rVert^{2}}
+  = \left(\rho\left(\bm{x}_{0}\right) - \sigma\right)\frac{\lVert\bm{x}_{0}\rVert^{2}}{\lVert\tilde{\bm{x}}_{0}\rVert^{2}} = 0.
+$$
+For the minimizer, $\bm{x}^{\dagger}\left(\bm{A} - \sigma\bm{I}\right)\bm{x} = \tilde{\bm{x}}^{\dagger}\bm{N}_{\sigma}\tilde{\bm{x}} = \theta$, which divided by $\lVert\bm{x}\rVert^{2}$ is $\rho\left(\bm{x}\right) - \sigma$.
+(ii) Every Rayleigh quotient lies in $\left[\lambda_{1}, \lambda_{n}\right]$.
+(iii) For $\mathcal{X} = \C^{n}$, $\theta$ is the smallest eigenvalue of $\bm{N}_{\sigma}$, and $\sigma\geq\lambda_{1}$ by (ii) applied to $\bm{x}_{0}$.
+If $\sigma > \lambda_{1}$, Proposition~\ref{prop:preconditioned} gives $i_{-}\left(\bm{N}_{\sigma}\right)\geq 1$, so $\theta < 0$.
+If $\sigma = \lambda_{1}$, no eigenvalue of $\bm{A}$ lies below $\sigma$, so $i_{-}\left(\bm{N}_{\sigma}\right) = 0$ and $\theta\geq 0$, hence $\theta = 0$ by (i).
+\end{proof}
+
+\noindent
+In the algorithm $\mathcal{X}$ is a Krylov space, not all of $\C^{n}$.
+The last lemma says when a Krylov space is as good as $\C^{n}$ for the smallest eigenvalue, and why the structured preconditioner makes it so in a few steps.
+
+\begin{lemma}[Krylov spaces of a Hermitian matrix]
+\label{lem:krylov}
+Let $\bm{N}$ be Hermitian with distinct eigenvalues $\theta_{1} < \dots < \theta_{m}$ and orthogonal projectors $\bm{P}_{j}$ onto their eigenspaces, and let $\bm{x}\in\C^{n}$.
+The Krylov space $\mathcal{K} = \spn\left\{\bm{x}, \bm{N}\bm{x}, \bm{N}^{2}\bm{x}, \dots\right\}$ equals $\spn\left\{\bm{P}_{j}\bm{x} : \bm{P}_{j}\bm{x}\neq\bm{0}\right\}$.
+It therefore has dimension at most $m$, reached after at most $m$ steps, and the eigenvalues of $\bm{N}$ restricted to $\mathcal{K}$ (the Ritz values once $\mathcal{K}$ is invariant) are exactly the $\theta_{j}$ with $\bm{P}_{j}\bm{x}\neq\bm{0}$.
+\end{lemma}
+
+\begin{proof}
+$\bm{x} = \sum_{j}\bm{P}_{j}\bm{x}$, so $\bm{N}^{k}\bm{x} = \sum_{j}\theta_{j}^{k}\bm{P}_{j}\bm{x}$ lies in the span of the $\bm{P}_{j}\bm{x}$.
+Conversely, the Lagrange polynomial $\ell_{j}\left(t\right) = \prod_{i\neq j}\left(t - \theta_{i}\right)/\left(\theta_{j} - \theta_{i}\right)$ has $\ell_{j}\left(\bm{N}\right)\bm{x} = \sum_{i}\ell_{j}\left(\theta_{i}\right)\bm{P}_{i}\bm{x} = \bm{P}_{j}\bm{x}$, a combination of $\bm{x}, \dots, \bm{N}^{m-1}\bm{x}$.
+The nonzero $\bm{P}_{j}\bm{x}$ are mutually orthogonal eigenvectors of $\bm{N}$ with eigenvalues $\theta_{j}$, which gives the dimension and the eigenvalues on $\mathcal{K}$.
+\end{proof}
+
+\noindent
+Two consequences explain the design of the algorithm.
+\emph{First}, a start vector with a nonzero component in the lowest eigenspace of $\bm{N}_{\sigma}$, which a random vector has with probability one, gives a Krylov space that finds $\lambda_{\min}\left(\bm{N}_{\sigma}\right)$ once it is invariant; Proposition~\ref{prop:update}(iii) then applies as if $\mathcal{X} = \C^{n}$.
+A start vector that is itself an eigenvector of $\bm{N}_{\sigma}$ has a one-dimensional, already invariant Krylov space, which is why the algorithm confirms convergence with a run from fresh random directions.
+\emph{Second}, with $\bm{M} = \left|\bm{D} - \sigma\right|$ for $\bm{A} = \bm{D} + \bm{U}\bm{C}\bm{U}^{\dagger}$ of rank $r$ in its factored part,
+$\bm{N}_{\sigma} = \sign\left(\bm{D} - \sigma\right) + \bm{M}^{-1/2}\bm{U}\bm{C}\bm{U}^{\dagger}\bm{M}^{-1/2}$
+is a signature matrix $\bm{J}$ (diagonal, entries $\pm 1$) plus a matrix $\bm{L}$ of rank $r$ (when no entry of $\left|\bm{D} - \sigma\right|$ is floored).
+Let $\mathcal{E}_{\pm}$ be the eigenspaces of $\bm{J}$ for $\pm 1$, of dimensions $p_{\pm}$ with $p_{+} + p_{-} = n$.
+Every $\bm{x}\in\mathcal{E}_{+}\cap\ker\bm{L}$ has $\bm{N}_{\sigma}\bm{x} = \bm{x}$, and $\dim\left(\mathcal{E}_{+}\cap\ker\bm{L}\right)\geq p_{+} + \left(n - r\right) - n = p_{+} - r$ by Lemma~\ref{lem:intersection}; likewise $-1$ is an eigenvalue of multiplicity at least $p_{-} - r$.
+That accounts for $n - 2r$ eigenvalues, so at most $2r$ others remain, and $\bm{N}_{\sigma}$ has at most $2r + 2$ distinct eigenvalues (each floored entry can add one), and by Lemma~\ref{lem:krylov} every Krylov space becomes invariant within $2r + 2$ steps, whatever the shift: four for subset sum ($r = 1$), and two when $\sigma$ lies below every $\lambda_{k}$, where $\bm{N}_{\sigma} = \bm{I} + \bm{s}_{\sigma}\bm{s}_{\sigma}^{\intercal}$ with $\bm{s}_{\sigma} = \bm{M}^{-1/2}\bm{s}$.
+
+\section{Haynsworth's inertia additivity}
+\label{sec:haynsworth}
+
+\noindent
+The direct method counts eigenvalues below a shift without computing any; the tool is Sylvester's law applied to a block factorization.
+
+\begin{lemma}[Block factorization]
+\label{lem:block}
+Let $\bm{H} = \begin{bmatrix}\bm{H}_{11} & \bm{H}_{12} \\ \bm{H}_{12}^{\dagger} & \bm{H}_{22}\end{bmatrix}$ be Hermitian with $\bm{H}_{11}$ invertible, and let $\bm{H}/\bm{H}_{11} = \bm{H}_{22} - \bm{H}_{12}^{\dagger}\bm{H}_{11}^{-1}\bm{H}_{12}$ be the Schur complement of $\bm{H}_{11}$. Then
+$$
+  \bm{H} = \bm{F}^{\dagger}\begin{bmatrix}\bm{H}_{11} & \bm{0} \\ \bm{0} & \bm{H}/\bm{H}_{11}\end{bmatrix}\bm{F},
+  \qquad
+  \bm{F} = \begin{bmatrix}\bm{I} & \bm{H}_{11}^{-1}\bm{H}_{12} \\ \bm{0} & \bm{I}\end{bmatrix}.
+$$
+\end{lemma}
+
+\begin{proof}
+$\bm{H}_{11}^{-1}$ is Hermitian because $\bm{H}_{11}$ is, so $\bm{F}^{\dagger} = \begin{bmatrix}\bm{I} & \bm{0} \\ \bm{H}_{12}^{\dagger}\bm{H}_{11}^{-1} & \bm{I}\end{bmatrix}$.
+Multiplying out, the middle factor times $\bm{F}$ is $\begin{bmatrix}\bm{H}_{11} & \bm{H}_{12} \\ \bm{0} & \bm{H}/\bm{H}_{11}\end{bmatrix}$, and $\bm{F}^{\dagger}$ times that is $\begin{bmatrix}\bm{H}_{11} & \bm{H}_{12} \\ \bm{H}_{12}^{\dagger} & \bm{H}_{12}^{\dagger}\bm{H}_{11}^{-1}\bm{H}_{12} + \bm{H}/\bm{H}_{11}\end{bmatrix} = \bm{H}$.
+\end{proof}
+
+\begin{theorem}[Haynsworth \cite{haynsworth1968}]
+\label{thm:haynsworth}
+Under the assumptions of Lemma~\ref{lem:block},
+$$
+  \In\left(\bm{H}\right) = \In\left(\bm{H}_{11}\right) + \In\left(\bm{H}/\bm{H}_{11}\right).
+$$
+\end{theorem}
+
+\begin{proof}
+$\bm{F}$ is invertible (block triangular with identity blocks), so by Theorem~\ref{thm:sylvester} $\bm{H}$ has the inertia of the block-diagonal middle factor, whose eigenvalues are those of $\bm{H}_{11}$ together with those of $\bm{H}/\bm{H}_{11}$.
+\end{proof}
+
+\begin{corollary}[Counting eigenvalues of a diagonal plus low-rank matrix]
+\label{cor:count}
+Let $\bm{A} = \bm{D} + \bm{U}\bm{\Lambda}\bm{U}^{\dagger}$ with $\bm{D}$ real diagonal, $\bm{U}\in\C^{n\times p}$ and $\bm{\Lambda}$ real diagonal and invertible, and let the shift $\sigma$ differ from every $d_{i}$. Then
+\begin{gather*}
+  \#\left\{\text{eigenvalues of }\bm{A}\text{ below }\sigma\right\}
+  = \#\left\{i : d_{i} < \sigma\right\} + i_{-}\left(\bm{B}\right) - i_{+}\left(\bm{\Lambda}\right),
+  \\
+  \bm{B} = -\bm{\Lambda}^{-1} - \bm{U}^{\dagger}\left(\bm{D} - \sigma\right)^{-1}\bm{U}.
+\end{gather*}
+\end{corollary}
+
+\begin{proof}
+Consider the bordered matrix $\bm{H} = \begin{bmatrix}\bm{D} - \sigma & \bm{U} \\ \bm{U}^{\dagger} & -\bm{\Lambda}^{-1}\end{bmatrix}$ and apply Theorem~\ref{thm:haynsworth} twice.
+With $\bm{H}_{11} = \bm{D} - \sigma$, the Schur complement is $\bm{B}$, so $\In\left(\bm{H}\right) = \In\left(\bm{D} - \sigma\right) + \In\left(\bm{B}\right)$.
+Moving the second block first is a congruence with a permutation matrix, which changes no inertia; with $-\bm{\Lambda}^{-1}$ as the leading block the Schur complement is $\left(\bm{D} - \sigma\right) - \bm{U}\left(-\bm{\Lambda}^{-1}\right)^{-1}\bm{U}^{\dagger} = \bm{A} - \sigma$, so $\In\left(\bm{H}\right) = \In\left(-\bm{\Lambda}^{-1}\right) + \In\left(\bm{A} - \sigma\right)$.
+Equating the numbers of negative eigenvalues, and using $i_{-}\left(-\bm{\Lambda}^{-1}\right) = i_{+}\left(\bm{\Lambda}\right)$, gives the formula.
+\end{proof}
+
+\begin{example}[Subset sum]
+For $\bm{A}_{\bm{\lambda}} = \left[\bm{\lambda}\right] + \bm{s}\bm{s}^{\intercal}$, take $p = 1$, $\bm{U} = \bm{s}$, $\Lambda = 1$: then $\bm{B} = -\left(1 + \sum_{k}s_{k}^{2}/\left(\lambda_{k} - \sigma\right)\right)$ is a number, negative exactly when $1 + \sum_{k}s_{k}^{2}/\left(\lambda_{k} - \sigma\right) > 0$, and
+$$
+  \#\left\{\text{eigenvalues of }\bm{A}_{\bm{\lambda}}\text{ below }\sigma\right\}
+  = \#\left\{k : \lambda_{k} < \sigma\right\} - 1 + \mathbb{I}\left\{1 + \sum_{k}\frac{s_{k}^{2}}{\lambda_{k} - \sigma} > 0\right\}.
+$$
+At $\sigma = 0$ the sum is $v_{\bm{\lambda}}$.
+On the positive orthant the count is $0 - 1 + 1 = 0$.
+With one $\lambda_{k} < 0$ it is $\mathbb{I}\left\{1 + v_{\bm{\lambda}} > 0\right\}$, so $\bm{A}_{\bm{\lambda}}$ has no negative eigenvalue exactly when $1 + v_{\bm{\lambda}}\leq 0$: the negative branch of \texttt{subsetSum.tex}.
+For Example~\ref{ex:twoByTwo}, $v_{\bm{\lambda}} = 100/\left(-80\right) + 1/8 = -9/8$, so $1 + v_{\bm{\lambda}} = -1/8\leq 0$ and the count is $0$, as found there.
+\end{example}
+
+\begin{remark}[The small set of the direct method]
+When some $d_{i}$ are close to $\sigma$, eliminating them through $\left(\bm{D} - \sigma\right)^{-1}$ is inaccurate.
+The direct method instead eliminates only the coordinates of the rest $\bar{S}$, with $\bm{H}_{11} = \bm{D}_{\bar{S}} - \sigma$, and keeps the small set $S$ together with the core: Theorem~\ref{thm:haynsworth} then gives $\In\left(\bm{H}\right) = \In\left(\bm{D}_{\bar{S}} - \sigma\right) + \In\left(\bm{B}\right)$ with the larger Schur complement, the bordered system
+$$
+  \bm{B} = \begin{bmatrix}\bm{D}_{S} - \sigma & \bm{U}_{S} \\ \bm{U}_{S}^{\dagger} & -\bm{\Lambda}^{-1} - \bm{U}_{\bar{S}}^{\dagger}\left(\bm{D}_{\bar{S}} - \sigma\right)^{-1}\bm{U}_{\bar{S}}\end{bmatrix},
+$$
+and the count becomes $\#\left\{i\in\bar{S} : d_{i} < \sigma\right\} + i_{-}\left(\bm{B}\right) - i_{+}\left(\bm{\Lambda}\right)$, with no division by a small $d_{i} - \sigma$.
+The same $\bm{B}$ is the matrix of the direct solve.
+\end{remark}
+
+\begin{thebibliography}{9}
+\bibitem{sylvester1852}
+J.~J. Sylvester, A demonstration of the theorem that every homogeneous quadratic polynomial is reducible by real orthogonal substitutions to the form of a sum of positive and negative squares, \emph{Philosophical Magazine} 4 (1852) 138--142.
+\bibitem{haynsworth1968}
+E.~V. Haynsworth, Determination of the inertia of a partitioned Hermitian matrix, \emph{Linear Algebra and its Applications} 1 (1968) 73--81.
+\bibitem{ostrowski1959}
+A.~M. Ostrowski, A quantitative formulation of Sylvester's law of inertia, \emph{Proceedings of the National Academy of Sciences} 45 (1959) 740--744.
+\bibitem{morganScott1993}
+R.~B. Morgan and D.~S. Scott, Preconditioning the Lanczos algorithm for sparse symmetric eigenvalue problems, \emph{SIAM Journal on Scientific Computing} 14 (1993) 585--593.
+\bibitem{hornJohnson2013}
+R.~A. Horn and C.~R. Johnson, \emph{Matrix Analysis}, 2nd edition, Cambridge University Press (2013), Section 4.5.
+\end{thebibliography}
+
+\end{document}
