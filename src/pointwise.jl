@@ -233,7 +233,8 @@ function _pairEigen(q::Quadratic{T}, workspace::Workspace = Workspace()
     cs = (vector(:pairCs, RealT) .= _part.(values, Val(3)))
     sn = (vector(:pairSn, RealT) .= _part.(values, Val(4)))
     φ = (vector(:pairφ, T) .= _part.(values, Val(5)))
-    backward = Float64(maximum(_pairResidual.(a, c, ξ, μ₁, μ₂, cs, sn, φ)))
+    backward = Float64(maximum(_lazy(_pairResidual, a, c, ξ, μ₁, μ₂, cs, sn,
+                                     φ)))
     return _PairEigen(μ₁, μ₂, cs, sn, φ, backward)
 end
 

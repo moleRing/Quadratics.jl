@@ -30,7 +30,7 @@ module Quadratics
 using Adapt
 using Compat: @compat
 using DoubleFloats: Double64
-using GPUArraysCore: AbstractGPUArray, AnyGPUArray
+using GPUArraysCore: AbstractGPUArray, AbstractGPUArrayStyle, AnyGPUArray
 using Libdl
 using LinearAlgebra
 using Random: AbstractRNG, Xoshiro, randn, randn!

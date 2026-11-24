@@ -433,9 +433,10 @@ function evaluate(q::Quadratic, x::AbstractVector)::Real
         value += 2 * real(innerProduct(q.b, x))
     end
     if q.offsets !== nothing                  # −(x − o)ᴴD(x − o), part by part
-        value -= sum(part -> sum(part.d .* abs2.(x .- part.o)), q.offsets)
+        value -= sum(part -> _sumOf(_centredEnergy, part.d, x, part.o),
+                     q.offsets)
     elseif q.D !== nothing
-        value -= sum(q.D.diag .* abs2.(x))
+        value -= _sumOf(_diagonalEnergy, q.D.diag, x)
     end
     q.couplings === nothing || (value -= _couplingEnergy(q, x))
     if q.lowRank !== nothing
@@ -471,7 +472,7 @@ function pair(q::Quadratic, x::AbstractVector, Y::AbstractMatrix)::Real
     value = evaluate(q, x)
     # The fields ŷₖ = (0, yₖ) see only the quadratic part.
     if q.D !== nothing
-        value -= sum(q.D.diag .* abs2.(Y))
+        value -= _sumOf(_diagonalEnergy, q.D.diag, Y)
     end
     q.couplings === nothing || (value -= _couplingEnergy(q, Y))
     if q.lowRank !== nothing
@@ -527,10 +528,11 @@ function hPair(q::Quadratic, F̂::Lifted)::Real
         value += 2 * real(sum(t .* multiply(B', q.b)))
     end
     if q.offsets !== nothing        # −(bodyⱼ − o tⱼ)ᴴD(bodyⱼ − o tⱼ), by part
-        value -= sum(part -> sum(part.d .* abs2.(B .- part.o .* transpose(t))),
+        value -= sum(part -> _sumOf(_liftedEnergy, part.d, B, part.o,
+                                    transpose(t)),
                      q.offsets)
     elseif q.D !== nothing
-        value -= sum(q.D.diag .* abs2.(B))
+        value -= _sumOf(_diagonalEnergy, q.D.diag, B)
     end
     q.couplings === nothing || (value -= _couplingEnergy(q, B))
     if q.lowRank !== nothing
@@ -802,6 +804,69 @@ end
 
 # Tr(AB) for square matrices of matching size.
 _traceProduct(A, B)::Number = sum(transpose(A) .* B)
+
+# -----------------------------------------------------------------------------
+# Sums of broadcasts, without their temporaries
+# -----------------------------------------------------------------------------
+#
+# The pairings reduce broadcasts such as dᵢ|yᵢₖ|², which formed as arrays
+# would be n × K temporaries (developer notes §9, lazy sums). `_sumOf`
+# reduces the broadcast itself: on a device in one reduction; on the host a
+# vector pairwise, as Base reduces an array, and a matrix column by column,
+# each pairwise, then the columns' sums, since Base reduces a matrix's
+# broadcast in sequence, with an error that grows with nK. The order of the
+# sums is not the materialized array's, so results move within rounding (§9).
+
+# Σ f(args…) over the entries of their broadcast, a vector or a matrix (an
+# argument of one row or one column repeats, as the broadcast repeats it);
+# zero when it is empty. The arguments are a Vararg{Any, N} so that the
+# method is specialized on them: Julia does not specialize on varargs that it
+# only passes on, and the dispatch that follows would cost more than a small
+# sum.
+function _sumOf(f::F, args::Vararg{Any, N})::Number where {F, N}
+    broadcast = _lazy(f, args...)
+    length(broadcast) == 0 && return zero(f(map(_zeroEntry, args)...))
+    (ndims(broadcast) == 1 || _isDeviceBroadcast(broadcast)) &&
+        return sum(broadcast)
+    return sum(j -> sum(_lazy(f, map(arg -> _columnOf(arg, j), args)...)),
+               axes(broadcast, 2))
+end
+
+# The broadcast of f over args, not materialized: what a reduction reads.
+(_lazy(f::F, args::Vararg{Any, N})::Broadcast.Broadcasted) where {F, N} =
+    Broadcast.instantiate(Broadcast.broadcasted(f, args...))
+
+# Whether a broadcast runs on a device (its style is a GPU array's), by
+# dispatch: `isa` against the parametric type would build that type at every
+# call.
+_isDeviceBroadcast(::Broadcast.Broadcasted{<:AbstractGPUArrayStyle})::Bool =
+    true
+_isDeviceBroadcast(::Broadcast.Broadcasted)::Bool = false
+
+_zeroEntry(argument)::Number = zero(eltype(argument))
+
+# Column j of a matrix argument (its only column when it has one, which the
+# broadcast repeats), or the argument itself for a vector or a number. A view
+# of rows gives a view of its parent: a view of the view would copy the row
+# indices.
+_columnOf(argument, ::Integer)::Any = argument
+_columnOf(argument::AbstractMatrix, j::Integer)::AbstractVector =
+    view(argument, :, size(argument, 2) == 1 ? 1 : j)
+function _columnOf(argument::SubArray{<:Any, 2, <:AbstractMatrix},
+                   j::Integer)::AbstractVector
+    rows, columns = parentindices(argument)
+    return view(parent(argument), rows,
+                columns[size(argument, 2) == 1 ? 1 : j])
+end
+
+# The summands of the pairings: the diagonal's dᵢ|xᵢ|², centred
+# dᵢ|xᵢ − oᵢ|², and on a lifted array's body dᵢ|bᵢⱼ − oᵢtⱼ|²; a coupling's
+# conj(f[r]) ξ f[c].
+_diagonalEnergy(d::Real, x::Number)::Real = d * abs2(x)
+_centredEnergy(d::Real, x::Number, o::Number)::Real = d * abs2(x - o)
+_liftedEnergy(d::Real, b::Number, o::Number, t::Number)::Real =
+    d * abs2(b - o * t)
+_couplingTerm(a::Number, ξ::Number, b::Number)::Number = conj(a) * ξ * b
 
 # -----------------------------------------------------------------------------
 # Construction: parts, element types, factor groups and couplings
@@ -1490,8 +1555,8 @@ function _couplingEnergy(q::Quadratic, F::AbstractVecOrMat,
                          couplings = _couplingsOn(q))::Real
     energy = zero(real(promote_type(eltype(q), eltype(F))))
     for (ξ, rows, cols) in couplings
-        energy += 2 * real(sum(conj.(_rowView(F, rows)) .* ξ .*
-                               _rowView(F, cols)))
+        energy += 2 * real(_sumOf(_couplingTerm, _rowView(F, rows), ξ,
+                                  _rowView(F, cols)))
     end
     return energy
 end

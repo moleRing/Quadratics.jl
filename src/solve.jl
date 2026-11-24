@@ -2155,10 +2155,15 @@ end
 function _kthSmallest(d::AbstractVector{RealT}, k::Integer)::RealT where {RealT}
     value = minimum(d)
     while count(<=(value), d) < k
-        value = minimum(ifelse.(d .> value, d, RealT(Inf)))
+        value = _smallestAbove(d, value)
     end
     return value
 end
+
+# The smallest entry of d above `bound` (Inf when there is none), by one
+# reduction over the masked entries, which are not formed.
+(_smallestAbove(d::AbstractVector{RealT}, bound::RealT)::RealT) where {RealT} =
+    minimum(entry -> ifelse(entry > bound, entry, RealT(Inf)), d)
 
 # Inverse iteration with the shift σ just below the bracket, through the
 # bordered system of A − σI (so a σ close to some dᵢ is handled like a small

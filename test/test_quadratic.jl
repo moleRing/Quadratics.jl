@@ -279,6 +279,69 @@ end
     @test_throws DimensionMismatch hPair(q, lift(B.to(zeros(T, 5))))
 end
 
+@testset "lazy sums: pairwise on the host, one reduction on the device \
+          ($(B.name))" for B in BACKENDS
+    # `_sumOf` reduces a broadcast without forming it (developer notes §9): on
+    # the host a vector pairwise, as Base reduces an array, and a matrix
+    # column by column, each column pairwise; on a device in one reduction.
+    # Against the sum in BigFloat its error stays within a few units of
+    # ε Σ|terms|, as a pairwise sum's does (a sequential sum of the n × K
+    # entries would be off by about √(nK)/6 units, 100 at the largest size
+    # here). An empty broadcast sums to zero.
+    rng = Xoshiro(23)
+    energy(d, y) = d * abs2(y)
+    centred(d, b, o, τ) = d * abs2(b - o * τ)
+    exactly(argument) = argument isa AbstractArray ? big.(argument) : argument
+    for T in (Float64, Float32, ComplexF64),
+        (n, K) in ((1, 1), (17, 0), (1025, 3), (10^5, 4))
+        RealT = real(T)
+        d, Y = rand(rng, RealT, n), rnd(rng, T, n, K)
+        o, t = rnd(rng, T, n), rnd(rng, T, K)
+        for (f, arguments) in ((energy, (d, Y)), (energy, (d, o)),
+                               (centred, (d, Y, o, transpose(t))))
+            terms = f.(map(exactly, arguments)...)
+            exact = sum(terms; init = big(0.0))
+            scale = sum(abs, terms; init = big(0.0))
+            value = Quadratics._sumOf(f, map(B.to, arguments)...)
+            @test value isa RealT
+            @test abs(value - exact) <= 4 * eps(RealT) * scale
+        end
+    end
+end
+
+@testset "lazy sums: evaluate, pair and hPair form no array of size n" begin
+    # On the host, with every part whose sums formed arrays before: a
+    # diagonal with offsets, a coupling through gathered rows and columns,
+    # and a factored part; n = 10⁵ and K = 8 fields. What remains is the
+    # factored part's measurements and a few small objects, far below one
+    # vector of length n.
+    rng = Xoshiro(29)
+    n, K = 10^5, 8
+    m = n ÷ 2
+    q = Quadratic(n; b = randn(rng, n),
+                  D = OffsetDiagonal(1 .+ rand(rng, n), randn(rng, n)),
+                  couplings = PointwiseCoupling(1, 2, randperm(rng, m),
+                                                randperm(rng, m),
+                                                0.1 .* randn(rng, m)),
+                  lowRank = LowRank(randn(rng, n, 2), randn(rng, 2),
+                                    [2.0 0.5; 0.5 1.0]),
+                  blockSizes = [m, m])
+    x, Y = randn(rng, n), randn(rng, n, K)
+    F̂ = Lifted(randn(rng, 1 + K), randn(rng, n, 1 + K))
+    evaluate(q, x), pair(q, x, Y), hPair(q, F̂)
+    @test (@allocated evaluate(q, x)) < n
+    @test (@allocated pair(q, x, Y)) < n
+    @test (@allocated hPair(q, F̂)) < n
+    # The sum itself allocates nothing but, on Julia 1.10, its boxed result
+    # (16 bytes), so it costs no more than a loop on small arrays: a method
+    # not specialized on its arguments, or an `isa` against a parametric
+    # type, would allocate hundreds of bytes on every call.
+    energy(d, y) = d * abs2(y)
+    d, Z = rand(rng, 100), randn(rng, 100, 2)
+    Quadratics._sumOf(energy, d, Z)
+    @test (@allocated Quadratics._sumOf(energy, d, Z)) <= 32
+end
+
 @testset "homogeneous matrix-vector product: $(B.name), $T" for B in BACKENDS,
                                                                 T in B.eltypes
     rng = Xoshiro(2)
