@@ -102,11 +102,11 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 @compat public Lagrangian, StaleEvalSlotError
 @compat public currentEvalSlot, quadratic, moments, multipliers,
                activeMultipliers, labels, definiteness, wallDirection,
-               wallSources
+               wallSources, hessianReport
 @compat public updateRepresentative!, compress!, addWallSource!,
                removeWallSource!, setWallMagnitudes!, accept!
 @compat public setMultipliers!, assemble!, certificates, DualCertificates,
-               gradient!, errors!, hessian!, hessianTimes!
+               gradient!, errors!, hessian!, hessianTimes!, HessianReport
 
 # Moving a quadratic, or any array, between host and device: Adapt.adapt,
 # reachable as Quadratics.adapt (the methods for this module's types are in

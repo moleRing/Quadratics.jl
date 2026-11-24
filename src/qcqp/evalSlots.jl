@@ -65,6 +65,7 @@ function assemble!(L::Lagrangian{T, RealT},
     end
     weightedSum!(s.quadratic, α, s.plan)
     s.stage = :assembled
+    s.setup = nothing                # kept only while the slot is solved
     return L
 end
 
@@ -85,6 +86,12 @@ negative eigenvalues at zero (the direct solve), or on a direction of
 negative curvature with a negative Rayleigh quotient (conjugate gradients).
 Conjugate gradients' unit direction is kept as the evaluation slot's wall
 direction, a candidate wall source. A solve never sets `:verified`.
+
+The direct solve keeps its setup with the evaluation slot while it is solved
+(the compression, the factorization of the pointwise part, the partition and
+the bordered system), in storage the slot owns, so that [`hessian!`](@ref),
+[`hessianTimes!`](@ref) and the direct definite checks build none of it
+again; their results are those of a fresh setup.
 """
 function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
                 method::SolveMethod = L.solveMethod
@@ -94,7 +101,14 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
     _needStage(L, evalSlot, :assembled, "solve!")
     K = length(L.μ)
     q = s.quadratic
-    if K == 0
+    s.setup = nothing                  # until the solve has succeeded
+    if method isa DirectSolve
+        Ŷ, Ŵ = K == 0 ? (nothing, nothing) :
+                         (view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
+        stationary, fields, setup =
+            _solveKeepingSetup!(s.x, Ŷ, q, Ŵ, method, ws, s.setupWorkspace)
+        s.setup = setup
+    elseif K == 0
         stationary, fields = solve!(s.x, q; method, workspace = ws), nothing
     else
         stationary, fields = solve!(s.x, view(s.Ŷ, :, 1:K), q,
@@ -139,7 +153,11 @@ result:
 `DirectEigen` certifies by its bisection bracket and its count at zero,
 `PreconditionedLanczos` bounds λ_min above by the Rayleigh quotient of its
 vector and, at a confirmed fixed point, below by the confirming run's shift,
-and `InertiaCount` by its counts.
+and `InertiaCount` by its counts. On a solved evaluation slot the direct
+methods start from the setup its direct solve kept (the compression, the
+pairs' eigendecompositions, and where they hold at every shift the
+factorization of the pointwise part), when they compress with the same
+`coreTolerance`; their results are those of a fresh start, bit for bit.
 """
 function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                         workspace::Integer = 1,
@@ -157,8 +175,8 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
         view(warmStart, :, 1) .= s.x
         K > 0 && (view(warmStart, :, 2:1+K) .= view(s.Ŷ, :, 1:K))
     end
-    result = definiteCheck!(s.wall, s.quadratic; method, warmStart,
-                            workspace = ws)
+    result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart,
+                                 Xoshiro(0), ws, _keptSystems(s, method, ws))
     s.hasWall = result.w !== nothing
     s.check = result
     s.definiteness = _definitenessLabel(result)
@@ -282,11 +300,20 @@ and ĝ_{j,k} is the body of Q̂_j f̂_k: with f̂₀ = (1, x), half the gradient
 q_j at x; with f̂ₖ = (0, μₖŷₖ), −μₖA_jŷₖ. (From A_λx⊛ = b_λ − U_λC_λβ_λ and
 A_λyₖ = wₖ: ∂x⊛/∂λ_j = A_λ⁻¹ĝ_{j,0} and ∂yₖ/∂λ_j = −A_λ⁻¹A_jyₖ.) The
 columns come from `hMul!` on the family's rows, scattered into n rows, 1 + K
-for each active term; one `solve!` takes them all, and
-H = 2 Re Σₖ GₖᴴZₖ, symmetrized. G and Z live in the workspace. H is positive
-semidefinite where A_λ ≻ 0, and singular where a representative is parallel
-to its compressed constraint (when the folded vector is written again, for
-instance). Needs the evaluation slot solved.
+for each active term, G in the workspace.
+
+A direct method reads A_λ⁻¹ only where H does, by the energy split of the
+bordered system of its solve (developer notes §10): for xⱼ = A_λ⁻¹gⱼ,
+gᵢᴴA_λ⁻¹gⱼ = xᵢᴴA_λxⱼ is summed part by part of A_λ = D + UΛUᴴ as three
+Gram matrices, which no residual, refinement or map back from the factor
+basis follows. Its terms cannot cancel where D and Λ are positive definite,
+and where they can, the largest cancellation factor goes into the report. An
+iterative method solves for every column, Z = A_λ⁻¹G, and H = 2 Re Σₖ GₖᴴZₖ.
+H is symmetrized; it is positive semidefinite where A_λ ≻ 0, and singular
+where a representative is parallel to its compressed constraint (when the
+folded vector is written again, for instance). The evaluation slot keeps the
+[`HessianReport`](@ref), which [`hessianReport`](@ref) returns. Needs the
+evaluation slot solved.
 """
 function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                   evalSlot::Integer; workspace::Integer = 1,
@@ -301,24 +328,24 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
     terms = _activeTerms(L)
     m = length(terms)
     Y = _scaledFields(L, s, ws)
-    # Column k·m + j holds ĝ_{j,k}, so Gₖ is a block of contiguous columns.
-    G = fill!(workspaceArray(ws, (:lagrangian, :hessianG), s.x, T, n,
-                             m * (1 + K)), 0)
+    # Column k·m + j holds ĝ_{j,k}, so Gₖ is a block of contiguous columns;
+    # its rows outside a family's blocks are zero (nothing to clear when
+    # every family covers every block).
+    G = workspaceArray(ws, (:lagrangian, :hessianG), s.x, T, n, m * (1 + K))
+    every = 1:blockCount(L.objective.layout)
+    all(((f, _, _),) -> sort(L.into[f]) == every, terms) || fill!(G, 0)
     for (j, (f, term, _)) in enumerate(terms)
         _scatterRows!(G, L, f, _termColumns(L, f, term, s.x, Y, ws),
                       j:m:j+K*m)
     end
-    Z = workspaceArray(ws, (:lagrangian, :hessianZ), s.x, T, n, m * (1 + K))
-    solve!(Z, s.quadratic, G; method, workspace = ws)
-    Hm = zeros(RealT, m, m)
-    for k in 0:K
-        columns = k*m+1:(k+1)*m
-        Hm .+= 2 .* real.(Array(multiply(view(G, :, columns)',
-                                         view(Z, :, columns))))
-    end
+    Hm, report = method isa DirectSolve ?
+                 _energyHessian(_slotSetup(s, method, ws), s.quadratic, G, m,
+                                K, ws) :
+                 _solvedHessian(s.quadratic, G, m, K, method, ws)
     fill!(H, 0)
     indices = [index for (_, _, index) in terms]
     H[indices, indices] .= (Hm .+ Hm') ./ 2
+    s.hessian = report
     return H
 end
 
@@ -328,10 +355,14 @@ end
 The product of the Hessian of [`hessian!`](@ref) with the vector `v` (2F, on
 the host), matrix-free, for many global multipliers: Σⱼ vⱼĝ_{j,k} is the body
 of Q̂(v)f̂ₖ, with Q(v) = Σⱼ vⱼqⱼ assembled like an evaluation slot (the
-objective's weight zero) into storage kept per workspace; one `solve!` with
+objective's weight zero) into storage kept per workspace; one solve with
 1 + K columns gives the zₖ = A_λ⁻¹Σⱼ vⱼĝ_{j,k}, and
-(Hv)ᵢ = 2 Re Σₖ ĝ_{i,k}ᴴzₖ. Entries of inactive multipliers are ignored in
-`v` and zero in `Hv`. Needs the evaluation slot solved.
+(Hv)ᵢ = 2 Re Σₖ ĝ_{i,k}ᴴzₖ. A direct method solves by the bordered system of
+the energy split with one step of refinement of the split, which keeps the
+products ĝ_{i,k}ᴴzₖ accurate for columns along the factored directions
+(developer notes §10); an iterative method by `solve!`. Entries of inactive
+multipliers are ignored in `v` and zero in `Hv`. Needs the evaluation slot
+solved.
 """
 function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
                        evalSlot::Integer, v::AbstractVector{<:Real};
@@ -364,7 +395,17 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
     Ĝ = _liftedProduct!(ws, (:lagrangian, :direction), scratch.quadratic,
                         s.x, Y)
     Z = workspaceArray(ws, (:lagrangian, :hessianTimesZ), s.x, T, n, 1 + K)
-    solve!(Z, s.quadratic, Ĝ.body; method, workspace = ws)
+    if method isa DirectSolve
+        try
+            _splitSolve!(Z, _slotSetup(s, method, ws), s.quadratic, Ĝ.body,
+                         ws; overwrite = true)
+        catch err
+            err isa SingularException || rethrow()
+            fill!(Z, NaN)            # A_λ is singular: so is the solve's Z
+        end
+    else
+        solve!(Z, s.quadratic, Ĝ.body; method, workspace = ws)
+    end
     fill!(Hv, 0)
     for (f, term, index) in _activeTerms(L)
         columns = _termColumns(L, f, term, s.x, Y, ws)
@@ -535,6 +576,95 @@ function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot,
         L.folded[f] && (g[F + f] = pair(L.compressed[f], x, fields))
     end
     return g
+end
+
+# The setup of a direct solve with `method` of the solved evaluation slot's
+# quadratic: the one its solve kept, when the options it factors and
+# partitions with are the same (the status counts aside), and otherwise a new
+# one in the workspace, without the counts of the status.
+function _slotSetup(s::_EvalSlot, method::DirectSolve,
+                    workspace::Workspace)::_DirectSetup
+    kept = s.setup
+    kept !== nothing && _sameSetup(kept.systems.method, method) && return kept
+    return _directSetup(DirectSolve(method.smallDiagonal, method.coreTolerance,
+                                    method.singularTolerance,
+                                    method.refinementSteps, method.pointwise,
+                                    false),
+                        s.quadratic, workspace)
+end
+
+_sameSetup(a::DirectSolve, b::DirectSolve)::Bool =
+    a.smallDiagonal == b.smallDiagonal &&
+    a.coreTolerance == b.coreTolerance &&
+    a.pointwise == b.pointwise
+
+# The shifted systems of the solved evaluation slot's kept setup, for a direct
+# definite check in the workspace (`_ShiftedSystems(systems, method,
+# workspace)`); nothing when there is none to start from.
+function _keptSystems(s::_EvalSlot, method::EigenMethod,
+                      workspace::Workspace)::Union{Nothing, _ShiftedSystems}
+    (s.stage === :solved && s.setup !== nothing) || return nothing
+    method isa Union{DirectEigen, InertiaCount} || return nothing
+    systems = s.setup.systems
+    _sharesCompression(systems, method) || return nothing
+    return _ShiftedSystems(systems, method, workspace)
+end
+
+# The Hessian's m × m block Σₖ 2 Re GₖᴴA⁻¹Gₖ by the energy split, and its
+# report: the largest cancellation factor over the terms, each term's
+# Σ|energies| over |Σ energies| in its diagonal entry, summed over the blocks
+# (with W = D_S̄⁻¹ of one sign, |W| is W and its sums are those of the Gram
+# matrices).
+function _energyHessian(setup::_DirectSetup, q::Quadratic{T},
+                        G::AbstractMatrix, m::Integer, K::Integer,
+                        workspace::Workspace
+                        )::Tuple{Matrix, HessianReport} where {T}
+    RealT = real(T)
+    split = try
+        _energySplit!(setup, q, G, workspace, :hessian; overwrite = true)
+    catch err
+        err isa SingularException || rethrow()
+        return fill(RealT(NaN), m, m), HessianReport(:energy, :singular, NaN,
+                                                     NaN)
+    end
+    (; P, xS, η) = split
+    dS, Λ = setup.partition.dS, setup.compressed.Λhost
+    absolute = setup.system.negativeRest == 0 ? nothing :
+               vec(Array(sum(abs.(setup.system.inverseDiagonal) .* abs2.(P);
+                             dims = 1)))
+    Hm = zeros(RealT, m, m)
+    signed, magnitude = zeros(RealT, m), zeros(RealT, m)
+    for k in 0:K
+        block = k*m+1:(k+1)*m
+        diagonal, coordinates, core = _energyParts(split, setup, block, block)
+        Hm .+= 2 .* real.(diagonal .+ coordinates .+ core)
+        signed .+= real.(diag(diagonal) .+ diag(coordinates) .+ diag(core))
+        magnitude .+= (absolute === nothing ? real.(diag(diagonal)) :
+                                              absolute[block]) .+
+                      vec(sum(abs.(dS) .* abs2.(xS[:, block]); dims = 1)) .+
+                      vec(sum(abs2.(η[:, block]) ./ abs.(Λ); dims = 1))
+    end
+    factors = [iszero(total) ? one(RealT) : total / abs(entry)
+               for (total, entry) in zip(magnitude, signed)]
+    status = all(isfinite, Hm) ? :converged : :singular
+    return Hm, HessianReport(:energy, status,
+                             Float64(maximum(factors; init = one(RealT))), NaN)
+end
+
+# The Hessian's m × m block by solving for every column, Z = A⁻¹G and
+# Σₖ 2 Re GₖᴴZₖ, and its report: the solve's status and residual.
+function _solvedHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
+                        K::Integer, method::SolveMethod, workspace::Workspace
+                        )::Tuple{Matrix, HessianReport} where {T}
+    Z = workspaceArray(workspace, (:lagrangian, :hessianZ), G, T, size(G)...)
+    result = solve!(Z, q, G; method, workspace)
+    Hm = zeros(real(T), m, m)
+    for k in 0:K
+        columns = k*m+1:(k+1)*m
+        Hm .+= 2 .* real.(Array(multiply(view(G, :, columns)',
+                                         view(Z, :, columns))))
+    end
+    return Hm, HessianReport(:solve, result.status, NaN, result.residual)
 end
 
 # Workspace k's copy of the evaluation slots' structure for hessianTimes!,

@@ -468,7 +468,7 @@ binary isa Quad.DiagonalFamily, binary.count         # (true, 3)
 ### 6.2 `Lagrangian` and its accessors
 
 `Lagrangian(objective, families; multipliers, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod, eigenMethod)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, and room for `wallCapacity` wall sources; `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
-The accessors: `currentEvalSlot(L)`, `quadratic(L, k)`, `moments(L, k)` ($\mathbf{x}$ and the fields of slot $k$), `multipliers(L, k)`, `activeMultipliers(L)`, `labels(L)`, `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`), `wallDirection(L, k)` and `wallSources(L)`.
+The accessors: `currentEvalSlot(L)`, `quadratic(L, k)`, `moments(L, k)` ($\mathbf{x}$ and the fields of slot $k$), `multipliers(L, k)`, `activeMultipliers(L)`, `labels(L)`, `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`), `wallDirection(L, k)`, `wallSources(L)` and `hessianReport(L, k)` (§6.3).
 
 ```julia
 L = Quad.Lagrangian(objective, (binary, lower, between);
@@ -488,9 +488,10 @@ A solved slot gives:
 - `certificates(L, k)`, a `DualCertificates`: the dual value `dual` $= \mathtt{D}(\boldsymbol{\lambda})$, the wall-source energy `energy` $= \mathbf{R}$, the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
 - `gradient!(g, L, k)`: the gradient of the penalized dual in the $2F$ multipliers;
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$;
-- `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
+- `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free; `hessianReport(L, k)` says how the last `hessian!` formed it, a `HessianReport` with its `form`, its `status` and, for the direct method's energy split, its `cancellation` factor, $\sum\lvert\text{energies}\rvert/\lvert\sum\text{energies}\rvert$ over the terms (1 when the pointwise part $\mathbf{D} + \boldsymbol{\Xi}$ and the cores $\mathbf{C}_{g}$ are positive definite): the entries' errors are about `cancellation`·ε on the scale of the diagonal, unless dependent factored columns make the bordered system itself ill-conditioned (developer notes §10).
 
 Every operation takes `workspace = k`; operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
+A direct solve keeps its setup with the slot while it is solved (the compression, the factorization of the pointwise part, the bordered system), so that the Hessian and the direct definite checks build none of it again; the slot owns that storage, one setup's worth per slot.
 
 ```julia
 Quad.assemble!(L, 1)
@@ -502,6 +503,7 @@ c.dual, c.certified                   # (D(λ), true)
 g = Quad.gradient!(zeros(6), L, 1)    # zero for the inactive ν
 E = Quad.errors!(zeros(n, 1), L, 1, 1)        # xᵢ(1 − xᵢ) at x⊛
 H = Quad.hessian!(zeros(6, 6), L, 1)
+Quad.hessianReport(L, 1).form         # :energy, the direct method's form
 Quad.hessianTimes!(zeros(6), L, 1, ones(6)) ≈ H * [ones(3); zeros(3)]   # true
 try Quad.certificates(L, 2) catch err; err isa Quad.StaleEvalSlotError end
 ```

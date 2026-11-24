@@ -160,6 +160,15 @@ function Base.show(io::IO, c::DualCertificates)::Nothing
           " residual ", c.residual, ")")
 end
 
+function Base.show(io::IO, report::HessianReport)::Nothing
+    print(io, "HessianReport(form = :", report.form, ", status = :",
+          report.status)
+    report.form === :energy ?
+        print(io, ", cancellation = ", report.cancellation) :
+        print(io, ", residual = ", report.residual)
+    print(io, ")")
+end
+
 function Base.showerror(io::IO, err::StaleEvalSlotError)::Nothing
     assembled = err.needed === :assembled
     print(io, "StaleEvalSlotError: ", err.operation, " needs evaluation slot ",
@@ -272,6 +281,17 @@ a copy of their magnitudes μ.
 wallSources(L::Lagrangian)::Tuple{AbstractMatrix, Vector} =
     (view(L.Ŵ, :, 1:length(L.μ)), copy(L.μ))
 
+"""
+    hessianReport(L, evalSlot)
+
+The [`HessianReport`](@ref) of the evaluation slot's last [`hessian!`](@ref):
+the form it used and its status, with the energy split's cancellation factor
+or the solve's residual; `nothing` before the first.
+"""
+hessianReport(L::Lagrangian,
+              evalSlot::Integer)::Union{Nothing, HessianReport} =
+    _evalSlot(L, evalSlot).hessian
+
 # =============================================================================
 # Operations on shared state (serial)
 # =============================================================================
@@ -352,7 +372,9 @@ function addWallSource!(L::Lagrangian, w::AbstractVector;
     view(L.Ŵ, :, K+1) .= w ./ wNorm
     push!(L.μ, μ)
     for s in L.evalSlots
-        s.stage === :solved && (s.stage = :assembled)
+        s.stage === :solved || continue
+        s.stage = :assembled
+        s.setup = nothing            # kept only while the slot is solved
     end
     return L
 end
@@ -537,12 +559,13 @@ function _invalidate!(s::_EvalSlot)::_EvalSlot
     s.stage = :multipliers
     s.definiteness = :unverified
     s.hasWall = false
+    s.setup = nothing                # its quadratic is about to change
     return s
 end
 
 # A new evaluation slot at the given multipliers: the structure of its sum
 # (`_evalSlotStructure`) and its moment factor, with room for the wall
-# sources.
+# sources, and storage of its own for the setup of its solves.
 function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                       layout::BlockLayout, multipliers, wallCapacity::Integer,
                       like)::_EvalSlot where {T}
@@ -551,7 +574,8 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
     zerosLike(dims...) = fill!(similar(like, T, dims...), 0)
     return _EvalSlot(multipliers, copies, quadratic, plan, zerosLike(q₀.n),
                      zerosLike(q₀.n, wallCapacity), zerosLike(q₀.n), false,
-                     nothing, nothing, nothing, :unverified, :multipliers)
+                     nothing, nothing, nothing, :unverified, :multipliers,
+                     Workspace(), nothing, nothing)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'

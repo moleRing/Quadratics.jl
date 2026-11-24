@@ -794,6 +794,23 @@ struct _ShiftedSystems{Q, M, P, G, F, RealT}
     coreRank::Base.RefValue{Int}
 end
 
+# What every right-hand side of a direct solve shares, at σ = 0 (src/solve.jl):
+# the shifted systems, the factorization of the pointwise part (nothing without
+# couplings) and the compression in its factor basis, the partition into S and
+# S̄ and the bordered system, with the count of negative eigenvalues and the
+# status from the counts. A Lagrangian's evaluation slot keeps the setup of its
+# last solve for its Hessian and its definite checks (src/qcqp/evalSlots.jl).
+struct _DirectSetup{SS<:_ShiftedSystems, F, C<:_Compressed, P<:_Partition,
+                    B<:_BorderedSystem}
+    systems::SS
+    factor::F
+    compressed::C
+    partition::P
+    system::B
+    negativeCount::Int
+    status::Symbol
+end
+
 # Internal: preconditioned Lanczos.
 
 # The congruence F of one Lanczos run at the shift σ: x = F x̃ and
@@ -882,12 +899,43 @@ const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
 # 9. The Lagrangian (src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl)
 # =============================================================================
 
+"""
+    HessianReport
+
+How the last [`hessian!`](@ref) on an evaluation slot formed its Hessian, and
+what it can say about its accuracy ([`hessianReport`](@ref)):
+
+- `form`: `:energy`, the direct method's energy split, or `:solve`, the
+  solve-based form of the iterative methods (developer notes §10).
+- `status`: `:converged`; `:singular` when the bordered system or A is
+  singular (H is then NaN); or the status of the solve-based form's solve.
+- `cancellation`: the energy split's largest cancellation factor over the
+  active terms, Σ|energies| / |Σ energies| ≥ 1 for each term's diagonal entry:
+  its relative error is about `cancellation`·ε, and it is 1 when D, Λ and so
+  A are positive definite. It does not see the bordered system's own
+  conditioning, which dependent factored columns can spoil (developer notes
+  §10). `NaN` for `:solve`.
+- `residual`: the solve-based form's residual (that of its `SolveResult`);
+  `NaN` for `:energy`, which solves nothing beyond the bordered system.
+
+No certificate depends on the Hessian: it chooses the next multipliers, and
+the dual's certificates are recomputed wherever the step lands.
+"""
+struct HessianReport
+    form::Symbol
+    status::Symbol
+    cancellation::Float64
+    residual::Float64
+end
+
 # One evaluation slot of a Lagrangian: its multipliers (λ, ν), its copies T_f
 # of the families' structures (nothing for scalar constraints, which enter by
 # their representative), the assembled quadratic and the plan of its sum, the
 # moment factor [x Ŷ] with Ŷ allocated for K_max sources, the wall direction,
 # the results of its last solve and definite check, its definiteness label and
-# its stage. Built and documented in src/qcqp/lagrangian.jl.
+# its stage; the setup of its last direct solve, valid while it is solved, in
+# storage of its own, and the report of its last Hessian. Built and documented
+# in src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
     const multipliers::Vector{RealT}     # λ₁, …, λ_F, ν₁, …, ν_F
@@ -903,6 +951,9 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     check::Union{Nothing, EigenResult}
     definiteness::Symbol    # :unverified, :violated, :verified or :singular
     stage::Symbol           # :multipliers, :assembled or :solved
+    const setupWorkspace::Workspace      # the kept setup's arrays
+    setup::Union{Nothing, _DirectSetup}
+    hessian::Union{Nothing, HessianReport}
 end
 
 # What a workspace keeps for hessianTimes!: copies of the families'

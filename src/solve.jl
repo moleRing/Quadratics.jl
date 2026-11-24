@@ -151,15 +151,7 @@ function definiteCheck(q::Quadratic;
                        method::EigenMethod = DirectEigen(eltype(q)),
                        warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
                        workspace::Workspace = Workspace())::EigenResult
-    _checkNoRules(q, "definiteCheck")
-    q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
-    warmStart === nothing || size(warmStart, 1) == q.n ||
-        throw(DimensionMismatch(
-            "the warm start has $(size(warmStart, 1)) rows; expected " *
-            "n = $(q.n)"))
-    warmStart = _matchDevice(_deviceArray(q), warmStart, "definiteCheck",
-                             "warmStart")
-    return _definiteCheck(method, q, warmStart, rng, workspace)
+    return _checkedDefiniteCheck(q, method, warmStart, rng, workspace, nothing)
 end
 
 """
@@ -176,21 +168,8 @@ function definiteCheck!(w::AbstractVector, q::Quadratic;
                         method::EigenMethod = DirectEigen(eltype(q)),
                         warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
                         workspace::Workspace = Workspace())::EigenResult
-    length(w) == q.n || throw(DimensionMismatch(
-        "w has length $(length(w)); expected n = $(q.n)"))
-    eltype(w) == eltype(q) || throw(ArgumentError(
-        "w has element type $(eltype(w)); the eigenvector has the " *
-        "quadratic's, $(eltype(q))"))
-    result = definiteCheck(q; method, warmStart, rng, workspace)
-    result.w === nothing && return result
-    like = _deviceArray(q)
-    like === nothing || _sameDevice(like, w) || _warnDeviceCopy(
-        "definiteCheck!",
-        "w is on $(_deviceName(w)) but the quadratic is on " *
-        "$(_deviceName(like)), so the eigenvector is copied into w")
-    copyto!(w, _sameDevice(w, result.w) ? result.w :
-                                          _copyToDeviceOf(w, result.w))
-    return _withEigenvector(result, w)
+    return _definiteCheckInto!(w, q, method, warmStart, rng, workspace,
+                               nothing)
 end
 
 # =============================================================================
@@ -515,12 +494,32 @@ function _solveBoth!(method::DirectSolve, q::Quadratic, x, Y, W,
            _directSolve!(Y, setup, method, q, W, workspace)
 end
 
+# solve!(x, q), and with wall sources solve!(x, Y, q, W), by the direct method
+# with its setup built in `setupWorkspace` and returned with the results, for
+# a caller that keeps it: a Lagrangian's evaluation slot, for its Hessian and
+# its definite checks. The arrays must live on the quadratic's device (no copy
+# is made), and the results are those of solve! bit for bit.
+function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
+                             method::DirectSolve, workspace::Workspace,
+                             setupWorkspace::Workspace)::Tuple
+    _checkNoRules(q, "solve!")
+    _checkSolution(q, x, nothing, "x")
+    Y === nothing || _checkSolution(q, Y, W, "Y")
+    _checkUnaliased(q, W, (Y === nothing ? (x,) : (x, Y))...)
+    setup = _directSetup(method, q, setupWorkspace)
+    stationary = _directSolve!(x, setup, method, q, nothing, workspace)
+    fields = Y === nothing ? nothing :
+             _directSolve!(Y, setup, method, q, W, workspace)
+    return stationary, fields, setup
+end
+
 # What every right-hand side of a direct solve shares, at σ = 0 (with
 # couplings, in the factor basis of P = T D_T Tᴴ): the shifted systems, the
-# factorization and compression, the bordered system that the solves use,
-# the count of negative eigenvalues and the status from the counts.
+# factorization and compression, the partition and the bordered system that
+# the solves use, the count of negative eigenvalues and the status from the
+# counts.
 function _directSetup(method::DirectSolve, q::Quadratic{T},
-                      workspace::Workspace)::NamedTuple where {T}
+                      workspace::Workspace)::_DirectSetup where {T}
     RealT = real(T)
     systems = _ShiftedSystems(q, method, workspace)
     factor, compressed, _ = _shifted(systems, zero(RealT))
@@ -552,12 +551,13 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
         status = negativeCount > 0 ? (count > 0 ? :notConcave : :singular) :
                                      (count > 0 ? :singular : :converged)
     end
-    return (; systems, factor, compressed, system, negativeCount, status)
+    return _DirectSetup(systems, factor, compressed, part, system,
+                        negativeCount, status)
 end
 
 # The solve of one right-hand side from the setup, into Xout (a vector for x⊛
 # or a vector W, otherwise a matrix), with its own refinement.
-function _directSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
+function _directSolve!(Xout::AbstractVecOrMat, setup::_DirectSetup,
                        method::DirectSolve, q::Quadratic{T}, W,
                        workspace::Workspace)::SolveResult where {T}
     RealT = real(T)
@@ -630,6 +630,145 @@ function _directSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
 end
 
 # =============================================================================
+# The energy split: A⁻¹ read through given columns
+# =============================================================================
+#
+# The Hessian of a Lagrangian's dual reads A⁻¹ only through GᴴA⁻¹G for its
+# columns G (developer notes §10). For a column g, the bordered system of the
+# direct solve gives x = A⁻¹g (at σ = 0; with couplings in the factor basis,
+# g → T⁻¹g) as x_S, from its solution (x_S, η), and x_S̄ = Wg′, with
+# g′ = g_S̄ − U_S̄η and W = (D_S̄)⁻¹: the elimination read before its division
+# by D. The energy of x splits along the parts of A = D + UΛUᴴ, with
+# ζ = Uᴴx = Λ⁻¹η:
+#
+#     gᴴA⁻¹g = xᴴAx = g′ᴴWg′ + x_SᴴD_S x_S + ηᴴΛ⁻¹η,
+#
+# and bilinearly g_iᴴA⁻¹g_j = x_iᴴAx_j. The three terms are Gram matrices, so
+# the compression is Hermitian by construction, and each is positive
+# semidefinite when D and Λ are: the terms cannot cancel then. The solve's own
+# form gᴴx = g_S̄ᴴWg_S̄ − (U_S̄ᴴWg_S̄)ᴴη + g_Sᴴx_S cancels instead wherever g
+# lies along a dominant factored direction, losing ε times about ΛUᴴWU (for
+# subset sum Σᵢsᵢ²/dᵢ, ‖s‖² over the multipliers), and stationarity puts the
+# binary family's half-gradient exactly along s. In the split such a column
+# leaves a small g′, whose rounding enters squared.
+
+# The pieces of the energy split of the columns of G (n × N, in x): g′ and
+# Wg′ on the device (their rows on S are not read: W is zero there), and on
+# the host the columns' rows on S in the factor basis, x_S and η. With
+# couplings the columns go into the factor basis first, T⁻¹G, and nothing
+# comes back. g′ is formed in place of the columns in the factor basis, in
+# workspace storage under `role`, or in G itself when `overwrite` (G is then
+# lost, as the Lagrangian's Hessian allows). The measurements U_S̄ᴴWg_S̄ are
+# (W ∘ U)ᴴg, so that no n × N array is weighted before the solve. Throws
+# SingularException when the bordered system is singular.
+function _energySplit!(setup::_DirectSetup, q::Quadratic, G::AbstractMatrix,
+                       workspace::Workspace, role::Symbol;
+                       overwrite::Bool = false)::NamedTuple
+    (; factor, compressed, system) = setup
+    (; layout, groups, Λhost) = compressed
+    (; inverseDiagonal, S, B, equilibration) = system
+    T = _solveEltype(compressed, factor === nothing ? G :
+                                 _transformEltype(factor, G))
+    P = overwrite && factor === nothing && eltype(G) === T ? G :
+        _scratch(workspace, (role, :split), G, T, size(G)...)
+    if factor !== nothing
+        _transform!(P, factor, q.pointwise, G, :inverse, workspace)
+    else
+        P === G || copyto!(P, G)
+    end
+    s, p = length(S), length(Λhost)
+    # The right-hand side of the bordered system, [g_S; −U_S̄ᴴWg_S̄].
+    rhs = zeros(promote_type(T, eltype(B)), s + p, size(P, 2))
+    s > 0 && (rhs[1:s, :] .= Array(P[S, :]))
+    for (g, group) in enumerate(groups)
+        weighted = _scratch(workspace, (role, :weightedGroup, g), group.U,
+                            eltype(group.U), size(group.U)...)
+        weighted .= _supportRows(inverseDiagonal, layout, group.support) .*
+                    group.U
+        rhs[s .+ group.columns, :] .=
+            .-Array(_measure(layout, (; support = group.support,
+                                      U = weighted), P))
+    end
+    solution = s + p == 0 ? rhs :
+               equilibration .* solveLU(B, equilibration .* rhs)
+    XS, xS, η = rhs[1:s, :], solution[1:s, :], solution[s+1:s+p, :]
+    # g′ = g − Uη, before the division by D.
+    for group in groups
+        _addFactorProduct!(P, layout, group,
+                           _onDeviceOf(P, η[group.columns, :]), -1)
+    end
+    WP = _scratch(workspace, (role, :weightedSplit), P, T, size(P)...)
+    WP .= inverseDiagonal .* P
+    return (; XS, P, WP, xS, η)
+end
+
+# The energy of the split between columns I and J, G_IᴴA⁻¹G_J, on the host,
+# in its three parts: g′_IᴴWg′_J, x_S,IᴴD_S x_S,J and η_IᴴΛ⁻¹η_J.
+function _energyParts(split::NamedTuple, setup::_DirectSetup, I,
+                      J)::NTuple{3, Matrix}
+    (; P, WP, xS, η) = split
+    dS, Λ = setup.partition.dS, setup.compressed.Λhost
+    T = eltype(xS)
+    part(Z, weights) = size(Z, 1) == 0 ? zeros(T, length(I), length(J)) :
+                       Matrix(multiply(Z[:, I]', weights .* Z[:, J]))
+    return (Array(multiply(view(P, :, I)', view(WP, :, J))), part(xS, dS),
+            part(η, inv.(Λ)))
+end
+
+# A⁻¹C into Z, for columns C (n × N, in x) whose products with other columns
+# gᴴA⁻¹c are wanted (hessianTimes!): the bordered system of the energy split,
+# with one step of refinement of the split itself. Its two relations,
+#
+#     D_S x_S + U_S η = c_S,      U_S̄ᴴWg′ = Λ⁻¹η − U_Sᴴx_S,
+#
+# are checked with g′ as formed, and their residuals solved for with the same
+# system, (δx_S, δη), so that g′ − U_S̄δη keeps no rounding along U_S̄. That
+# rounding is what a column g along U would see in gᴴWg′ (as it does in the
+# solve's x_S̄ = W(c − Uη)), and what it then sees is only g′'s own. Z is
+# [x_S; Wg′] in the factor basis, brought back by T⁻ᴴ; Z itself is no more
+# accurate than the solve's, only its products with columns are. C is lost
+# when `overwrite`, as for `_energySplit!`.
+function _splitSolve!(Z::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
+                      C::AbstractMatrix, workspace::Workspace;
+                      overwrite::Bool = false)::AbstractMatrix
+    (; factor, compressed, partition, system) = setup
+    (; layout, groups, Λhost) = compressed
+    (; inverseDiagonal, S, B, equilibration) = system
+    (; XS, P, WP, xS, η) = _energySplit!(setup, q, C, workspace, :splitSolve;
+                                         overwrite)
+    s, p = length(S), length(Λhost)
+    if s + p > 0
+        # The residuals of the two relations, [c_S − D_S x_S − U_S η;
+        # Λ⁻¹η − U_Sᴴx_S − U_S̄ᴴWg′].
+        residual = zeros(eltype(xS), s + p, size(C, 2))
+        s > 0 && (residual[1:s, :] .= XS .- partition.dS .* xS)
+        s > 0 && p > 0 && (residual[1:s, :] .-= multiply(partition.US, η))
+        for group in groups
+            residual[s .+ group.columns, :] .=
+                view(η, group.columns, :) ./ view(Λhost, group.columns) .-
+                Array(_measure(layout, group, WP))
+        end
+        s > 0 && p > 0 &&
+            (residual[s+1:s+p, :] .-= multiply(partition.US', xS))
+        correction = equilibration .* solveLU(B, equilibration .* residual)
+        xS .+= correction[1:s, :]
+        for group in groups
+            _addFactorProduct!(P, layout, group,
+                               _onDeviceOf(P, correction[s .+ group.columns,
+                                                         :]), -1)
+        end
+    end
+    inner = factor === nothing ? Z :
+            _scratch(workspace, (:splitSolve, :solution), P, eltype(P),
+                     size(P)...)
+    inner .= inverseDiagonal .* P
+    s > 0 && (view(inner, S, :) .= _onDeviceOf(inner, xS))
+    factor === nothing && return Z
+    return _transform!(Z, factor, q.pointwise, inner, :inverseAdjoint,
+                       workspace)
+end
+
+# =============================================================================
 # The direct eigenvalue method
 # =============================================================================
 
@@ -637,11 +776,14 @@ end
 # eigenvector. With couplings every count runs in the factor basis of
 # P − σ = T D_T Tᴴ at its shift (and factors P − σ anew unless the components
 # are all pairs), and the largest backward error of the factorizations is
-# reported.
+# reported. `systems` may come from an earlier call at the same quadratic
+# (`_ShiftedSystems(systems, method, workspace)`).
 function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
-                        workspace::Workspace)::EigenResult where {T}
+                        workspace::Workspace,
+                        systems::_ShiftedSystems =
+                            _ShiftedSystems(q, method, workspace)
+                        )::EigenResult where {T}
     RealT = real(T)
-    systems = _ShiftedSystems(q, method, workspace)
     if systems.fixed !== nothing                 # the trivial structures
         factor, compressed = systems.fixed
         isempty(compressed.Λhost) &&
@@ -695,11 +837,14 @@ end
 # =============================================================================
 
 # One count below +window, and a second below −window when the first finds
-# eigenvalues (window = singularTolerance·d_max).
+# eigenvalues (window = singularTolerance·d_max). `systems` as for
+# DirectEigen.
 function _definiteCheck(method::InertiaCount, q::Quadratic{T}, warmStart, rng,
-                        workspace::Workspace)::EigenResult where {T}
+                        workspace::Workspace,
+                        systems::_ShiftedSystems =
+                            _ShiftedSystems(q, method, workspace)
+                        )::EigenResult where {T}
     RealT = real(T)
-    systems = _ShiftedSystems(q, method, workspace)
     if iszero(systems.dMax)              # A = 0: every eigenvalue is zero
         return EigenResult(nothing, nothing, NaN, :singular, 0, 0, 0,
                            systems.factorizationError[],
@@ -1053,6 +1198,46 @@ function _intoCallerArrays(solveInto, q::Quadratic, operation::String,
     return results isa SolveResult ? _withSolution(results, only(outputs)) :
            Tuple(_withSolution(result, X)
                  for (result, X) in zip(results, outputs))
+end
+
+# definiteCheck and definiteCheck!, with their checks, for a direct method on
+# `systems` from an earlier direct call at the same quadratic when given
+# (`_ShiftedSystems(systems, method, workspace)`; built here when nothing).
+function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
+                               rng::AbstractRNG, workspace::Workspace,
+                               systems)::EigenResult
+    _checkNoRules(q, "definiteCheck")
+    q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
+    warmStart === nothing || size(warmStart, 1) == q.n ||
+        throw(DimensionMismatch(
+            "the warm start has $(size(warmStart, 1)) rows; expected " *
+            "n = $(q.n)"))
+    warmStart = _matchDevice(_deviceArray(q), warmStart, "definiteCheck",
+                             "warmStart")
+    systems === nothing &&
+        return _definiteCheck(method, q, warmStart, rng, workspace)
+    return _definiteCheck(method, q, warmStart, rng, workspace, systems)
+end
+
+function _definiteCheckInto!(w::AbstractVector, q::Quadratic,
+                             method::EigenMethod, warmStart, rng::AbstractRNG,
+                             workspace::Workspace, systems)::EigenResult
+    length(w) == q.n || throw(DimensionMismatch(
+        "w has length $(length(w)); expected n = $(q.n)"))
+    eltype(w) == eltype(q) || throw(ArgumentError(
+        "w has element type $(eltype(w)); the eigenvector has the " *
+        "quadratic's, $(eltype(q))"))
+    result = _checkedDefiniteCheck(q, method, warmStart, rng, workspace,
+                                   systems)
+    result.w === nothing && return result
+    like = _deviceArray(q)
+    like === nothing || _sameDevice(like, w) || _warnDeviceCopy(
+        "definiteCheck!",
+        "w is on $(_deviceName(w)) but the quadratic is on " *
+        "$(_deviceName(like)), so the eigenvector is copied into w")
+    copyto!(w, _sameDevice(w, result.w) ? result.w :
+                                          _copyToDeviceOf(w, result.w))
+    return _withEigenvector(result, w)
 end
 
 # A result with another array holding the same solution (or eigenvector).
@@ -1747,6 +1932,36 @@ function _ShiftedSystems(q::Quadratic{T}, method,
                            scale, scale > 0 ? scale : normA,
                            factorizationError, coreRank)
 end
+
+# The shifted systems of a later direct call at the same quadratic, from those
+# of an earlier one (a solve's, kept by a Lagrangian's evaluation slot): what
+# depends on neither the shift nor the method's options is shared, read only
+# (the pairs' eigendecompositions, the groups' rows rotated on them and the
+# scales), and so is what `fixed` holds at every shift (the factorization at 0
+# and the compression) when the two methods compress with the same
+# coreTolerance (`_sharesCompression`); the method, the workspace and the
+# certificates are the later call's, the certificates starting as
+# _ShiftedSystems(q, method, workspace) would start them. Its results are
+# that call's, bit for bit.
+function _ShiftedSystems(systems::_ShiftedSystems, method,
+                         workspace::Workspace)::_ShiftedSystems
+    _sharesCompression(systems, method) || throw(ArgumentError(
+        "the shifted systems were compressed with another coreTolerance"))
+    (; q, pairs, onPairs, fixed, normA, scale, dMax) = systems
+    factorizationError, coreRank =
+        fixed === nothing ? (0.0, -1) :
+        (first(fixed) === nothing ? 0.0 : first(fixed).backwardError,
+         length(last(fixed).Λhost))
+    return _ShiftedSystems(q, method, workspace, pairs, onPairs, fixed, normA,
+                           scale, dMax, Ref(factorizationError),
+                           Ref(coreRank))
+end
+
+# Whether `method` compresses as `systems` did where the compression is shared
+# (with a fixed one, at every shift).
+_sharesCompression(systems::_ShiftedSystems, method)::Bool =
+    systems.fixed === nothing ||
+    systems.method.coreTolerance == method.coreTolerance
 
 # Coordinates with |dᵢ − σ| below this stay in the bordered systems (S).
 _threshold(systems::_ShiftedSystems)::Real =
