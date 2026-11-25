@@ -404,6 +404,48 @@ end
     @test [p[1] for p in pieces] == [[1], [2, 3], [4]] &&
           pieces[1][2] === nothing &&
           pieces[3][2] === nothing
+    # Balanced, with scales 2⁻¹⁰ and 2¹⁰ on the joined columns: the columns
+    # alone untouched, the component's values in the same positions with
+    # the same signs (Ostrowski), and C = TΛTᴴ for the rotation T = N⁻¹Ṽ.
+    scales = [1.0, 2.0^-10, 2.0^10, 1.0]
+    balancedValues, T, balanced =
+        Quadratics._balancedDecomposition(M, (values, Q, pieces), scales)
+    @test sign.(balancedValues) == sign.(values)
+    @test balancedValues[[1, 4]] == values[[1, 4]] &&
+          T[:, [1, 4]] == Q[:, [1, 4]]
+    # T is not orthogonal: TΛTᴴ rounds on the scale ‖T‖²‖Λ‖ (2²⁰ here).
+    @test T * Diagonal(balancedValues) * T' ≈ M atol = 1e3 * eps() *
+          opnorm(T)^2 * maximum(abs, balancedValues)
+    @test [p[1] for p in balanced] == [p[1] for p in pieces] &&
+          [p[3] for p in balanced] == [p[3] for p in pieces]
+    M = [1.0 2 0; 2 1 3; 0 3 1]
+    values, Q, _ = Quadratics._coreDecomposition(M)
+    balancedValues, T, _ = Quadratics._balancedDecomposition(
+        M, (values, Q, nothing), [4.0, 0.25, 1.0])
+    @test sign.(balancedValues) == sign.(values)
+    @test T * Diagonal(balancedValues) * T' ≈ M atol = 1e3 * eps() *
+          opnorm(T)^2 * maximum(abs, balancedValues)
+    @test Quadratics._columnScales([9.0 0; 0 0.0]) == [2.0, 1.0]
+end
+
+@testset "a product core rotates in a balanced basis: its columns stay \
+          apart ($(B.name))" for B in BACKENDS
+    # A product of a small written side u (norm about 10⁻³) and the fixed
+    # side 1 (norm √n): rotated by the core's own eigenvectors they gave
+    # (u ± 1)/√2, nearly parallel; in the balanced basis (û ± 1̂)/√2.
+    rng = Xoshiro(209)
+    n = 400
+    u = 1e-3 .* rand(rng, n) ./ sqrt(n)
+    q = B.to(Quadratic(n; D = Diagonal(1 .+ rand(rng, n)),
+                       lowRank = LowRank([((u, 0.1), (ones(n), -2.0))];
+                                         weights = [-1])))
+    compressed = Quadratics._compress(q, 100 * eps())
+    U₊ = Array(only(compressed.groups).U)
+    G = U₊' * U₊
+    @test abs(G[1, 2]) / sqrt(G[1, 1] * G[2, 2]) < 0.9
+    @test sign.(compressed.Λhost) == [-1, 1]
+    A, rhs = exactSystem(q)
+    @test relativeError(solve(q).x, A \ rhs) <= 1e3 * eps()
 end
 
 # A Lagrangian's factor group: the objective's column, a product constraint's

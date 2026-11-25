@@ -1633,7 +1633,8 @@ end
 # a column that no off-diagonal entry joins to another needs no rotation, so
 # U keeps its stored entries exactly there, as for a diagonal core (one term,
 # or a weighted sum of rank-one terms) and for an objective's column in a
-# Lagrangian's group.
+# Lagrangian's group. A larger component rotates in the basis of its columns
+# scaled to unit norm (`_balancedDecomposition`).
 function _compress(q::Quadratic{T}, coreTolerance::Real)::_Compressed where {T}
     RealT = real(T)
     d = q.D === nothing ? _zerosLike(_prototype(q), RealT, q.n) :
@@ -1707,6 +1708,14 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     keeps = [findall(λ -> abs(λ) > coreTolerance * normC, values)
              for (values, _, _) in decompositions]
     rawColumns = _groupColumns(groups)
+    # A component of several columns rotates by the eigenvectors of its core
+    # with its columns scaled to unit norm, so that a small column joined to
+    # a large one does not come out as two nearly parallel columns; the
+    # values kept are those decided above (`_balancedDecomposition`).
+    scales = _columnScales(gram)
+    decompositions = [_balancedDecomposition(group.C, decompositions[g],
+                                             scales[rawColumns[g]])
+                      for (g, group) in enumerate(groups)]
     compressedGroups = _CompressedGroup{TU, TB}[]
     kept = Int[]                                 # the groups that keep columns
     Λhost = RealT[]
@@ -1877,6 +1886,53 @@ function _coreDecomposition(core::AbstractMatrix)::Tuple
         end
     end
     return values, Q, pieces
+end
+
+# A group's core decomposition (`_coreDecomposition`) with every component
+# of several columns decomposed again with its columns scaled to unit norm,
+# by the powers of two N = `scales` (so exactly): NCN = ṼΛ̃Ṽᴴ, and C =
+# (N⁻¹Ṽ)Λ̃(N⁻¹Ṽ)ᴴ on the component, whose columns then rotate by N⁻¹Ṽ, no
+# longer orthogonal. The core's own eigenvectors mix columns of any scale: a
+# product family's core [0 ½; ½ 0] on its written side (of norm about 10⁻³
+# at level one) and its fixed side 1 (of norm √n) gives (u ± 1)/√2, two
+# nearly parallel columns that made the bordered system's condition number
+# grow like n² (developer notes §6). By Ostrowski's theorem the k-th
+# eigenvalue of NCN is the k-th of C times a positive factor, so values in
+# the same positions have the same signs, and a compression keeps the same
+# positions of either decomposition.
+function _balancedDecomposition(core::AbstractMatrix, decomposition::Tuple,
+                                scales::AbstractVector)::Tuple
+    values, Q, pieces = decomposition
+    Q === nothing && return decomposition          # every column alone
+    core = Array(core)
+    function rotation(columns)::Tuple
+        N = scales[columns]
+        λ, V = hermitianEigen(N .* core[columns, columns] .* transpose(N))
+        return λ, V ./ N
+    end
+    pieces === nothing && return (rotation(axes(core, 1))..., nothing)
+    values, Q, balanced = copy(values), copy(Q), similar(pieces)
+    for (k, (columns, V, positions)) in enumerate(pieces)
+        if V === nothing
+            balanced[k] = (columns, V, positions)
+        else
+            λ, W = rotation(columns)
+            values[positions] .= λ
+            Q[columns, positions] .= W
+            balanced[k] = (columns, Matrix(W), positions)
+        end
+    end
+    return values, Q, balanced
+end
+
+# Powers of two within a factor of two of the columns' norms, from the
+# diagonal of their Gram matrix; one for a zero column.
+function _columnScales(gram::AbstractMatrix)::Vector
+    RealT = real(eltype(gram))
+    scale(ν²)::RealT = (ν = sqrt(max(real(ν²), zero(RealT)));
+                        ν > 0 && isfinite(ν) ? ldexp(one(RealT), exponent(ν)) :
+                                               one(RealT))
+    return [scale(gram[i, i]) for i in axes(gram, 1)]
 end
 
 # The connected components of the pattern of a Hermitian core (on the host),

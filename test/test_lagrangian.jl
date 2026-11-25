@@ -978,6 +978,41 @@ end
     end
 end
 
+@testset "level one at n = 400: the product cores rotate in a balanced \
+          basis ($(B.name))" for B in BACKENDS
+    # The interval families' cores [0 −½; −½ 0] join a written side of norm
+    # about 10⁻³ to the fixed side 1 of norm √n. Rotated by the cores' own
+    # eigenvectors they gave nearly parallel columns: the bordered system's
+    # condition number grew like n² (10¹⁶ here), the solves lost digits
+    # (10⁻¹² here), and the energy split's cancellation factor grew with n
+    # (130 here). Rotated in the basis of unit columns, none of that.
+    rng = Xoshiro(335)
+    n = 400
+    s = Float64.(rand(rng, 1:2^40, n))
+    v = floor(sum(s) / 2) + 1
+    objective, families = levelOne(rng, Float64, s, v; l = n / 3, u = 2n / 3)
+    λ = [1.0, 0.2 / n, 0.1 / n, 0.3 / n, 0.1 / n, 0.1 / n]
+    L = Lagrangian(B.to(objective), families; multipliers = λ, evalSlots = 1,
+                   wallCapacity = 2)
+    compress!(L)
+    setMultipliers!(L, 1, [0.5 .* λ; 0.5 .* ones(6)])
+    foreach(_ -> addWallSource!(L, B.to(randn(rng, n)); μ = 0.1), 1:2)
+    assemble!(L, 1)
+    solve!(L, 1)
+    q = quadratic(L, 1)
+    A, rhs = exactSystem(q)
+    @test relativeError(solve(q).x, A \ rhs) <= 1e3 * eps()
+    W = B.to(randn(rng, n, 2))
+    @test relativeError(solve(q, W).x, A \ big.(Array(W))) <= 1e3 * eps()
+    F = length(L.families)
+    active = findall(activeMultipliers(L))
+    H = hessian!(zeros(2F, 2F), L, 1)
+    report = hessianReport(L, 1)
+    @test report.cancellation <= 2
+    @test scaledHessianError(H, exactHessian(L, 1), active) <=
+          1e3 * eps() * report.cancellation
+end
+
 @testset "the energy split's report: a singular A_λ, and the cancellation \
           near the wall" begin
     # A = ssᵀ (the binary multipliers zero): singular, so the bordered system
