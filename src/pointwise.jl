@@ -259,8 +259,8 @@ _transformEltype(factor::_PointwiseFactor, X::AbstractArray)::Type =
 
 function _transform!(Y::AbstractVecOrMat, factor::_PointwiseFactor,
                      structure::PointwiseStructure, X::AbstractVecOrMat,
-                     which::Symbol,
-                     workspace::Workspace = Workspace())::AbstractVecOrMat
+                     which::Symbol, workspace::Workspace = Workspace();
+                     capacity::Integer = size(X, 2))::AbstractVecOrMat
     T = eltype(Y)
     # Every row is written below otherwise.
     structure.coupled < size(X, 1) && (Y .= X)
@@ -271,8 +271,11 @@ function _transform!(Y::AbstractVecOrMat, factor::_PointwiseFactor,
     end
     if factor.sparse !== nothing
         rows = structure.sparse.deviceCoordinates
+        # `capacity` columns kept, of which X's are used: a caller whose
+        # columns shrink keeps one array (the quadrature's active columns).
         H = _scratch(workspace, :sparseRows, factor.sparse.d, T, length(rows),
-                     size(X, 2))
+                     max(capacity, size(X, 2)))
+        size(H, 2) == size(X, 2) || (H = view(H, :, 1:size(X, 2)))
         H .= _hostRows(X, rows)
         which === :inverse ? _sparseForward!(factor.sparse, H) :
         which === :inverseAdjoint ? _sparseBackward!(factor.sparse, H) :

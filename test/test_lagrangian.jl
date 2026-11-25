@@ -1172,6 +1172,80 @@ end
     end
 end
 
+@testset "conjugate gradients with quadrature bounds: the block of active \
+          columns ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # Only the active columns are multiplied: a column that stops leaves the
+    # block, and the block's last column takes its place. Solved together,
+    # each group's columns give the results of the group solved alone, to
+    # rounding, each iterate in its own column, and the block holds, at each
+    # iteration, the groups that have not stopped yet. The quadratic has
+    # pairs (blocks 1 and 2), chains of three (blocks 3 to 5) and a free block
+    # 6 that U misses, where the preconditioner is A: group 1, on block 6,
+    # stops after one step, while the others iterate.
+    rng = Xoshiro(344)
+    RealT = real(T)
+    k = 8
+    n = 6k
+    d = 1 .+ rand(rng, n)
+    rows(b) = (b - 1)*k+1:b*k
+    ξ(a, b) = T.(0.4 .* sqrt.(d[rows(a)] .* d[rows(b)]) .*
+                 sign.(randn(rng, k)))
+    U = rnd(rng, T, n, 3) .* transpose([0.1, 1.0, 10.0])
+    U[rows(6), :] .= 0
+    q = B.to(Quadratic{T}(n; D = Diagonal(RealT.(d)),
+                          couplings = [PointwiseCoupling(1, 2, ξ(1, 2)),
+                                       PointwiseCoupling(3, 4, ξ(3, 4)),
+                                       PointwiseCoupling(4, 5, ξ(4, 5))],
+                          lowRank = LowRank(U, zeros(T, 3),
+                                            Matrix{RealT}(I, 3, 3)),
+                          blockSizes = fill(k, 6)))
+    groups = [2, 1, 3, 2, 1, 3, 2]
+    c = length(groups)
+    G = rnd(rng, T, n, c)
+    G[setdiff(1:n, rows(6)), groups .== 1] .= 0
+    method = ConjugateGradient(T)
+    τ = 1e-8
+    # The setup in one workspace and the solve in another, whose arrays are
+    # then the solve's alone.
+    function solved(columns, columnGroups)
+        setupWorkspace, solveWorkspace = Workspace(), Workspace()
+        setup = Quadratics._cgSetup(method, q, setupWorkspace)
+        bound = Quadratics._preconditionedBound(q, setup, DirectEigen(T),
+                                                setupWorkspace)
+        iterates = similar(q.D.diag, T, size(columns)...)
+        solution = Quadratics._quadratureSolve!(iterates, setup, method, q,
+                                                B.to(columns), bound,
+                                                columnGroups, τ,
+                                                solveWorkspace)
+        return solution, Array(iterates), bound, solveWorkspace
+    end
+    result, Z, μ, workspace = solved(G, groups)
+    @test μ > 0 && result.status === :converged
+    stopped = zeros(Int, 3)
+    for g in 1:3
+        columns = findall(==(g), groups)
+        alone, Zalone, _ = solved(G[:, columns], ones(Int, length(columns)))
+        @test alone.status === :converged
+        stopped[g] = alone.iterations
+        @test result.lower[columns] ≈ alone.lower rtol = 1e3 * eps(RealT)
+        @test result.upper[columns] ≈ alone.upper rtol = 1e-6
+        @test Z[:, columns] ≈ Zalone rtol = 1e3 * eps(RealT)
+    end
+    @test stopped[1] == 1 && minimum(stopped[2:3]) > 2
+    @test result.iterations == maximum(stopped)
+    @test result.activeColumns ==
+          [sum(count(==(g), groups) for g in 1:3 if i <= stopped[g])
+           for i in 1:result.iterations]
+    @test result.products == sum(result.activeColumns) + c
+    @test Array(result.errors) ≈ G .- Array(applyA(q, B.to(Z))) atol = 1e-8
+    # The block's arrays in the workspace keep every column, one of each
+    # role, whatever the block's size.
+    blockArrays = [key for key in keys(workspace.arrays)
+                   if first(key) in (:preconditionerInner, :sparseRows)]
+    @test length(blockArrays) == 2 &&
+          all(key -> key[3][2] == c, blockArrays)
+end
+
 @testset "the Hessian by conjugate gradients: bounds that hold, iterations \
           that follow the tolerance ($(B.name), $T)" for B in BACKENDS,
                                                          T in B.eltypes

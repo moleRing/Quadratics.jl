@@ -332,6 +332,16 @@ end
     @test sprint(show, workspace) ==
           "Workspace($(length(workspace.arrays)) arrays)"
     @test isempty(empty!(workspace).arrays)
+    # Arrays are kept by the device of the data: a view shares its parent's,
+    # and views of host and device arrays do not meet.
+    A = B.to(zeros(T, 4, 3))
+    @test workspaceArray(workspace, :probe, view(A, :, 1:2), T, 5) ===
+          workspaceArray(workspace, :probe, A, T, 5)
+    host = workspaceArray(workspace, :probe, view(zeros(T, 4, 3), [1, 3], :),
+                          T, 6)
+    device = workspaceArray(workspace, :probe,
+                            view(JLArray(zeros(T, 4, 3)), [1, 3], :), T, 6)
+    @test host isa Vector{T} && device isa JLArray{T}
 end
 
 # The LAPACK route on its own: with it selected, every solver path runs

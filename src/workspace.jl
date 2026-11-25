@@ -66,14 +66,16 @@ _subWorkspace(workspace::Workspace, name)::Workspace =
 (_scratchVector(workspace::Workspace, role, ::Type{T})::Vector{T}) where {T} =
     get!(() -> T[], workspace.arrays, (role, T, :vector))::Vector{T}
 
-# The array that `role` uses in the workspace (see `workspaceArray`). The type
-# assertion, that of `similar` inferred at compile time, keeps the callers
-# type-stable although the workspace stores arrays of any type.
+# The array that `role` uses in the workspace (see `workspaceArray`), on the
+# device of the array that holds `like`'s data, so that a view and its parent
+# share it. The type assertion, that of `similar` inferred at compile time,
+# keeps the callers type-stable although the workspace stores arrays of any
+# type.
 function _scratch(workspace::Workspace, role, like, ::Type{T},
                   dims::Integer...)::AbstractArray{T} where {T}
-    storage = _storage(like)
-    key = (role, T, dims, typeof(storage).name.wrapper)
-    array = get!(() -> similar(storage, T, dims), workspace.arrays, key)
-    return array::Base.promote_op(similar, typeof(storage), Type{T},
+    data = _dataArray(like)
+    key = (role, T, dims, typeof(data).name.wrapper)
+    array = get!(() -> similar(data, T, dims), workspace.arrays, key)
+    return array::Base.promote_op(similar, typeof(data), Type{T},
                                   typeof(dims))
 end

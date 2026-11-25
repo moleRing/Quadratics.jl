@@ -993,12 +993,16 @@ end
 # bound, A ⪰ μM ≻ 0 is certified, and only a curvature pᴴAp ≤ 0 (a breakdown
 # by rounding) stops the iteration as negative: the test of solve!,
 # pᴴAp ≤ curvatureTolerance·‖A‖·‖p‖², would stop it wherever A's condition
-# exceeds 1/curvatureTolerance, as on the stiff columns of subset sum. Z, the
-# caller's array, holds the iterates. Returns the status, the iterations and
+# exceeds 1/curvatureTolerance, as on the stiff columns of subset sum.
+#
+# Only the active columns are multiplied. They form a block, the first a
+# columns of the workspace's arrays (E, W, P and AP), and a column that stops
+# leaves it for good, the block's last column taking its place
+# (`_leaveBlock!`; developer notes §10). Z, the caller's array, holds each
+# column's iterate in its own place. Returns the status, the iterations and
 # products, each column's ℓ and b (Inf without a bound), the true residuals
 # G − AZ in workspace storage (not for :negativeCurvature, where the
-# iteration stops), and the number of columns still active at each iteration
-# (all of them are multiplied: developer notes §10).
+# iteration stops), and the number of columns active at each iteration.
 function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
                            method::ConjugateGradient, q::Quadratic{T},
                            G::AbstractMatrix, μ::Real,
@@ -1015,72 +1019,84 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
                        E, setup, q, workspace)
     P = copyto!(_scratch(workspace, :directions, G, TZ, size(G)...), W)
     AP = _scratch(workspace, :directionProducts, G, TZ, size(G)...)
-    ez = real.(_columnDots(E, W))                # rᴴM⁻¹r per column
+    # Each column's state, by its index j.
+    ez = real.(_columnDots(E, W))                # rᴴM⁻¹r
     rhsNorms = _columnNorms(G)
     groupSize = [count(==(g), groups) for g in groups]
     bounded = fill(μ > 0, c)
     γ = fill(μ > 0 ? inv(μ) : RealT(Inf), c)
     lower = zeros(RealT, c)
-    active = (rhsNorms .> 0) .& (ez .> 0)
-    upper = [!active[j] ? zero(RealT) : bounded[j] ? γ[j] * ez[j] :
-                                                    RealT(Inf) for j in 1:c]
-    status = any(active) ? :maxIterations : :converged
+    upper = [bounded[j] ? γ[j] * ez[j] : RealT(Inf) for j in 1:c]
+    # The block: column order[p] at position p ≤ a, without the columns that
+    # have nothing to solve.
+    order = collect(1:c)
+    idle = findall(j -> !(rhsNorms[j] > 0 && ez[j] > 0), 1:c)
+    upper[idle] .= 0
+    a = _leaveBlock!(order, c, idle, E, P)
+    Zblock = _blockColumns(Z, order, a)
+    status = a > 0 ? :maxIterations : :converged
     iterations = products = 0
     activeColumns = Int[]
     flat = μ > 0 ? zero(RealT) : RealT(method.curvatureTolerance * setup.normA)
-    while any(active) && iterations < method.maxIterations
+    while a > 0 && iterations < method.maxIterations
         iterations += 1
-        push!(activeColumns, count(active))
-        applyA!(AP, q, P)
-        products += c
-        curvature = real.(_columnDots(P, AP))
-        lengths² = _columnNorms(P) .^ 2
-        if any(j -> active[j] && curvature[j] <= flat * lengths²[j], 1:c)
+        push!(activeColumns, a)
+        columns = order[1:a]
+        Pb, APb = view(P, :, 1:a), view(AP, :, 1:a)
+        Eb, Wb = view(E, :, 1:a), view(W, :, 1:a)
+        applyA!(APb, q, Pb)
+        products += a
+        curvature = real.(_columnDots(Pb, APb))
+        lengths² = _columnNorms(Pb) .^ 2
+        if any(curvature .<= flat .* lengths²)
             status = :negativeCurvature
             break
         end
-        α = [active[j] ? ez[j] / curvature[j] : zero(RealT) for j in 1:c]
+        α = ez[columns] ./ curvature
         stepLength = _deviceRow(Z, α)
-        Z .+= P .* stepLength
-        E .-= AP .* stepLength
-        lower .+= α .* ez
-        _precondition!(W, E, setup, q, workspace)
-        ezNext = real.(_columnDots(E, W))
-        for j in 1:c
-            (active[j] && bounded[j]) || continue
-            gap = γ[j] - α[j]
+        Zblock .+= Pb .* stepLength
+        Eb .-= APb .* stepLength
+        lower[columns] .+= α .* ez[columns]
+        _precondition!(Wb, Eb, setup, q, workspace; capacity = c)
+        ezNext = real.(_columnDots(Eb, Wb))
+        for (p, j) in enumerate(columns)
+            bounded[j] || continue
+            gap = γ[j] - α[p]
             if gap > 0
-                γ[j] = gap / (μ * gap + ezNext[j] / ez[j])
-                upper[j] = γ[j] * ezNext[j]
+                γ[j] = gap / (μ * gap + ezNext[p] / ez[j])
+                upper[j] = γ[j] * ezNext[p]
             else
                 bounded[j], upper[j] = false, RealT(Inf)
             end
         end
-        # Each group's Gauss rule, and the columns that have met their share
-        # of it.
+        # Each group's Gauss rule, and the positions of the columns that have
+        # met their share of it.
         groupLower = zeros(RealT, maximum(groups))
         for j in 1:c
             groupLower[groups[j]] += lower[j]
         end
-        residualNorms = all(bounded) ? nothing : _columnNorms(E)
-        for j in 1:c
-            active[j] || continue
-            done = iszero(ezNext[j]) ||
+        residualNorms = all(bounded[columns]) ? nothing : _columnNorms(Eb)
+        stops = Int[]
+        for (p, j) in enumerate(columns)
+            done = iszero(ezNext[p]) ||
                    (bounded[j] ? groupSize[j] * upper[j] <=
                                  tolerance * groupLower[groups[j]] :
-                                 residualNorms[j] <=
+                                 residualNorms[p] <=
                                  method.tolerance * rhsNorms[j])
-            done && (active[j] = false)
-            done && iszero(ezNext[j]) && (upper[j] = zero(RealT))
+            done || continue
+            push!(stops, p)
+            iszero(ezNext[p]) && (upper[j] = zero(RealT))
         end
-        if !any(active)
+        if length(stops) == a
             status = :converged
             break
         end
-        conjugation = [active[j] ? ezNext[j] / ez[j] : zero(RealT)
-                       for j in 1:c]
-        P .= W .+ P .* _deviceRow(Z, conjugation)
-        ez = ezNext
+        Pb .= Wb .+ Pb .* _deviceRow(Z, ezNext ./ ez[columns])
+        ez[columns] .= ezNext
+        if !isempty(stops)
+            a = _leaveBlock!(order, a, stops, E, P)
+            Zblock = _blockColumns(Z, order, a)
+        end
     end
     if status !== :negativeCurvature
         applyA!(E, q, Z)
@@ -1091,21 +1107,50 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
             activeColumns)
 end
 
+# The quadrature's block (`_quadratureSolve!`) without the positions `stops`
+# (ascending) among its first a: from the last of them down, each takes the
+# column at the block's last position, with its error and direction (its own
+# are no longer read; W and AP are recomputed before they are), and the block
+# shrinks by one. Returns the new a.
+function _leaveBlock!(order::Vector{Int}, a::Integer,
+                      stops::AbstractVector{<:Integer}, E::AbstractMatrix,
+                      P::AbstractMatrix)::Int
+    for p in Iterators.reverse(stops)
+        if p < a
+            view(E, :, p) .= view(E, :, a)
+            view(P, :, p) .= view(P, :, a)
+            order[p], order[a] = order[a], order[p]
+        end
+        a -= 1
+    end
+    return a
+end
+
+# The columns of Z in the quadrature's block, in its order: a strided view
+# while they are contiguous, through device indices otherwise.
+_blockColumns(Z::AbstractMatrix, order::Vector{Int}, a::Integer
+              )::AbstractMatrix =
+    view(Z, :, _indexSet(Z, view(order, 1:a)))
+
 # Z = M⁻¹E for the preconditioner of `setup` (`_cgSetup`): E itself without
 # one, |D|⁻¹E, or with couplings T⁻ᴴ|D_T|⁻¹T⁻¹E, the inner factor in the
-# workspace.
+# workspace. Its arrays there keep `capacity` columns, of which E's are used,
+# so that a caller whose block of columns shrinks (the quadrature's) keeps
+# one of each.
 function _precondition!(Z::AbstractMatrix, E::AbstractMatrix,
-                        setup::NamedTuple, q::Quadratic,
-                        workspace::Workspace)::AbstractMatrix
+                        setup::NamedTuple, q::Quadratic, workspace::Workspace;
+                        capacity::Integer = size(E, 2))::AbstractMatrix
     (; factor, Minv) = setup
     Minv === nothing && return (Z .= E)
     factor === nothing && return (Z .= Minv .* E)
     inner = _scratch(workspace, :preconditionerInner, E,
-                     _transformEltype(factor, E), size(E)...)
+                     _transformEltype(factor, E), size(E, 1),
+                     max(capacity, size(E, 2)))
+    size(inner, 2) == size(E, 2) || (inner = view(inner, :, axes(E, 2)))
     inner .= Minv .* _transform!(inner, factor, q.pointwise, E, :inverse,
-                                 workspace)
+                                 workspace; capacity)
     return _transform!(Z, factor, q.pointwise, inner, :inverseAdjoint,
-                       workspace)
+                       workspace; capacity)
 end
 
 # The element type of M⁻¹E: Minv is real and keeps E's, and the factor basis
