@@ -910,20 +910,9 @@ function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
               _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)) :
           Wmatrix
     m = size(rhs, 2)
-    # Minv is real: it keeps the element type.
-    TZ = Minv === nothing ? eltype(rhs) :
-         factor === nothing ? promote_type(eltype(Minv), eltype(rhs)) :
-         _transformEltype(factor, _transformEltype(factor, rhs))
-    function precondition!(Z, E)::AbstractMatrix
-        Minv === nothing && return (Z .= E)
-        factor === nothing && return (Z .= Minv .* E)
-        inner = _scratch(workspace, :preconditionerInner, E,
-                         _transformEltype(factor, E), size(E)...)
-        inner .= Minv .* _transform!(inner, factor, q.pointwise, E, :inverse,
-                                     workspace)
-        return _transform!(Z, factor, q.pointwise, inner, :inverseAdjoint,
-                           workspace)
-    end
+    TZ = _preconditionedEltype(setup, rhs)
+    precondition!(Z, E)::AbstractMatrix =
+        _precondition!(Z, E, setup, q, workspace)
 
     # Every column runs its own iteration; E holds the errors rhs − AX of the
     # recurrence, which drift from the true errors and are recomputed for the
@@ -983,6 +972,237 @@ function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                        products, direction, nothing,
                        factor === nothing ? 0.0 : factor.backwardError,
                        nothing)
+end
+
+# Conjugate gradients on A Z = G from Z = 0, column by column as in
+# `_cgSolve!`, with each column's energy gᴴA⁻¹g bracketed by Gauss quadrature
+# (developer notes §10). After k steps the Gauss rule ℓ = Σᵢ αᵢ rᵢᴴM⁻¹rᵢ is a
+# lower bound, gᴴA⁻¹g − ℓ = ‖e_k‖²_A being the energy of z_k's error, and for
+# 0 < μ ≤ λ_min(M⁻¹A) the Gauss–Radau rule bounds that energy above,
+# ‖e_k‖²_A ≤ b_k = γ_k r_kᴴM⁻¹r_k (Meurant and Tichý 2013), with γ₀ = 1/μ and
+#
+#     γ_{k+1} = (γ_k − α_k)/(μ(γ_k − α_k) + δ_{k+1}),
+#     δ_{k+1} = r_{k+1}ᴴM⁻¹r_{k+1} / r_kᴴM⁻¹r_k.
+#
+# The columns come in groups of equal size, `groups[j]` that of column j, and
+# column j stops once (group size)·b_j ≤ tolerance·Σ ℓ over its group, so
+# that each group's summed energy is bracketed to the relative tolerance. A
+# column without a bound (μ = 0, or γ − α no longer positive, which rounding
+# alone can make so) stops when its recurrence residual reaches
+# method.tolerance relative to its right-hand side, as in solve!. With a
+# bound, A ⪰ μM ≻ 0 is certified, and only a curvature pᴴAp ≤ 0 (a breakdown
+# by rounding) stops the iteration as negative: the test of solve!,
+# pᴴAp ≤ curvatureTolerance·‖A‖·‖p‖², would stop it wherever A's condition
+# exceeds 1/curvatureTolerance, as on the stiff columns of subset sum. Z, the
+# caller's array, holds the iterates. Returns the status, the iterations and
+# products, each column's ℓ and b (Inf without a bound), and the true
+# residuals G − AZ in workspace storage (not for :negativeCurvature, where
+# the iteration stops).
+function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
+                           method::ConjugateGradient, q::Quadratic{T},
+                           G::AbstractMatrix, μ::Real,
+                           groups::AbstractVector{<:Integer}, tolerance::Real,
+                           workspace::Workspace)::NamedTuple where {T}
+    RealT = real(T)
+    μ = RealT(μ)
+    c = size(G, 2)
+    TZ = _preconditionedEltype(setup, G)
+    fill!(Z, 0)
+    E = copyto!(_scratch(workspace, :recurrenceErrors, G, eltype(G),
+                         size(G)...), G)
+    W = _precondition!(_scratch(workspace, :preconditioned, G, TZ, size(G)...),
+                       E, setup, q, workspace)
+    P = copyto!(_scratch(workspace, :directions, G, TZ, size(G)...), W)
+    AP = _scratch(workspace, :directionProducts, G, TZ, size(G)...)
+    ez = real.(_columnDots(E, W))                # rᴴM⁻¹r per column
+    rhsNorms = _columnNorms(G)
+    groupSize = [count(==(g), groups) for g in groups]
+    bounded = fill(μ > 0, c)
+    γ = fill(μ > 0 ? inv(μ) : RealT(Inf), c)
+    lower = zeros(RealT, c)
+    active = (rhsNorms .> 0) .& (ez .> 0)
+    upper = [!active[j] ? zero(RealT) : bounded[j] ? γ[j] * ez[j] :
+                                                    RealT(Inf) for j in 1:c]
+    status = any(active) ? :maxIterations : :converged
+    iterations = products = 0
+    flat = μ > 0 ? zero(RealT) : RealT(method.curvatureTolerance * setup.normA)
+    while any(active) && iterations < method.maxIterations
+        iterations += 1
+        applyA!(AP, q, P)
+        products += c
+        curvature = real.(_columnDots(P, AP))
+        lengths² = _columnNorms(P) .^ 2
+        if any(j -> active[j] && curvature[j] <= flat * lengths²[j], 1:c)
+            status = :negativeCurvature
+            break
+        end
+        α = [active[j] ? ez[j] / curvature[j] : zero(RealT) for j in 1:c]
+        stepLength = _deviceRow(Z, α)
+        Z .+= P .* stepLength
+        E .-= AP .* stepLength
+        lower .+= α .* ez
+        _precondition!(W, E, setup, q, workspace)
+        ezNext = real.(_columnDots(E, W))
+        for j in 1:c
+            (active[j] && bounded[j]) || continue
+            gap = γ[j] - α[j]
+            if gap > 0
+                γ[j] = gap / (μ * gap + ezNext[j] / ez[j])
+                upper[j] = γ[j] * ezNext[j]
+            else
+                bounded[j], upper[j] = false, RealT(Inf)
+            end
+        end
+        # Each group's Gauss rule, and the columns that have met their share
+        # of it.
+        groupLower = zeros(RealT, maximum(groups))
+        for j in 1:c
+            groupLower[groups[j]] += lower[j]
+        end
+        residualNorms = all(bounded) ? nothing : _columnNorms(E)
+        for j in 1:c
+            active[j] || continue
+            done = iszero(ezNext[j]) ||
+                   (bounded[j] ? groupSize[j] * upper[j] <=
+                                 tolerance * groupLower[groups[j]] :
+                                 residualNorms[j] <=
+                                 method.tolerance * rhsNorms[j])
+            done && (active[j] = false)
+            done && iszero(ezNext[j]) && (upper[j] = zero(RealT))
+        end
+        if !any(active)
+            status = :converged
+            break
+        end
+        conjugation = [active[j] ? ezNext[j] / ez[j] : zero(RealT)
+                       for j in 1:c]
+        P .= W .+ P .* _deviceRow(Z, conjugation)
+        ez = ezNext
+    end
+    if status !== :negativeCurvature
+        applyA!(E, q, Z)
+        E .= G .- E
+        products += c
+    end
+    return (; status, iterations, products, lower, upper, errors = E)
+end
+
+# Z = M⁻¹E for the preconditioner of `setup` (`_cgSetup`): E itself without
+# one, |D|⁻¹E, or with couplings T⁻ᴴ|D_T|⁻¹T⁻¹E, the inner factor in the
+# workspace.
+function _precondition!(Z::AbstractMatrix, E::AbstractMatrix,
+                        setup::NamedTuple, q::Quadratic,
+                        workspace::Workspace)::AbstractMatrix
+    (; factor, Minv) = setup
+    Minv === nothing && return (Z .= E)
+    factor === nothing && return (Z .= Minv .* E)
+    inner = _scratch(workspace, :preconditionerInner, E,
+                     _transformEltype(factor, E), size(E)...)
+    inner .= Minv .* _transform!(inner, factor, q.pointwise, E, :inverse,
+                                 workspace)
+    return _transform!(Z, factor, q.pointwise, inner, :inverseAdjoint,
+                       workspace)
+end
+
+# The element type of M⁻¹E: Minv is real and keeps E's, and the factor basis
+# may promote it.
+function _preconditionedEltype(setup::NamedTuple, E::AbstractArray)::Type
+    (; factor, Minv) = setup
+    Minv === nothing && return eltype(E)
+    factor === nothing && return promote_type(eltype(Minv), eltype(E))
+    return _transformEltype(factor, _transformEltype(factor, E))
+end
+
+# A lower bound μ on λ_min(M⁻¹A) for the preconditioner M of `setup`
+# (`_cgSetup`), the node of the Gauss–Radau bounds, certified by an inertia
+# count: A − μM has no negative eigenvalue. M = |D| (with ‖A‖ for zero
+# entries), or with couplings T|D_T|Tᴴ from the factorization at 0, for which
+# A − μM = T(D_T − μ|D_T|)Tᴴ + UCUᴴ is congruent to the compression in the
+# factor basis with the diagonal D_T − μ|D_T|; so in both cases the count is
+# that of the compression with the diagonal d − μm, m = |d| (‖A‖ for zeros),
+# by the bordered system with the options of a direct `eigenMethod`. The
+# candidate is 7/8 of an estimate of λ_min (`_preconditionedEstimate`), at
+# most 3/4, so that |dᵢ − μmᵢ| ≥ |dᵢ|/4 keeps the bordered system as small as
+# A's own; after a count that fails, a quarter of it, four times. 0 when no
+# bound is found: without a preconditioner, with an iterative eigenMethod,
+# or where A is not certified positive definite.
+function _preconditionedBound(q::Quadratic{T}, setup::NamedTuple,
+                              eigenMethod::EigenMethod,
+                              workspace::Workspace)::real(T) where {T}
+    RealT = real(T)
+    (; normA, factor, Minv) = setup
+    (Minv === nothing ||
+     !(eigenMethod isa Union{DirectEigen, InertiaCount})) && return zero(RealT)
+    work = _subWorkspace(workspace, :preconditionedBound)
+    compressed = factor === nothing ?
+                 _compress(q, eigenMethod.coreTolerance) :
+                 _compress(q, eigenMethod.coreTolerance, factor, normA,
+                           _pointwiseNorm(q),
+                           _groupsOnPairs(q, factor.pairs, work), work)
+    d = compressed.d
+    m = ifelse.(iszero.(d), RealT(normA), abs.(d))
+    estimate = _preconditionedEstimate(compressed, m, work)
+    estimate > 0 || return zero(RealT)
+    threshold = eigenMethod.smallDiagonal * compressed.dMax
+    μ = min(7 * estimate / 8, RealT(3) / 4)
+    for _ in 1:5
+        _generalizedCount(compressed, m, μ, threshold, work) == 0 && return μ
+        μ /= 4
+    end
+    return zero(RealT)
+end
+
+# An estimate of λ_min(N) for N = M^(−1/2)AM^(−1/2) = J + ŨΛŨᴴ, from the
+# compression (A = D + UΛUᴴ, in the factor basis with couplings) and M's
+# diagonal m: J = sign(d) and Ũ = m^(−1/2)U. In each sign class s, the
+# class's coordinates orthogonal to the range of its rows Ũ_s are
+# eigenvectors with eigenvalue s; on the rest N acts as
+# S = diag(I, J_rest) + RΛRᴴ, with R₊ᴴR₊ = Ũ₊ᴴŨ₊ (from the eigendecomposition
+# of that Gram matrix, p × p, whose null directions add eigenvalues 1 to S,
+# harmless below 3/4) and the rows of the classes 0 and −1 of Ũ themselves.
+# More of those than columns (p) leave a direction on which N ⪯ 0: 0.
+function _preconditionedEstimate(compressed::_Compressed{RealT},
+                                 m::AbstractVector,
+                                 workspace::Workspace)::RealT where {RealT}
+    (; layout, groups, d, Λhost) = compressed
+    p = length(Λhost)
+    rest = findall(d .<= 0)                      # the classes 0 and −1
+    k = length(rest)
+    k > p && return zero(RealT)
+    p == 0 && return one(RealT)
+    weights = ifelse.(d .> 0, inv.(m), zero(RealT))
+    work = [_scratch(workspace, (:preconditionedGram, g), group.U,
+                     eltype(group.U), size(group.U)...)
+            for (g, group) in enumerate(groups)]
+    for (group, scratch) in zip(groups, work)
+        scratch .= _supportRows(weights, layout, group.support) .* group.U
+    end
+    gram = _weightedGram(compressed, work)
+    values, vectors = hermitianEigen((gram + gram') / 2)
+    R = sqrt.(max.(values, zero(RealT))) .* vectors'
+    signs = ones(RealT, p)
+    if k > 0
+        R = vcat(R, _factorRows(compressed, rest) ./ sqrt.(Array(m[rest])))
+        append!(signs, Array(sign.(d[rest])))
+    end
+    S = R * Diagonal(Λhost) * R'
+    S = (S + S') / 2
+    for i in eachindex(signs)
+        S[i, i] += signs[i]
+    end
+    return min(RealT(first(hermitianEigen(S)[1])), one(RealT))
+end
+
+# The number of negative eigenvalues of the compression with the diagonal
+# d − σm in place of d (A − σM, M's diagonal m), from its bordered system.
+function _generalizedCount(compressed::_Compressed, m::AbstractVector,
+                           σ::Real, threshold::Real,
+                           workspace::Workspace)::Int
+    (; layout, d, prototype, groups, Λ, Λhost, normU², normA, dMax) =
+        compressed
+    shifted = _Compressed(layout, d .- σ .* m, prototype, groups, Λ, Λhost,
+                          normU², normA, dMax)
+    return _inertiaCount(shifted, 0, threshold, workspace)
 end
 
 # =============================================================================
@@ -1278,6 +1498,8 @@ _columnNorms(X::AbstractMatrix)::Vector{<:Real} =
     vec(Array(sqrt.(sum(abs2, X; dims = 1))))
 _columnDots(X::AbstractMatrix, Y::AbstractMatrix)::Vector =
     vec(Array(sum(conj.(X) .* Y; dims = 1)))
+_columnAbsDots(X::AbstractMatrix, Y::AbstractMatrix)::Vector =
+    vec(Array(sum(abs.(X) .* abs.(Y); dims = 1)))
 
 # The Rayleigh quotient xᴴ(Ax) of a unit column x, from x and the product Ax.
 _rayleighQuotient(x::AbstractMatrix, Ax::AbstractMatrix)::Real =

@@ -165,7 +165,10 @@ function Base.show(io::IO, report::HessianReport)::Nothing
           report.status)
     report.form === :energy ?
         print(io, ", cancellation = ", report.cancellation) :
-        print(io, ", residual = ", report.residual)
+        print(io, ", errorBound = ", report.errorBound, ", cancellation = ",
+              report.cancellation, ", iterations = ", report.iterations,
+              ", eigenvalueBound = ", report.eigenvalueBound, ", residual = ",
+              report.residual)
     print(io, ")")
 end
 
@@ -286,7 +289,7 @@ wallSources(L::Lagrangian)::Tuple{AbstractMatrix, Vector} =
 
 The [`HessianReport`](@ref) of the evaluation slot's last [`hessian!`](@ref):
 the form it used and its status, with the energy split's cancellation factor
-or the solve's residual; `nothing` before the first.
+or the quadrature's bounds; `nothing` before the first.
 """
 hessianReport(L::Lagrangian,
               evalSlot::Integer)::Union{Nothing, HessianReport} =

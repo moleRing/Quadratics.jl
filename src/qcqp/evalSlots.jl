@@ -287,7 +287,8 @@ function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer,
 end
 
 """
-    hessian!(H, L, evalSlot; workspace = 1, method = L.solveMethod)
+    hessian!(H, L, evalSlot; workspace = 1, method = L.solveMethod,
+             tolerance = nothing, eigenMethod = L.eigenMethod)
 
 The Hessian of the penalized dual D̆ with respect to the 2F global
 multipliers, into `H` (2F × 2F, on the host; zero in the rows and columns of
@@ -307,17 +308,33 @@ bordered system of its solve (developer notes §10): for xⱼ = A_λ⁻¹gⱼ,
 gᵢᴴA_λ⁻¹gⱼ = xᵢᴴA_λxⱼ is summed part by part of A_λ = D + UΛUᴴ as three
 Gram matrices, which no residual, refinement or map back from the factor
 basis follows. Its terms cannot cancel where D and Λ are positive definite,
-and where they can, the largest cancellation factor goes into the report. An
-iterative method solves for every column, Z = A_λ⁻¹G, and H = 2 Re Σₖ GₖᴴZₖ.
+and where they can, the largest cancellation factor goes into the report.
+
+Conjugate gradients solve for the columns, Z ≈ A_λ⁻¹G, only as far as H
+needs: the error in H is quadratic in the solves' errors, and Gauss
+quadrature brackets it (developer notes §10). H is formed as
+Ĥ = 2 Re Σₖ (ZₖᴴGₖ + RₖᴴZₖ) from the true residuals R = G − A_λZ, which
+H − Ĥ ⪰ 0 misses by the energy of Z's errors, and each column stops once the
+Gauss–Radau bound on that energy meets its share of `tolerance` (default
+`method.tolerance`): |H_ij − Ĥ_ij| ≤ tolerance·√(H_ii H_jj). The bound needs
+a lower bound on the smallest eigenvalue of the preconditioned A_λ, which an
+inertia count with the options of a direct `eigenMethod` (`DirectEigen` or
+`InertiaCount`) certifies; without one (an iterative `eigenMethod`, no
+preconditioner, or A_λ not certified positive definite) the columns stop on
+their residuals, as in `solve!`, and the report's bounds are infinite. A
+direct method ignores `tolerance` and `eigenMethod`.
+
 H is symmetrized; it is positive semidefinite where A_λ ≻ 0, and singular
 where a representative is parallel to its compressed constraint (when the
 folded vector is written again, for instance). The evaluation slot keeps the
-[`HessianReport`](@ref), which [`hessianReport`](@ref) returns. Needs the
-evaluation slot solved.
+[`HessianReport`](@ref), which [`hessianReport`](@ref) returns, with the
+bounds. Needs the evaluation slot solved.
 """
 function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                   evalSlot::Integer; workspace::Integer = 1,
-                  method::SolveMethod = L.solveMethod
+                  method::SolveMethod = L.solveMethod,
+                  tolerance::Union{Nothing, Real} = nothing,
+                  eigenMethod::EigenMethod = L.eigenMethod
                   )::AbstractMatrix where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
@@ -325,16 +342,19 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
     F, K, n = length(L.families), length(L.μ), L.objective.n
     size(H) == (2F, 2F) || throw(DimensionMismatch(
         "H has size $(size(H)); the Hessian is $(2F) × $(2F)"))
+    tolerance === nothing || _checkNonnegative(; tolerance)
     terms = _activeTerms(L)
     m = length(terms)
+    indices = [index for (_, _, index) in terms]
     G = _hessianColumns!(workspaceArray(ws, (:lagrangian, :hessianG), s.x, T,
                                         n, m * (1 + K)), L, s, terms, ws)
     Hm, report = method isa DirectSolve ?
                  _energyHessian(_slotSetup(s, method, ws), s.quadratic, G, m,
                                 K, ws) :
-                 _solvedHessian(s.quadratic, G, m, K, method, ws)
+                 _quadratureHessian(s.quadratic, G, m, K, indices, 2F, method,
+                                    something(tolerance, method.tolerance),
+                                    eigenMethod, ws)
     fill!(H, 0)
-    indices = [index for (_, _, index) in terms]
     H[indices, indices] .= (Hm .+ Hm') ./ 2
     s.hessian = report
     return H
@@ -704,8 +724,9 @@ function _energyHessian(setup::_DirectSetup, q::Quadratic{T},
         _energySplit!(setup, q, G, workspace, :hessian; overwrite = true)
     catch err
         err isa SingularException || rethrow()
-        return fill(RealT(NaN), m, m), HessianReport(:energy, :singular, NaN,
-                                                     NaN)
+        return fill(RealT(NaN), m, m),
+               HessianReport(:energy, :singular, NaN, NaN, NaN, Float64[],
+                             NaN, 0)
     end
     (; P, xS, η) = split
     dS, Λ = setup.partition.dS, setup.compressed.Λhost
@@ -728,11 +749,87 @@ function _energyHessian(setup::_DirectSetup, q::Quadratic{T},
                for (total, entry) in zip(magnitude, signed)]
     status = all(isfinite, Hm) ? :converged : :singular
     return Hm, HessianReport(:energy, status,
-                             Float64(maximum(factors; init = one(RealT))), NaN)
+                             Float64(maximum(factors; init = one(RealT))), NaN,
+                             NaN, Float64[], NaN, 0)
 end
 
-# The Hessian's m × m block by solving for every column, Z = A⁻¹G and
-# Σₖ 2 Re GₖᴴZₖ, and its report: the solve's status and residual.
+# The Hessian's m × m block by conjugate gradients with quadrature bounds
+# (`_quadratureSolve!`), and its report. Column k·m + i of G belongs to index
+# i, so the 1 + K columns of an index form a group, and the index's diagonal
+# entry H_ii = 2 Σₖ ĝ_{i,k}ᴴA⁻¹ĝ_{i,k} is bracketed to the relative
+# tolerance. With the true residuals R = G − AZ and Z's errors E = A⁻¹R,
+# GᴴA⁻¹G = ZᴴG + RᴴZ + EᴴAE exactly, so the estimate
+# Ĥ = 2 Re Σₖ (ZₖᴴGₖ + RₖᴴZₖ) misses H by 2 Re Σₖ EₖᴴAEₖ ⪰ 0, second order in
+# the errors (GᴴZ alone would miss by RᴴZ, first order, off the diagonal):
+# 0 ≤ H_ii − Ĥ_ii ≤ β_i = 2Σₖ (b_{i,k} + δ_{i,k}) and
+# |H_ij − Ĥ_ij| ≤ √(β_iβ_j), with b the Gauss–Radau bounds and δ the drift
+# |ℓ − ĥ| of each column between its Gauss rule ℓ, from the recurrence, and
+# its own ĥ = Re(zᴴĝ + rᴴz), from the true residual: the two are equal in
+# exact arithmetic, and once rounding along stiff factored directions stalls
+# the iterates while the recurrence goes on, ℓ climbs past H and δ covers
+# what b no longer does (developer notes §10). The report's bounds β are laid
+# out on the 2F multipliers (`indices`), its errorBound is max_i β_i/Ĥ_ii,
+# and its status `:stagnated` where the drift alone exceeds the tolerance.
+# The rounding of the inner products adds about ε times their condition,
+# 2Σₖ|z_{i,k}|ᴴ|ĝ_{i,k}| / Ĥ_ii, whose largest value over the indices is the
+# report's cancellation factor.
+function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
+                            K::Integer, indices::AbstractVector{<:Integer},
+                            multipliers::Integer, method::ConjugateGradient,
+                            tolerance::Real, eigenMethod::EigenMethod,
+                            workspace::Workspace
+                            )::Tuple{Matrix, HessianReport} where {T}
+    RealT = real(T)
+    setup = _cgSetup(method, q, workspace)
+    μ = _preconditionedBound(q, setup, eigenMethod, workspace)
+    Z = workspaceArray(workspace, (:lagrangian, :hessianZ), G, T, size(G)...)
+    groups = [mod1(j, m) for j in axes(G, 2)]
+    result = _quadratureSolve!(Z, setup, method, q, G, μ, groups, tolerance,
+                               workspace)
+    if result.status === :negativeCurvature
+        return fill(RealT(NaN), m, m),
+               HessianReport(:quadrature, :negativeCurvature, NaN, NaN, NaN,
+                             fill(NaN, multipliers), Float64(μ),
+                             result.iterations)
+    end
+    R = result.errors
+    Hm = zeros(RealT, m, m)
+    own = zeros(RealT, size(G, 2))               # each column's ĥ
+    for k in 0:K
+        block = k*m+1:(k+1)*m
+        Zk, Gk, Rk = view(Z, :, block), view(G, :, block), view(R, :, block)
+        energies = Array(multiply(Zk', Gk)) .+ Array(multiply(Rk', Zk))
+        Hm .+= 2 .* real.(energies)
+        own[block] .= real.(diag(energies))
+    end
+    columns(i) = i:m:size(G, 2)
+    drift = abs.(result.lower .- own)
+    δ = [2 * sum(view(drift, columns(i))) for i in 1:m]
+    β = [2 * sum(view(result.upper, columns(i))) + δ[i] for i in 1:m]
+    magnitudes = _columnAbsDots(Z, G)
+    condition = [2 * sum(view(magnitudes, columns(i))) for i in 1:m]
+    relative(x, i) = iszero(x) ? zero(RealT) :
+                     Hm[i, i] > 0 ? x / Hm[i, i] : RealT(Inf)
+    status = result.status === :converged && μ > 0 &&
+             any(i -> relative(δ[i], i) > tolerance, 1:m) ? :stagnated :
+             result.status
+    bounds = zeros(multipliers)
+    bounds[indices] .= β
+    residual = maximum(_residuals(R, Z, setup.normA, _columnNorms(G));
+                       init = zero(RealT))
+    return Hm, HessianReport(:quadrature, status,
+                             Float64(maximum(i -> relative(condition[i], i),
+                                             1:m; init = one(RealT))),
+                             residual,
+                             Float64(maximum(i -> relative(β[i], i), 1:m;
+                                             init = zero(RealT))),
+                             bounds, Float64(μ), result.iterations)
+end
+
+# The solve-based form: every column solved, Z = A⁻¹G, and Σₖ 2 Re GₖᴴZₖ, with
+# the solve's status and residual in a report of form :solve. hessian! no
+# longer uses it (iterative methods use the quadrature bounds since
+# 2026-11-25); it is the reference of the tests and experiments.
 function _solvedHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
                         K::Integer, method::SolveMethod, workspace::Workspace
                         )::Tuple{Matrix, HessianReport} where {T}
@@ -744,7 +841,8 @@ function _solvedHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
         Hm .+= 2 .* real.(Array(multiply(view(G, :, columns)',
                                          view(Z, :, columns))))
     end
-    return Hm, HessianReport(:solve, result.status, NaN, result.residual)
+    return Hm, HessianReport(:solve, result.status, NaN, result.residual, NaN,
+                             Float64[], NaN, result.iterations)
 end
 
 # Workspace k's copy of the evaluation slots' structure for hessianTimes!,

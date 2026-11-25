@@ -720,6 +720,18 @@ function scaledHessianError(H, R, active)
                            (scale .* scale')))
 end
 
+# Whether the quadrature's bounds hold against the exact Hessian R:
+# |Rᵢⱼ − Hᵢⱼ| ≤ factor·√(βᵢβⱼ), with the rounding of the inner products,
+# 10√n·ε times the report's cancellation factor on the scale of the diagonal.
+function quadratureBoundsHold(H, R, report, active, n, ε; factor = 1)
+    β = big.(report.bounds)
+    rounding = 10 * sqrt(n) * ε * max(report.cancellation, 1)
+    return all(abs(R[i, j] - H[i, j]) <=
+               factor * sqrt(β[i] * β[j]) +
+               rounding * sqrt(abs(R[i, i] * R[j, j]))
+               for i in active, j in active)
+end
+
 @testset "the Hessian's columns: [x Y] lifted once per placement, each \
           term's product into G directly ($(B.name), $T)" for B in BACKENDS,
                                                               T in B.eltypes
@@ -856,15 +868,20 @@ end
                                               L.workspaces[1])
         @test maximum(abs, H[active, active] .- (solved .+ solved') ./ 2) <=
               sqrt(eps(RealT)) * maximum(abs, H)
-        # Conjugate gradients solve for every column, and say so.
+        # Conjugate gradients bracket the Hessian by quadrature, and say so
+        # (the bounds are tested below).
         Hcg = hessian!(zeros(RealT, 2F, 2F), L, 1;
                        method = ConjugateGradient(T))
         cg = hessianReport(L, 1)
-        @test cg.form === :solve && isnan(cg.cancellation) &&
-              isfinite(cg.residual)
-        @test occursin("HessianReport(form = :solve", sprint(show, cg))
-        cg.status === :converged &&
-            @test maximum(abs, Hcg .- H) <= 1e-4 * maximum(abs, H)
+        @test cg.form === :quadrature && cg.cancellation >= 1 &&
+              length(cg.bounds) == 2F && cg.iterations > 0
+        @test occursin("HessianReport(form = :quadrature", sprint(show, cg))
+        if cg.status === :converged
+            @test cg.eigenvalueBound > 0
+            @test cg.errorBound <= ConjugateGradient(T).tolerance
+            @test quadratureBoundsHold(Hcg, R, cg, active, L.objective.n,
+                                       eps(RealT))
+        end
     end
 end
 
@@ -1000,6 +1017,229 @@ end
         cancellation
     end
     @test factors[1] < factors[2] < factors[3]
+end
+
+@testset "the preconditioned bound: a lower bound on λ_min(M⁻¹A), \
+          certified by inertia ($T)" for T in (Float64, ComplexF64, Double64)
+    # Against λ_min(M⁻¹A) from the preconditioner applied to the identity:
+    # D ≻ 0 under a positive core (λ_min = 1, the bound capped at 3/4); an
+    # indefinite core that brings λ_min to about 0.1; a negative and a zero
+    # diagonal entry lifted by the factored part; pairs coupled pointwise
+    # (the preconditioner from the factorization); and a core that makes A
+    # indefinite (no bound).
+    rng = Xoshiro(340)
+    RealT = real(T)
+    n = 12
+    method = ConjugateGradient(T)
+    function check(q, expected)
+        workspace = Workspace()
+        setup = Quadratics._cgSetup(method, q, workspace)
+        μ = Quadratics._preconditionedBound(q, setup, DirectEigen(T),
+                                            workspace)
+        Minv = zeros(T, n, n)
+        Quadratics._precondition!(Minv, Matrix{T}(I, n, n), setup, q,
+                                  workspace)
+        A = exactSystem(q)[1]
+        λmin = minimum(real, eigvals(ComplexF64.(Minv) *
+                                     ComplexF64.(Float64.(real.(A)) .+
+                                                 im .* Float64.(imag.(A)))))
+        if expected === :none
+            @test μ == 0 && λmin < 0
+        else
+            @test 0 < μ <= λmin * (1 + 1e-6)
+            @test μ >= min(λmin, 1) / 8
+        end
+        return μ
+    end
+    d = 0.5 .+ rand(rng, n)
+    # Orthonormal columns in the scaled basis, so that N = I + ŨCŨᴴ has the
+    # eigenvalues 1 + Cₖₖ on them and 1 elsewhere.
+    Q = Matrix(qr(rnd(rng, T, n, 3)).Q)[:, 1:3]
+    U = sqrt.(d) .* Q
+    core(values) = Matrix(Diagonal(RealT.(values)))
+    positive = Quadratic{T}(n; D = Diagonal(RealT.(d)),
+                            lowRank = LowRank(U, zeros(T, 3), core([1, 2, 3])))
+    @test check(positive, :bound) == 3 / 4
+    indefinite = Quadratic{T}(n; D = Diagonal(RealT.(d)),
+                              lowRank = LowRank(U, zeros(T, 3),
+                                                core([-0.9, 1, 2])))
+    @test check(indefinite, :bound) <= 0.1
+    s = Float64.(rand(rng, 1:2^10, n))
+    r = 0.5 .+ rand(rng, n)
+    r[1] = -s[1]^2 / (1 + sum(s[2:end] .^ 2 ./ r[2:end])) * (1 - 1e-2)
+    negative = Quadratic{T}(n; D = Diagonal(RealT.(r)),
+                            lowRank = LowRank(T.(s), zero(T)))
+    check(negative, :bound)
+    r = 0.5 .+ rand(rng, n)
+    r[2] = 0
+    zeroEntry = Quadratic{T}(n; D = Diagonal(RealT.(r)),
+                             lowRank = LowRank(hcat(T.(s ./ 2^10),
+                                                    rnd(rng, T, n)),
+                                               zeros(T, 2), core([1, 1])))
+    check(zeroEntry, :bound)
+    ξ = 0.9 .* sqrt.(d[1:6] .* d[7:12]) .* sign.(randn(rng, 6))
+    pairs = Quadratic{T}(n; D = Diagonal(RealT.(d)),
+                         couplings = PointwiseCoupling(1, 2, T.(ξ)),
+                         lowRank = LowRank(rnd(rng, T, n, 2), zeros(T, 2),
+                                           core([1, 0.5])),
+                         blockSizes = [6, 6])
+    check(pairs, :bound)
+    notDefinite = Quadratic{T}(n; D = Diagonal(RealT.(d)),
+                               lowRank = LowRank(U, zeros(T, 3),
+                                                 core([-2, 1, 2])))
+    check(notDefinite, :none)
+    # Without a direct eigen method or a preconditioner, no bound.
+    workspace = Workspace()
+    setup = Quadratics._cgSetup(method, positive, workspace)
+    @test Quadratics._preconditionedBound(positive, setup,
+                                          PreconditionedLanczos(T),
+                                          workspace) == 0
+    plain = ConjugateGradient(T; preconditioner = :none)
+    @test Quadratics._preconditionedBound(
+              positive, Quadratics._cgSetup(plain, positive, workspace),
+              DirectEigen(T), workspace) == 0
+end
+
+@testset "conjugate gradients with quadrature bounds: each column's energy \
+          bracketed ($T)" for T in (Float64, ComplexF64, Double64)
+    # The Gauss rule ℓ and the Gauss–Radau bound b of each column against
+    # gᴴA⁻¹g in BigFloat: ℓ ≤ gᴴA⁻¹g ≤ ℓ + b up to rounding, and each column
+    # stopped once b ≤ τℓ (every column a group of its own).
+    rng = Xoshiro(341)
+    RealT = real(T)
+    n, c = 40, 4
+    d = 0.5 .+ rand(rng, n)
+    q = Quadratic{T}(n; D = Diagonal(RealT.(d)),
+                     lowRank = LowRank(rnd(rng, T, n, 8) .*
+                                       transpose(10.0 .^ range(-1, 2;
+                                                               length = 8)),
+                                       zeros(T, 8), Matrix{RealT}(I, 8, 8)))
+    G = rnd(rng, T, n, c)
+    A = exactSystem(q)[1]
+    exact = real.(diag(big.(G)' * (A \ big.(G))))
+    method = ConjugateGradient(T)
+    for τ in (1e-4, 1e-10)
+        workspace = Workspace()
+        setup = Quadratics._cgSetup(method, q, workspace)
+        μ = Quadratics._preconditionedBound(q, setup, DirectEigen(T),
+                                            workspace)
+        @test μ > 0
+        Z = zeros(T, n, c)
+        result = Quadratics._quadratureSolve!(Z, setup, method, q, G, μ,
+                                              collect(1:c), τ, workspace)
+        @test result.status === :converged
+        slack = 1e3 * eps(RealT) .* exact
+        @test all(result.lower .<= exact .+ slack)
+        @test all(exact .<= result.lower .+ result.upper .+ slack)
+        @test all(result.upper .<= τ .* result.lower)
+        # The true residuals, G − AZ.
+        @test Array(result.errors) ≈ G .- Array(applyA(q, Z)) atol = 1e-8
+    end
+end
+
+@testset "the Hessian by conjugate gradients: bounds that hold, iterations \
+          that follow the tolerance ($(B.name), $T)" for B in BACKENDS,
+                                                         T in B.eltypes
+    # On Lagrangians whose A_λ is positive definite: level zero with 20-bit
+    # weights (a stiff column along s), chains with couplings, and subset
+    # sum's negative branch near its wall, with wall sources. Against the
+    # exact compression of the same columns.
+    rng = Xoshiro(342)
+    RealT = real(T)
+    n = 24
+    s = Float64.(rand(rng, 1:2^20, n))
+    v = floor(sum(s) / 2) + 1
+    levelZero = Lagrangian(B.to(subsetSumObjective(T, s, v)),
+                           [binaryFamily(T, n; weights = 0.5 .+ rand(rng, n))];
+                           multipliers = [1.0], evalSlots = 1,
+                           wallCapacity = 2)
+    small = Float64.(rand(rng, 1:2^10, n))
+    r = 0.5 .+ rand(rng, n)
+    r[1] = -small[1]^2 / (1 + sum(small[2:end] .^ 2 ./ r[2:end])) *
+           (1 - 1e-3)
+    negative = Lagrangian(B.to(subsetSumObjective(T, small,
+                                                  floor(sum(small) / 2))),
+                          [binaryFamily(T, n; weights = r)];
+                          multipliers = [1.0], evalSlots = 1,
+                          wallCapacity = 2)
+    chains = last(only(filter(((name, _),) -> name == "chains",
+                              hessianInstances(rng, T, B.to))))
+    for (name, L) in (("level zero", levelZero), ("negative", negative),
+                      ("chains", chains))
+        length(L.μ) < 2 &&
+            foreach(_ -> addWallSource!(L, B.to(rnd(rng, T, L.objective.n));
+                                        μ = 0.1), 1:2 - length(L.μ))
+        assemble!(L, 1)
+        solve!(L, 1)
+        F = length(L.families)
+        active = findall(activeMultipliers(L))
+        R = exactHessian(L, 1)
+        iterations = Int[]
+        for τ in (1e-4, nothing)
+            H = hessian!(zeros(RealT, 2F, 2F), L, 1;
+                         method = ConjugateGradient(T), tolerance = τ)
+            report = hessianReport(L, 1)
+            @test report.status === :converged
+            @test report.errorBound <= something(τ,
+                                                 ConjugateGradient(T).tolerance)
+            @test quadratureBoundsHold(H, R, report, active, L.objective.n,
+                                       eps(RealT))
+            @test H == H' && all(iszero, report.bounds[setdiff(1:2F, active)])
+            push!(iterations, report.iterations)
+        end
+        @test iterations[1] <= iterations[2]
+    end
+end
+
+@testset "the Hessian by conjugate gradients where it cannot bound: \
+          stagnation, no eigenvalue bound, negative curvature" begin
+    # 40-bit weights make the column along s stiffer than conjugate
+    # gradients resolve: the iterates stall while the recurrence goes on,
+    # the report says :stagnated, and its bounds estimate the errors.
+    rng = Xoshiro(343)
+    n = 24
+    s = Float64.(rand(rng, 1:2^40, n))
+    v = floor(sum(s) / 2) + 1
+    L = Lagrangian(subsetSumObjective(Float64, s, v),
+                   [binaryFamily(Float64, n; weights = 0.5 .+ rand(rng, n))];
+                   multipliers = [1.0], evalSlots = 1)
+    assemble!(L, 1)
+    solve!(L, 1)
+    R = exactHessian(L, 1)
+    H = hessian!(zeros(2, 2), L, 1; method = ConjugateGradient())
+    report = hessianReport(L, 1)
+    @test report.status === :stagnated && report.errorBound > 3.7e-11
+    @test quadratureBoundsHold(H, R, report, [1], n, eps(); factor = 3)
+    # With an iterative eigen method there is no certified bound: the
+    # columns stop on their residuals, and the bounds are infinite.
+    s = Float64.(rand(rng, 1:2^10, n))
+    L = Lagrangian(subsetSumObjective(Float64, s, floor(sum(s) / 2)),
+                   [binaryFamily(Float64, n; weights = 0.5 .+ rand(rng, n))];
+                   multipliers = [1.0], evalSlots = 1)
+    assemble!(L, 1)
+    solve!(L, 1)
+    H = hessian!(zeros(2, 2), L, 1; method = ConjugateGradient(),
+                 eigenMethod = PreconditionedLanczos())
+    report = hessianReport(L, 1)
+    @test report.status === :converged && report.eigenvalueBound == 0 &&
+          isinf(report.errorBound) && isinf(report.bounds[1])
+    @test abs(H[1, 1] - exactHessian(L, 1)[1, 1]) <= 1e-8 * abs(H[1, 1])
+    @test_throws ArgumentError hessian!(zeros(2, 2), L, 1;
+                                        method = ConjugateGradient(),
+                                        tolerance = -1)
+    # Beyond the wall of the negative branch A_λ is indefinite: no bound, and
+    # conjugate gradients meet negative curvature.
+    r = 0.5 .+ rand(rng, n)
+    r[1] = -2 * s[1]^2 / (1 + sum(s[2:end] .^ 2 ./ r[2:end]))
+    L = Lagrangian(subsetSumObjective(Float64, s, floor(sum(s) / 2)),
+                   [binaryFamily(Float64, n; weights = r)];
+                   multipliers = [1.0], evalSlots = 1)
+    assemble!(L, 1)
+    solve!(L, 1)
+    H = hessian!(zeros(2, 2), L, 1; method = ConjugateGradient())
+    report = hessianReport(L, 1)
+    @test report.status === :negativeCurvature && isnan(H[1, 1]) &&
+          report.eigenvalueBound == 0
 end
 
 # =============================================================================

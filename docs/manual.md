@@ -488,7 +488,11 @@ A solved slot gives:
 - `certificates(L, k)`, a `DualCertificates`: the dual value `dual` $= \mathtt{D}(\boldsymbol{\lambda})$, the wall-source energy `energy` $= \mathbf{R}$, the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
 - `gradient!(g, L, k)`: the gradient of the penalized dual in the $2F$ multipliers;
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$;
-- `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free; `hessianReport(L, k)` says how the last `hessian!` formed it, a `HessianReport` with its `form`, its `status` and, for the direct method's energy split, its `cancellation` factor, $\sum\lvert\text{energies}\rvert/\lvert\sum\text{energies}\rvert$ over the terms (1 when the pointwise part $\mathbf{D} + \boldsymbol{\Xi}$ and the cores $\mathbf{C}_{g}$ are positive definite): the entries' errors are about `cancellation`·ε on the scale of the diagonal, unless dependent factored columns make the bordered system itself ill-conditioned (developer notes §10).
+- `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
+  A direct method forms the Hessian by the energy split of its bordered system.
+  Conjugate gradients (`method = ConjugateGradient()`) solve for its columns only as far as it needs and bracket it by Gauss quadrature to the relative `tolerance` (by default the method's own), $\lvert H_{ij} - H^{\star}_{ij}\rvert\leq$ `tolerance`$\cdot\sqrt{H_{ii}H_{jj}}$ for the exact $\mathbf{H}^{\star}$; the bounds rest on a lower bound on the smallest eigenvalue of the preconditioned $\mathbf{A}_{\boldsymbol{\lambda}}$, which an inertia count with the options of a direct `eigenMethod` (by default the Lagrangian's) certifies.
+  `hessianReport(L, k)` says how the last `hessian!` formed it, a `HessianReport` with its `form` (`:energy` or `:quadrature`), its `status` and its `cancellation` factor: the entries' rounding errors are about `cancellation`·ε on the scale of the diagonal (for the energy split, $\sum\lvert\text{energies}\rvert/\lvert\sum\text{energies}\rvert$ over the terms, 1 when the pointwise part $\mathbf{D} + \boldsymbol{\Xi}$ and the cores $\mathbf{C}_{g}$ are positive definite).
+  For the quadrature it also gives the `errorBound` reached, the `bounds` per multiplier, the certified `eigenvalueBound` and the `iterations`; the status `:stagnated` says that rounding along stiff factored directions stalled the iterates above the tolerance, and the bounds then estimate the error (developer notes §10).
 
 Every operation takes `workspace = k`; operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
 A direct solve keeps its setup with the slot while it is solved (the compression, the factorization of the pointwise part, the bordered system), so that the Hessian and the direct definite checks build none of it again; the slot owns that storage, one setup's worth per slot.
@@ -505,6 +509,10 @@ E = Quad.errors!(zeros(n, 1), L, 1, 1)        # xᵢ(1 − xᵢ) at x⊛
 H = Quad.hessian!(zeros(6, 6), L, 1)
 Quad.hessianReport(L, 1).form         # :energy, the direct method's form
 Quad.hessianTimes!(zeros(6), L, 1, ones(6)) ≈ H * [ones(3); zeros(3)]   # true
+Hcg = Quad.hessian!(zeros(6, 6), L, 1; method = Quad.ConjugateGradient(),
+                    tolerance = 1e-10)
+r = Quad.hessianReport(L, 1)
+r.form, r.status, r.errorBound <= 1e-10   # (:quadrature, :converged, true)
 try Quad.certificates(L, 2) catch err; err isa Quad.StaleEvalSlotError end
 ```
 

@@ -905,18 +905,43 @@ const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
 How the last [`hessian!`](@ref) on an evaluation slot formed its Hessian, and
 what it can say about its accuracy ([`hessianReport`](@ref)):
 
-- `form`: `:energy`, the direct method's energy split, or `:solve`, the
-  solve-based form of the iterative methods (developer notes §10).
+- `form`: `:energy`, the direct method's energy split, or `:quadrature`,
+  conjugate gradients with quadrature bounds (developer notes §10).
 - `status`: `:converged`; `:singular` when the bordered system or A is
-  singular (H is then NaN); or the status of the solve-based form's solve.
-- `cancellation`: the energy split's largest cancellation factor over the
-  active terms, Σ|energies| / |Σ energies| ≥ 1 for each term's diagonal entry:
-  its relative error is about `cancellation`·ε, and it is 1 when D, Λ and so
-  A are positive definite. It does not see the bordered system's own
-  conditioning, which dependent factored columns can spoil (developer notes
-  §10). `NaN` for `:solve`.
-- `residual`: the solve-based form's residual (that of its `SolveResult`);
-  `NaN` for `:energy`, which solves nothing beyond the bordered system.
+  singular, or `:negativeCurvature` when conjugate gradients find A not
+  positive definite (H is then NaN); `:maxIterations` when conjugate
+  gradients stop before the bounds meet the tolerance; `:stagnated` when
+  they met it but rounding along stiff factored directions stalled the
+  iterates above it, so that the drift between the recurrence and the true
+  residuals exceeds the tolerance (developer notes §10). H is then the
+  estimate reached.
+- `cancellation`: the factor by which rounding is amplified, the entries'
+  rounding errors being about `cancellation`·ε on the scale of the diagonal.
+  For the energy split, its largest cancellation factor over the active
+  terms, Σ|energies| / |Σ energies| ≥ 1 for each term's diagonal entry, 1
+  when D, Λ and so A are positive definite; it does not see the bordered
+  system's own conditioning, which dependent factored columns can spoil. For
+  the quadrature, the largest condition of the inner products that form the
+  diagonal, Σ|z|ᴴ|ĝ| / Σ zᴴĝ, large for columns along stiff factored
+  directions, where the solves' z is nearly orthogonal to ĝ; sums of n
+  terms, they round to about √n times it (developer notes §10).
+- `residual`: the largest residual of the solves of the Hessian's columns
+  ĝ, ‖ĝ − A_λz‖/(‖A_λ‖‖z‖ + ‖ĝ‖) from the true residuals; `NaN` for
+  `:energy`, which solves nothing beyond the bordered system.
+- `errorBound`: the relative accuracy of H, τ̂ = maxᵢ βᵢ/Hᵢᵢ, so that
+  |Hᵢⱼ − H⋆ᵢⱼ| ≤ τ̂·√(HᵢᵢHⱼⱼ) for the exact Hessian H⋆, to which the rounding
+  of the inner products adds about √n·`cancellation`·ε; `Inf` when no bound
+  was certified; `NaN` for `:energy`. A bound with `:converged` and
+  `:maxIterations`; with `:stagnated`, an estimate of the accuracy reached
+  (within a factor of three of the errors measured, developer notes §10).
+- `bounds`: the vector β on the 2F multipliers (zero for inactive ones):
+  |H⋆ᵢⱼ − Hᵢⱼ| ≤ √(βᵢβⱼ), so |H⋆ᵢᵢ − Hᵢᵢ| ≤ βᵢ, in the same sense as
+  `errorBound`; H is below H⋆ on the diagonal in exact arithmetic. Empty
+  for `:energy`.
+- `eigenvalueBound`: the lower bound μ on the smallest eigenvalue of the
+  preconditioned A_λ that the bounds rest on, certified by an inertia count;
+  0 when none was (the bounds are then `Inf`); `NaN` for `:energy`.
+- `iterations`: the conjugate gradients' iterations; 0 for `:energy`.
 
 No certificate depends on the Hessian: it chooses the next multipliers, and
 the dual's certificates are recomputed wherever the step lands.
@@ -926,6 +951,10 @@ struct HessianReport
     status::Symbol
     cancellation::Float64
     residual::Float64
+    errorBound::Float64
+    bounds::Vector{Float64}
+    eigenvalueBound::Float64
+    iterations::Int
 end
 
 # One evaluation slot of a Lagrangian: its multipliers (λ, ν), its copies T_f
