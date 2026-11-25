@@ -327,17 +327,8 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
         "H has size $(size(H)); the Hessian is $(2F) × $(2F)"))
     terms = _activeTerms(L)
     m = length(terms)
-    Y = _scaledFields(L, s, ws)
-    # Column k·m + j holds ĝ_{j,k}, so Gₖ is a block of contiguous columns;
-    # its rows outside a family's blocks are zero (nothing to clear when
-    # every family covers every block).
-    G = workspaceArray(ws, (:lagrangian, :hessianG), s.x, T, n, m * (1 + K))
-    every = 1:blockCount(L.objective.layout)
-    all(((f, _, _),) -> sort(L.into[f]) == every, terms) || fill!(G, 0)
-    for (j, (f, term, _)) in enumerate(terms)
-        _scatterRows!(G, L, f, _termColumns(L, f, term, s.x, Y, ws),
-                      j:m:j+K*m)
-    end
+    G = _hessianColumns!(workspaceArray(ws, (:lagrangian, :hessianG), s.x, T,
+                                        n, m * (1 + K)), L, s, terms, ws)
     Hm, report = method isa DirectSolve ?
                  _energyHessian(_slotSetup(s, method, ws), s.quadratic, G, m,
                                 K, ws) :
@@ -391,9 +382,11 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
     end
     weightedSum!(scratch.quadratic, α, scratch.plan)
     # Σⱼ vⱼĝ_{j,k} for every k at once, then one solve.
-    Y = _scaledFields(L, s, ws)
-    Ĝ = _liftedProduct!(ws, (:lagrangian, :direction), scratch.quadratic,
-                        s.x, Y)
+    lifted = _liftedMoments!(L, s, ws)
+    Ĝ = hMul!(Lifted(workspaceArray(ws, (:lagrangian, :directionTop), s.x, T,
+                                    1 + K),
+                     workspaceArray(ws, (:lagrangian, :direction), s.x, T, n,
+                                    1 + K)), scratch.quadratic, lifted)
     Z = workspaceArray(ws, (:lagrangian, :hessianTimesZ), s.x, T, n, 1 + K)
     if method isa DirectSolve
         try
@@ -406,11 +399,24 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
     else
         solve!(Z, s.quadratic, Ĝ.body; method, workspace = ws)
     end
+    # (Hv)ᵢ = 2 Re Σₖ ĝ_{i,k}ᴴzₖ, each family's rows of [x Y] read once and
+    # each term's columns formed in the workspace, summed without forming
+    # their products with Z.
     fill!(Hv, 0)
-    for (f, term, index) in _activeTerms(L)
-        columns = _termColumns(L, f, term, s.x, Y, ws)
-        Zf = _familyRows(L, f, Z, ws, :hessianTimesZ)
-        Hv[index] = 2 * real(sum(conj.(columns) .* Zf))
+    terms = _activeTerms(L)
+    top = workspaceArray(ws, (:lagrangian, :productTop), s.x, T, 1 + K)
+    for f in unique(first.(terms))
+        F̂ = _familyLift(L, f, lifted, ws)
+        rows = _blockRowRange(L.objective.layout, L.into[f])
+        Zf = rows === nothing ? _familyRows(L, f, Z, ws, :hessianTimesZ) :
+                                view(Z, rows, :)
+        columns = workspaceArray(ws, (:lagrangian, :termProduct), s.x, T,
+                                 size(F̂.body)...)
+        for (g, term, index) in terms
+            g == f || continue
+            hMul!(Lifted(top, columns), term, F̂)
+            Hv[index] = 2 * real(_sumOf(_innerTerm, columns, Zf))
+        end
     end
     return Hv
 end
@@ -511,31 +517,105 @@ function _scatterRows!(G::AbstractMatrix, L::Lagrangian, f::Integer,
     return G
 end
 
-# The bodies ĝ_{j,k} of Q̂_j f̂ₖ for the term q_j of family f, on the family's
-# rows: n_f × (1 + K), in the workspace.
-function _termColumns(L::Lagrangian, f::Integer, term::Quadratic,
-                      x::AbstractVector, Y::AbstractMatrix,
-                      workspace::Workspace)::AbstractMatrix
-    xf, Yf = _familyRows(L, f, x, Y, workspace)
-    product = _liftedProduct!(workspace, (:lagrangian, :term, f), term, xf, Yf)
-    return product.body
+# The Hessian's columns into G (n × m(1 + K)): column k·m + j holds the body
+# ĝ_{j,k} of Q̂_j f̂ₖ, so Gₖ is a block of contiguous columns, and rows outside
+# a family's blocks are zero (nothing to clear when every family covers every
+# block). [x Y] is lifted once per placement (the blocks of a family, in its
+# order), on those rows only, and each term's product goes into its columns
+# of G directly when the blocks are consecutive and in order, and through the
+# workspace and a scatter otherwise.
+function _hessianColumns!(G::AbstractMatrix, L::Lagrangian{T}, s::_EvalSlot,
+                          terms::AbstractVector,
+                          workspace::Workspace)::AbstractMatrix where {T}
+    m, K = length(terms), length(L.μ)
+    every = 1:blockCount(L.objective.layout)
+    all(((f, _, _),) -> sort(L.into[f]) == every, terms) || fill!(G, 0)
+    top = workspaceArray(workspace, (:lagrangian, :productTop), s.x, T, 1 + K)
+    for blocks in unique(L.into[f] for (f, _, _) in terms)
+        F̂ = _liftedMoments!(L, s, blocks, workspace)
+        rows = _blockRowRange(L.objective.layout, blocks)
+        for (j, (f, term, _)) in enumerate(terms)
+            L.into[f] == blocks || continue
+            columns = j:m:j+K*m
+            if rows === nothing
+                product = workspaceArray(workspace, (:lagrangian, :termProduct),
+                                         s.x, T, size(F̂.body)...)
+                hMul!(Lifted(top, product), term, F̂)
+                _scatterRows!(G, L, f, product, columns)
+            else
+                hMul!(Lifted(top, view(G, rows, columns)), term, F̂)
+            end
+        end
+    end
+    return G
 end
 
-# Q̂ lift(x, Y), with the lift [x Y] built in the workspace (top row
-# (1, 0, …, 0)), into workspace storage under `role`.
-function _liftedProduct!(workspace::Workspace, role, q::Quadratic{T},
-                         x::AbstractVector, Y::AbstractMatrix
-                         )::Lifted where {T}
-    n, K = length(x), size(Y, 2)
-    top = fill!(workspaceArray(workspace, (role..., :top), x, T, 1 + K), 0)
+# The slot's moments lifted, [x Y] with Y = Ŷ diag(μ) and the top row
+# (1, 0, …, 0), in the workspace: the f̂ₖ of every term's product. With
+# blocks, only their rows, stacked in their order (the rows of a family
+# placed on them); runs of consecutive blocks are copied as one.
+function _liftedMoments!(L::Lagrangian, s::_EvalSlot,
+                         workspace::Workspace)::Lifted
+    return _liftedMoments!(L, s, 1:blockCount(L.objective.layout), workspace)
+end
+
+function _liftedMoments!(L::Lagrangian{T}, s::_EvalSlot,
+                         blocks::AbstractVector{<:Integer},
+                         workspace::Workspace)::Lifted where {T}
+    K, layout = length(L.μ), L.objective.layout
+    top = fill!(workspaceArray(workspace, (:lagrangian, :liftedTop), s.x, T,
+                               1 + K), 0)
     fill!(view(top, 1:1), 1)
-    body = workspaceArray(workspace, (role..., :body), x, T, n, 1 + K)
-    view(body, :, 1) .= x
-    K > 0 && (view(body, :, 2:1+K) .= Y)
-    Ĝ = Lifted(workspaceArray(workspace, (role..., :productTop), x, T, 1 + K),
-               workspaceArray(workspace, (role..., :productBody), x, T, n,
-                              1 + K))
-    return hMul!(Ĝ, q, Lifted(top, body))
+    runs = _blockRuns(layout, blocks)
+    body = workspaceArray(workspace, (:lagrangian, :lifted), s.x, T,
+                          sum(length, runs), 1 + K)
+    # μ as a row from a copy, as in _scaledFields.
+    μ = K > 0 ? copyto!(similar(s.x, real(T), 1, K), reshape(copy(L.μ), 1, K)) :
+        nothing
+    offset = 0
+    for source in runs
+        target = offset+1:offset+length(source)
+        view(body, target, 1) .= view(s.x, source)
+        K > 0 && (view(body, target, 2:1+K) .= view(s.Ŷ, source, 1:K) .* μ)
+        offset += length(source)
+    end
+    return Lifted(top, body)
+end
+
+# The rows of the lifted moments on family f's blocks, in the family's order:
+# a view when its blocks are consecutive and in order (`_blockRowRange`),
+# otherwise a gather into the workspace.
+function _familyLift(L::Lagrangian, f::Integer, lifted::Lifted,
+                     workspace::Workspace)::Lifted
+    rows = _blockRowRange(L.objective.layout, L.into[f])
+    body = rows === nothing ?
+           _familyRows(L, f, lifted.body, workspace, :familyLift) :
+           view(lifted.body, rows, :)
+    return Lifted(lifted.top, body)
+end
+
+# The rows of blocks as one range, when they are consecutive and in order, so
+# that their stacking is a slice of x; nothing otherwise.
+function _blockRowRange(layout, blocks::AbstractVector{<:Integer}
+                        )::Union{Nothing, UnitRange{Int}}
+    runs = _blockRuns(layout, blocks)
+    return length(runs) == 1 ? only(runs) : nothing
+end
+
+# The rows of blocks in their order, as maximal ranges: a block whose rows
+# follow the previous block's extends its range.
+function _blockRuns(layout,
+                    blocks::AbstractVector{<:Integer})::Vector{UnitRange{Int}}
+    runs = UnitRange{Int}[]
+    for b in blocks
+        r = blockRange(layout, b)
+        if !isempty(runs) && last(runs[end]) + 1 == first(r)
+            runs[end] = first(runs[end]):last(r)
+        else
+            push!(runs, r)
+        end
+    end
+    return runs
 end
 
 # The wall-source energy R = Σₖ μₖ² Re(ŵₖᴴŷₖ), source by source: inner

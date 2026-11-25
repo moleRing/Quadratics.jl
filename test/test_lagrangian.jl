@@ -670,14 +670,27 @@ function hessianColumns(L, evalSlot)
     K, n = length(L.μ), L.objective.n
     terms = Quadratics._activeTerms(L)
     m = length(terms)
-    Y = Quadratics._scaledFields(L, s, ws)
-    G = fill!(similar(s.x, eltype(s.x), n, m * (1 + K)), 0)
-    for (j, (f, term, _)) in enumerate(terms)
-        Quadratics._scatterRows!(G, L, f,
-                                 Quadratics._termColumns(L, f, term, s.x, Y,
-                                                         ws), j:m:j+K*m)
-    end
+    G = similar(s.x, eltype(s.x), n, m * (1 + K))
+    Quadratics._hessianColumns!(G, L, s, terms, ws)
     return Array(G), m, K
+end
+
+# The same columns formed independently, term by term: each term's product
+# with lift(x, Y) on its family's rows, by the public hMul, placed into the
+# rows of the family's blocks.
+function hessianColumnsByTerm(L, evalSlot, to)
+    layout, K = L.objective.layout, length(L.μ)
+    x, Ŷ = Array.(moments(L, evalSlot))
+    Y = Ŷ .* transpose(wallSources(L)[2])
+    terms = Quadratics._activeTerms(L)
+    m = length(terms)
+    G = zeros(eltype(x), L.objective.n, m * (1 + K))
+    for (j, (f, term, _)) in enumerate(terms)
+        rows = reduce(vcat, [collect(blockRange(layout, b)) for b in L.into[f]])
+        product = hMul(term, lift(to(x[rows]), to(Y[rows, :])))
+        G[rows, j:m:j+K*m] .= Array(product.body)
+    end
+    return G
 end
 
 # The exact Hessian of those columns, 2 Re Σₖ GₖᴴA⁻¹Gₖ with the slot's A,
@@ -705,6 +718,45 @@ function scaledHessianError(H, R, active)
     scale = sqrt.(abs.(diag(R)[active]))
     return Float64(maximum(abs.(big.(H[active, active]) .- R[active, active]) ./
                            (scale .* scale')))
+end
+
+@testset "the Hessian's columns: [x Y] lifted once per placement, each \
+          term's product into G directly ($(B.name), $T)" for B in BACKENDS,
+                                                              T in B.eltypes
+    # Against the columns formed term by term with the public hMul: families
+    # on one block, on blocks 1 and 2 and on every block (written into G
+    # directly), and a scalar constraint on blocks 3 and 1 (its rows
+    # gathered, its products scattered).
+    rng = Xoshiro(334)
+    instances = [L for (_, L) in hessianInstances(rng, T, B.to)]
+    m₁ = 3
+    objective = Quadratic{T}(3m₁; D = Diagonal(1 .+ rand(rng, 3m₁)),
+                             lowRank = LowRank(rnd(rng, T, 3m₁, 2),
+                                               rnd(rng, T, 2),
+                                               [2.0 0.5; 0.5 1.0]),
+                             blockSizes = fill(m₁, 3))
+    constraint = Quadratic{T}(2m₁; b = rnd(rng, T, 2m₁),
+                              D = Diagonal(rand(rng, 2m₁)),
+                              lowRank = LowRank(rnd(rng, T, 2m₁), T(0.5)),
+                              blockSizes = [m₁, m₁])
+    placed = Lagrangian(B.to(objective),
+                        [binaryFamily(T, m₁; into = [2]),
+                         ScalarConstraint(B.to(constraint); label = :inequality,
+                                          into = [3, 1]),
+                         ScalarConstraint(B.to(constraint); label = :inequality,
+                                          into = [1, 2])];
+                        multipliers = [1.0, 0.1, 0.2], evalSlots = 1,
+                        wallCapacity = 2)
+    for _ in 1:2
+        addWallSource!(placed, B.to(rnd(rng, T, 3m₁)); μ = 0.3)
+    end
+    push!(instances, placed)
+    for L in instances
+        assemble!(L, 1)
+        solve!(L, 1)
+        G, m, K = hessianColumns(L, 1)
+        @test G == hessianColumnsByTerm(L, 1, B.to)
+    end
 end
 
 @testset "the kept setup: the Hessian and the direct checks start from the \

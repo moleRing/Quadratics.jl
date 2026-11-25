@@ -868,6 +868,9 @@ _liftedEnergy(d::Real, b::Number, o::Number, t::Number)::Real =
     d * abs2(b - o * t)
 _couplingTerm(a::Number, ξ::Number, b::Number)::Number = conj(a) * ξ * b
 
+# The summand of an inner product of arrays, conj(a) b.
+_innerTerm(a::Number, b::Number)::Number = conj(a) * b
+
 # -----------------------------------------------------------------------------
 # Construction: parts, element types, factor groups and couplings
 # -----------------------------------------------------------------------------
