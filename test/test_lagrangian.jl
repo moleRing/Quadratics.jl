@@ -994,8 +994,8 @@ end
     λ = [1.0, 0.2 / n, 0.1 / n, 0.3 / n, 0.1 / n, 0.1 / n]
     L = Lagrangian(B.to(objective), families; multipliers = λ, evalSlots = 1,
                    wallCapacity = 2)
-    compress!(L)
-    setMultipliers!(L, 1, [0.5 .* λ; 0.5 .* ones(6)])
+    compress!(L)                   # the scalar constraint is not folded
+    setMultipliers!(L, 1, [0.5 .* λ; 0.5 .* ones(5); 0.0])
     foreach(_ -> addWallSource!(L, B.to(randn(rng, n)); μ = 0.1), 1:2)
     assemble!(L, 1)
     solve!(L, 1)
