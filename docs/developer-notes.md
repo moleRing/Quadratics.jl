@@ -671,6 +671,7 @@ The work of 2026-11-20 in three rounds, with the bit-identity harness and the de
 - **Lazy sums** (2026-11-24, below): `evaluate`, `pair` and `hPair` sum their broadcasts without forming them, 1.3 to 3 times faster at $n = 10^{6}$ and allocating nothing (up to 195 MiB before).
 - **The Hessian's columns lifted once per placement** (2026-11-25, §10): `hessian!`'s columns are bit for bit those before; `hessianTimes!` sums its products with $\mathbf{Z}$ by `_sumOf`, which moves them within the pairwise sums' rounding (the lazy sums' bounds, below).
 - **Parallel factored columns collapse** (2026-11-25, §6): the compressed columns, offsets and core change only where a group has parallel or zero columns, and with them the direct methods' results there: within rounding where the bordered system was well conditioned, and from a singular solve or $\mathbf{x}$ off by 22% to $10^{-16}$ where dependent stiff columns had made it singular (§6). No instance of the harness has such a group: its 3519 results are bit for bit those of the commit before, with this round's other changes (`results/moves-0335c11-89b46bd.txt`).
+- **Core components rotate in a balanced basis** (2026-11-25, §6): 85 of the harness's 3519 results moved against 0335c11 (`results/moves-0335c11-c65c40c.txt`), every number within $9\varepsilon$ in Float64 and $26\varepsilon$ in Float32 (`definiteCheck`; the solves within $6.5\varepsilon$). The discrete parts that changed are the counts at zero of quadratics without a diagonal, $\mathbf{A} = \mathbf{U}\mathbf{C}\mathbf{U}^{\dagger}$ singular with all but two of its eigenvalues at zero, whose status stays `:singular` (a count there is within the method's resolution), and refinement steps, products and bisection iterations.
 - **The Hessian by conjugate gradients with quadrature bounds** (2026-11-25, §10): a new algorithm for `hessian!` with conjugate gradients, which stops at its own tolerance, so its Hessians differ from the solve-based form's within that tolerance, and where `solve!`'s curvature test had stopped the solve-based form it now returns one; `_cgSolve!` takes its preconditioner from the shared `_precondition!`, bit for bit (the harness above).
 - **Lazy device sums** (2026-11-25, below): the device inner product is bit for bit (JLArrays); the column sums of the iterative methods move within rounding on a device where AcceleratedKernels' order along `dims` differs for a broadcast and an array, which none of the harness's shapes does (its JLArrays results are bit for bit, above); nothing moves on the host.
 
@@ -1071,9 +1072,21 @@ The positive definite instances of the suite factor in few iterations, since $\m
 | rank 200, $n = 10^{5}$, $K = 0$ | converged, 521, 15014 | 247, 7395 | 125, 4049 |
 
 At the same tolerance the quadrature takes 47 to 60% of the solve-based form's iterations, as the plan estimated (1.6 and 2.0 times faster), and at $\tau = 10^{-6}$ 24 to 37% (2.5 and 3.7 times faster); an iteration costs about the same in both, and the node a few passes over $n$.
+The saving is the second-order estimate's: $\hat{\mathbf{H}}$ needs the solves only to about $\sqrt{\tau}$, where the solve-based form, first order off the diagonal, needed $\tau$; what the quadrature adds is knowing when $\sqrt{\tau}$ is reached, with a bound, index by index.
 
-**Left open.** `hessianTimes!` still solves its $1 + K$ columns to the residual tolerance: its entries are bilinear forms, and only $\mathbf{v}^{\dagger}\mathbf{H}\mathbf{v}$ would be a quadrature (Newton–CG in the multipliers, not in this plan).
-The columns that stop stay in the block, so an iteration costs all $m(1 + K)$ products; compacting the active columns would save where indices converge at different rates.
+**Left open, and measured** (`hessian.jl stopping`, `results/hessian-stopping-c65c40c.txt`, $n = 10^{5}$).
+
+- *Compacting the active columns.* The quadrature multiplies every column at every iteration, the stopped ones too (`_quadratureSolve!` counts the active ones).
+  With one index the columns stop together (level zero: 10% of the column-iterations on stopped columns, over two iterations).
+  With three families the indices converge at very different rates: 58 to 64% of the column-iterations went to stopped columns at the default tolerance, and 78 to 80% at $10^{-6}$, where twelve of the fifteen columns stop after the first iteration.
+  Keeping the active columns in a prefix (a column that stops swaps places with the last active one, and the products, the preconditioner and the updates work on the prefix's view) would save that share of every iteration.
+  It needs the scratch arrays of the preconditioner and of the maps of the factor basis taken as views of full-size ones, since the workspace keeps one array per size and a shrinking prefix would allocate one at each.
+  Not built yet; worth building where the families are several.
+- *Quadrature in `hessianTimes!` would not save.* Its entries $(\mathbf{H}\mathbf{v})_{i} = 2\operatorname{Re}\sum_{k}\hat{\mathbf{g}}_{i,k}^{\dagger}\mathbf{A}^{-1}\mathbf{c}_{k}$ are bilinear, first order in the solve's error: only the curvature $\mathbf{v}^{\dagger}\mathbf{H}\mathbf{v}$, a quadratic form, gains the squaring, and the adjoint solves that would make the entries second order are the full Hessian's.
+  Stopped by quadrature on $\mathbf{v}^{\dagger}\mathbf{H}\mathbf{v}$ at $\varepsilon^{2/3}$ the solve takes 62 and 204 iterations (three families, ranks 50 and 200) instead of 101 and 398 by its residual, but the entries are then at $3\times 10^{-9}$ and $7\times 10^{-9}$ on the scale $\sqrt{H_{ii}\mathbf{v}^{\dagger}\mathbf{H}\mathbf{v}}$.
+  At matched accuracy of the entries the two stops take the same iterations (62 and 69, 40 and 39; 204 and 233, 113 and 115), and with the true residual's correction even $\mathbf{v}^{\dagger}\mathbf{H}\mathbf{v}$ is as accurate after them.
+  What saves is the tolerance itself, a forcing term: at $10^{-3}$ the residual stop takes 39 and 115 iterations with the entries at $3\times 10^{-7}$ and $10^{-7}$, which `hessianTimes!` gives today with `method = ConjugateGradient(tolerance = 1e-3)`.
+  A quadrature would add a bound on the curvature, which a Newton–CG loop in the multipliers could use to stop its own iteration, but no speed.
 
 ## 11. Planned: dense parts, rules, lifting and the photonic Hessian
 
