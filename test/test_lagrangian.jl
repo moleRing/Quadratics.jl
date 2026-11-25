@@ -927,31 +927,38 @@ end
         @test scaledHessianError(H, R, [1, 2]) <=
               1e3 * eps(RealT) * hessianReport(L, 1).cancellation
     end
-    # The stiff column three times over: the objective's and an interval on
-    # sᵀx, (sᵀx − l)(u − sᵀx) ≥ 0, whose rank-2 core the compression turns
-    # into a zero column and √2 s. Two dependent stiff columns make the
-    # bordered system's condition number about sᵀD⁻¹s, which both forms
-    # inherit alike (in Double64 both lose about 10⁸ε): the split is no worse
-    # than the solve.
+    # The stiff column twice, the objective's and a scalar constraint's with
+    # another offset, −(sᵀx + 1)², and three times, beside an interval on
+    # sᵀx, (sᵀx − l)(u − sᵀx) ≥ 0, whose sides are s and −s. The compression
+    # collapses them into one column (developer notes §6); kept apart, they
+    # made the bordered system singular to within sᵀD⁻¹s (the solve singular
+    # in Float64, or x off by 22%).
     l, u = v - 0.1 * sum(s), v + 0.1 * sum(s)
     interval = ScalarConstraint(
         Quadratic{T}(n; lowRank = LowRank([((T.(s), T(-l)), (T.(-s), T(u)))];
                                           weights = [-1]));
         label = :inequality)
-    L = Lagrangian(subsetSumObjective(T, s, v),
-                   [binaryFamily(T, n; weights = 0.5 .+ rand(rng, n)),
-                    interval]; multipliers = [1.0, 0.01], evalSlots = 1)
-    assemble!(L, 1)
-    @test first(solve!(L, 1)).status === :converged
-    H = hessian!(zeros(RealT, 4, 4), L, 1)
-    R = exactHessian(L, 1)
-    G, m, K = hessianColumns(L, 1)
-    solved, _ = Quadratics._solvedHessian(quadratic(L, 1), G, m, K,
-                                          DirectSolve(T), L.workspaces[1])
-    Hsolved = zeros(RealT, 4, 4)
-    Hsolved[1:2, 1:2] .= (solved .+ solved') ./ 2
-    @test scaledHessianError(H, R, [1, 2]) <=
-          max(1e3 * eps(RealT), 10 * scaledHessianError(Hsolved, R, [1, 2]))
+    shifted = ScalarConstraint(Quadratic{T}(n; lowRank = LowRank(T.(s), T(1)));
+                               label = :inequality)
+    for constraint in (shifted, interval)
+        L = Lagrangian(subsetSumObjective(T, s, v),
+                       [binaryFamily(T, n; weights = 0.5 .+ rand(rng, n)),
+                        constraint]; multipliers = [1.0, 0.01], evalSlots = 1)
+        assemble!(L, 1)
+        @test first(solve!(L, 1)).status === :converged
+        @test length(L.evalSlots[1].setup.compressed.Λhost) == 1
+        A, b = exactSystem(quadratic(L, 1))
+        @test relativeError(moments(L, 1)[1], A \ b) <= 1e3 * eps(RealT)
+        # The Hessian is as accurate as these columns allow: a column along s
+        # moves its diagonal entry by ε²λsᵀD⁻¹s under perturbations of size ε
+        # (1450ε in Float64 here), and the interval's column, whose gradient
+        # vanishes to rounding, lies across s in Double64, where the entry
+        # mixing the two moves by ε(λsᵀD⁻¹s)^½; kept apart, the columns made
+        # the system singular.
+        H = hessian!(zeros(RealT, 4, 4), L, 1)
+        @test scaledHessianError(H, exactHessian(L, 1), [1, 2]) <=
+              sqrt(eps(RealT))
+    end
 end
 
 @testset "the energy split's report: a singular A_λ, and the cancellation \

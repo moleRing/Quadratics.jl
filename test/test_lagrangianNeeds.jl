@@ -466,6 +466,53 @@ end
     end
 end
 
+@testset "parallel columns collapse into one: exact columns, exact \
+          results ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # A column twice with different offsets, the objective's −(sᵀx − v)² and
+    # a constraint's −(sᵀx + 1)², and three times, beside an interval on sᵀx
+    # whose sides are s and −s in one core component: the compression
+    # collapses each group to one column, a copy of the stored s, with the
+    # core PCPᴴ and offsets that keep the linear part (developer notes §6),
+    # and the solvers agree with the exact references.
+    rng = Xoshiro(210)
+    n = 10
+    s = Float64.(rand(rng, 1:2^20, n))
+    v = sum(s) / 2 + 1
+    objective = Quadratic{T}(n; lowRank = LowRank(T.(s), T(-v)))
+    diagonal = Quadratic{T}(n; b = rnd(rng, T, n),
+                            D = Diagonal(real(T).(1 .+ rand(rng, n))))
+    shifted = Quadratic{T}(n; lowRank = LowRank(T.(s), T(1)))
+    l, u = v - sum(s) / 10, v + sum(s) / 10
+    interval = Quadratic{T}(n; lowRank = LowRank([((T.(s), T(-l)),
+                                                    (T.(-s), T(u)))];
+                                                 weights = [-1]))
+    for q₀ in (weightedSum([1.0, 1.0, 0.25], [objective, diagonal, shifted]),
+               weightedSum([1.0, 1.0, 0.01], [objective, diagonal, interval]))
+        q = B.to(q₀)
+        @test size(only(q.lowRank).U, 2) > 1
+        compressed = Quadratics._compress(q, 100 * ε(T))
+        @test length(compressed.Λhost) == 1
+        @test Array(only(compressed.groups).U)[:, 1] ==
+              Array(only(q.lowRank).U)[:, 1]
+        A, rhs = exactSystem(q)
+        result = solve(q)
+        @test result.status === :converged && result.coreRank == 1
+        @test relativeError(result.x, A \ rhs) <= 1e3 * ε(T)
+        W = B.to(rnd(rng, T, q.n, 2))
+        @test relativeError(solve(q, W).x, A \ big.(Array(W))) <= 1e3 * ε(T)
+        λexact = exactEigen(q)[1][1]
+        @test abs(definiteCheck(q).λ - λexact) <=
+              1e3 * ε(T) * max(abs(λexact), 1)
+    end
+    # A collapsed core that cancels, s(1 − 1)sᴴ, stays as it is: its offsets
+    # would not be a completed square.
+    cancelling = Quadratic{T}(n; D = Diagonal(real(T).(1 .+ rand(rng, n))),
+                              lowRank = LowRank(T.(hcat(s, s)), T[0, 1],
+                                                T[1 0; 0 -1]))
+    @test length(Quadratics._compress(B.to(cancelling), 100 * ε(T)).Λhost) ==
+          2
+end
+
 @testset "coreRank: the core eigenvalues the direct methods keep" begin
     rng = Xoshiro(209)
     q = definiteQuadratic(rng, Float64, 10)                           # rank 2

@@ -1476,6 +1476,11 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
                              max(RealT(last(hermitianEigen(gram)[1])),
                                  zero(RealT)))
     dMax = something(dMax, _maxAbs(d) > 0 ? _maxAbs(d) : normA)
+    # A's norm and scale are those of the groups as given; then each group's
+    # parallel (and zero) columns collapse into one.
+    groups, gram, decompositions =
+        _collapseParallelColumns(groups, gram, decompositions, coreTolerance,
+                                 normC)
 
     keeps = [findall(λ -> abs(λ) > coreTolerance * normC, values)
              for (values, _, _) in decompositions]
@@ -1528,6 +1533,92 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     return _Compressed(layout, d, prototype, compressedGroups,
                        _onDeviceOf(prototype, Λhost), Λhost, normU², normA,
                        dMax)
+end
+
+# The groups with each one's parallel columns collapsed (`_collapseGroup`),
+# with the stacked Gram matrix and the core decompositions of what remains;
+# the arguments themselves when nothing collapses.
+function _collapseParallelColumns(groups, gram::AbstractMatrix,
+                                  decompositions, tolerance::Real,
+                                  normC::Real)::Tuple
+    columns = _groupColumns(groups)
+    collapsed = [_collapseGroup(group, gram[columns[g], columns[g]], tolerance,
+                                normC) for (g, group) in enumerate(groups)]
+    all(isnothing, collapsed) && return groups, gram, decompositions
+    newGroups, newDecompositions, rows = Any[], Any[], Int[]
+    for (g, group) in enumerate(groups)
+        if collapsed[g] === nothing
+            push!(newGroups, group)
+            push!(newDecompositions, decompositions[g])
+            append!(rows, columns[g])
+        else
+            reduced, kept = collapsed[g]
+            push!(newGroups, reduced)
+            push!(newDecompositions, _coreDecomposition(reduced.C))
+            append!(rows, columns[g][kept])
+        end
+    end
+    return newGroups, gram[rows, rows], newDecompositions
+end
+
+# One group with its parallel columns collapsed into one, or nothing when
+# none are. Columns u_c = α_c u_k (to within `tolerance`, coreTolerance, of
+# ‖u_c‖, by the residual), and zero columns (α_c = 0), give U = U′P with U′
+# the columns kept and P (r′ × r) their coefficients, so that
+#
+#     (Uᴴx + β)ᴴC(Uᴴx + β) = (U′ᴴx + β′)ᴴC′(U′ᴴx + β′) + constant,
+#     C′ = PCPᴴ,   C′β′ = PCβ:
+#
+# A sees U′C′U′ᴴ, the stationary equation the same linear part UCβ, and only
+# the constant changes, which no solve sees. The columns kept are copies, so
+# U′ is exact. A group whose collapsed core has an eigenvalue at or below
+# tolerance·‖C‖ stays as it is: its offsets would then not be a completed
+# square. Without the collapse, the compression rotates the columns of a
+# core component together, so an interval's sides u and −u leave a column
+# of rounding noise with a large offset, and columns in different components
+# (a column the objective and a constraint share with different offsets)
+# both reach the bordered system: singular to within its condition number,
+# about uᴴD⁻¹u (developer notes §6).
+function _collapseGroup(group, G::AbstractMatrix, tolerance::Real,
+                        normC::Real)::Union{Nothing, Tuple}
+    r = size(group.U, 2)
+    r <= 1 && return nothing
+    norms² = real.(diag(G))
+    first₊ = findfirst(>(0), norms²)
+    first₊ === nothing && return nothing
+    into = collect(1:r)                     # u_c = α_c u_(into c)
+    α = ones(eltype(G), r)
+    for c in 1:r
+        norms²[c] == 0 && ((into[c], α[c]) = (first₊, zero(eltype(G))))
+    end
+    # Parallel columns have cos² = |gᵢⱼ|²/(gᵢᵢgⱼⱼ) within the Gram matrix's
+    # rounding of 1, about nε, so only pairs above 1 − 5nε (or 1/2) are tried
+    # by the residual itself: a filter that saves work and decides nothing.
+    candidate = max(1 - 5 * size(group.U, 1) * eps(real(eltype(G))), 1 / 2)
+    for a in 1:r, b in a+1:r
+        (into[a] == a && into[b] == b && norms²[a] > 0 && norms²[b] > 0) ||
+            continue
+        abs2(G[a, b]) >= candidate * norms²[a] * norms²[b] || continue
+        ratio = G[a, b] / norms²[a]
+        residual² = _sumOf((x, y, s) -> abs2(y - s * x), view(group.U, :, a),
+                           view(group.U, :, b), ratio)
+        residual² <= tolerance^2 * norms²[b] || continue
+        into[b], α[b] = a, ratio
+    end
+    kept = findall(c -> into[c] == c, 1:r)
+    length(kept) == r && return nothing
+    C, β = Array(group.C), Array(group.β)
+    P = zeros(promote_type(eltype(G), eltype(C)), length(kept), r)
+    for c in 1:r
+        P[findfirst(==(into[c]), kept), c] = α[c]
+    end
+    collapsed = P * C * P'
+    collapsed = (collapsed + collapsed') / 2
+    minimum(abs, hermitianEigen(collapsed)[1]) > tolerance * normC ||
+        return nothing
+    offsets = collapsed \ (P * (C * β))
+    return (U = group.U[:, kept], β = _onDeviceOf(group.β, offsets),
+            C = collapsed, support = group.support), kept
 end
 
 # The eigendecomposition of a group's core per connected component of its
