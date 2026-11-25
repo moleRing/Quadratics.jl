@@ -995,9 +995,10 @@ end
 # pᴴAp ≤ curvatureTolerance·‖A‖·‖p‖², would stop it wherever A's condition
 # exceeds 1/curvatureTolerance, as on the stiff columns of subset sum. Z, the
 # caller's array, holds the iterates. Returns the status, the iterations and
-# products, each column's ℓ and b (Inf without a bound), and the true
-# residuals G − AZ in workspace storage (not for :negativeCurvature, where
-# the iteration stops).
+# products, each column's ℓ and b (Inf without a bound), the true residuals
+# G − AZ in workspace storage (not for :negativeCurvature, where the
+# iteration stops), and the number of columns still active at each iteration
+# (all of them are multiplied: developer notes §10).
 function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
                            method::ConjugateGradient, q::Quadratic{T},
                            G::AbstractMatrix, μ::Real,
@@ -1025,9 +1026,11 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
                                                     RealT(Inf) for j in 1:c]
     status = any(active) ? :maxIterations : :converged
     iterations = products = 0
+    activeColumns = Int[]
     flat = μ > 0 ? zero(RealT) : RealT(method.curvatureTolerance * setup.normA)
     while any(active) && iterations < method.maxIterations
         iterations += 1
+        push!(activeColumns, count(active))
         applyA!(AP, q, P)
         products += c
         curvature = real.(_columnDots(P, AP))
@@ -1084,7 +1087,8 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
         E .= G .- E
         products += c
     end
-    return (; status, iterations, products, lower, upper, errors = E)
+    return (; status, iterations, products, lower, upper, errors = E,
+            activeColumns)
 end
 
 # Z = M⁻¹E for the preconditioner of `setup` (`_cgSetup`): E itself without
