@@ -657,6 +657,7 @@ The work of 2026-11-20 in three rounds, with the bit-identity harness and the de
 - **The Hessian's columns lifted once per placement** (2026-11-25, §10): `hessian!`'s columns are bit for bit those before; `hessianTimes!` sums its products with $\mathbf{Z}$ by `_sumOf`, which moves them within the pairwise sums' rounding (the lazy sums' bounds, below).
 - **Parallel factored columns collapse** (2026-11-25, §6): the compressed columns, offsets and core change only where a group has parallel or zero columns, and with them the direct methods' results there: within rounding where the bordered system was well conditioned, and from a singular solve or $\mathbf{x}$ off by 22% to $10^{-16}$ where dependent stiff columns had made it singular (§6).
 - **The Hessian by conjugate gradients with quadrature bounds** (2026-11-25, §10): a new algorithm for `hessian!` with conjugate gradients, which stops at its own tolerance, so its Hessians differ from the solve-based form's within that tolerance, and where `solve!`'s curvature test had stopped the solve-based form it now returns one; `_cgSolve!` takes its preconditioner from the shared `_precondition!`, bit for bit.
+- **Lazy device sums** (2026-11-25, below): the device inner product is bit for bit (JLArrays); the column sums of the iterative methods move within rounding on a device where AcceleratedKernels' order along `dims` differs for a broadcast and an array; nothing moves on the host.
 
 Where things stood after the third round (one core, a reused workspace):
 
@@ -703,7 +704,7 @@ The materialized sums allocate eight bytes per entry (122 MB at $K = 16$), the o
 On the CPU, the lazy sum for vectors (`evaluate`, and the point in `pair`) and per-column lazy sums for matrices (the fields in `pair`): the vector sums give the materialized sum's bits, and the per-column sums move it only within rounding (their errors stay below 2 in units of $\varepsilon\sum\lvert\text{terms}\rvert$, as the materialized sum's do); they are the fastest forms measured, and neither depends on Base's internals.
 Together they would make `evaluate` about 1.35 and `pair` about 1.5 times faster at $n = 10^{6}$ with four fields (estimate from the parts), and remove every $n\times K$ temporary of both.
 The chunked replica of Base's tree was the way to most of that speed under the old promise, at the cost of depending on Base's block size and tree (`Base.pairwise_blocksize`); it is no longer needed.
-On GPU arrays, the lazy reduction throughout; on CUDA its agreement with the materialized one is to be confirmed with the harness, since a GPU reduction's order is the kernel's.
+On GPU arrays, the lazy reduction throughout; on CUDA its agreement with the materialized one is to be confirmed with the harness, since a GPU reduction's order is the kernel's (read from the sources on 2026-11-25, below).
 Plain lazy reduction of a matrix should not be used anywhere: it is sequential on the CPU, slower than the materialized sum, and its error grows with $nK$.
 Two exact reductions materialize their arguments too, `_pairEigen`'s largest residual (an $N$-vector) and `_kthSmallest`'s masked minima (an $n$-vector per pass); $\max$ and $\min$ are exact, so their lazy forms give the same bits in any order, a small saving (about 1% of those calls) that goes with the same change.
 
@@ -732,6 +733,29 @@ The plain lazy reduction of a matrix is not used.
 | offsets, $n = 10^{6}$ | 1.36 | 1.54, 1.72, 2.49 | 1.39, 1.47, 2.35 | 130 MiB → 0 |
 
   `certificates` of a Lagrangian with four wall sources is 1.46 times faster at $n = 10^{4}$ and 1.15 at $10^{6}$ (48.5 → 42.2 ms, 46 MiB → 0).
+
+### The lazy sums on CUDA (2026-11-25)
+
+The open point above: what the lazy reduction is on a real GPU, and whether it forms the broadcast anyway.
+Read from the sources of CUDA.jl 6.5.1, GPUArrays 12.2.0, AcceleratedKernels (AK) 0.5.13 and KernelAbstractions 0.10.8, the versions of `experiments/Manifest.toml` (CUDA.jl is the first release on GPUArrays 12), and emulated in `experiments/deviceSums.jl` (`results/deviceSums-0335c11.txt`, and `deviceSums-0335c11-julia110.txt` for Julia 1.10, at small sizes).
+
+- **The analog exists, and it is the same kernel on every device.** CUDA.jl 6.5 has no reduction of its own any more; `sum` of a `Broadcasted` on CuArrays, and along `dims`, goes through GPUArrays 12 to AK's `mapreduce`, which JLArrays runs too (on PoCL).
+  On Julia 1.12 and later AK reads the broadcast inside the reduction kernel, element by element (`LinearBroadcast`), and forms nothing: summing a broadcast of $10^{5}$ entries on JLArrays allocates 1.6 kB, against 0.8 MB for the formed array.
+  On Julia 1.10 AK forms the broadcast first, with one more launch and as many bytes as the formed array, so the lazy sums save nothing there; GPU runs want Julia 1.12 or later.
+- **The order** (`dims = :`), fixed by $n$ and the element type: threads of 256, each reading $K$ entries per tile (8 in Float64, 16 in Float32, 4 in ComplexF64) over grid-stride tiles of at most 256 blocks; within a block a perfect binary tree of neighbours (warp shuffles of width 32 on CUDA), and the blocks' partials the same way in a second launch.
+  No atomics: the result is the same run to run and on every GPU.
+  The emulation gives `sum` of a lazy broadcast on JLArrays bit for bit, in 60 of 60 cases on Julia 1.13 (Float64, Float32 and ComplexF64; energies and inner products; $n$ from 2 to $4\times 10^{6}$) and 36 of 36 on 1.10 ($n$ to $10^{5}$).
+- **Precision.** Beyond $n\approx 5\times 10^{5}$ each thread adds about $n/65536$ entries in sequence before 16 levels of trees, so the bound grows like $(n/65536 + 16)\thinspace\varepsilon\sum\lvert\text{terms}\rvert$; measured against BigFloat it stays within 0.66 units of $\varepsilon\sum\lvert\text{terms}\rvert$ up to $n = 10^{7}$, as Base's pairwise sum on the host does, where a sequential sum reaches 144 units in Float64 and $1.5\times 10^{5}$ in Float32 (a relative error of 1.8%).
+- **What can still differ on a GPU.** GPUCompiler compiles with FMA contraction on, so a summand fused into the kernel, such as $d\lvert y\rvert^{2}$ added to the accumulator, may round once where the formed array rounds twice; PoCL, under JLArrays, does not contract.
+  `deviceSums.jl --cuda`, in an environment with CUDA.jl, checks the emulation and the allocations on a GPU; it has not been run here (no GPU).
+  `Double64` is not commutative for GPUArrays and takes AK's ordered kernels, another order.
+  A host `Vector` cannot index a view inside a kernel (the package passes device indices, `_indexSet`), and CUDA's `dot` of wrapped arrays combines blocks with atomics (the package does not call it on device arrays).
+- **Costs per sum:** a device array of the partials, one or two launches, and a blocking read of the result (a synchronization), against the formed array's $n$ entries and one more launch.
+
+**Built** (2026-11-25).
+The device `innerProduct`, which formed $\overline{\mathbf{a}}\circ\mathbf{b}$, sums its broadcast (`_sumOf`): bit for bit on JLArrays, where AK reads the same entries in the same order fused or formed.
+The iterative methods' column sums (`_columnDots`, `_columnAbsDots`: two or three per iteration of conjugate gradients) reduce their broadcast along the first dimension on a device (`_columnSums`), which forms no $n\times m$ array (2.3 kB against 42 kB at $1000\times 5$, 4.7 kB against 0.7 MB at $300\times 300$); the host keeps its formed columns, bit for bit.
+Along `dims = 1` AK reads an array with vector loads where it can and a broadcast one entry at a time, so the order is not always the formed array's, and those sums move within rounding (errors within 0.2 units of $\varepsilon\sum\lvert\text{terms}\rvert$, formed or not, at $300\times 300$).
 
 ### A review for the GPU (2026-11-23)
 

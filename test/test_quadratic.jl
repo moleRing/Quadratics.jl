@@ -309,6 +309,44 @@ end
     end
 end
 
+@testset "lazy sums on a device: inner products and column sums of a \
+          broadcast ($(B.name))" for B in BACKENDS
+    # The device's inner product and the iterative methods' column sums
+    # reduce their broadcast (on a device without forming it on Julia 1.12
+    # and later, developer notes §9): against BigFloat, within a few units of
+    # ε Σ|terms| per column; the host's column sums are those of the formed
+    # array, bit for bit.
+    rng = Xoshiro(24)
+    for T in (Float64, Float32, ComplexF64), (n, c) in ((1, 1), (1025, 3),
+                                                       (10^5, 5))
+        RealT = real(T)
+        X, Y = rnd(rng, T, n, c), rnd(rng, T, n, c)
+        Xd, Yd = B.to(X), B.to(Y)
+        for (f, sums) in ((Quadratics._innerTerm, Quadratics._columnDots),
+                          (Quadratics._absTerm, Quadratics._columnAbsDots))
+            values = sums(Xd, Yd)
+            @test length(values) == c
+            for j in 1:c
+                terms = f.(big.(X[:, j]), big.(Y[:, j]))
+                @test abs(values[j] - sum(terms)) <=
+                      4 * eps(RealT) * sum(abs, terms)
+            end
+            B.name == "CPU" && @test values == vec(sum(f.(X, Y); dims = 1))
+        end
+        value = innerProduct(Xd, Yd)
+        exact = sum(conj.(big.(X)) .* big.(Y))
+        @test abs(value - exact) <=
+              4 * eps(RealT) * sum(abs, conj.(big.(X)) .* big.(Y))
+    end
+    if B.name != "CPU" && VERSION >= v"1.12"
+        n = 10^5
+        X, Y = B.to(randn(rng, n, 4)), B.to(randn(rng, n, 4))
+        Quadratics._columnDots(X, Y), innerProduct(X, Y)
+        @test (@allocated Quadratics._columnDots(X, Y)) < n
+        @test (@allocated innerProduct(X, Y)) < n
+    end
+end
+
 @testset "lazy sums: evaluate, pair and hPair form no array of size n" begin
     # On the host, with every part whose sums formed arrays before: a
     # diagonal with offsets, a coupling through gathered rows and columns,

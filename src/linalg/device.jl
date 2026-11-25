@@ -10,10 +10,12 @@ multiply!(::DeviceBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
           B::AbstractVecOrMat, α::Real, β::Real)::AbstractVecOrMat =
     (_checkProduct(C, A, B); mul!(C, A, B, α, β))
 
+# One reduction of the broadcast aᴴb, which forms no product array
+# (developer notes §9).
 function innerProduct(::DeviceBackend, a::AbstractArray,
                       b::AbstractArray)::Number
     _checkSameSize(a, b)
-    return sum(conj.(a) .* b)
+    return _sumOf(_innerTerm, a, b)
 end
 
 solveLU(::DeviceBackend, A::AbstractMatrix,

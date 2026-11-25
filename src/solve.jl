@@ -1497,9 +1497,9 @@ _eigenResidual(q::Quadratic, w, λ, normA)::Float64 =
 _columnNorms(X::AbstractMatrix)::Vector{<:Real} =
     vec(Array(sqrt.(sum(abs2, X; dims = 1))))
 _columnDots(X::AbstractMatrix, Y::AbstractMatrix)::Vector =
-    vec(Array(sum(conj.(X) .* Y; dims = 1)))
+    vec(Array(_columnSums(_innerTerm, X, Y)))
 _columnAbsDots(X::AbstractMatrix, Y::AbstractMatrix)::Vector =
-    vec(Array(sum(abs.(X) .* abs.(Y); dims = 1)))
+    vec(Array(_columnSums(_absTerm, X, Y)))
 
 # The Rayleigh quotient xᴴ(Ax) of a unit column x, from x and the product Ax.
 _rayleighQuotient(x::AbstractMatrix, Ax::AbstractMatrix)::Real =

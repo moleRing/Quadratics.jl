@@ -832,6 +832,19 @@ function _sumOf(f::F, args::Vararg{Any, N})::Number where {F, N}
                axes(broadcast, 2))
 end
 
+# The sums of f(args…) over the columns of their broadcast, as a 1 × m
+# array on the arguments' device. On a device one reduction of the broadcast
+# along its first dimension, which forms no n × m array; on the host the
+# reduction of the array formed, Base's columns pairwise, as before. The
+# device's order along the columns is not the formed array's for every shape,
+# so its results move within rounding (developer notes §9).
+function _columnSums(f::F,
+                     args::Vararg{Any, N})::AbstractMatrix where {F, N}
+    broadcast = _lazy(f, args...)
+    _isDeviceBroadcast(broadcast) && return sum(broadcast; dims = 1)
+    return sum(f.(args...); dims = 1)
+end
+
 # The broadcast of f over args, not materialized: what a reduction reads.
 (_lazy(f::F, args::Vararg{Any, N})::Broadcast.Broadcasted) where {F, N} =
     Broadcast.instantiate(Broadcast.broadcasted(f, args...))
@@ -868,8 +881,10 @@ _liftedEnergy(d::Real, b::Number, o::Number, t::Number)::Real =
     d * abs2(b - o * t)
 _couplingTerm(a::Number, ξ::Number, b::Number)::Number = conj(a) * ξ * b
 
-# The summand of an inner product of arrays, conj(a) b.
+# The summand of an inner product of arrays, conj(a) b, and of its
+# magnitudes, |a||b|.
 _innerTerm(a::Number, b::Number)::Number = conj(a) * b
+_absTerm(a::Number, b::Number)::Real = abs(a) * abs(b)
 
 # -----------------------------------------------------------------------------
 # Construction: parts, element types, factor groups and couplings
