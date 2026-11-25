@@ -1236,7 +1236,8 @@ end
     @test result.activeColumns ==
           [sum(count(==(g), groups) for g in 1:3 if i <= stopped[g])
            for i in 1:result.iterations]
-    @test result.products == sum(result.activeColumns) + c
+    # (a last column multiplied beside a stale one)
+    @test result.products == sum(max.(result.activeColumns, 2)) + c
     @test Array(result.errors) ≈ G .- Array(applyA(q, B.to(Z))) atol = 1e-8
     # The block's arrays in the workspace keep every column, one of each
     # role, whatever the block's size.

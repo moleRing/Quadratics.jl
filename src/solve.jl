@@ -995,14 +995,15 @@ end
 # pᴴAp ≤ curvatureTolerance·‖A‖·‖p‖², would stop it wherever A's condition
 # exceeds 1/curvatureTolerance, as on the stiff columns of subset sum.
 #
-# Only the active columns are multiplied. They form a block, the first a
-# columns of the workspace's arrays (E, W, P and AP), and a column that stops
-# leaves it for good, the block's last column taking its place
-# (`_leaveBlock!`; developer notes §10). Z, the caller's array, holds each
-# column's iterate in its own place. Returns the status, the iterations and
-# products, each column's ℓ and b (Inf without a bound), the true residuals
-# G − AZ in workspace storage (not for :negativeCurvature, where the
-# iteration stops), and the number of columns active at each iteration.
+# Only the active columns are multiplied (a last one beside a stale one).
+# They form a block, the first a columns of the workspace's arrays (E, W, P
+# and AP), and a column that stops leaves it for good, the block's last
+# column taking its place (`_leaveBlock!`; developer notes §10). Z, the
+# caller's array, holds each column's iterate in its own place. Returns the
+# status, the iterations and products, each column's ℓ and b (Inf without a
+# bound), the true residuals G − AZ in workspace storage (not for
+# :negativeCurvature, where the iteration stops), and the number of columns
+# active at each iteration.
 function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
                            method::ConjugateGradient, q::Quadratic{T},
                            G::AbstractMatrix, μ::Real,
@@ -1044,8 +1045,13 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
         columns = order[1:a]
         Pb, APb = view(P, :, 1:a), view(AP, :, 1:a)
         Eb, Wb = view(E, :, 1:a), view(W, :, 1:a)
-        applyA!(APb, q, Pb)
-        products += a
+        # A single column is multiplied beside a stale one: faer takes one
+        # column through its matrix–vector kernel, which rounds differently
+        # from its products of several, and the iterates would leave the
+        # path they follow in a block (developer notes §10).
+        width = a == 1 && c > 1 ? 2 : a
+        applyA!(view(AP, :, 1:width), q, view(P, :, 1:width))
+        products += width
         curvature = real.(_columnDots(Pb, APb))
         lengths² = _columnNorms(Pb) .^ 2
         if any(curvature .<= flat .* lengths²)
