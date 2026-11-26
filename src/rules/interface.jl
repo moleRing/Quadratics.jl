@@ -17,6 +17,8 @@
 #                    ruleFactorization(rule, ϑ, σ)    ruleInertia and
 #                                                      perturbedPivots
 #                    operatorNormBound, operatorDiagonal, portNormBound
+#                    ruleWitnesses(rule, ϑ, count)     candidates for the
+#                                                      bottom of R(ϑ)
 #
 # Everything generic (the elimination of the package side, the bordered
 # systems, the counts, the iterative methods, the conformance kit) is written
@@ -173,6 +175,21 @@ needed (a power iteration of about 60 products per call, so a rule used
 often should give one).
 """
 portNormBound(::RulePart, ::Integer)::Union{Nothing, Real} = nothing
+
+"""
+    ruleWitnesses(rule, ϑ, count)
+
+Up to `count` candidate vectors for the bottom of the spectrum of R(ϑ), as
+the columns of an m × k matrix on the rule's device, or `nothing` (the
+default). Optional: [`TwoPathDavidson`](@ref) starts from them before random
+vectors, so a rule that knows where its low modes lie (plane waves at the
+extremes of the symbol of a translation-invariant operator, say) saves the
+iterations that find them, and a witness with a negative Rayleigh quotient
+on A shows a violation in the first step. They need not be accurate,
+orthonormal or eigenvectors.
+"""
+ruleWitnesses(::RulePart, ϑ, count::Integer)::Union{Nothing, AbstractMatrix} =
+    nothing
 
 """
     ruleNormBound(rule, ϑ)

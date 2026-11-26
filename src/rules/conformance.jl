@@ -30,6 +30,9 @@ bit-identity harness (developer notes §11). The checks:
   must be positive), and a fixed linear map (linear, and the same twice).
 - `:normBound`: [`ruleNormBound`](@ref) at least ‖R(ϑ)‖₂ (dense when
   m ≤ `denseLimit`, else estimated), unless it is itself an estimate.
+- `:witnesses` (with [`ruleWitnesses`](@ref)): an m × k block of finite
+  vectors, k at most the count asked for, the best Rayleigh quotient against
+  λ_min(R) in the detail.
 - `:factorization`, `:inertia`, `:perturbedPivots` (with
   [`hasRuleFactorization`](@ref)): the residual of its solves, its inertia
   against the dense count of R(ϑ) − σ (m ≤ `denseLimit`), and no perturbed
@@ -161,6 +164,22 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
                            (normR - bound) / normR : zero(RealT),
                estimated ? RealT(Inf) : tolerance,
                estimated ? "an estimate (the rule gives no bounds)" : "")
+    end
+
+    # The witnesses: an m × k block of finite vectors, k ≤ the count asked
+    # for; the detail compares the best Rayleigh quotient with λ_min(R).
+    W = ruleWitnesses(rule, ϑ, 2)
+    if W !== nothing
+        Wh = Array(W)
+        good = size(Wh, 1) == m && size(Wh, 2) <= 2 && all(isfinite, Wh)
+        detail = ""
+        if good && size(Wh, 2) > 0 && dense !== nothing
+            quotients = [real(dot(w, Hermitian((dense + dense') / 2) * w)) /
+                         real(dot(w, w)) for w in eachcol(Wh)]
+            detail = "best Rayleigh quotient $(minimum(quotients)), λ_min " *
+                     "$(eigmin(Hermitian((dense + dense') / 2)))"
+        end
+        record(:witnesses, good ? 0 : Inf, 0, detail)
     end
 
     # The factorization: residual, inertia, perturbed pivots.

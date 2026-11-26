@@ -51,9 +51,11 @@ is `:violated` or stays `:unverified` accordingly; use
 certified bracket. Newton needs σ < λ_min(Q), which the package's counts
 check at every step; where the root lies close to the package's spectrum
 (graded multipliers put it there), the exact count of the projected
-matrix, by Haynsworth, brackets it on either side of the pole, and only if
-that does not converge does the method continue as
-[`PreconditionedLanczos`](@ref) from its best vector.
+matrix, by Haynsworth, brackets it on either side of the pole, and where
+it sits at the pole itself (the bottom eigenvector of A the package's own)
+the package's bottom eigenvector is deflated into the projected problem.
+Only if neither converges (a cluster at the bottom of the package) does the
+method continue as [`PreconditionedLanczos`](@ref) from its best vector.
 
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
 ‖Aw − λw‖/‖A‖), `maxIterations = 200` (outer iterations), `blockSize = 2`
@@ -102,6 +104,9 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     # the pole of (Q − σ)⁻¹.
     belowQ = nothing
     best = nothing
+    # The package's bottom eigenpair (q₁, λ_Q), deflated once the root sits
+    # at the package's pole (the bottom eigenvector of A the package's own).
+    deflation = nothing
     status = :maxIterations
     iterations = 0
     while iterations < method.maxIterations
@@ -116,8 +121,23 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                 (belowQ = _packageLowerBound(Qy, method, scale, workspace))
             σ₀ = min(σ₀, belowQ)
         end
-        root = _rayleighFunctionalRoot(H, CV, Qsystems, Qy, σ₀, upper, method,
-                                       scale, workspace)
+        root = deflation === nothing ?
+               _rayleighFunctionalRoot(H, CV, Qsystems, Qy, σ₀, upper, method,
+                                       scale, workspace) :
+               _deflatedRoot(H, CV, deflation, Qsystems, Qy, upper, method,
+                             scale, workspace)
+        if root === nothing && deflation === nothing && Qy !== nothing
+            deflation = _packageBottom(Qy, method, scale, workspace)
+            root = _deflatedRoot(H, CV, deflation, Qsystems, Qy, upper,
+                                 method, scale, workspace)
+        end
+        if root !== nothing && deflation === nothing
+            θ₀, c₀, Z₀ = root
+            root = (θ₀, c₀,
+                    side.ny > 0 ? .-multiply(Z₀, _onDeviceOf(Z₀,
+                                                           reshape(c₀, :, 1))) :
+                                  nothing, CV, Z₀)
+        end
         if root === nothing                   # no convergence: Lanczos
             fallback = definiteCheck(q; method = PreconditionedLanczos(
                 T; tolerance = method.tolerance),
@@ -130,10 +150,10 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                                    _davidsonError(systems, Qsystems)),
                                nothing, fallback.bracket)
         end
-        θ, c, Z = root
+        θ, c, y, CVr, Zr = root
         # The completed Ritz vector and its product, from the stored products
         # (A u_x) and one product without the rule terms (A u_y).
-        u, Au = _completedVector(q, side, V, AV, c, Z)
+        u, Au = _completedVector(q, side, V, AV, c, y)
         ρ = _rayleighQuotient(u, Au)
         r = Au .- ρ .* u
         best = u
@@ -147,9 +167,10 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         end
         directions = _davidsonDirections(method, q, systems, side, Qsystems,
                                          Qy, _denseRows(r, side.rules), θ,
-                                         workspace)
+                                         workspace; deflation)
         if size(V, 2) + size(directions, 2) > method.basisSize
-            V, AV = _davidsonRestart(V, AV, H, CV, Z, θ, method.restartSize)
+            V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ,
+                                     method.restartSize)
         end
         new = _orthonormalize(_projectOut(directions, V))
         if size(new, 2) == 0
@@ -234,6 +255,15 @@ function _davidsonStart(q::Quadratic{T}, side, blockSize, warmStart,
     X = warmStart === nothing ? _zerosLike(proto, T, side.nx, 0) :
         _orthonormalize(_copyAs(T, _denseRows(_asMatrix(warmStart),
                                               side.rules)))
+    # The rules' witnesses, each on its block's rows of the rule side.
+    for (r, term) in enumerate(q.rules)
+        size(X, 2) >= target && break
+        W = ruleWitnesses(term.rule, term.ϑ, target - size(X, 2))
+        (W === nothing || size(W, 2) == 0) && continue
+        embedded = _zerosLike(proto, T, side.nx, size(W, 2))
+        _rowView(embedded, side.positions[r]) .= W
+        X = hcat(X, _orthonormalize(_projectOut(embedded, X)))
+    end
     size(X, 2) > target && (X = X[:, 1:target])
     for attempt in 1:5
         size(X, 2) >= target && break
@@ -282,9 +312,8 @@ end
 # pole itself (a bottom eigenvector of A that is the package's own, barely
 # coupled to V) the count changes with Q's, g does not vanish, and the
 # completed vector is ill-conditioned, so nothing is returned and the caller
-# hands over to Lanczos (deflating the package's bottom eigenvector into the
-# search space is the cure, docs/plans/rules.md). Starts at σ₀ (left of the
-# pole), with `upper` ≥ θ; nothing if it does not converge.
+# deflates the package's bottom eigenvector (_deflatedRoot). Starts at σ₀
+# (left of the pole), with `upper` ≥ θ; nothing if it does not converge.
 function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
                                  σ₀::Real, upper::Real,
                                  method::TwoPathDavidson, scale::Real,
@@ -331,6 +360,75 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
     return nothing
 end
 
+# The root with the package's bottom eigenvector q₁ deflated (λ_Q its
+# eigenvalue), for when the root sits at the package's pole: the projected
+# problem keeps α q₁ explicit,
+#
+#     T̃(σ) = [H − σ − (P⊥CV)ᴴZ⊥   CVᴴq₁; q₁ᴴCV   λ_Q − σ],
+#     Z⊥ = P⊥(Q − σ)⁻¹P⊥CV,
+#
+# whose pole lies at λ₂(Q). The solves are with Q̃ = Q + τ q₁q₁ᴴ (τ > 0),
+# which acts on q₁⊥ as Q does and is nonsingular up to λ₂(Q), by the
+# package's own direct method; its count, zero below λ₂(Q), guards each
+# step. θ ≤ λ_Q, so Newton from min(upper, λ_Q) starts right of the root and
+# left of the pole, and converges monotonically (g̃′ = −1 − ‖Z⊥c‖²). Returns
+# (θ, c, y = α q₁ − Z⊥c, P⊥CV, Z⊥), or nothing (a cluster at the bottom of
+# Q, which a block would deflate).
+function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
+                       Qy, upper::Real, method::TwoPathDavidson, scale::Real,
+                       workspace::Workspace)::Union{Nothing, Tuple}
+    RealT = real(eltype(H))
+    q₁, λQ, Qd, Qdsystems = deflation
+    k = size(H, 1)
+    b = Array(multiply(CV', q₁))                       # CVᴴq₁, k × 1
+    PCV = CV .- multiply(q₁, _onDeviceOf(CV, Matrix(b')))
+    work = _subWorkspace(workspace, :deflatedRoot)
+    σ = min(RealT(upper), RealT(λQ))
+    for step in 1:100
+        factor, compressed, σᵦ = _shifted(Qdsystems, σ, work)
+        system = _solvingSystem(Qdsystems, factor, compressed, σᵦ, σ)
+        _inertiaCount(compressed, system) == 0 || return nothing
+        Z = similar(PCV, _shiftedEltype(factor, compressed, PCV))
+        _shiftedSolve!(Z, factor, compressed, system, Qd, PCV, false, work)
+        Z .-= multiply(q₁, multiply(q₁', Z))           # P⊥
+        M = [H - σ * I - Array(multiply(PCV', Z))  b;
+             Matrix(b')                            RealT(λQ) - σ]
+        values, vectors = hermitianEigen((M + M') / 2)
+        g, c, α = RealT(values[1]), vectors[1:k, 1], vectors[k+1, 1]
+        Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
+        σnext = σ + g / (1 + RealT(norm(Zc))^2)
+        if abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale)
+            abs(g) <= method.tolerance * scale || return nothing
+            return σ, c, α .* q₁ .- Zc, PCV, Z
+        end
+        σnext < σ || return nothing        # left of the root: not monotone
+        σ = σnext
+    end
+    return nothing
+end
+
+# The package's bottom eigenpair (q₁ as an n_y × 1 block, λ_Q), by its
+# direct method, with the deflated package Q̃ = Q + τ q₁q₁ᴴ (τ = the scale,
+# as a factor group across the package's blocks) and its shifted systems.
+function _packageBottom(Qy::Quadratic{T}, method::TwoPathDavidson,
+                        scale::Real, workspace::Workspace)::Tuple where {T}
+    check = definiteCheck(Qy; method = DirectEigen(
+        T; smallDiagonal = method.smallDiagonal,
+        coreTolerance = method.coreTolerance, pointwise = method.pointwise),
+        workspace = _subWorkspace(workspace, :davidsonPackageBottom))
+    q₁ = reshape(check.w, :, 1)
+    q₁ = q₁ ./ norm(q₁)
+    τ = max(real(T)(scale), one(real(T)))
+    shifted = Quadratic{T}(Qy.n; blockSizes = Qy.layout.sizes,
+                           lowRank = LowRank{T}(q₁, _zerosLike(q₁, T, 1),
+                                                _onDeviceOf(q₁, fill(T(τ), 1,
+                                                                     1))))
+    Qd = weightedSum([1, 1], [Qy, shifted])
+    Qdsystems = _ShiftedSystems(Qd, method,
+                                _subWorkspace(workspace, :davidsonDeflated))
+    return q₁, real(T)(check.λ), Qd, Qdsystems
+end
+
 # A start for Newton below λ_min(Q): the lower end of the package's
 # bisection bracket (count 0 there; by its direct method to a relative 10⁻⁸),
 # moved down by the bracket's width and 10⁻⁶ of the scale, since the lower
@@ -350,17 +448,18 @@ function _packageLowerBound(Qy::Quadratic{T}, method::TwoPathDavidson,
     return lo - max(hi - lo, RealT(1e-6) * max(abs(lo), RealT(scale)))
 end
 
-# The completed Ritz vector ũ = (V c, −Z c), unit, and its product
-# A ũ = AV c + (A without rules)·(0, −Z c).
+# The completed Ritz vector ũ = (V c, y), unit, and its product
+# A ũ = AV c + (A without rules)·(0, y), with y the package part (−Z c, or
+# α q₁ − Z⊥c deflated; nothing without a package side).
 function _completedVector(q::Quadratic{T}, side, V, AV, c,
-                          Z)::Tuple where {T}
+                          y)::Tuple where {T}
     coefficients = _onDeviceOf(V, reshape(c, :, 1))
     u = fill!(similar(AV, promote_type(T, eltype(c)), q.n, 1), 0)
     _rowView(u, side.rules) .= multiply(V, coefficients)
     Au = multiply(AV, coefficients)
     if side.ny > 0
         uy = fill!(similar(u), 0)
-        _rowView(uy, side.package) .= .-multiply(Z, coefficients)
+        _rowView(uy, side.package) .= y
         u .+= uy
         Au .+= _productWithoutRules!(similar(u), q, uy)
     end
@@ -372,7 +471,8 @@ end
 # paths of the method, block by block of the rule side (nx × at most 2).
 function _davidsonDirections(method::TwoPathDavidson, q::Quadratic{T},
                              systems, side, Qsystems, Qy, rx, θ,
-                             workspace::Workspace)::AbstractMatrix where {T}
+                             workspace::Workspace;
+                             deflation = nothing)::AbstractMatrix where {T}
     directions = similar(rx, T, side.nx, 0)
     if method.paths in (:both, :reduced)
         reduced = _reducedParameters(systems, θ,
@@ -390,7 +490,7 @@ function _davidsonDirections(method::TwoPathDavidson, q::Quadratic{T},
         t = _blockwisePreconditioned(q, side, rx, θ, r -> parameters[r])
         if method.couplingCorrection && Qsystems !== nothing
             correction = _couplingCorrection(q, side, Qsystems, Qy, t, θ,
-                                             workspace)
+                                             workspace; deflation)
             correction === nothing ||
                 (t = t .+ _blockwisePreconditioned(q, side, correction, θ,
                                                    r -> parameters[r]))
@@ -419,17 +519,30 @@ end
 # without rule terms around a package solve at θ); nothing when θ is not
 # below λ_min(Q).
 function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
-                             workspace::Workspace
+                             workspace::Workspace; deflation = nothing
                              )::Union{Nothing, AbstractMatrix} where {T}
     X = fill!(similar(t, T, q.n, size(t, 2)), 0)
     _rowView(X, side.rules) .= t
     CHt = _denseRows(_productWithoutRules!(similar(X), q, X), side.package)
+    # Deflated, the package's part off q₁: P⊥(Q̃ − θ)⁻¹P⊥ (θ may be λ_Q).
+    if deflation !== nothing
+        q₁, _, Qy, Qsystems = deflation
+        CHt = CHt .- multiply(q₁, multiply(q₁', CHt))
+    end
     work = _subWorkspace(workspace, :couplingCorrection)
     factor, compressed, σᵦ = _shifted(Qsystems, θ, work)
     system = _solvingSystem(Qsystems, factor, compressed, σᵦ, θ)
     _inertiaCount(compressed, system) == 0 || return nothing
     Z = similar(CHt, _shiftedEltype(factor, compressed, CHt))
-    _shiftedSolve!(Z, factor, compressed, system, Qy, copy(CHt), false, work)
+    try
+        _shiftedSolve!(Z, factor, compressed, system, Qy, copy(CHt), false,
+                       work)
+    catch err
+        err isa SingularException || rethrow()
+        return nothing                     # θ on the package's spectrum
+    end
+    deflation === nothing ||
+        (Z .-= multiply(deflation[1], multiply(deflation[1]', Z)))
     Y = fill!(similar(X), 0)
     _rowView(Y, side.package) .= Z
     return copy(_denseRows(_productWithoutRules!(similar(Y), q, Y),

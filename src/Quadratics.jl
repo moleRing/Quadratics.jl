@@ -94,7 +94,7 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
                applyPortAdjoint!, rulePreconditioner, hasRuleFactorization,
                ruleFactorization, ruleInertia, perturbedPivots, backwardError,
                operatorNormBound, operatorDiagonal, portNormBound,
-               ruleNormBound
+               ruleNormBound, ruleWitnesses
 @compat public parameterSize, absorbsPorts, absorb!, combineParameters!
 @compat public DenseRule, DensePortRule, RuleCouplingError,
                RuleUnsupportedError

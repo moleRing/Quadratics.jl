@@ -195,9 +195,10 @@ lives in the quadratic. Three ways to write one:
 
 Optional methods make more routes available, each detected by a trait that is
 false by default: [`rulePreconditioner`](@ref) (the identity otherwise),
-[`ruleFactorization`](@ref) with [`hasRuleFactorization`](@ref), and the norm
-bounds ([`operatorNormBound`](@ref), [`portNormBound`](@ref)). Run
-[`checkRule`](@ref) on a new rule first (developer notes §11).
+[`ruleFactorization`](@ref) with [`hasRuleFactorization`](@ref), the norm
+bounds ([`operatorNormBound`](@ref), [`portNormBound`](@ref)) and
+[`ruleWitnesses`](@ref). Run [`checkRule`](@ref) on a new rule first
+(developer notes §11).
 """
 abstract type RulePart end
 

@@ -424,8 +424,9 @@ end
     rng = Xoshiro(515)
     # The wall direction on the package side: a package diagonal entry far
     # below everything else, weakly coupled, so that the bottom eigenvector
-    # is the package's own and the root sits at the pole: the method hands
-    # over to Lanczos, correctly.
+    # is the package's own and the root sits at the pole: the method
+    # deflates the package's bottom eigenvector and converges in a few
+    # products (the handover to Lanczos had taken 50).
     qc = ruleQuadratic(rng, Float64; kind = :operator, m = 8,
                        factorization = false, shift = 5.0,
                        couplingScale = 1e-3, groups = false)
@@ -433,6 +434,7 @@ end
     A = denseRuleA(qc)
     check = definiteCheck(qc; method = TwoPathDavidson())
     @test check.λ ≈ eigmin(Hermitian(A)) rtol = 1e-10
+    @test check.status === :converged && check.products < 20
     # Only rule blocks: Rayleigh–Ritz on the rule side.
     m = 12
     lone = Quadratic(m; rules = RuleTerm(1, DenseRule(randomHermitian(
@@ -445,4 +447,62 @@ end
     # factorization names it.
     @test_throws ArgumentError definiteCheck(Quadratic(3; D = ones(3));
                                              method = TwoPathDavidson())
+end
+
+# A rule that knows its low modes: R₀ the periodic second difference, whose
+# eigenvectors are plane waves. With a negative weight the bottom of R(ϑ),
+# for a constant d, is the alternating mode (k = π), which it offers as its
+# witness when asked to.
+struct CirculantRule <: OperatorRule
+    m::Int
+    witnesses::Bool
+end
+function Quadratics.applyOperator!(Y, rule::CirculantRule, X)
+    shift = X isa AbstractVector ? 1 : (1, 0)
+    Y .= 2 .* X .- circshift(X, shift) .- circshift(X, .-shift)
+    return Y
+end
+Quadratics.operatorNormBound(::CirculantRule) = 4.0
+Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
+    rule.witnesses ? reshape([(-1.0)^i for i in 1:rule.m], :, 1) : nothing
+
+@testset "two-path Davidson: the rules' witnesses" begin
+    rng = Xoshiro(516)
+    m, ny = 40, 4
+    R₀ = 2I - circshift(Matrix(1.0I, m, m), (1, 0)) -
+         circshift(Matrix(1.0I, m, m), (-1, 0))
+    ξ = 0.1 .* randn(rng, ny)
+    Dy = 3 .+ rand(rng, ny)
+    b = randn(rng, m + ny)
+    build(witnesses, d) = Quadratic(m + ny; b, D = vcat(zeros(m), Dy),
+                                    blockSizes = [m, ny],
+                                    rules = RuleTerm(1, CirculantRule(m,
+                                                                      witnesses),
+                                                     DiagonalParameter(-1.0,
+                                                                       fill(d, m))),
+                                    couplings = PointwiseCoupling(2, 1, 1:ny,
+                                                                  1:ny, ξ))
+    function dense(d)
+        A = zeros(m + ny, m + ny)
+        A[1:m, 1:m] .= -R₀ + d * I
+        A[m+1:end, m+1:end] .= Diagonal(Dy)
+        for i in 1:ny
+            A[m + i, i] = A[i, m + i] = ξ[i]
+        end
+        return A
+    end
+    # R = 5 − R₀ ∈ [1, 5], its bottom the alternating mode: the witness
+    # starts Davidson there.
+    method = TwoPathDavidson(; blockSize = 1)
+    without = definiteCheck(build(false, 5.0); method)
+    with = definiteCheck(build(true, 5.0); method)
+    λmin = eigmin(Symmetric(dense(5.0)))
+    @test without.λ ≈ λmin rtol = 1e-10
+    @test with.λ ≈ λmin rtol = 1e-10
+    @test with.products < without.products
+    # d = 3: the alternating mode has R's eigenvalue −1, a violation that
+    # the witness shows in the first Rayleigh–Ritz step.
+    violated = definiteCheck(build(true, 3.0); method)
+    @test violated.λ < 0 && violated.λ ≈ eigmin(Symmetric(dense(3.0))) rtol =
+        1e-10
 end
