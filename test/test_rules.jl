@@ -243,7 +243,8 @@ end
     rule = B.to(DenseRule(R₀))
     @test rule isa OperatorRule && hasRuleFactorization(rule)
     @test !hasRuleFactorization(DenseRule(R₀; factorization = false))
-    @test_throws ArgumentError DenseRule(rnd(rng, T, m, m) .+ 1)  # not Hermitian
+    # Not Hermitian.
+    @test_throws ArgumentError DenseRule(rnd(rng, T, m, m) .+ 1)
     @test_throws ArgumentError DenseRule(R₀; preconditioner = :nope)
     ϑ = B.to(DiagonalParameter(1.5, randn(rng, m)))
     X = B.to(rnd(rng, T, m, 3))
@@ -427,7 +428,8 @@ end
         As = α[1] * denseRuleA(q1c) + α[2] * denseRuleA(q2) +
              α[3] * denseRuleA(q3)
         @test denseRuleA(s) ≈ As rtol = tolerance(T)
-        @test Array(homogeneousMatrix(s))[2:end, 2:end] ≈ -As rtol = tolerance(T)
+        @test Array(homogeneousMatrix(s))[2:end, 2:end] ≈ -As rtol =
+            tolerance(T)
         # In place, from a plan, and into one of the terms.
         plan = sumPlan([q1, q2, q3])
         dest = weightedSum(α, plan)
@@ -437,7 +439,8 @@ end
         q2copy = copy(q2)
         weightedSum!(q2copy, [2.0, 1.0], [q2copy, q2])
         @test denseRuleA(q2copy) ≈ 3 * denseRuleA(q2) rtol = tolerance(T)
-        @test denseRuleA(scale(-2, q1)) ≈ -2 * denseRuleA(q1c) rtol = tolerance(T)
+        @test denseRuleA(scale(-2, q1)) ≈ -2 * denseRuleA(q1c) rtol =
+            tolerance(T)
         @test denseRuleA(q1 - q2) ≈ denseRuleA(q1c) - denseRuleA(q2) rtol =
             tolerance(T)
         # Different rules on one block do not combine; a destination without
@@ -449,6 +452,17 @@ end
                                  B.to(ϑ2)))
         @test_throws ArgumentError weightedSum([1, 1], [q1, other])
         @test_throws ArgumentError weightedSum!(copy(q3), [1, 1], [q1, q3])
+        # A copy of the rule (equal matrices, another object, as adapting
+        # terms one by one makes) combines, by ==; the sum keeps the lead's.
+        copied = Quadratic{T}(q1.n; blockSizes = q1.layout.sizes,
+                              rules = RuleTerm(1, B.to(deepcopy(adapt(
+                                  Array, rule))), B.to(ϑ2)))
+        @test only(copied.rules).rule !== rule
+        @test only(copied.rules).rule == rule
+        s2 = weightedSum([1.0, 1.0], [q1, copied])
+        @test only(s2.rules).rule === rule
+        @test denseRuleA(s2) ≈ denseRuleA(q1c) + denseRuleA(copied) rtol =
+            tolerance(T)
     end
 end
 

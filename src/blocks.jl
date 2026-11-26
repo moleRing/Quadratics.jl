@@ -96,7 +96,7 @@ couplings, A's pointwise part is P = D + Ξ, which the solvers factor
 own coordinates, and port j ≥ 2 of a block with a [`PortRule`](@ref) is that
 rule's output Lⱼx (its pixels), so that the entries above read
 x_k[rows[i]]ᴴ ξ[i] (Lⱼx_l)[cols[i]] for pₗ = j: the coupling of a density to
-the field G₀p of a polarization, for instance (developer notes §12). Only a
+the field G₀p of a polarization, for instance (developer notes §11). Only a
 side with a port rule has ports beyond 1.
 
 The pair of blocks is stored with k < l: a coupling given with k > l swaps

@@ -187,7 +187,7 @@ end
 """
     Quadratic{T}(n; c = 0, b = nothing, D = nothing, lowRank = nothing,
                  blockSizes = [n], couplings = nothing, labels = nothing,
-                 completeSquares = true)
+                 rules = nothing, completeSquares = true)
     Quadratic(n; …)
 
 A real-valued quadratic function of x ∈ 𝔽ⁿ, with 𝔽 = ℝ or ℂ set by the
@@ -241,10 +241,17 @@ optimization variable (the design variable and its auxiliaries):
   [`PointwiseCoupling`](@ref) or a vector of them. The pointwise part of A is
   then P = D + Ξ, and q gains −xᴴΞx = −2 Re Σ conj(x_r) ξ x_c over the coupled
   pairs. Couplings with equal patterns merge.
+- `rules`: rule parts, a [`RuleTerm`](@ref)`(block, rule, ϑ)` or a vector of
+  them, at most one per block: block b gains −x_bᴴR(ϑ)x_b in addition to its
+  stored parts, R(ϑ) known only through the rule's own code (developer notes
+  §11). The parameters are converted to T and copied; the rules are shared.
+  Couplings attach to a rule's input (port 1) or, for a [`PortRule`](@ref),
+  to its outputs (`PointwiseCoupling(…; ports)`).
 - `labels`: a symmetric K × K matrix of `:matrix` or `:rule` (all `:matrix` by
   default); `:rule` marks a block with a rule part in addition to its stored
-  parts, and until rules are defined every operation on such a quadratic
-  throws [`RuleUndefinedError`](@ref).
+  parts. A block with a rule term is labelled `:rule`; a `:rule` label
+  without one (or off the diagonal) makes every operation throw
+  [`RuleUndefinedError`](@ref).
 
 The factored part is stored as factor groups: group g keeps U_g on the rows
 of its support only, with its own β_g and C_g, so that A contains U C Uᴴ with
@@ -382,7 +389,8 @@ function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
               [adapt(to, group) for group in q.lowRank]
     couplings = q.couplings === nothing ? nothing :
                 [adapt(to, x) for x in q.couplings]
-    rules = q.rules === nothing ? nothing : [adapt(to, term) for term in q.rules]
+    rules = q.rules === nothing ? nothing :
+            [adapt(to, term) for term in q.rules]
     T = promote_type(_eltype(b), _eltype(D), _eltype(lowRank),
                      _couplingEltype(couplings), _rulesEltype(rules))
     T = T === Bool ? eltype(q) : float(T)                 # nothing adapted

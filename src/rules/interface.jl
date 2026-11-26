@@ -1,4 +1,4 @@
-# The interface of rule parts (developer notes §12): what a rule provides,
+# The interface of rule parts (developer notes §11): what a rule provides,
 # what is optional, and the protocol of its parameter. The types (RulePart,
 # OperatorRule, PortRule, RuleParameter, DiagonalParameter, PortParameter,
 # RuleTerm) are in src/types.jl.
@@ -76,17 +76,17 @@ applies its inverse by `LinearAlgebra.ldiv!(Y, M, X)` (`Y = M⁻¹X`, column by
 column). Optional. Where R(ϑ) − σ is indefinite it approximates the absolute
 value, as |D − σ| does for a diagonal; it must be positive definite, since the
 solves, congruences and certificates need M ≻ 0, and a fixed linear map
-wherever the solvers iterate on it (developer notes §12). The default is the
+wherever the solvers iterate on it (developer notes §11). The default is the
 identity, or for an [`OperatorRule`](@ref) with [`operatorDiagonal`](@ref)
 the Jacobi preconditioner |w·diag(R₀) + d − σ|.
 """
 # The generic methods constrain only the rule, so that a rule's own method
 # (on its type, with any parameter and shift) is always the more specific.
-function rulePreconditioner(rule::RulePart, ϑ, σ)
+function rulePreconditioner(rule::RulePart, ϑ, σ)::Any
     return _IdentityPreconditioner()
 end
 
-function rulePreconditioner(rule::OperatorRule, ϑ, σ)
+function rulePreconditioner(rule::OperatorRule, ϑ, σ)::Any
     diagonal = operatorDiagonal(rule)
     (diagonal === nothing || !(ϑ isa DiagonalParameter)) &&
         return _IdentityPreconditioner()
@@ -113,10 +113,10 @@ it for any number of columns, `LinearAlgebra.ldiv!(Y, F, X)`, reports its
 inertia `(i₊, i₋, i₀)` by [`ruleInertia`](@ref)`(F)` (read off its pivots by
 Sylvester's law), and the number of pivots it perturbed by
 [`perturbedPivots`](@ref)`(F)` (a count from perturbed pivots is that of a
-nearby matrix, and certifies nothing; developer notes §12). It may also
+nearby matrix, and certifies nothing; developer notes §11). It may also
 report its backward error by [`backwardError`](@ref)`(F)`.
 """
-function ruleFactorization(rule::RulePart, ϑ, σ)
+function ruleFactorization(rule::RulePart, ϑ, σ)::Any
     throw(RuleUnsupportedError(
         "ruleFactorization",
         "the rule $(nameof(typeof(rule))) provides no factorization " *
@@ -144,7 +144,7 @@ function perturbedPivots end
 
 The backward error of a rule factorization `F`, ‖(R(ϑ) − σ) − F‖/‖R(ϑ) − σ‖,
 when it knows it; `nothing` by default, and the solvers then estimate the
-error of its solves from a product (developer notes §12).
+error of its solves from a product (developer notes §11).
 """
 backwardError(F)::Union{Nothing, Real} = nothing
 
@@ -165,14 +165,14 @@ default). With it the default preconditioner is Jacobi's.
 operatorDiagonal(::OperatorRule)::Union{Nothing, AbstractVector} = nothing
 
 """
-    portNormBound(rule::PortRule, j)
+    portNormBound(rule, j)
 
-A bound on ‖Lⱼ‖₂ for port j ≥ 2, or `nothing` (the default), in which case
-it is estimated from products where a scale is needed. For a block-Toeplitz
-Green function, the largest norm of the symbol of its circulant embedding is
-one (developer notes §12).
+A bound on ‖Lⱼ‖₂ for port j ≥ 2 of a rule with ports, or `nothing` (the
+default), in which case it is estimated from products where a scale is
+needed. For a block-Toeplitz Green function, the largest norm of the symbol
+of its circulant embedding is one (developer notes §11).
 """
-portNormBound(::PortRule, ::Integer)::Union{Nothing, Real} = nothing
+portNormBound(::RulePart, ::Integer)::Union{Nothing, Real} = nothing
 
 """
     ruleNormBound(rule, ϑ)
@@ -270,7 +270,7 @@ parameterSize(ϑ::PortParameter)::Int = size(ϑ.blocks, 1)
 Whether the parameter `ϑ` absorbs per-pixel updates on the ports `ports` (a
 sorted tuple): the Schur updates that eliminating a component of the
 pointwise part touching those ports of one pixel produces (developer notes
-§12). A [`DiagonalParameter`](@ref) absorbs port 1 only; a
+§11). A [`DiagonalParameter`](@ref) absorbs port 1 only; a
 [`PortParameter`](@ref) any of its ports.
 """
 absorbsPorts(::DiagonalParameter, ports::Tuple)::Bool = ports == (1,)
@@ -440,6 +440,11 @@ end
 
 (_parameterAs(::Type{T}, ϑ, like)::Any) where {T} = copy(ϑ)
 
+# Whether terms with the rules a and b on one block may combine in a sum:
+# the same object, or rules equal by `==` (the reference rules compare their
+# matrices, so that copies made by adapting terms one by one combine).
+_sameRule(a::RulePart, b::RulePart)::Bool = a === b || a == b
+
 # The element type a parameter brings to a quadratic's promotion, and one of
 # its arrays (which says where it lives).
 _parameterEltype(ϑ::DiagonalParameter)::Type = typeof(ϑ.weight)
@@ -501,15 +506,16 @@ function _operatorNorm(rule::OperatorRule, ϑ::DiagonalParameter)::Real
                           ϑ.d, length(ϑ.d), true)
 end
 
-# ‖Lⱼ‖₂ of a port: its bound, or an estimate from products with LⱼᴴLⱼ.
-function _portNorm(rule::PortRule, ϑ::PortParameter, j::Integer)::Real
+# ‖Lⱼ‖₂ of port j of any rule with ports (the port functions are all that
+# is asked, not the abstract type): its bound, or an estimate from products
+# with LⱼᴴLⱼ, on vectors like the parameter's.
+function _portNorm(rule::RulePart, ϑ, j::Integer)::Real
     bound = portNormBound(rule, j)
     bound === nothing || return bound
-    T = eltype(ϑ.blocks)
     return sqrt(_powerEstimate(
         X -> _applied(applyPortAdjoint!, similar(X), rule, j,
                       _applied(applyPort!, similar(X), rule, j, X)),
-        ϑ.blocks, size(ϑ.blocks, 1), T <: Real))
+        _parameterArray(ϑ), parameterSize(ϑ), _parameterReal(ϑ)))
 end
 
 # An estimate of the largest |eigenvalue| of a Hermitian operator `apply` on

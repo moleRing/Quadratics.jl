@@ -197,7 +197,7 @@ Optional methods make more routes available, each detected by a trait that is
 false by default: [`rulePreconditioner`](@ref) (the identity otherwise),
 [`ruleFactorization`](@ref) with [`hasRuleFactorization`](@ref), and the norm
 bounds ([`operatorNormBound`](@ref), [`portNormBound`](@ref)). Run
-[`checkRule`](@ref) on a new rule first (developer notes §12).
+[`checkRule`](@ref) on a new rule first (developer notes §11).
 """
 abstract type RulePart end
 
@@ -252,7 +252,7 @@ with the rule's operator R₀, a real weight, and a real vector d over the
 rule's block. It is linear, so weighted sums of rule terms that share a rule
 combine their parameters, and it absorbs per-pixel updates on port 1 (the
 block's own coordinates) into d: the eliminations of couplings to the rule's
-input (developer notes §12).
+input (developer notes §11).
 """
 mutable struct DiagonalParameter{RealT<:Real, TD<:AbstractVector{RealT}} <:
                RuleParameter
@@ -279,7 +279,7 @@ blocks[i, :, :] = ϑᵢ, so that
 
 It is linear in the blocks, and absorbs per-pixel updates on any set of its
 ports: eliminated couplings to the rule's input and to its outputs Lⱼx
-(developer notes §12). The diagonal entries must be real.
+(developer notes §11). The diagonal entries must be real.
 """
 struct PortParameter{T<:Number, TA<:AbstractArray{T, 3}} <: RuleParameter
     blocks::TA
@@ -299,7 +299,10 @@ parameter `ϑ` on block `block`, entering the quadratic as −x_bᴴR(ϑ)x_b in
 addition to its stored parts on that block. Give it to [`Quadratic`](@ref) as
 `rules` (one term, or a vector with at most one per block). The rule is
 shared, not copied, by `copy`, weighted sums and placement; the parameter is
-the quadratic's own.
+the quadratic's own. Terms that a weighted sum puts on one block must share
+their rule (the same object, or rules equal by `==`), and their parameters
+combine; the reference rules compare their matrices, so that copies made by
+moving terms to a device one by one still combine.
 """
 struct RuleTerm{R<:RulePart, P}
     block::Int
@@ -314,7 +317,7 @@ Thrown by the solvers and definite checks when the parts of a quadratic with
 rule parts do not compose: a coupling between two rule blocks, a component of
 the pointwise part that touches several pixels of a rule or two rules, or a
 coupling on a port that the rule's parameter cannot absorb (developer notes
-§12). The products, pairings and sums of such a quadratic still work.
+§11). The products, pairings and sums of such a quadratic still work.
 """
 struct RuleCouplingError <: Exception
     message::String
@@ -349,7 +352,7 @@ end
 # the sentinel n + 1), and `portPairs`, the pairs (j, l), j ≤ l, of ports that
 # one component touches at one pixel: the entries of ϑ that eliminations
 # update. `problem` is empty when the parts compose for the direct methods
-# (developer notes §12), and otherwise says why not.
+# (developer notes §11), and otherwise says why not.
 struct _RuleStructure{TI, TM}
     ruleOf::Vector{Int}
     packageCouplings::Vector{Int}
@@ -1319,8 +1322,12 @@ const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
 How the last [`hessian!`](@ref) on an evaluation slot formed its Hessian, and
 what it can say about its accuracy ([`hessianReport`](@ref)):
 
-- `form`: `:energy`, the direct method's energy split, or `:quadrature`,
-  conjugate gradients with quadrature bounds (developer notes §10).
+- `form`: `:energy`, the direct method's energy split, `:quadrature`,
+  conjugate gradients with quadrature bounds (developer notes §10), or
+  `:solve`, the solve-based form GᴴA⁻¹G from one solve with the Hessian's
+  columns, which the direct method takes with rule parts (developer notes
+  §11): exact to the solve's accuracy, but it can lose digits along dominant
+  factored directions, where the energy split does not.
 - `status`: `:converged`; `:singular` when the bordered system or A is
   singular, or `:negativeCurvature` when conjugate gradients find A not
   positive definite (H is then NaN); `:maxIterations` when conjugate

@@ -1,5 +1,5 @@
 # The minimal eigenpair of a quadratic with rule parts from the rules'
-# products and preconditioners (developer notes §12): generalized Davidson
+# products and preconditioners (developer notes §11): generalized Davidson
 # on the rule side with the package side eliminated exactly, its directions
 # from two preconditioners. The type (TwoPathDavidson) is in src/types.jl.
 #
@@ -23,7 +23,7 @@
 
 The minimum eigenvalue of A and its eigenvector for a quadratic with rule
 parts, from the rules' products and preconditioners alone (developer notes
-§12): generalized Davidson on the rule blocks, with the package side (the
+§11): generalized Davidson on the rule blocks, with the package side (the
 other blocks, their couplings and the factor groups' rows there) eliminated
 exactly by its direct methods. For a rule-side basis V, the extraction is the
 smallest root θ of λ_min(VᴴT(σ)V) = 0, T(σ) = A_xx − σ − C(Q − σ)⁻¹Cᴴ, found
@@ -45,8 +45,10 @@ by the two paths of `paths`:
 and the residual is measured against it. Products cannot certify that
 nothing lies lower: `bracket` is (−Inf, λ), so a positive λ verifies
 nothing, while a negative one certifies a negative eigenvalue (to the
-rounding of one product); use [`DirectEigen`](@ref) with a rule that has a
-factorization for the certified bracket. The Rayleigh functional needs
+rounding of one product), and on a Lagrangian's evaluation slot the label
+is `:violated` or stays `:unverified` accordingly; use
+[`DirectEigen`](@ref) with a rule that has a factorization for the
+certified bracket. The Rayleigh functional needs
 σ < λ_min(Q), which the package's counts check at every Newton step; where
 an iterate reaches the package's spectrum the method continues as
 [`PreconditionedLanczos`](@ref) from its best vector.
@@ -118,7 +120,8 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                 T; tolerance = method.tolerance),
                 warmStart = best === nothing ? nothing : best, rng, workspace)
             return EigenResult(fallback.λ, fallback.w, fallback.residual,
-                               fallback.status, iterations + fallback.iterations,
+                               fallback.status,
+                               iterations + fallback.iterations,
                                products + fallback.products, nothing,
                                max(fallback.factorizationError,
                                    _davidsonError(systems, Qsystems)),

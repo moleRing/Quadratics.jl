@@ -187,8 +187,8 @@ end
     @test definiteCheck(lone).λ ≈ eigmin(Hermitian(Al)) rtol = 1e-12
     # A rule term with weight 0: only its diagonal.
     zero₀ = Quadratic(m; b = randn(rng, m), rules = RuleTerm(1,
-        DenseRule(randomHermitian(rng, T, m)), DiagonalParameter(0.0,
-                                                                 1 .+ rand(rng, m))))
+        DenseRule(randomHermitian(rng, T, m)),
+        DiagonalParameter(0.0, 1 .+ rand(rng, m))))
     @test solve(zero₀).x ≈ denseRuleA(zero₀) \ denseLinear(zero₀) rtol = 1e-12
 end
 
@@ -256,7 +256,8 @@ end
     # A rule without a factorization: the counting methods name the route.
     plain = Quadratic(m; b = ones(m),
                       rules = RuleTerm(1, ProductsOnlyRule(randomHermitian(
-                          rng, Float64, m)), DiagonalParameter(4 .+ rand(rng, m))))
+                          rng, Float64, m)),
+                          DiagonalParameter(4 .+ rand(rng, m))))
     err = try definiteCheck(plain) catch caught; caught end
     @test err isa RuleUnsupportedError && occursin("TwoPathDavidson",
                                                    sprint(showerror, err))
@@ -286,14 +287,15 @@ end
     # An indefinite Hermitian matrix with a spread spectrum, and the spectral
     # absolute value of a perturbation of it as the preconditioner.
     Qm = Matrix(qr(rnd(rng, T, m, m)).Q)
-    values = vcat(-(10.0 .^ range(-1, 2; length = 10)), 10.0 .^ range(-1, 3;
-                                                                    length = 20))
+    values = vcat(-(10.0 .^ range(-1, 2; length = 10)),
+                  10.0 .^ range(-1, 3; length = 20))
     A = Qm * Diagonal(real(T).(values)) * Qm'
     A = (A + A') / 2
     apply!(Y, X) = (Y .= B.to(A) * X)
     Bm = rnd(rng, T, m, 3)
     for preconditioner in (Quadratics._IdentityPreconditioner(),
-                           Quadratics._jacobiPreconditioner(B.to(real.(diag(A)))))
+                           Quadratics._jacobiPreconditioner(
+                               B.to(real.(diag(A)))))
         X = B.to(zeros(T, m, 3))
         iterations, converged = Quadratics._minres!(
             X, apply!, preconditioner, B.to(Bm); tolerance = 1e-10,
@@ -433,7 +435,8 @@ end
     # Only rule blocks: Rayleigh–Ritz on the rule side.
     m = 12
     lone = Quadratic(m; rules = RuleTerm(1, DenseRule(randomHermitian(
-        rng, Float64, m); factorization = false), DiagonalParameter(randn(rng, m))),
+        rng, Float64, m); factorization = false),
+        DiagonalParameter(randn(rng, m))),
         lowRank = LowRank(randn(rng, m), 0.0, 1.0))
     check = definiteCheck(lone; method = TwoPathDavidson())
     @test check.λ ≈ eigmin(Hermitian(denseRuleA(lone))) rtol = 1e-10

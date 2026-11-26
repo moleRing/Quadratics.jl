@@ -1,4 +1,4 @@
-# The methods for rules without a factorization (developer notes §12):
+# The methods for rules without a factorization (developer notes §11):
 # preconditioned MINRES on a rule block, which stands in for the rule's
 # factorization in the elimination solve of src/rules/coupled.jl, and the
 # rule rows of the preconditioners and congruences of the iterative methods.
@@ -134,7 +134,7 @@ end
 # The scaling of a Lanczos congruence on the rule rows: a constant,
 # 1/√(the rules' scale), so that the rule block of N is R/‖R‖-sized; any
 # positive scaling keeps the inertia (Sylvester), and only the speed depends
-# on it (developer notes §12).
+# on it (developer notes §11).
 function _scaleRuleRows!(scaling::AbstractVector, q::Quadratic)::AbstractVector
     q.rules === nothing && return scaling
     scale = maximum(term -> real(eltype(scaling))(ruleNormBound(term.rule,

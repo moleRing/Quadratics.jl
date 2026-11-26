@@ -1,4 +1,4 @@
-# The rule parts in the operations of a quadratic (developer notes §12): the
+# The rule parts in the operations of a quadratic (developer notes §11): the
 # products, energies, norm bound and dense form of its rule operator, the sum
 # of its rule terms and of its couplings on rule ports. Plain couplings (port
 # 1 on both sides) are pointwise entries of A and stay with the couplings
@@ -56,8 +56,8 @@ function _rulesNormBound(q::Quadratic{T})::real(T) where {T}
         term = q.rules[r]
         normL = RealT(_portNorm(term.rule, term.ϑ, j))
         for c in couplings
-            bound += _maxAbs(q.couplings[q.ruleStructure.ruleCouplings[c][1]].ξ) *
-                     normL
+            coupling = q.couplings[q.ruleStructure.ruleCouplings[c][1]]
+            bound += _maxAbs(coupling.ξ) * normL
         end
     end
     return bound

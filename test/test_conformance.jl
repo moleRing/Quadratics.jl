@@ -1,0 +1,136 @@
+# Tests for the conformance kit (src/rules/conformance.jl): the reference
+# rules pass it on the CPU and JLArrays, a rule from the minimal interface
+# passes it, and each kind of broken rule fails the check meant to catch it.
+# The helpers (randomHermitian, randomPortBlocks, ProductsOnlyRule) are in
+# test_rules.jl and test_ruleSolve.jl.
+
+using Quadratics: checkRule, RuleReport
+
+failed(report) = Set(check.name for check in report.checks if !check.passed)
+
+@testset "conformance kit: the reference rules pass: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(600)
+    m = 7
+    for factorization in (true, false),
+        preconditioner in (:spectral, :diagonal, :identity)
+        rule = B.to(DenseRule(randomHermitian(rng, T, m); factorization,
+                              preconditioner))
+        report = checkRule(rule, B.to(DiagonalParameter(1.3, randn(rng, m)));
+                           σ = 0.4, rng)
+        @test report.passed
+        report.passed || @info "DenseRule" factorization preconditioner report
+        prule = B.to(DensePortRule(rnd(rng, T, m, m), rnd(rng, T, m, m);
+                                   factorization, preconditioner))
+        report = checkRule(prule, B.to(PortParameter(randomPortBlocks(
+            rng, T, m, 3))); σ = -0.3, rng)
+        @test report.passed
+        report.passed ||
+            @info "DensePortRule" factorization preconditioner report
+        @test :ports in Set(check.name for check in report.checks)
+    end
+end
+
+# Broken rules, each with one defect.
+
+# Not Hermitian: R₀ with an antisymmetric part.
+struct SkewedRule{TM} <: OperatorRule
+    R₀::TM
+end
+Quadratics.applyOperator!(Y, rule::SkewedRule, X) = multiply!(Y, rule.R₀, X)
+
+# Not linear in its parameter: the weight enters squared.
+struct SquaredWeightRule{TM} <: RulePart
+    R₀::TM
+end
+function Quadratics.applyRule!(Y, rule::SquaredWeightRule, ϑ, X)
+    multiply!(Y, rule.R₀, X)
+    Y .= ϑ.weight^2 .* Y .+ ϑ.d .* X
+    return Y
+end
+
+# A port whose adjoint is not its adjoint.
+struct WrongAdjointRule{TM} <: PortRule
+    L::TM
+end
+Quadratics.portCount(::WrongAdjointRule) = 2
+Quadratics.applyPort!(Y, rule::WrongAdjointRule, j, X) =
+    multiply!(Y, rule.L, X)
+Quadratics.applyPortAdjoint!(Y, rule::WrongAdjointRule, j, X) =
+    multiply!(Y, transpose(rule.L) .+ 0.1 .* rule.L, X)
+
+# Preconditioners: indefinite, and not a linear map (it normalizes).
+struct IndefinitePreconditionerRule{TM} <: OperatorRule
+    R₀::TM
+end
+Quadratics.applyOperator!(Y, rule::IndefinitePreconditionerRule, X) =
+    multiply!(Y, rule.R₀, X)
+struct NegatingPreconditioner end
+LinearAlgebra.ldiv!(Y, ::NegatingPreconditioner, X) = (Y .= .-X)
+Quadratics.rulePreconditioner(::IndefinitePreconditionerRule, ϑ, σ) =
+    NegatingPreconditioner()
+
+struct NonlinearPreconditionerRule{TM} <: OperatorRule
+    R₀::TM
+end
+Quadratics.applyOperator!(Y, rule::NonlinearPreconditionerRule, X) =
+    multiply!(Y, rule.R₀, X)
+struct NormalizingPreconditioner end
+LinearAlgebra.ldiv!(Y, ::NormalizingPreconditioner, X) = (Y .= X ./ norm(X))
+Quadratics.rulePreconditioner(::NonlinearPreconditionerRule, ϑ, σ) =
+    NormalizingPreconditioner()
+
+# A factorization with the wrong inertia, and one that perturbs a pivot.
+struct WrongInertiaRule{TR} <: OperatorRule
+    inner::TR
+end
+Quadratics.applyOperator!(Y, rule::WrongInertiaRule, X) =
+    Quadratics.applyOperator!(Y, rule.inner, X)
+Quadratics.hasRuleFactorization(::WrongInertiaRule) = true
+struct WrongInertia{F}
+    inner::F
+end
+Quadratics.ruleFactorization(rule::WrongInertiaRule, ϑ, σ) =
+    WrongInertia(Quadratics.ruleFactorization(rule.inner, ϑ, σ))
+LinearAlgebra.ldiv!(Y, F::WrongInertia, X) = ldiv!(Y, F.inner, X)
+Quadratics.ruleInertia(F::WrongInertia) =
+    (i = Quadratics.ruleInertia(F.inner); (i[1] + 1, i[2] - 1, i[3]))
+Quadratics.perturbedPivots(::WrongInertia) = 0
+
+# A norm bound below the norm.
+struct SmallBoundRule{TM} <: OperatorRule
+    R₀::TM
+end
+Quadratics.applyOperator!(Y, rule::SmallBoundRule, X) =
+    multiply!(Y, rule.R₀, X)
+Quadratics.operatorNormBound(rule::SmallBoundRule) = opnorm(rule.R₀) / 10
+
+@testset "conformance kit: broken rules fail their checks" begin
+    rng = Xoshiro(601)
+    m = 6
+    R₀ = randomHermitian(rng, Float64, m)
+    ϑ = DiagonalParameter(1.2, 4 .+ rand(rng, m))
+    skew = randn(rng, m, m)
+    skewed = SkewedRule(R₀ .+ 0.1 .* (skew .- skew'))
+    @test :hermitian in failed(checkRule(skewed, ϑ))
+    @test :linear in failed(checkRule(SquaredWeightRule(R₀), ϑ))
+    pϑ = PortParameter(randomPortBlocks(rng, Float64, m, 2))
+    @test :ports in failed(checkRule(WrongAdjointRule(randn(rng, m, m)), pϑ))
+    @test :preconditioner in failed(checkRule(
+        IndefinitePreconditionerRule(R₀), ϑ))
+    @test :preconditionerLinear in failed(checkRule(
+        NonlinearPreconditionerRule(R₀), ϑ))
+    @test :inertia in failed(checkRule(WrongInertiaRule(DenseRule(R₀)), ϑ;
+                                       σ = 0.5))
+    @test :perturbedPivots in failed(checkRule(PerturbingRule(DenseRule(R₀)),
+                                               ϑ))
+    @test :normBound in failed(checkRule(SmallBoundRule(R₀), ϑ))
+    # The minimal interface (products only) passes, with an estimated norm.
+    report = checkRule(ProductsOnlyRule(R₀), ϑ)
+    @test report.passed
+    @test occursin("estimate", only(c for c in report.checks
+                                    if c.name === :normBound).detail)
+    # The report prints as a table.
+    @test occursin("RuleReport: passed", sprint(show, report))
+    @test occursin("FAIL", sprint(show, checkRule(SquaredWeightRule(R₀), ϑ)))
+end

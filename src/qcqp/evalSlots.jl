@@ -153,8 +153,11 @@ result:
 `DirectEigen` certifies by its bisection bracket and its count at zero,
 `PreconditionedLanczos` bounds λ_min above by the Rayleigh quotient of its
 vector and, at a confirmed fixed point, below by the confirming run's shift,
-and `InertiaCount` by its counts. On a solved evaluation slot the direct
-methods start from the setup its direct solve kept (the compression, the
+and `InertiaCount` by its counts. `TwoPathDavidson` (with rule parts,
+developer notes §11) bounds λ_min only above: a negative λ labels the slot
+`:violated`, and a positive one leaves it `:unverified`. On a solved
+evaluation slot the direct methods start from the setup its direct solve
+kept (the compression, the
 pairs' eigendecompositions, and where they hold at every shift the
 factorization of the pointwise part), when they compress with the same
 `coreTolerance`; their results are those of a fresh start, bit for bit.
@@ -179,7 +182,7 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                                  Xoshiro(0), ws, _keptSystems(s, method, ws))
     s.hasWall = result.w !== nothing
     s.check = result
-    s.definiteness = _definitenessLabel(result)
+    s.definiteness = _definitenessLabel(result, method)
     return result
 end
 
@@ -309,6 +312,9 @@ gᵢᴴA_λ⁻¹gⱼ = xᵢᴴA_λxⱼ is summed part by part of A_λ = D + UΛU
 Gram matrices, which no residual, refinement or map back from the factor
 basis follows. Its terms cannot cancel where D and Λ are positive definite,
 and where they can, the largest cancellation factor goes into the report.
+With rule parts a direct method takes the solve-based form instead (form
+`:solve`): Z = A_λ⁻¹G by one coupled solve and H = 2 Re Σₖ GₖᴴZₖ (developer
+notes §11).
 
 Conjugate gradients solve for the columns, Z ≈ A_λ⁻¹G, only as far as H
 needs: the error in H is quadratic in the solves' errors, and Gauss
@@ -348,9 +354,13 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
     indices = [index for (_, _, index) in terms]
     G = _hessianColumns!(workspaceArray(ws, (:lagrangian, :hessianG), s.x, T,
                                         n, m * (1 + K)), L, s, terms, ws)
-    Hm, report = method isa DirectSolve ?
+    # With rule parts the direct method takes the solve-based form (the
+    # energy split of its coupled systems is not built; developer notes §11).
+    Hm, report = method isa DirectSolve && s.quadratic.rules === nothing ?
                  _energyHessian(_slotSetup(s, method, ws), s.quadratic, G, m,
                                 K, ws) :
+                 method isa DirectSolve ?
+                 _solvedHessian(s.quadratic, G, m, K, method, ws) :
                  _quadratureHessian(s.quadratic, G, m, K, indices, 2F, method,
                                     something(tolerance, method.tolerance),
                                     eigenMethod, ws)
@@ -371,9 +381,9 @@ objective's weight zero) into storage kept per workspace; one solve with
 (Hv)ᵢ = 2 Re Σₖ ĝ_{i,k}ᴴzₖ. A direct method solves by the bordered system of
 the energy split with one step of refinement of the split, which keeps the
 products ĝ_{i,k}ᴴzₖ accurate for columns along the factored directions
-(developer notes §10); an iterative method by `solve!`. Entries of inactive
-multipliers are ignored in `v` and zero in `Hv`. Needs the evaluation slot
-solved.
+(developer notes §10); an iterative method, and a direct one with rule
+parts (developer notes §11), by `solve!`. Entries of inactive multipliers are
+ignored in `v` and zero in `Hv`. Needs the evaluation slot solved.
 """
 function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
                        evalSlot::Integer, v::AbstractVector{<:Real};
@@ -408,7 +418,7 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
                      workspaceArray(ws, (:lagrangian, :direction), s.x, T, n,
                                     1 + K)), scratch.quadratic, lifted)
     Z = workspaceArray(ws, (:lagrangian, :hessianTimesZ), s.x, T, n, 1 + K)
-    if method isa DirectSolve
+    if method isa DirectSolve && s.quadratic.rules === nothing
         try
             _splitSolve!(Z, _slotSetup(s, method, ws), s.quadratic, Ĝ.body,
                          ws; overwrite = true)
@@ -462,7 +472,20 @@ function _workspace(L::Lagrangian, k::Integer)::Workspace
     return L.workspaces[k]
 end
 
-# The label from a definite check (see definiteCheck!(L, evalSlot)).
+# The label from a definite check (see definiteCheck!(L, evalSlot)). The
+# two-path Davidson method is one-sided by design (its bracket is
+# (−Inf, λ)): a positive λ certifies nothing, and leaves the slot unverified
+# rather than at the wall.
+_definitenessLabel(result::EigenResult, method::EigenMethod)::Symbol =
+    _definitenessLabel(result)
+function _definitenessLabel(result::EigenResult,
+                            ::TwoPathDavidson)::Symbol
+    lower, upper = result.bracket
+    result.status === :converged && !(lower > 0) && upper > 0 &&
+        return :unverified
+    return _definitenessLabel(result)
+end
+
 function _definitenessLabel(result::EigenResult)::Symbol
     result.status === :definite && return :verified
     result.status === :notConcave && return :violated

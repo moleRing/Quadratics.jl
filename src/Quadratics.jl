@@ -55,7 +55,8 @@ include("pointwise.jl")
 include("solve.jl")
 include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
-include("rules/davidson.jl")        # the two-path Davidson method
+include("rules/davidson.jl")        # the two-path Davidson method,
+include("rules/conformance.jl")     # and the conformance kit
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
 include("qcqp/lagrangian.jl")        # the type and its shared state,
 include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
@@ -72,9 +73,9 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 # defines it; every type is in src/types.jl.
 
 # Quadratics and their parts.
-#   Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal   src/quadratic.jl
-#   PointwiseCoupling                                      src/blocks.jl
-#   RuleTerm and the parameters of the built-in rules      src/rules/interface.jl
+#   Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal  src/quadratic.jl
+#   PointwiseCoupling                                     src/blocks.jl
+#   RuleTerm and the built-in rules' parameters           src/rules/interface.jl
 @compat public Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal,
                PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter
 
@@ -85,8 +86,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 # perturbedPivots, the norm bounds), the parameter's protocol (parameterSize,
 # absorbsPorts, absorb!, combineParameters!), the reference rules, and the
 # structured errors.
-#   the interface                                          src/rules/interface.jl
-#   DenseRule, DensePortRule                               src/rules/reference.jl
+#   the interface                                         src/rules/interface.jl
+#   DenseRule, DensePortRule                              src/rules/reference.jl
 @compat public RulePart, OperatorRule, PortRule, RuleParameter
 @compat public applyRule!, applyOperator!, portCount, applyPort!,
                applyPortAdjoint!, rulePreconditioner, hasRuleFactorization,
@@ -96,6 +97,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 @compat public parameterSize, absorbsPorts, absorb!, combineParameters!
 @compat public DenseRule, DensePortRule, RuleCouplingError,
                RuleUnsupportedError
+#   checkRule, RuleReport (the conformance kit)         src/rules/conformance.jl
+@compat public checkRule, RuleReport
 
 # The blocks of the variable.                              src/blocks.jl
 @compat public blockCount, blockRange, blockView

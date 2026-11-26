@@ -1,5 +1,5 @@
 # Rule terms in a quadratic, and how they meet its other parts (developer
-# notes §12): built with the quadratic, from the patterns alone. The types
+# notes §11): built with the quadratic, from the patterns alone. The types
 # (RuleTerm, _RuleStructure) are in src/types.jl.
 #
 # The blocks with rules are the rule side, the others the package side. A
@@ -29,9 +29,9 @@ function _resolveRules(::Type{T}, layout::BlockLayout, rules,
     isempty(terms) && return nothing
     K = blockCount(layout)
     blocks = [term.block for term in terms]
-    all(b -> 1 <= b <= K, blocks) || throw(ArgumentError(
-        "a rule term is on block $(first(b for b in blocks if !(1 <= b <= K)))" *
-        ", but there are $K blocks"))
+    outside = findfirst(b -> !(1 <= b <= K), blocks)
+    outside === nothing || throw(ArgumentError(
+        "a rule term is on block $(blocks[outside]), but there are $K blocks"))
     allunique(blocks) || throw(ArgumentError(
         "at most one rule term per block; combine the rules of one block " *
         "into one rule"))
@@ -213,7 +213,8 @@ end
 # blocks, the others standing in with empty maps so that every index still
 # names a coupling of q (nothing when the package side has none).
 function _packagePointwise(layout::BlockLayout, couplings, groups,
-                           structure::_RuleStructure)
+                           structure::_RuleStructure
+                           )::Union{Nothing, PointwiseStructure}
     (couplings === nothing || isempty(structure.packageCouplings)) &&
         return nothing
     package = falses(length(couplings))

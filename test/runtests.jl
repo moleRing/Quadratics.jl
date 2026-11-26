@@ -40,5 +40,7 @@ JLArrays.allowscalar(false)
     include("test_lagrangian.jl")      # families and the Lagrangian
     include("test_rules.jl")           # rule parts (defines their helpers)
     include("test_ruleSolve.jl")       # the solvers with rule parts
+    include("test_conformance.jl")     # the conformance kit for rules
+    include("test_ruleLagrangian.jl")  # the Lagrangian with rule parts
     include("test_manual.jl")          # the manual's examples
 end

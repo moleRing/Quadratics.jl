@@ -234,8 +234,8 @@ function Base.show(io::IO, plan::SumPlan)::Nothing
     print(io, ", ", couplings, " coupling pattern", couplings == 1 ? "" : "s")
     parts == 0 || print(io, ", ", parts, " diagonal part",
                         parts == 1 ? "" : "s", " with offsets")
-    isempty(plan.rules) ||
-        print(io, ", rule terms on blocks ", [block for (block, _) in plan.rules])
+    isempty(plan.rules) || print(io, ", rule terms on blocks ",
+                                 [block for (block, _) in plan.rules])
     print(io, ")")
 end
 
@@ -390,10 +390,13 @@ function _rulePlan(quadratics, maps
         end
         lead = isempty(plan[i][2]) ? term.rule :
                quadratics[plan[i][2][1][1]].rules[plan[i][2][1][2]].rule
-        lead === term.rule || throw(ArgumentError(
+        _sameRule(lead, term.rule) || throw(ArgumentError(
             "the terms put different rules on block $block of the sum; " *
-            "terms on one block must share their rule (the same object), " *
-            "whose parameters then combine"))
+            "terms on one block must share their rule (the same object, " *
+            "or rules equal by ==), whose parameters then combine. Terms " *
+            "moved to a device one by one each carry a copy of the rule: " *
+            "move the rule once and build the terms with it, or define == " *
+            "for the rule"))
         push!(plan[i][2], (t, r))
     end
     return sort!(plan; by = first)
@@ -604,7 +607,7 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
                             first(members)[2]].rule)
                 for (block, members) in plan.rules]
     (length(destRules) == length(sumRules) &&
-     all(((a, b),) -> a[1] == b[1] && a[2] === b[2],
+     all(((a, b),) -> a[1] == b[1] && _sameRule(a[2], b[2]),
          zip(destRules, sumRules))) || throw(ArgumentError(
         "dest's rule terms (blocks and rules) differ from the sum's"))
     eltype(dest) <: Real &&

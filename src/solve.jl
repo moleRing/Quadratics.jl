@@ -229,7 +229,7 @@ system.
   checks definiteness only when it asks for it ([`InertiaCount`](@ref) gives
   the classification on its own).
 - `ruleTolerance = √ε`, `ruleIterations = 1000`, `ruleRefinementSteps = 10`:
-  with rule parts (developer notes §12) the package side is eliminated
+  with rule parts (developer notes §11) the package side is eliminated
   exactly and each rule block solved with its own factorization; a rule
   without one ([`hasRuleFactorization`](@ref)) is solved instead by MINRES
   preconditioned with its [`rulePreconditioner`](@ref), to `ruleTolerance`

@@ -1,4 +1,4 @@
-# The reference rules (developer notes §12): DenseRule, an OperatorRule with a
+# The reference rules (developer notes §11): DenseRule, an OperatorRule with a
 # dense R₀, and DensePortRule, a PortRule with dense ports. They provide every
 # optional method, exactly (dense eigendecompositions and Bunch–Kaufman counts
 # on the host), and can withhold their factorization, so that each route of
@@ -45,7 +45,7 @@ ruleFactorization(rule::DenseRule, ϑ::DiagonalParameter,
     _denseFactorization(_denseRuleMatrix(rule, ϑ, σ), ϑ.d)
 
 function rulePreconditioner(rule::DenseRule, ϑ::DiagonalParameter,
-                            σ::Real)
+                            σ::Real)::Any
     rule.preconditioner === :identity && return _IdentityPreconditioner()
     rule.preconditioner === :diagonal &&
         return _jacobiPreconditioner(ϑ.weight .* operatorDiagonal(rule) .+
@@ -60,6 +60,15 @@ Adapt.adapt_structure(to, rule::DenseRule)::DenseRule =
      DenseRule{typeof(R), typeof(rule.normR₀)}(R, rule.normR₀,
                                                rule.factorization,
                                                rule.preconditioner))
+
+# Two DenseRules are the same rule when their matrices and options are
+# equal, so that copies made by adapting terms one by one still combine in a
+# sum (`_sameRule`).
+Base.:(==)(a::DenseRule, b::DenseRule)::Bool =
+    a.factorization == b.factorization &&
+    a.preconditioner === b.preconditioner && _sameEntries(a.R₀, b.R₀)
+Base.hash(rule::DenseRule, h::UInt)::UInt =
+    hash(size(rule.R₀), hash(:DenseRule, h))
 
 Base.show(io::IO, rule::DenseRule)::Nothing =
     print(io, "DenseRule(m = ", size(rule.R₀, 1), ", factorization = ",
@@ -114,7 +123,7 @@ ruleFactorization(rule::DensePortRule, ϑ::PortParameter,
     _denseFactorization(_denseRuleMatrix(rule, ϑ, σ), ϑ.blocks)
 
 function rulePreconditioner(rule::DensePortRule, ϑ::PortParameter,
-                            σ::Real)
+                            σ::Real)::Any
     rule.preconditioner === :identity && return _IdentityPreconditioner()
     M = _denseRuleMatrix(rule, ϑ, σ)
     if rule.preconditioner === :diagonal
@@ -131,6 +140,15 @@ Adapt.adapt_structure(to, rule::DensePortRule)::DensePortRule =
     (ports = [adapt(to, L) for L in rule.ports];
      DensePortRule{eltype(ports), eltype(rule.norms)}(
          ports, rule.norms, rule.factorization, rule.preconditioner))
+
+Base.:(==)(a::DensePortRule, b::DensePortRule)::Bool =
+    a.factorization == b.factorization &&
+    a.preconditioner === b.preconditioner &&
+    length(a.ports) == length(b.ports) &&
+    all(_sameEntries(A, B) for (A, B) in zip(a.ports, b.ports))
+Base.hash(rule::DensePortRule, h::UInt)::UInt =
+    hash((length(rule.ports), size(first(rule.ports))),
+         hash(:DensePortRule, h))
 
 Base.show(io::IO, rule::DensePortRule)::Nothing =
     print(io, "DensePortRule(m = ", size(first(rule.ports), 1), ", ports = ",
@@ -234,4 +252,11 @@ function _hostSolve!(Y::AbstractVecOrMat, V::Matrix, w::Vector,
     Yh = multiply(V, w .* multiply(V', Xh))
     copyto!(Y, _readableOn(Y, Y isa AbstractVector ? vec(Yh) : Yh))
     return Y
+end
+
+# Whether two arrays hold the same entries, compared on one device (on the
+# host when they live on different ones).
+function _sameEntries(A::AbstractArray, B::AbstractArray)::Bool
+    size(A) == size(B) || return false
+    return _sameDevice(A, B) ? A == B : Array(A) == Array(B)
 end

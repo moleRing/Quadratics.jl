@@ -1,4 +1,4 @@
-# The direct methods with rule parts (developer notes §12): solves, counts
+# The direct methods with rule parts (developer notes §11): solves, counts
 # and the minimum eigenvalue of a quadratic whose rule blocks are coupled to
 # the package's parts, from the rules' own factorizations. The types
 # (_RuleBase, _RuleBlockSystem, _CoupledSystem) are in src/types.jl.
@@ -319,7 +319,7 @@ end
 # update −Ξ̃ⱼ D_S̄⁻¹ Ξ̃ₗᴴ per pixel, from the padded coupling vectors in the
 # factor basis and the padded inverse diagonal (0 on S and the rule rows).
 function _reducedParameter(q::Quadratic, base::_RuleBase, r::Integer, Vpad,
-                           inverse)
+                           inverse)::Any
     term = q.rules[r]
     columns, ports = _ruleColumns(base, r)
     K = q.ruleStructure.touching[r]

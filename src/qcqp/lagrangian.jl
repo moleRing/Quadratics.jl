@@ -628,14 +628,14 @@ function _familyInEltype(::Type{T},
 end
 
 # A quadratic converted to the element type T (a copy; itself when it has
-# it).
+# it), its rule terms' parameters converted with it (the rules shared).
 (_asEltype(::Type{T}, q::Quadratic{T})::Quadratic{T}) where {T} = copy(q)
 function _asEltype(::Type{T}, q::Quadratic)::Quadratic{T} where {T}
     return Quadratic{T}(q.n; c = q.c, b = q.b,
                         D = q.offsets === nothing ? q.D : q.offsets,
                         lowRank = q.lowRank, blockSizes = q.layout.sizes,
                         couplings = q.couplings, labels = q.labels,
-                        completeSquares = false)
+                        rules = q.rules, completeSquares = false)
 end
 
 # A family on the device of `like`, moved with adapt when it is elsewhere.
