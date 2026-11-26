@@ -18,7 +18,8 @@ The formulas are written for real data; for complex data read $\mathbf{b}^{\inte
 8. Linear algebra pipelines
 9. Performance, devices and reproducibility
 10. The Lagrangian
-11. Planned: dense parts, rules, lifting and the photonic Hessian
+11. Rule parts
+12. Planned: dense parts, lifting and the photonic Hessian
 
 ## 1. The dual and its wall sources
 
@@ -131,7 +132,7 @@ $\mathbf{D}$ is real diagonal, with offsets $\mathbf{o}_{t}$ by part (below); ea
 With one block, one group and no offsets or couplings this is the original form $c$, $\mathbf{b}$, $\mathbf{D}$, $(\mathbf{U}, \boldsymbol{\beta}, \mathbf{C})$.
 Any part may be absent.
 The variable may be real or complex (`ComplexQuadratic`): for complex $\mathbf{x}$ the form is Hermitian and $q$ is real-valued, which is what the real and imaginary parts of the complex constraints of photonic design reduce to.
-Rule parts (§11) will be a further part, labelled by block pair; until then a quadratic with a `:rule` label is refused by every operation.
+Rule parts (§11) are a further part, $-\mathbf{x}_{b}^{\dagger}\mathbf{R}(\boldsymbol{\vartheta})\mathbf{x}_{b}$ on one block, known only through the rule's own code; a block with one is labelled `:rule`, and a `:rule` label without one is refused by every operation.
 
 - **The offset $\boldsymbol{\beta}$ is a centre, stored along its own directions.**
   The subset-sum objective $-\left|\mathbf{s}^{\intercal}\mathbf{x} - v\right|^{2}$ is $\mathbf{U} = \mathbf{s}$, $\boldsymbol{\beta} = -v$, $\mathbf{C} = 1$.
@@ -163,7 +164,7 @@ Rule parts (§11) will be a further part, labelled by block pair; until then a q
   Merging mirrors a sum plan's fixed columns (§4): parts whose offsets agree entry for entry wherever their supports overlap merge, and parts on disjoint blocks always do; parts that differ stay apart, since merging them would divide by $\sum_{t}\alpha_{t}d_{t}$, which in a Lagrangian is the diagonal of $\mathbf{A}_{\boldsymbol{\lambda}}$ and can vanish near the wall.
   The constructor merges what it is given, and a sum plan merges its terms' parts once, when it is built, copying the offsets at every sum.
   Centred far from the origin, $-\sum_{i}d_{i}(x_{i} - a_{i})^{2}$ with $a_{i}\approx 2^{40}$ evaluates to $-\sum_{i}d_{i}$ exactly at $\mathbf{x} = \mathbf{a} + 1$, and the solve returns $\mathbf{a}$ to the last bit.
-  The rule parts will take offsets the same way once they exist.
+  Rule parts take no offsets yet (`docs/plans/rules.md`).
 - **Outer products.** The constructor `LowRank(pairs; weights, blockSizes)` converts $\sum_{k}\alpha_{k}\thinspace \tfrac{1}{2}\left(\hat{\mathbf{u}}_{k}\hat{\mathbf{v}}_{k}^{\dagger} + \hat{\mathbf{v}}_{k}\hat{\mathbf{u}}_{k}^{\dagger}\right)$, given as pairs of linear or affine forms, to $\left(\mathbf{U},\boldsymbol{\beta},\mathbf{C}\right)$.
   Sides that are the same array share a column, so products with a common factor, such as $(\mathbf{r}^{\intercal}\mathbf{x})(\mathbf{1}^{\intercal}\mathbf{x} - l)$, cost one column each plus one shared.
 - **The generic factored solve reproduces closed forms.**
@@ -179,20 +180,21 @@ Rule parts (§11) will be a further part, labelled by block pair; until then a q
   `hMul!` ($\hat{\mathbf{Q}}\hat{\mathbf{f}}$) is the primitive of the iterative methods; its body at $\hat{\mathbf{f}} = (1,\mathbf{x})$ is half the gradient.
 - **The trace inner product reduces to pairings** whenever one side is factored, $\operatorname{Tr}(\hat{\mathbf{Q}}\thinspace \hat{\mathbf{U}}\mathbf{C}\hat{\mathbf{U}}^{\dagger}) = \operatorname{Tr}(\mathbf{C}\thinspace \hat{\mathbf{U}}^{\dagger}\hat{\mathbf{Q}}\hat{\mathbf{U}})$; the constant, linear and diagonal parts pair in closed form.
   Unlike the pairing it depends on coordinates: under $\hat{\mathbf{x}} = \mathbf{T}\hat{\mathbf{z}}$ it is preserved only for unitary $\mathbf{T}$, so the orthogonality of constraints differs between coordinate systems (for subset sum, between $\mathbf{x}$ and $\mathbf{z} = 2\mathbf{x} - \mathbf{1}$).
-  The trace inner product of two rule parts will throw rather than estimate.
+  With rule parts it throws (`RuleUnsupportedError`) rather than estimate, since a rule gives products, not entries.
 - **Arithmetic.** Products and inner products go through the linear algebra pipelines of §8; elementwise work (diagonal scalings, weighted sums) stays as broadcasts.
   Every type and operation supports GPU arrays, and all arrays of a quadratic live on one device (§9).
 
 **How the parts fit.**
-The keyword constructor `Quadratic{T}(n; c, b, D, lowRank, couplings, blockSizes, labels, completeSquares)` builds a quadratic in stages.
+The keyword constructor `Quadratic{T}(n; c, b, D, lowRank, couplings, blockSizes, labels, rules, completeSquares)` builds a quadratic in stages.
 `_quadraticParts` checks the parts against each other and copies them as T (`_copyAs`, which also materializes wrappers such as `Hermitian`) onto one device, the meeting device of §9.
 `_diagonalParts` places each `OffsetDiagonal` part, zero outside its support, and merges it into an earlier part whose offsets agree (`_mergeOffsets!`); `q.D` is the sum of the parts' entries (`_sumEntries`).
 `_resolveGroups` resolves the supports of the factor groups (`nothing` is every block), converts each group, drops groups without columns and merges groups on equal supports (`_concatenateGroups`: columns side by side, offsets stacked, cores joined block-diagonally, copies only).
 `_resolveCouplings` places each coupling (`_placeCoupling`, §3) and merges equal patterns in order of first appearance.
+`_resolveRules` checks the rule terms and converts their parameters (§11); with rule terms, `_ruleStructure` and `_packagePointwise` take the place of `_pointwiseStructure` below.
 Then `_completeSquares` rewrites the constant and linear part into the groups' offsets where they complete a square (`_squareShift` for $\mathbf{t}$, `_subtractFactorProduct!` and `_fusedSubtract` for $\mathbf{b} - \mathbf{U}\mathbf{C}\mathbf{t}$), and `_pointwiseStructure` builds the structure of the pointwise part (§5).
-A quadratic's arrays may be overwritten later (by `weightedSum!`, or a Lagrangian's combine rules), but its structure (layout, supports, ranks, coupling patterns, labels) is fixed at construction, and its pointwise structure with it.
+A quadratic's arrays may be overwritten later (by `weightedSum!`, or a Lagrangian's combine rules), but its structure (layout, supports, ranks, coupling patterns, labels, rule terms) is fixed at construction, and its pointwise structure with it.
 
-Every operation then starts with `_checkNoRules`, brings its arguments to the quadratic's device (`_matchDevice`, §9) and works part by part.
+Every operation then starts with `_checkRules` (a `:rule` label without a rule term throws), brings its arguments to the quadratic's device (`_matchDevice`, §9) and works part by part.
 The explicit part ($c$, $\mathbf{b}$, $\mathbf{D}$ and the offsets) is broadcasts, read centred or expanded as above (`_explicitConstant`, `_explicitLinear` form the expanded ones); the pairings sum theirs, and the couplings', without forming them (`_sumOf`, §9).
 A factor group enters through its measurements, `_measure` ($\mathbf{U}_{g}^{\dagger}\mathbf{X}$ over the rows it shares with the operand, §3) and `_measurements` ($\hat{\mathbf{U}}^{\dagger}\hat{\mathbf{f}}$ for lifted arrays), and adds into outputs with `_addFactorProduct!` ($\mathbf{U}_{g}\mathbf{W}$ on the shared rows).
 The couplings enter by gathers and scatters, one coupling after another (`_applyCouplings!` for $\boldsymbol{\Xi}\mathbf{V}$, `_couplingEnergy` for $\sum_{j}\mathbf{f}_{j}^{\dagger}\boldsymbol{\Xi}\mathbf{f}_{j}$).
@@ -221,7 +223,8 @@ The variable splits into blocks, one per optimization variable: the design varia
   The components they form have no size limit: past pairs, the solvers factor them as one sparse matrix (§5), at the cost of its fill.
   Checking the maps once took most of the time to build a million-entry coupling (`allunique` hashes); `_noRepeats` checks with one pass over a mask instead.
 - **Rule labels are additive.** A symmetric $K\times K$ matrix of `:matrix` or `:rule`, where `:rule` means a rule part *in addition to* the stored parts (photonics needs $\mathbf{D}_{p}$ plus a Green-function rule).
-  Until rules are defined, every operation on a quadratic with a `:rule` label throws `RuleUndefinedError`, naming the block; constructors, accessors, `copy`, `adapt` and `show` do not.
+  A block with a rule term (§11) is labelled `:rule`; every operation on a quadratic with a `:rule` label that has no rule term, or one off the diagonal (a rule lives on one block, and other blocks couple to its ports), throws `RuleUndefinedError`, naming the block and the fix; constructors, accessors, `copy`, `adapt` and `show` do not.
+- **Couplings on ports.** A coupling's sides may attach to ports (`ports = (p_k, p_l)`, §11): port 1 is a block's own coordinates, port $j\geq 2$ the output $\mathbf{L}_{j}\mathbf{x}$ of the port rule on that block. The ports are part of the pattern, mirrored with it when a coupling is stored with $k < l$.
 
 **The row helpers.**
 A support's stacking places its blocks one after another: `_supportSize` is its number of rows and `_stackingStarts` where each block starts in it.
@@ -231,7 +234,7 @@ A support's stacking places its blocks one after another: `_supportSize` is its 
 `_rowView` and `_gather` take rows of a vector or matrix alike, and `_denseRows` gathers scattered rows that will be read more than once, since every read through an index view is a scattered load (the pairs' eigendecompositions read $\mathbf{D}$'s rows twice: 3.3 ms through views, 1.9 ms gathered, on 43116 scattered pairs).
 
 **Postponed.**
-The semantics of rules (§11: `applyA` through a user-supplied operator, how `weightedSum` weights rules, and `traceInner` of two rules, which will throw); mixed real and complex blocks; many-to-one (Kronecker) couplings, as rules; block names for placement by name; extracting a sub-quadratic, and fixing or Schur-eliminating a block of auxiliaries.
+Mixed real and complex blocks; many-to-one (Kronecker) couplings, as rules (§11); block names for placement by name; extracting a sub-quadratic, and fixing or Schur-eliminating a block of auxiliaries.
 
 ## 4. Placement and weighted sums
 
@@ -282,7 +285,7 @@ In the coordinates $\mathbf{z} = \mathbf{T}^{\dagger}\mathbf{x}$, the factor bas
   The threshold sets the precision: every error made in the factor basis is amplified by $\operatorname{cond}(\mathbf{T})$, which reached $10^{7}$ at the usual sparse $u = 0.1$ on random components of about 100 coordinates (shifts across the spectrum) and stayed at most 160 for $u\geq 0.5$, with almost no delays.
   The default is Bunch–Kaufman's $\alpha = (1 + \sqrt{17})/8$.
 - **faer's own sparse $\mathbf{L}\mathbf{B}\mathbf{L}^{\intercal}$** (0.24.4) pivots only within supernodes, has no delayed pivots, and runs an unpivoted $\mathbf{L}\mathbf{D}\mathbf{L}^{\intercal}$ when its symbolic analysis picks the simplicial form (`factorize_numeric_intranode_lblt`), so it cannot certify the inertia of an indefinite $\mathbf{P} - \sigma$.
-  faer supplies the ordering, the dense eigendecompositions and large products instead (§11 for the open question this leaves for photonics).
+  faer supplies the ordering, the dense eigendecompositions and large products instead (§12 for the open question this leaves for photonics).
 - **Certificates.** Every factorization carries its backward error $\lVert(\mathbf{P} - \sigma) - \mathbf{T}\mathbf{D}_{T}\mathbf{T}^{\dagger}\rVert/\lVert\mathbf{P} - \sigma\rVert$: exact (entrywise) for the pairs, and estimated from a product with one random vector for the sparse part.
   The results report the largest as `factorizationError`.
   Measured: $10^{-16}$ to $6\times 10^{-16}$ on every structure tested, including shifts within $10^{-9}$ of eigenvalues, with the exact inertia at every shift farther than $100\varepsilon\lVert\mathbf{P}\rVert$ from an eigenvalue (and, for pairs, the same misses as the eigenbasis closer than that).
@@ -410,7 +413,7 @@ $\rho$ is the next shift when it lies inside the bracket, the bisection point ot
 The certificate is bisection's, and no new solver or shift policy is needed.
 Measured: 13 to 17 factorizations instead of 54 (chains and random maps, $m = 10^{4}$), with $\lambda_{\min}$ within $10^{-16}\lVert\mathbf{A}\rVert$ of the exact value on 72 sparse-coupled instances (real and complex, three shifts each); near $\lambda_{\min}$ the shifts converge cubically ($10^{-3}$, $3\times 10^{-6}$, $10^{-14}$, then the two counts).
 On the shift-invariant paths the same acceleration was measured and not adopted: it cuts the counts from 14 to 46 to 6 or 7, but a count there is a bordered system of $O(nr^{2})$, about the cost of the solve it adds, so the time barely moves (226 against 177 ms on L0 at $10^{6}$, 815 against 822 ms on $10^{6}$ pairs), and it moved results where bit-identity was then promised (§9).
-This replaced the plan of the 2026-11-20 discussion, block shift-invert Lanczos with one factorization certified below $\lambda_{\min}$ (§11 keeps it for the photonic problems).
+This replaced the plan of the 2026-11-20 discussion, block shift-invert Lanczos with one factorization certified below $\lambda_{\min}$ (§12 keeps it for the photonic problems).
 
 **`InertiaCount`** (2026-11-22): the definite check by counts alone, one or two counts at $\pm$`singularTolerance`$\cdot d_{\max}$, with the status `:definite`, `:singular` or `:notConcave` and no eigenvector: the cheaper check when no wall direction is needed (a Lagrangian's evaluation slot that only needs its label, §10).
 Its verdicts agree with `DirectEigen`'s on the precision suite (graded subset sum at $\kappa = 0.5$ and 1 with multipliers 1 and $10^{-6}$, with and without an auxiliary block; the wall of the negative branch at $\delta = \pm 10^{-3}$, $\pm 10^{-9}$ and 0; coupled components, definite and not) wherever $\lambda_{\min}$ is clear of the window by more than `DirectEigen`'s resolution.
@@ -481,7 +484,7 @@ Four facts make it reliable, and a fifth says what is reported:
 
 The structure enters through $\mathbf{M}_{\sigma} = \lvert\mathbf{D} - \sigma\rvert$ (entries floored at $\sqrt{\varepsilon}\thinspace d_{\max}$): then $\mathbf{N}_{\sigma} = \operatorname{sign}(\mathbf{D} - \sigma) + (\text{rank } r)$ has at most $2r + 2$ distinct eigenvalues, and each Lanczos run terminates within $2r + 2$ steps whatever the shift.
 For subset sum on the positive orthant $\mathbf{N}_{\sigma} = \mathbf{I} + \mathbf{s}_{\sigma}\mathbf{s}_{\sigma}^{\intercal}$, $\mathbf{s}_{\sigma} = \mathbf{M}_{\sigma}^{-1/2}\mathbf{s}$ (two steps), on the negative branch four.
-With couplings the congruence is $\mathbf{F}_{\sigma} = \mathbf{T}^{-\dagger}\max(\lvert\mathbf{D}_{T}\rvert, \text{floor})^{-1/2}$ at every shift, with $\mathbf{N}_{\sigma} = \mathbf{F}_{\sigma}^{\dagger}(\mathbf{A} - \sigma)\mathbf{F}_{\sigma} = \operatorname{sign}(\mathbf{D}_{T}) + (\text{rank } r)$, so runs still terminate within $2r + 2$ products; on pairs it is spectral, and on larger components it carries the hyperbolic factor of §11 wherever $\mathbf{P} - \sigma$ is indefinite (5 to 27% more products on chains of five coordinates, 34 to 63% on random sparse components, the same $\lambda$; it never failed to converge).
+With couplings the congruence is $\mathbf{F}_{\sigma} = \mathbf{T}^{-\dagger}\max(\lvert\mathbf{D}_{T}\rvert, \text{floor})^{-1/2}$ at every shift, with $\mathbf{N}_{\sigma} = \mathbf{F}_{\sigma}^{\dagger}(\mathbf{A} - \sigma)\mathbf{F}_{\sigma} = \operatorname{sign}(\mathbf{D}_{T}) + (\text{rank } r)$, so runs still terminate within $2r + 2$ products; on pairs it is spectral, and on larger components it carries the hyperbolic factor of §12 wherever $\mathbf{P} - \sigma$ is indefinite (5 to 27% more products on chains of five coordinates, 34 to 63% on random sparse components, the same $\lambda$; it never failed to converge).
 Measured on subset-sum Lagrangians ($n = 40$, block size 2, including the confirming run): 11 to 13 products at $\kappa = 0.5$ and $1$, 30 to 50 at $\kappa = 0.25$ (where the multipliers and weights are closer in scale and the floor matters), on both sides of the wall.
 With $\mathbf{M} = \mathbf{I}$ the pencil is $\mathbf{A} - \sigma$ itself and the method is restarted block Lanczos on $\mathbf{A}$: its Krylov space deflates isolated outliers, which a three-term recurrence cannot, but nothing helps a diagonal that spans eight orders.
 Stress test: 818 cases (random, PSD wall, repeated, indefinite and Lagrangian families, complex versions, subset sum at three $\kappa$ on both branches and at the wall, zero diagonal entries, no diagonal, $n = 2$), 480 adversarial ones (warm starts exactly on an eigenvector of a higher eigenvalue with one column per block, exactly repeated minima, decoupled clusters $10^{-9}$ wide, unpreconditioned, Double64) and the 540 warm starts above: $\lambda_{\min}$ every time.
@@ -585,7 +588,7 @@ Evidence is marked as measured (Float64, one core, the best of several runs unle
 - **No numerical caches inside a `Quadratic`**, the lesson of the stored eigenbasis (§5).
   Structure-only data (index plans, orderings, symbolic factorizations) may live with the structure; numerical reuse lives in explicit objects that a call or a dual step owns (`_ShiftedSystems`, workspaces, a Lagrangian's evaluation slots).
 - **The GPU rules stay**: broadcasts, reductions and products, and JLArray tests with scalar indexing disabled.
-  The host-only sparse engine (§5) is the one documented exception until there is a device factorization (cuDSS, §11).
+  The host-only sparse engine (§5) is the one documented exception until there is a device factorization (cuDSS, §12).
 - **The pure-Julia pipeline stays an independent reference** (§8): Double64 and BigFloat never take the machine-float path, nor faer, whose `fx128` is broken in 0.24.4.
 - **Measure before and after**, with the harnesses below, and record the numbers here.
 
@@ -639,7 +642,7 @@ A lesson from CI: a test had asked a random instance for several components, and
 ### The harnesses
 
 The repository's `experiments/` holds the harnesses, in their own environment with a committed Manifest, so results are reproducible.
-`instances.jl` builds the instances, with fixed seeds and the sizes as knobs: L0 (a subset-sum Lagrangian on one block, $n = 10^{4}$ to $10^{6}$, $\kappa = 0.5$ and 1, multipliers of order one and graded), L1pairs (L0 with an auxiliary block coupled entrywise, up to $10^{6}$ pairs), L1chains and L1random (sparse components: chains of 4 to 5 coordinates, random one-to-one maps with components up to about 22; $10^{5}$ to $4\times 10^{5}$ coordinates) and L2mock (the shape of level-2 lifting, §11: $K = n + 1$ blocks, symmetric-duplicate and idempotence couplings, groups on supports $\lbrace \mathbf{x}, \text{block } i\rbrace$, $n = 20$ to 300).
+`instances.jl` builds the instances, with fixed seeds and the sizes as knobs: L0 (a subset-sum Lagrangian on one block, $n = 10^{4}$ to $10^{6}$, $\kappa = 0.5$ and 1, multipliers of order one and graded), L1pairs (L0 with an auxiliary block coupled entrywise, up to $10^{6}$ pairs), L1chains and L1random (sparse components: chains of 4 to 5 coordinates, random one-to-one maps with components up to about 22; $10^{5}$ to $4\times 10^{5}$ coordinates) and L2mock (the shape of level-2 lifting, §12: $K = n + 1$ blocks, symmetric-duplicate and idempotence couplings, groups on supports $\lbrace \mathbf{x}, \text{block } i\rbrace$, $n = 20$ to 300).
 Subset sum at $\kappa$ draws weights from $\lbrace 1,\dots,2^{\kappa n}\rbrace$, which Float64 cannot hold past $n\approx 50$; the large instances keep the magnitudes of $n = 40$ (weights of $40\kappa$ bits).
 
 - **`bitIdentity.jl`**: 3519 results (every public operation, both direct methods, conjugate gradients and Lanczos, on 25 instances, in Float64, ComplexF64, Float32, Double64 and BigFloat on the CPU and Float64 and ComplexF64 on JLArrays), recorded and compared exactly; each result is marked by whether bit-identity is promised for its instance.
@@ -780,9 +783,9 @@ What would cost on a GPU, from the code (no GPU here, so nothing is measured on 
 
 - **Host synchronizations in the iterative methods.** Conjugate gradients and Lanczos bring their column norms and inner products to the host every iteration (`_columnNorms`, `_columnDots`, the Rayleigh–Ritz matrices), one synchronization each; they are needed for the convergence tests and the small eigenproblems, but they can be batched into one transfer per iteration.
   `_columnDots` also forms an $n\times m$ temporary of the products before reducing (`sum(conj.(X) .* Y; dims = 1)`), which a lazy reduction over the `Broadcasted` would avoid, with the same caution about the order of the sums as above (`_columnNorms` reduces `abs2` directly and forms none).
-- **Kernel launches per group and per coupling.** Each coupling is a pair of broadcasts and each factor group a pair of products in every operation, $O(C + G)$ launches per `applyA!`: harmless at level one (one or two of each), but level 2 has $G\approx n$ groups and many couplings (§11).
+- **Kernel launches per group and per coupling.** Each coupling is a pair of broadcasts and each factor group a pair of products in every operation, $O(C + G)$ launches per `applyA!`: harmless at level one (one or two of each), but level 2 has $G\approx n$ groups and many couplings (§12).
   Batching the couplings into one operator (CSR with a precomputed gather of the values: one SpMV) and the groups by block (each block stacks the columns of the groups whose support contains it) is the device-side change level 2 needs.
-- **The sparse engine is on the host.** Every factorization and every transform of a quadratic with components larger than pairs moves the sparse rows to the host and back; the device path is a device factorization (cuDSS, §11).
+- **The sparse engine is on the host.** Every factorization and every transform of a quadratic with components larger than pairs moves the sparse rows to the host and back; the device path is a device factorization (cuDSS, §12).
   Pairs stay on the device (batched closed forms), as do the products.
 - **The pairs' eigendecompositions** form an array of five-element tuples and copy each part out (`_pairEigen`: five extra passes over $N$ tuples).
   On a GPU, recomputing the closed form per output (five fused broadcasts, no tuple array) trades cheap arithmetic for memory traffic and would win; on the CPU it would lose (the closed form takes square roots), and a single pass writing five outputs needs a struct-of-arrays broadcast (StructArrays.jl, a dependency) or a kernel.
@@ -1009,7 +1012,7 @@ Without sources ($K = 0$) the lift is a copy of $\mathbf{x}$ and the gain at mos
 
 ### The Hessian by conjugate gradients with quadrature bounds (2026-11-25)
 
-The third step of the plan for cheaper Hessians of the dual, for the problems that have no direct factorization (the photonic Hessians of §11); the plan is deleted, and its decisions are here.
+The third step of the plan for cheaper Hessians of the dual, for the problems that have no direct factorization (the photonic Hessians of §12); the plan is deleted, and its decisions are here.
 With `ConjugateGradient`, `hessian!` had solved $\mathbf{Z} = \mathbf{A}^{-1}\mathbf{G}$ to the method's residual tolerance and formed $2\operatorname{Re}\sum_{k}\mathbf{G}_{k}^{\dagger}\mathbf{Z}_{k}$ (`_solvedHessian`, kept as the reference of the tests and experiments).
 It now solves only as far as $\mathbf{H}$ needs, and brackets it.
 The measurements are `hessian.jl quadrature` (`results/hessian-quadrature-0335c11.txt`).
@@ -1110,13 +1113,145 @@ Every result is bit for bit that of every column multiplied, and `hessian!` itse
   What saves is the tolerance itself, a forcing term: at $10^{-3}$ the residual stop takes 39 and 115 iterations with the entries at $3\times 10^{-7}$ and $10^{-7}$, which `hessianTimes!` gives today with `method = ConjugateGradient(tolerance = 1e-3)`.
   A quadrature would add a bound on the curvature, which a Newton–CG loop in the multipliers could use to stop its own iteration, but no speed.
 
-## 11. Planned: dense parts, rules, lifting and the photonic Hessian
+## 11. Rule parts
+
+Built 2026-11-26 from the plan "Rule blocks coupled to the package's parts" (discussions of 2026-11-24 and 2026-11-25); what the plan proposed and is not built yet is in `docs/plans/rules.md`.
+The code is `src/rules/`: the interface (`interface.jl`), how rule terms meet the other parts (`structure.jl`), their place in the operations (`products.jl`), the reference rules (`reference.jl`), the direct methods (`coupled.jl`), MINRES and the iterative methods' rule rows (`iterative.jl`), the two-path Davidson method (`davidson.jl`) and the conformance kit (`conformance.jl`); the hooks in `src/solve.jl`, `src/quadratic.jl`, `src/placement.jl` and `src/qcqp/` dispatch on `q.rules === nothing` first, so a quadratic without rule terms runs the code of before.
+
+A rule part is $-\mathbf{x}_{b}^{\dagger}\mathbf{R}(\boldsymbol{\vartheta})\mathbf{x}_{b}$ on one block $b$, in addition to the block's stored parts, where $\mathbf{R}(\boldsymbol{\vartheta})$ is a family of Hermitian operators, linear in a parameter $\boldsymbol{\vartheta}$, known only through the rule's own code: the Green-function blocks of photonics (GilaElectromagnetics), or any operator someone can multiply by.
+The aim that shaped every decision below: a new rule, or a new way of working with rules, should cost a subtype and a few methods, never a change to the solvers.
+
+### What a rule provides
+
+- **The rule holds what does not change, the parameter what the multipliers move.**
+  The rule object holds the operator, its plans and buffers; the parameter lives in the quadratic, is copied with it, converted to its element type and device, and combined linearly in weighted sums.
+  Linearity is what makes a Lagrangian work unchanged: $\lambda\mathbf{R}(\boldsymbol{\vartheta}_{1}) + \nu\mathbf{R}(\boldsymbol{\vartheta}_{2}) = \mathbf{R}(\lambda\boldsymbol{\vartheta}_{1} + \nu\boldsymbol{\vartheta}_{2})$.
+- **Three ways to write one.**
+  An `OperatorRule` is $\mathbf{R}(\boldsymbol{\vartheta}) = w\mathbf{R}_{0} + \operatorname{Diagonal}(\mathbf{d})$ with a `DiagonalParameter(w, d)`, and implements the product with $\mathbf{R}_{0}$, `applyOperator!`.
+  A `PortRule` is $\mathbf{R}(\boldsymbol{\vartheta}) = \sum_{jl}\mathbf{L}_{j}^{\dagger}\operatorname{Diagonal}(\boldsymbol{\vartheta}_{jl})\mathbf{L}_{l}$ over $r$ ports, $\mathbf{L}_{1} = \mathbf{I}$, with a `PortParameter` (an $m\times r\times r$ array, one Hermitian block per pixel), and implements `portCount`, `applyPort!` and `applyPortAdjoint!` for $j\geq 2$: the photonic form with $\mathbf{L}_{2} = \mathbf{G}_{0}$, every material and multiplier dependence in $\boldsymbol{\vartheta}$ and the operator only in the ports.
+  Any other `RulePart` implements `applyRule!` and brings a parameter of its own, with `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `copy` and `Adapt.adapt_structure`.
+- **Optional methods unlock routes, each behind a trait that is false by default.**
+  `rulePreconditioner(rule, ϑ, σ)`, a Hermitian positive definite $\mathbf{M}\approx\lvert\mathbf{R}(\boldsymbol{\vartheta}) - \sigma\rvert$ (the identity by default, Jacobi's for an operator rule with `operatorDiagonal`), speeds MINRES, Davidson and the iterative methods; `ruleFactorization` with `hasRuleFactorization` unlocks the exact solves, the counts and `DirectEigen`; `operatorNormBound` and `portNormBound` replace power-iteration estimates (a scale, not a bound) where a scale is needed.
+  Traits rather than abstract types, since the capabilities are independent: a port rule may or may not factor, an operator rule may or may not know its diagonal.
+- **Factorizations and preconditioners are anything with `ldiv!`.**
+  `ldiv!(Y, F, X)` is the protocol every Julia factorization already speaks (LinearAlgebra's, SparseArrays' CHOLMOD and UMFPACK, Pardiso.jl, CUDSS.jl), so a rule can return one as it is, wrapped only to report `ruleInertia(F)` (from its pivots, by Sylvester's law) and `perturbedPivots(F)`; `backwardError(F)` is optional.
+  A factorization that perturbed pivots (PARDISO and cuDSS do, to finish an indefinite factorization) solves, but its count is that of a nearby matrix: the direct methods then report no count rather than a wrong one.
+- **The generic methods constrain only the rule.**
+  `rulePreconditioner(rule::OperatorRule, ϑ, σ)` and its kind leave the parameter and the shift untyped, so a rule's own method, on its type with any signature, is always the more specific; typing them (`ϑ::DiagonalParameter, σ::Real`) made a student's natural `rulePreconditioner(::MyRule, ϑ, σ)` ambiguous while this was built.
+- **The reference rules.** `DenseRule` and `DensePortRule` hold dense matrices and provide every optional method (exact norms, a host eigendecomposition for the solves with a Bunch–Kaufman count for the inertia, and the preconditioners `:spectral`, the floored $\lvert\mathbf{R} - \sigma\rvert^{-1}$, `:diagonal` and `:identity`), each withheld on request, so that every route is tested against them.
+
+### Rule terms in a quadratic
+
+- **`RuleTerm(block, rule, ϑ)`, at most one per block.**
+  The block is labelled `:rule` (§3); the parameter is converted to the quadratic's element type (`real(T)` for a diagonal parameter) and copied on its device; the rule is shared by `copy`, weighted sums and placement.
+- **Terms on one block must share their rule, and their parameters combine.**
+  A weighted sum combines the parameters of the terms on each block (`combineParameters!`, which may write into one of its sources), provided they hold the same rule: the same object, or rules equal by `==` (`_sameRule`); different rules on one block are refused, since a sum of two black boxes is a third that no parameter describes.
+  Identity alone was not enough: moving terms to a device one by one gives each a copy of the rule (a Lagrangian moves its families to the objective's device), which the device tests of the rule Lagrangian refused, so the reference rules compare their matrices (on the host when they live on different devices) and a rule of one's own may define `==`.
+  `scale!` scales the parameter, and a Lagrangian's objective and families share one rule per block, as photonics has one Green function per design region.
+- **The operations.**
+  `evaluate`, `pair`, `hPair`, `hMul!`, `applyA!` and `normBound` take each rule term through `applyRule!` on its block (`_applyRules!`, `_ruleEnergy`); `traceInner` throws `RuleUnsupportedError`, since a rule gives products, not entries; `homogeneousMatrix` forms the rule densely from products, for tests.
+- **Couplings on ports.**
+  `PointwiseCoupling(k, l, rows, cols, ξ; ports = (p_k, p_l))` attaches either side to a port: port 1 is a block's own coordinates, port $j\geq 2$ the output $\mathbf{L}_{j}\mathbf{x}_{l}$ of the port rule on that block, so that $\mathbf{A}[\text{coordinate}, (j, \text{pixel})] = \xi$ enters as rows of $\mathbf{L}_{j}$.
+  This writes the photonic coupling of a density to the field $\mathbf{G}_{0}\mathbf{p}$ without the operator ever being stored; the ports are part of a coupling's pattern, so equal patterns still merge, and a port beyond 1 needs a port rule with that many ports on its block.
+  The products apply them as gathers of the ports' values, one port product per port per operation (`_applyPortCouplings!`).
+
+### Closure: the structure the direct methods need
+
+- **The package side and the rule side.**
+  The blocks without rules are the package side, whose couplings form the pointwise part $\mathbf{P}$ of §5; a coupling between a package block and a rule block, on any port, is eliminated into the rule's parameter; a coupling between two rule blocks does not compose.
+- **Each package component touches at most one pixel of one rule.**
+  Then eliminating the component adds an $r\times r$ Schur update to the parameter at that pixel, on the ports it touches, which the parameter absorbs when `absorbsPorts` says so (`absorb!`): a `DiagonalParameter` absorbs port 1, a `PortParameter` all of its ports.
+  `_ruleStructure` checks this once, from the patterns, when the quadratic is built, and the methods that need it throw a `RuleCouplingError` naming the problem; the products, pairings and sums of a quadratic that does not compose still work.
+- **Gathers, not loops.**
+  Per rule, `touching` is an ELL index matrix ($m\times w$: the coordinates of the components at each pixel, padded with the sentinel $n + 1$) and `pixelOf` the pixel each coordinate's component touches (sentinel $m + 1$); every gathered array gets a zero row appended (`_padded`), so a per-pixel sum is $w$ gathers and broadcasts (`_pixelSums`, `_pixelRowSums`), with no scalar indexing and no branch on the device.
+
+### The direct methods: the elimination solve and the count
+
+With the package side $\mathbf{y}$ split at the shift $\sigma$ into the small set $S$ and the rest $\bar{S}$ (§6), in the factor basis $\mathbf{z} = \mathbf{T}^{\dagger}\mathbf{y}$ of its pointwise part, and a rule block $\mathbf{x}$ coupled to it through $\tilde{\boldsymbol{\Xi}} = \boldsymbol{\Xi}\mathbf{T}^{-\dagger}$ on its ports ($\mathbf{R}(\boldsymbol{\vartheta}) = \boldsymbol{\Phi}^{\dagger}\boldsymbol{\vartheta}\boldsymbol{\Phi}$, $\boldsymbol{\Phi}$ the stacked ports), eliminating $\mathbf{z}_{\bar{S}}$ and then $\mathbf{x}$ from §6's $\mathbf{H}$ gives
+
+```math
+\boldsymbol{\vartheta}_{\text{eff}} = \boldsymbol{\vartheta} + \mathbf{D}_{x} - \tilde{\boldsymbol{\Xi}}_{\bar{S}}\mathbf{D}_{\bar{S}}^{-1}\tilde{\boldsymbol{\Xi}}_{\bar{S}}^{\dagger},\qquad
+\mathbf{W} = \left[\boldsymbol{\Phi}^{\dagger}\tilde{\boldsymbol{\Xi}}_{S},\ \mathbf{U}_{x} - \boldsymbol{\Phi}^{\dagger}\tilde{\boldsymbol{\Xi}}_{\bar{S}}\mathbf{D}_{\bar{S}}^{-1}\tilde{\mathbf{U}}_{\bar{S}}\right],\qquad
+\mathbf{B}(\sigma) = \mathbf{B}_{0}(\sigma) - \mathbf{W}^{\dagger}\left(\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma\right)^{-1}\mathbf{W},
+```
+
+with $\mathbf{B}_{0}$ the package's bordered system of §6, and by Haynsworth's inertia additivity
+
+```math
+\#\lbrace\lambda(\mathbf{A}) < \sigma\rbrace = \#\lbrace i\in\bar{S}: d_{i} < \sigma\rbrace + \sum_{\text{rules}} i_{-}\left(\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma\right) + i_{-}(\mathbf{B}(\sigma)) - i_{+}(\boldsymbol{\Lambda}).
+```
+
+The first update is per pixel because of the closure, which is why the rule's own factorization, at the reduced parameter, is all the elimination needs.
+
+- **The package machinery runs unchanged.**
+  The rule rows get an infinite diagonal in the package's partition and bordered system (`_ruleCompression`): $\lvert d_{i} - \sigma\rvert$ exceeds every threshold and $1/(d_{i} - \sigma) = 0$, so §6's code partitions, compresses and eliminates the package side as before.
+  The small set's threshold is relative to the package's own scale, not the rules' (`_packageThreshold`): a large rule must not push package coordinates into $S$.
+- **The couplings as vectors.** One column per (rule, port) that receives couplings, $\mathbf{g}_{j}$ with the entry of each coupling at its package coordinate, mapped by $\mathbf{T}^{-1}$ into the factor basis once per shift; $\boldsymbol{\vartheta}_{\text{eff}}$ (`_reducedParameter`) and $\mathbf{W}$ are then gathers through `touching`, and $\mathbf{B}$ is assembled on the host ($s + p$ is small) from $\mathbf{B}_{0}$ without its equilibration (powers of two, exact) less $\sum_{r}\mathbf{W}_{r}^{\dagger}\mathbf{Z}_{r}$, $\mathbf{Z}_{r} = (\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma)^{-1}\mathbf{W}_{r}$, and equilibrated again (`_coupledSystem`).
+- **The solve in four steps** (`_borderedSolve!` for a `_CoupledSystem`): $\mathbf{D}_{\bar{S}}^{-1}$ on the package rows; each rule block's reduced right-hand side $\mathbf{r}_{x} - \boldsymbol{\Phi}^{\dagger}\tilde{\boldsymbol{\Xi}}_{\bar{S}}\mathbf{D}_{\bar{S}}^{-1}\mathbf{r}_{\bar{S}}$ and its solve; the small system $\mathbf{B}$ for $(\mathbf{z}_{S}, \boldsymbol{\eta})$; back-substitution of $\mathbf{x}$, then of $\mathbf{z}_{\bar{S}}$ pointwise.
+  Refinement on the true residual follows as in §6.
+- **The error of a rule's solves.** The factorization's `backwardError` when it reports one; otherwise the residual of one random combination of the border's solves, from one product (`_ruleSolveError`), into the setup's factorization error.
+- **The eigenvalue methods.** `DirectEigen` bisects with these counts, factoring each rule at $\boldsymbol{\vartheta}_{\text{eff}}(\sigma)$ at every shift, from the bracket $[-\lVert\mathbf{A}\rVert, \min(\text{the package's } d_{i} + (\mathbf{U}\mathbf{C}\mathbf{U}^{\dagger})_{ii}, \text{a random Rayleigh quotient})]$ (`_ruleBracket`); `InertiaCount` counts at zero and $\pm$ its window.
+  Both need `hasRuleFactorization` and say so otherwise (`RuleUnsupportedError`, naming the route that works).
+
+### Without a factorization: MINRES in the rule's place
+
+- **The direct solve eliminates the package side exactly and solves the rule block by MINRES.**
+  `_KrylovRuleSolve` stands in for the rule's factorization: preconditioned MINRES (Paige and Saunders, in the preconditioned form of Elman, Silvester and Wathen, Algorithm 2.4) on $\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma$ with `rulePreconditioner` at $(\boldsymbol{\vartheta}_{\text{eff}}, \sigma)$, each column its own recurrence and one block product per iteration (`_minres!`), to `ruleTolerance` ($\sqrt{\varepsilon}$) in the preconditioner's norm; the whole solve then takes up to `ruleRefinementSteps` steps of refinement on the true residual, and its status is `:converged` once the residual is at most `ruleTolerance`.
+  MINRES because $\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma$ is indefinite wherever the dual is interesting (near the wall), which breaks conjugate gradients, and because its preconditioner need only be positive definite, which is what `rulePreconditioner` promises.
+- **No counts.** Such a solve reports `negativeCount = nothing`, and the counting methods refuse; definiteness then comes from the two-path Davidson method.
+
+### The minimum eigenvalue from products: the two-path Davidson method
+
+Write $\mathbf{A} = [\mathbf{A}_{xx}\ \mathbf{C};\ \mathbf{C}^{\dagger}\ \mathbf{Q}]$ with $\mathbf{x}$ the rule blocks and $\mathbf{Q}$ the whole package side, and $\mathbf{T}(\sigma) = \mathbf{A}_{xx} - \sigma - \mathbf{C}(\mathbf{Q} - \sigma)^{-1}\mathbf{C}^{\dagger}$.
+For $\sigma < \lambda_{\min}(\mathbf{Q})$, $\mathbf{T}$ is decreasing and concave, and for a rule-side orthonormal basis $\mathbf{V}$ the smallest root $\theta$ of $g(\sigma) = \lambda_{\min}(\mathbf{V}^{\dagger}\mathbf{T}(\sigma)\mathbf{V})$ is the Rayleigh–Ritz value of $\mathbf{A}$ over $\mathbf{V}\oplus\mathbb{C}^{n_{y}}$ (Voss and Werner's Rayleigh functional): the package side is always wholly in the search space, through its own direct solves.
+`TwoPathDavidson` finds $\theta$ by Newton from an upper bound, with $g'(\sigma) = -\lVert\tilde{\mathbf{u}}\rVert^{2}$ for the completed Ritz vector $\tilde{\mathbf{u}} = (\mathbf{u}_{x}, -(\mathbf{Q} - \sigma)^{-1}\mathbf{C}^{\dagger}\mathbf{u}_{x})$, at $k$ package solves per step (`_rayleighFunctionalRoot`).
+
+- **Two paths for the directions.** $\tilde{\mathbf{u}}$'s residual has zero package rows, and its rule rows $\mathbf{r}_{x}$ give up to two directions per step: path 1 (`:reduced`) applies the rule's preconditioner at $\boldsymbol{\vartheta}_{\text{eff}}(\theta)$, the package's pointwise part eliminated into it as in the direct methods; path 2 (`:blockwise`) applies it at the rule's own parameter, with the first coupling correction $\mathbf{M}^{-1}\mathbf{r}_{x} + \mathbf{M}^{-1}\mathbf{C}(\mathbf{Q} - \theta)^{-1}\mathbf{C}^{\dagger}\mathbf{M}^{-1}\mathbf{r}_{x}$.
+  Both by default, so that the extraction is never worse than either path alone; which one carries the convergence on a real Green function is a question for the 2D toy (`docs/plans/rules.md`).
+- **Staying below the package's spectrum.** The package's counts check $\sigma < \lambda_{\min}(\mathbf{Q})$ at every Newton step; when the upper bound lies in the package's spectrum, Newton starts from a certified lower bound on $\lambda_{\min}(\mathbf{Q})$ (count zero there, `_packageLowerBound`), found once and backed off from the pole by $\max(\text{width}, 10^{-6}\cdot\text{scale})$.
+  An iterate that still reaches the package's spectrum hands over to `PreconditionedLanczos` from the best vector.
+  Before the lower bound existed, every instance whose rule block sat above the package's bottom fell back at once.
+- **What it certifies.** $\lambda$ is the Rayleigh quotient of the returned vector, from a product, and the bracket is $(-\infty, \lambda)$: products cannot show that nothing lies lower, so a positive $\lambda$ verifies nothing, while a negative one certifies a negative eigenvalue to the rounding of one product.
+  With a factorization, `DirectEigen` gives the certified bracket; the one-sided certificates that need no factorization are planned (`docs/plans/rules.md`).
+  In a Lagrangian a negative $\lambda$ labels the slot `:violated`, and a positive one leaves it `:unverified` (`_definitenessLabel`): the generic rule would have called an unresolved sign `:singular`, the wall, which a dual program reads as a signal to act.
+
+### The iterative methods and the Lagrangian
+
+- **Conjugate gradients** precondition the rule rows with `rulePreconditioner(rule, ϑ + D_b, 0)`, the block's rows of $\mathbf{D}$ absorbed, beside §7's package preconditioner (`_rulePreconditioners`, `_preconditionRules!`).
+- **Preconditioned Lanczos** scales the rule rows of its congruence by the constant $1/\sqrt{\lVert\mathbf{R}\rVert}$ (`_scaleRuleRows!`): any positive scaling keeps the inertia (Sylvester), and only the speed depends on it.
+- **The quadrature bounds of §10** need a certified lower bound on $\lambda_{\min}(\mathbf{M}^{-1}\mathbf{A})$, which no count gives with rules (the preconditioner is no longer diagonal): `_preconditionedBound` returns 0, no bound, and a Hessian by conjugate gradients stops on its residuals with infinite bounds.
+- **The Lagrangian.** Families with rule terms need nothing new: the representative carries a rule term, `update!` writes its parameter and `combine!` combines parameters (`combineParameters!` reads its sources before writing, so $T = Q$ is safe).
+  With rule parts the direct method's Hessian takes the solve-based form (`:solve`: $\mathbf{Z} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{G}$ from one coupled solve and $\mathbf{H} = 2\operatorname{Re}\sum_{k}\mathbf{G}_{k}^{\dagger}\mathbf{Z}_{k}$), and `hessianTimes!` solves with `solve!`; the energy split of the coupled bordered system is planned.
+  A family adopted by a Lagrangian of another element type keeps its rule terms (`_asEltype` dropped them until the rule Lagrangian tests caught it).
+
+### Adding a rule: the conformance kit
+
+`checkRule(rule, ϑ; σ)` runs the checks every new rule runs first, against references built from the rule's own products, and returns a `RuleReport` with each check's value and threshold (by default $10^{4}\varepsilon$ of the working type): Hermitian products, linearity in $\boldsymbol{\vartheta}$, the closure updates (`absorb!` against $\mathbf{L}_{j}^{\dagger}\operatorname{Diagonal}(\mathbf{v})\mathbf{L}_{l}$), the ports' adjoints, the preconditioner (Hermitian, positive definite, a fixed linear map), the norm bound, the factorization's residual, inertia and pivots, and the rule inside a small coupled quadratic (an auxiliary block coupled on every port the parameter absorbs, with a factor group across both), solved and counted by the direct methods, factored and by MINRES, with its minimum eigenvalue by `TwoPathDavidson`, against the dense quadratic.
+A new rule passes it on the device it will run on before it enters a quadratic, as a change passes the bit-identity harness of §9.
+
+- **The kit converts the built-in parameters to the working type**, as a quadratic does with its rule terms: a Float64 parameter of a Double64 rule rounded the kit's linearity and closure checks to Float64 until it did (a parameter of another kind is checked as it is, and one that rounds to a coarser type fails, as it would lose those digits in the solves).
+- **The way in for a student.**
+  Subtype `OperatorRule` or `PortRule` and write the products; run `checkRule`; add a preconditioner when MINRES or Davidson is slow; add a factorization (a sparse direct solver's, through `ldiv!`) when exact solves and counts are wanted.
+  The tests' `ProductsOnlyRule` is the minimal case: products only, it passes the kit with an estimated norm, solves by MINRES and gets its minimum eigenvalue from `TwoPathDavidson`.
+
+### Measurements
+
+On the tests' instances (rule blocks of 6 to 12 pixels, every structure the direct methods distinguish, on the CPU and JLArrays, in Float64, Double64 and ComplexF64):
+
+- **Counts.** The coupled counts agreed with dense eigenvalues at every shift farther than $10^{-12}$ of the spectrum's scale from an eigenvalue: between the eigenvalues, $10^{-6}$ of the spread from them, at the package's diagonal entries (which puts them in $S$) and outside.
+- **Solves.** Residuals below $10\varepsilon$, factored and by MINRES with refinement; with a stiff factored direction across the rule block and a graded package side ($s_{i}$ to $2^{20}$, $\boldsymbol{\lambda}$ from $10^{-3}$ to $10^{3}$) the coupled solve kept the factored offset, within $10^{-13}$ of a BigFloat solve of the exact data, and its $\lambda_{\min}$ the relative accuracy of the counts ($10^{-12}$ relative, checked by exact counts in BigFloat).
+- **The minimum eigenvalue.** `DirectEigen` within $10^{3}\varepsilon$ of the dense $\lambda_{\min}$; `TwoPathDavidson`'s root equal to the Rayleigh–Ritz value over $\mathbf{V}\oplus\mathbb{C}^{n_{y}}$ to $10^{-12}$, and on blocks of 10 pixels 9 to 14 rule products against 90 to 194 for `PreconditionedLanczos` on the same quadratics.
+  These are small problems; the costs that decide the design (products against factorizations, the paths on a Green function) are the 2D toy's to measure.
+- **The Lagrangian.** Against the same program with the rule written as a dense factor group ($\mathbf{U} = [\mathbf{I}\ \mathbf{G}_{0}^{\dagger}]$ with the per-pixel blocks on the diagonals of its core), which runs on §6's direct methods and §10's energy split, the dual's certificates, $\mathbf{x}$, the fields, the point errors, the gradient and the Hessian agreed within $10^{4}\varepsilon$; the gradient and Hessian matched central differences in Double64 and BigFloat.
+- **Without rule terms**, every result of the bit-identity harness (§9) is bit for bit that of `main` before the rules (`e720df4`).
+
+## 12. Planned: dense parts, lifting and the photonic Hessian
 
 What comes next, roughly in the order it is expected; nothing in this section is code yet.
 
 ### Dense parts
 
-(Direction of 2026-11-23.) The package was first to be called DLRQuadratics, for its diagonal, low-rank and rule parts; a dense part is planned for the update that brings the rule machinery, since a user who wants dense constraints should be able to state them.
+(Direction of 2026-11-23.) The package was first to be called DLRQuadratics, for its diagonal, low-rank and rule parts; a dense part was planned for the update that brought the rule machinery (§11) and left for after it, since a user who wants dense constraints should be able to state them.
 What to settle then:
 
 - **Storage.** A dense Hermitian matrix on a block pair, labelled as the rule parts are (`:dense` beside `:matrix` and `:rule`) and additive to the stored parts; on an off-diagonal pair stored once with its mirror implied, as couplings are.
@@ -1124,13 +1259,6 @@ What to settle then:
 - **Solves and checks.** The dense blocks join the pointwise part, $\mathbf{P} = \mathbf{D} + \boldsymbol{\Xi} + (\text{dense})$, whose components the multifrontal engine of §5 already factors: a dense block is one large front, which makes the panels of §9 (one `multiply!` per panel's Schur update) necessary, and then the factor-basis machinery of §6 and §7 applies unchanged. The iterative methods need nothing beyond `applyA!`.
 - **Precision.** A dense part has no offset form, so squares known as such still belong in factor groups (§2); the docstring should say so, as the constructor's does for expanded squares.
 - **Cost.** $O(m^{3})$ per factorization for a dense block of $m$ coordinates, against $O(m)$ for the diagonal: the caller's choice.
-
-### Rule parts
-
-(Labels since 2026-11-19; semantics planned.) A `:rule` label marks a block pair that carries, in addition to the stored parts, a part known only through a user-supplied operator: the Green-function blocks of photonics (GilaElectromagnetics), below.
-Until rules are defined every operation on a labelled quadratic throws `RuleUndefinedError` (§3).
-To settle: `applyA!` through the user's operator (the hook the iterative methods already use); how `weightedSum` weights rules (a rule is linear in its multiplier, so a weighted sum of rules is a rule with weights); `traceInner` of two rules, which throws rather than estimate; offsets, taken as the diagonal takes them (§2); and the factorizations, which need a sparse model of the rule (the augmented system below) or a congruence that absorbs it.
-Many-to-one (Kronecker) couplings will be rules too.
 
 ### Lifting
 

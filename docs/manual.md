@@ -28,6 +28,8 @@ Quadratics/
     solve.jl          solves and definiteness checks
     workspace.jl      workspaces: storage reused across calls
     linalg/           the linear algebra pipelines (faer, LAPACK, GPU, Julia)
+    rules/            rule parts: the interface, the reference rules, the
+                      solvers with rules, the conformance kit
     qcqp/             the Lagrangian: families, the type, evaluation slots
   test/               the tests (runtests.jl runs them)
   docs/               this manual, the developer notes, supportingMaterial.tex
@@ -70,6 +72,7 @@ Quadratics provides all of it, in layers:
 3. **Blocks, couplings and placement** (§4): the variable split into blocks (a design variable and its auxiliaries), with terms built on their own blocks and placed into a larger container.
 4. **What a dual step needs** (§5): workspaces, in-place and combined solves, sum plans that reassemble a Lagrangian without rebuilding its structure, and the cheap checks.
 5. **The Lagrangian** (§6): constraint families with representatives and compressed constraints, evaluation slots that hold the Lagrangian at several multiplier points at once, wall sources, and the certificates, gradients, point errors and Hessians of the dual.
+6. **Rule parts** (§7): operators known only through their own code (a Green function), each on a block of its own and coupled to the other parts; the solves, checks and Lagrangians with them, and the conformance kit that a new rule passes first.
 
 A dual program built on it alternates the operations of §6.
 In outline, with the evaluation slots holding two trial points (the policies, which multipliers to try, when to accept and when to check, belong to the program, not to the package):
@@ -200,7 +203,7 @@ Quad.traceInner(q, q) ≈ tr(Quad.homogeneousMatrix(q)^2)   # true
 
 ### 2.4 The operator: `applyA` and `normBound`
 
-`applyA(q, V)` and `applyA!(out, q, V)` are $\mathbf{A}\mathbf{V}$, the only access the iterative methods have to $\mathbf{A}$ (and the hook for rule parts, developer notes §11).
+`applyA(q, V)` and `applyA!(out, q, V)` are $\mathbf{A}\mathbf{V}$, the only access the iterative methods have to $\mathbf{A}$ (rule parts enter it through their own products, §7).
 `normBound(q)` bounds $\lVert\mathbf{A}\rVert_{2}$ by the parts: $\lVert\mathbf{D} + \boldsymbol{\Xi}\rVert$ from row sums plus $\max_{g}\lVert\mathbf{C}_{g}\rVert$ times $\lambda_{\max}$ of the Gram matrix of the stacked directions; the solvers scale their tolerances by it.
 
 ```julia
@@ -249,6 +252,8 @@ The methods are objects whose fields are the tolerances, with defaults scaled to
 - `DirectSolve(T; smallDiagonal, coreTolerance, singularTolerance, refinementSteps, statusCounts, pointwise)`: through the structure, with the eigenvalue counts that give the status (developer notes §6). The default.
 - `ConjugateGradient(T; tolerance, maxIterations, preconditioner)`: products only, preconditioned by $\lvert\mathbf{D}\rvert$ by default.
 
+With rule parts `DirectSolve` takes three more options, `ruleTolerance`, `ruleIterations` and `ruleRefinementSteps`, for the rules without a factorization (§7.3).
+
 ```julia
 λ = [20.0, 20.0, 20.0]
 L0 = Quad.weightedSum([1.0, 1.0], [objective,
@@ -269,6 +274,7 @@ It returns an `EigenResult`: `λ`, `w` (a unit eigenvector), `residual` ($\lVert
 
 - `DirectEigen(T; tolerance, maxBisections, inverseIterations, …)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default.
 - `PreconditionedLanczos(T; blockSize, tolerance, krylovDimension, maxIterations, preconditioner)`: products only, with a congruence built from the structure and a confirming run that certifies nothing lies below.
+- `TwoPathDavidson(T; …)`: for quadratics with rule parts, from the rules' products and preconditioners (§7.3).
 
 ```julia
 check = Quad.definiteCheck(L0)
@@ -331,6 +337,7 @@ Quad.evaluate(qb, xb)                         # −Σxᵢ² − (4 + 10)² = -25
 `PointwiseCoupling(k, l, rows, cols, ξ)` couples blocks $k\neq l$ entry by entry, $\mathbf{A}_{kl}[r_{i}, c_{i}] = \xi_{i}$ and the mirror $\overline{\xi_{i}}$; `PointwiseCoupling(k, l, ξ)` is the identity map, as when an auxiliary copy $\mathbf{y}$ of $\mathbf{x}$ is coupled to it.
 Couplings form components with the diagonal, and the solvers factor the pointwise part $\mathbf{P} = \mathbf{D} + \boldsymbol{\Xi}$ as $\mathbf{P} - \sigma = \mathbf{T}\mathbf{D}_{T}\mathbf{T}^{\dagger}$ (pairs in closed form, larger components by a sparse factorization; developer notes §5), with its backward error reported as `factorizationError`.
 `PointwiseStructure` is the structure of the components, built with the quadratic (`q.pointwise`), and `PointwiseFactorization(; pivotThreshold)` the option of every method that sets the factorization's pivoting.
+With rule parts a coupling may attach to a rule's outputs, `PointwiseCoupling(…; ports)` (§7.2).
 
 ```julia
 qc = Quad.Quadratic(6; b = ones(6), D = [2.0, 2, 2, 1, 1, 1],
@@ -344,8 +351,8 @@ rc.factorizationError < 1e-15                 # true
 
 ### 4.3 Rule labels
 
-`labels`, a symmetric $K\times K$ matrix of `:matrix` and `:rule`, marks the block pairs that will carry rule parts, operators known only through user code (the Green-function blocks of photonics; developer notes §11).
-Until rules are defined, every operation on a quadratic with a `:rule` label throws `RuleUndefinedError`, naming the block pair; constructors, accessors, `copy`, `adapt` and `show` work.
+`labels`, a symmetric $K\times K$ matrix of `:matrix` and `:rule`, marks the blocks that carry rule parts, operators known only through user code (the Green-function blocks of photonics; §7).
+A block with a rule term is labelled `:rule` by the constructor; a `:rule` label without one, or off the diagonal, makes every operation throw `RuleUndefinedError`, naming the block pair and the fix (constructors, accessors, `copy`, `adapt` and `show` work).
 
 ```julia
 ruled = Quad.Quadratic(4; D = ones(4), blockSizes = [2, 2],
@@ -491,7 +498,7 @@ A solved slot gives:
 - `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
   A direct method forms the Hessian by the energy split of its bordered system.
   Conjugate gradients (`method = ConjugateGradient()`) solve for its columns only as far as it needs and bracket it by Gauss quadrature to the relative `tolerance` (by default the method's own), $\lvert H_{ij} - H^{\star}_{ij}\rvert\leq$ `tolerance`$\cdot\sqrt{H_{ii}H_{jj}}$ for the exact $\mathbf{H}^{\star}$; the bounds rest on a lower bound on the smallest eigenvalue of the preconditioned $\mathbf{A}_{\boldsymbol{\lambda}}$, which an inertia count with the options of a direct `eigenMethod` (by default the Lagrangian's) certifies.
-  `hessianReport(L, k)` says how the last `hessian!` formed it, a `HessianReport` with its `form` (`:energy` or `:quadrature`), its `status` and its `cancellation` factor: the entries' rounding errors are about `cancellation`·ε on the scale of the diagonal (for the energy split, $\sum\lvert\text{energies}\rvert/\lvert\sum\text{energies}\rvert$ over the terms, 1 when the pointwise part $\mathbf{D} + \boldsymbol{\Xi}$ and the cores $\mathbf{C}_{g}$ are positive definite).
+  `hessianReport(L, k)` says how the last `hessian!` formed it, a `HessianReport` with its `form` (`:energy`, `:quadrature`, or `:solve` with rule parts, §7.5), its `status` and its `cancellation` factor: the entries' rounding errors are about `cancellation`·ε on the scale of the diagonal (for the energy split, $\sum\lvert\text{energies}\rvert/\lvert\sum\text{energies}\rvert$ over the terms, 1 when the pointwise part $\mathbf{D} + \boldsymbol{\Xi}$ and the cores $\mathbf{C}_{g}$ are positive definite).
   For the quadrature it also gives the `errorBound` reached, the `bounds` per multiplier, the certified `eigenvalueBound` and the `iterations`; the status `:stagnated` says that rounding along stiff factored directions stalled the iterates above the tolerance, and the bounds then estimate the error (developer notes §10).
 
 Every operation takes `workspace = k`; operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
@@ -541,4 +548,151 @@ Quad.setWallMagnitudes!(L, [0.01])             # no new solve needed
 Quad.accept!(L, 2); Quad.currentEvalSlot(L)    # 2
 bigger = Quad.embed(L, [3, 2], [1])            # an auxiliary block of 2
 Quad.multipliers(bigger, 1) == Quad.multipliers(L, 1)    # true
+```
+
+## 7. Rule parts
+
+A rule part is $-\mathbf{x}_{b}^{\dagger}\mathbf{R}(\boldsymbol{\vartheta})\mathbf{x}_{b}$ on one block $b$, in addition to the block's stored parts: a family of Hermitian operators, linear in a parameter $\boldsymbol{\vartheta}$, known only through its own code, such as the Green-function blocks of photonics.
+The rule holds what does not change (an operator, its plans and buffers); the parameter holds what the multipliers move and lives in the quadratic, so that weighted sums and Lagrangians combine parameters, $\lambda\mathbf{R}(\boldsymbol{\vartheta}_{1}) + \nu\mathbf{R}(\boldsymbol{\vartheta}_{2}) = \mathbf{R}(\lambda\boldsymbol{\vartheta}_{1} + \nu\boldsymbol{\vartheta}_{2})$ (developer notes §11).
+
+### 7.1 Rules and their parameters
+
+A rule is one of three kinds, each with what it must implement:
+
+- `OperatorRule`: $\mathbf{R}(\boldsymbol{\vartheta}) = w\mathbf{R}_{0} + \operatorname{Diagonal}(\mathbf{d})$ with $\boldsymbol{\vartheta}$ = `DiagonalParameter(w, d)` (`DiagonalParameter(d)` for $w = 1$); implement `applyOperator!(Y, rule, X)`, $\mathbf{Y} = \mathbf{R}_{0}\mathbf{X}$.
+- `PortRule`: $\mathbf{R}(\boldsymbol{\vartheta}) = \sum_{jl}\mathbf{L}_{j}^{\dagger}\operatorname{Diagonal}(\boldsymbol{\vartheta}_{jl})\mathbf{L}_{l}$ over $r$ ports, $\mathbf{L}_{1} = \mathbf{I}$, with $\boldsymbol{\vartheta}$ = `PortParameter(blocks)`, `blocks[i, :, :]` the Hermitian $r\times r$ block of pixel $i$; implement `portCount(rule)`, `applyPort!(Y, rule, j, X)` and `applyPortAdjoint!(Y, rule, j, X)` for $j\geq 2$. This is the photonic form, $\mathbf{L}_{2} = \mathbf{G}_{0}$ with every material and multiplier dependence in $\boldsymbol{\vartheta}$.
+- Any other `RulePart`: implement `applyRule!(Y, rule, ϑ, X)` and the parameter's protocol, `parameterSize`, `absorbsPorts`, `absorb!` and `combineParameters!` (a `RuleParameter`, with `copy` and `Adapt.adapt_structure`).
+
+`applyRule!(Y, rule, ϑ, X)` applies any rule, $\mathbf{Y} = \mathbf{R}(\boldsymbol{\vartheta})\mathbf{X}$; `ruleNormBound(rule, ϑ)` bounds $\lVert\mathbf{R}(\boldsymbol{\vartheta})\rVert_{2}$ from the rule's bounds (`operatorNormBound`, `portNormBound`; estimated from products where it gives none); `absorb!(ϑ, j, l, v)` adds $\mathbf{L}_{j}^{\dagger}\operatorname{Diagonal}(\mathbf{v})\mathbf{L}_{l}$ and its adjoint, and `combineParameters!(dest, α, sources)` forms $\sum_{t}\alpha_{t}\boldsymbol{\vartheta}_{t}$.
+Optional methods unlock more routes, each behind a trait that is false by default: `rulePreconditioner(rule, ϑ, σ)`, a positive definite $\mathbf{M}\approx\lvert\mathbf{R}(\boldsymbol{\vartheta}) - \sigma\rvert$ given as any object with `ldiv!`; and `ruleFactorization(rule, ϑ, σ)` with `hasRuleFactorization(rule) = true`, a factorization of $\mathbf{R}(\boldsymbol{\vartheta}) - \sigma$ with `ldiv!`, `ruleInertia` and `perturbedPivots` (and optionally `backwardError`).
+`DenseRule(R₀)` and `DensePortRule(L₂, …)` are the reference rules: dense matrices with every optional method, each withheld on request (`factorization = false`; `preconditioner = :spectral`, `:diagonal` or `:identity`), for tests and small examples.
+
+```julia
+R₀ = [2.0 1.0 0.0; 1.0 2.0 1.0; 0.0 1.0 2.0]
+rule = Quad.DenseRule(R₀)                     # the reference OperatorRule
+ϑ = Quad.DiagonalParameter(0.5, ones(3))      # R(ϑ) = 0.5·R₀ + I
+Quad.applyRule!(zeros(3), rule, ϑ, [1.0, 0.0, 0.0])   # [2.0, 0.5, 0.0]
+Quad.ruleNormBound(rule, ϑ)                   # 0.5(2 + √2) + 1 = 2.707…
+G₀ = [0.0 0.2 0.0; 0.2 0.0 0.2; 0.0 0.2 0.0]  # a stand-in for a Green function
+port = Quad.DensePortRule(G₀)                 # the ports I and G₀
+blocks = zeros(3, 2, 2)
+blocks[:, 1, 1] .= 2.0                        # 2|xᵢ|²
+blocks[:, 1, 2] .= 0.5                        # + Re(conj(xᵢ)(G₀x)ᵢ)
+blocks[:, 2, 1] .= 0.5
+ϑp = Quad.PortParameter(blocks)               # R(ϑp) = 2I + G₀
+Quad.applyRule!(zeros(3), port, ϑp, [1.0, 0.0, 0.0])  # [2.0, 0.2, 0.0]
+```
+
+### 7.2 Rule terms in a quadratic
+
+`RuleTerm(block, rule, ϑ)` puts a rule on a block: `rules` in the constructor, one term or a vector of them, at most one per block, and the block is labelled `:rule`.
+The parameter is copied and converted to the quadratic's element type; the rule is shared by `copy`, `weightedSum` and `place`, and terms that a sum puts on one block must share their rule, whose parameters then combine: the same object, or rules equal by `==` (the reference rules compare their matrices, so that terms moved to a device one by one, each with a copy of the rule, still combine; build the terms of a rule of your own with one object, or define `==` for it).
+Couplings attach to a rule's input as to any block, and to a port rule's outputs with `ports`: `PointwiseCoupling(k, l, rows, cols, ξ; ports = (1, 2))` couples coordinate $r_{i}$ of block $k$ to $(\mathbf{L}_{2}\mathbf{x}_{l})_{c_{i}}$, as a density couples to its field $\mathbf{G}_{0}\mathbf{p}$.
+`evaluate`, `pair`, `hPair`, `hMul`, `applyA`, `normBound`, `weightedSum` and `place` take the rule parts through their products; `traceInner` throws `RuleUnsupportedError`, since a rule gives products, not entries.
+For the solvers, each component of the couplings among the other blocks may touch at most one pixel of one rule, through ports its parameter absorbs (a `RuleCouplingError` names what does not compose; products, pairings and sums work regardless).
+
+```julia
+coupling = Quad.PointwiseCoupling(2, 1, [1, 2], [1, 2], [0.3, 0.3];
+                                  ports = (1, 2))  # yᵢ ↔ (G₀x)ᵢ
+qp = Quad.Quadratic(5; b = ones(5), D = [0.0, 0.0, 0.0, 1.0, 1.0],
+                    blockSizes = [3, 2], couplings = coupling,
+                    rules = Quad.RuleTerm(1, port, ϑp))
+qp.labels                                     # [:rule :matrix; :matrix :matrix]
+Quad.evaluate(qp, ones(5))                    # 10 − 6 − 0.8 − 2 − 0.36 ≈ 0.84
+Ap = Matrix(Quad.applyA(qp, Matrix(1.0I, 5, 5)))   # the dense A, by products
+Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
+```
+
+### 7.3 Solves and checks with rule parts
+
+- `solve(q)` with `DirectSolve` eliminates the other blocks exactly into the rule's parameter and solves the rule block with its factorization when it has one: exact solves, and exact eigenvalue counts for the status and `negativeCount`.
+  A rule without a factorization is solved instead by MINRES preconditioned with its `rulePreconditioner`, to `ruleTolerance` ($\sqrt{\varepsilon}$) within `ruleIterations` (1000), inside up to `ruleRefinementSteps` (10) steps of refinement on the true residual; such a solve has no counts (`negativeCount === nothing`).
+- `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations.
+  `TwoPathDavidson(T; tolerance, maxIterations, paths, …)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`), at its own (`:blockwise`) or both (`:both`, the default).
+  Its bracket is `(-Inf, λ)`: from products it certifies a negative eigenvalue, never definiteness.
+- `ConjugateGradient` and `PreconditionedLanczos` work as without rules, their preconditioners taking each rule's on its rows.
+
+```julia
+rp = Quad.solve(qp)
+rp.status, rp.negativeCount                   # (:converged, 0)
+rp.x ≈ Ap \ ones(5)                           # true
+Quad.definiteCheck(qp).λ ≈ eigmin(Symmetric(Ap))   # true
+productsOnly = Quad.Quadratic(5; b = ones(5), D = [0.0, 0.0, 0.0, 1.0, 1.0],
+                              blockSizes = [3, 2], couplings = coupling,
+                              rules = Quad.RuleTerm(1, Quad.DensePortRule(
+                                  G₀; factorization = false), ϑp))
+rs = Quad.solve(productsOnly)
+rs.x ≈ rp.x, rs.negativeCount                 # (true, nothing)
+dp = Quad.definiteCheck(productsOnly; method = Quad.TwoPathDavidson())
+dp.λ ≈ eigmin(Symmetric(Ap)), dp.bracket[1]   # (true, -Inf)
+```
+
+### 7.4 Writing a rule: `checkRule`
+
+A new rule is a subtype and its products; `checkRule(rule, ϑ; σ)` then checks it against references built from its own products and returns a `RuleReport`: Hermitian products, linearity in $\boldsymbol{\vartheta}$, the updates `absorb!` makes, the ports' adjoints, the preconditioner (Hermitian, positive definite, a fixed linear map), the norm bound, the factorization's residual and inertia, and the rule in a small coupled quadratic, solved, counted and checked by the methods above against the dense quadratic.
+Run it on every new rule, on the device it will run on, before the rule enters a quadratic.
+Each optional method then opens more: a preconditioner speeds MINRES and `TwoPathDavidson`, and a factorization (a sparse direct solver's, through `ldiv!`) brings exact solves, counts and `DirectEigen`.
+
+```julia
+# The 1D Laplacian tridiag(−1, 2, −1), matrix-free, by broadcasts alone (so
+# that it runs on a GPU too).
+struct Laplacian1D <: Quad.OperatorRule end
+function Quad.applyOperator!(Y, ::Laplacian1D, X)
+    n = size(X, 1)
+    Y .= 2 .* X
+    view(Y, 2:n, :) .-= view(X, 1:n-1, :)
+    view(Y, 1:n-1, :) .-= view(X, 2:n, :)
+    return Y
+end
+Quad.operatorNormBound(::Laplacian1D) = 4.0   # optional: ‖R₀‖₂ ≤ 4
+# Optional: Jacobi's preconditioner |2w + d − σ|, floored, as a Diagonal.
+Quad.rulePreconditioner(::Laplacian1D, ϑ, σ) =
+    Diagonal(max.(abs.(2 .* ϑ.weight .+ ϑ.d .- σ), 1e-12))
+ϑl = Quad.DiagonalParameter(1.0, fill(0.5, 8))     # R = R₀ + 0.5I
+report = Quad.checkRule(Laplacian1D(), ϑl)
+report.passed                                 # true
+lap = Quad.Quadratic(10; b = ones(10), D = [zeros(8); 1.0; 1.0],
+                     blockSizes = [8, 2],
+                     rules = Quad.RuleTerm(1, Laplacian1D(), ϑl),
+                     couplings = Quad.PointwiseCoupling(2, 1, [1, 2], [1, 8],
+                                                        [0.2, 0.2]))
+Quad.solve(lap).status                        # :converged (by MINRES)
+Quad.definiteCheck(lap; method = Quad.TwoPathDavidson()).λ   # 0.6148…
+# (2 − 2cos(π/9) + 0.5 = 0.6206 for the rule block alone)
+```
+
+### 7.5 Rules in a Lagrangian
+
+A family whose representative carries a rule term needs nothing new: its `update!` writes the parameter, its `combine!` combines parameters with `combineParameters!` (which reads its sources before writing, so `T === Q` is safe), and every term on one block, the objective's included, shares the block's rule.
+With rule parts the direct method forms the Hessian by one solve with its columns (`hessianReport(L, k).form === :solve`), and a Lagrangian whose rules give only products takes `eigenMethod = TwoPathDavidson()` for its definite checks, which label a slot `:violated` when they find a negative eigenvalue and otherwise leave it `:unverified`: from products, a positive $\lambda$ certifies nothing.
+
+```julia
+ϑ₀ = zeros(3, 2, 2)                           # qᵢ = c₀ᵢ − Re(conj(xᵢ)(G₀x)ᵢ)
+ϑ₀[:, 1, 2] .= 0.5
+ϑ₀[:, 2, 1] .= 0.5
+c₀ = fill(0.1, 3)
+representative = Quad.Quadratic(3; c = sum(c₀), rules = Quad.RuleTerm(
+    1, port, Quad.PortParameter(ϑ₀)))         # the rule of the objective
+localUpdate!(R, r) = (R.c = sum(r .* c₀); only(R.rules).ϑ.blocks .= r .* ϑ₀; R)
+function localCombine!(T, λ, R, ν, Q)
+    T.c = λ * R.c + ν * Q.c
+    Quad.combineParameters!(only(T.rules).ϑ, [λ, ν],
+                            [only(R.rules).ϑ, only(Q.rules).ϑ])
+    return T
+end
+function localErrors!(E, x, Y)
+    E[:, 1] .= c₀ .- real.(conj.(x) .* (G₀ * x))
+    E[:, 2:end] .= .-real.(conj.(Y) .* (G₀ * Y))
+    return E
+end
+energy = Quad.ConstraintFamily(representative, localUpdate!, localCombine!,
+                               localErrors!; count = 3, label = :equality,
+                               into = [1])
+Lr = Quad.Lagrangian(qp, energy; multipliers = [0.2])
+Quad.assemble!(Lr, 1)
+Quad.solve!(Lr, 1)
+Quad.definiteCheck!(Lr, 1); Quad.definiteness(Lr, 1)    # :verified
+Quad.certificates(Lr, 1).certified            # true
+Quad.hessian!(zeros(2, 2), Lr, 1)[1, 1] > 0   # true
+Quad.hessianReport(Lr, 1).form                # :solve
 ```
