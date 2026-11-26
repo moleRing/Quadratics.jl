@@ -442,6 +442,31 @@ struct RuleReport
     passed::Bool
 end
 
+"""
+    CertificateReport
+
+What [`filteredCertificate`](@ref) found: `certified`, whether A has no
+eigenvalue at or below zero except with probability at most
+`failureProbability` over the random start; the Lanczos `estimate` of
+λ_max(h(A)) against the `threshold` growth²/2; the interval
+[`lower`, `upper`] of the filter, its `degree`, the Lanczos `steps` and the
+`products` with A; and the Rayleigh `quotient` of A at the top Ritz
+`vector` of h(A) (negative: a negative eigenvalue, certified outright).
+"""
+struct CertificateReport{TV<:AbstractVector}
+    certified::Bool
+    estimate::Float64
+    threshold::Float64
+    lower::Float64
+    upper::Float64
+    degree::Int
+    steps::Int
+    products::Int
+    failureProbability::Float64
+    quotient::Float64
+    vector::TV
+end
+
 # =============================================================================
 # 5. Quadratics (src/quadratic.jl)
 # =============================================================================

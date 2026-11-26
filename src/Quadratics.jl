@@ -57,6 +57,7 @@ include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
 include("rules/davidson.jl")        # the two-path Davidson method,
 include("rules/conformance.jl")     # and the conformance kit
+include("certificate.jl")            # the filtered one-sided certificate
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
 include("qcqp/lagrangian.jl")        # the type and its shared state,
 include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
@@ -99,6 +100,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
                RuleUnsupportedError
 #   checkRule, RuleReport (the conformance kit)         src/rules/conformance.jl
 @compat public checkRule, RuleReport
+#   filteredCertificate, CertificateReport              src/certificate.jl
+@compat public filteredCertificate, CertificateReport
 
 # The blocks of the variable.                              src/blocks.jl
 @compat public blockCount, blockRange, blockView

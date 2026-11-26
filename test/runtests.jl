@@ -42,5 +42,6 @@ JLArrays.allowscalar(false)
     include("test_ruleSolve.jl")       # the solvers with rule parts
     include("test_conformance.jl")     # the conformance kit for rules
     include("test_ruleLagrangian.jl")  # the Lagrangian with rule parts
+    include("test_certificate.jl")     # the filtered one-sided certificate
     include("test_manual.jl")          # the manual's examples
 end
