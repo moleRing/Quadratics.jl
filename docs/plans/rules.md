@@ -22,7 +22,7 @@ The plan's four routes, in its order:
 
 ## Rules and parameters
 
-- **Symbol witnesses**: witness vectors (plane waves at the extremes of the symbol of a block-Toeplitz Green function) for the bottom of the spectrum.
+- **Symbol witnesses for the photonic rules**: the hook is built (`ruleWitnesses`, 2026-11-26); what is left is a Green rule's own witnesses, plane waves at the extremes of the symbol of a block-Toeplitz Green function, for the bottom of the spectrum. On the photonic toy `TwoPathDavidson` takes 15 to 35 iterations from random starts, which bounds what a witness start can save there; with graded multipliers the low modes are local, not plane waves, so the gain is likely below that bound.
   Not $\lVert\mathbf{G}_{0}\rVert$ from the circulant symbol: dropped 2026-11-26 at the group's direction, since it helps only in cases of little interest to the group.
 - **The realified $4\times 4$ model** for real densities: the port parameter of the realified form, for which $\mathbf{A}\succeq 0$ is sufficient but not necessary (§12 of the developer notes).
 - **Rule offsets**, taken as the diagonal takes them (§2): $-(\mathbf{x} - \mathbf{o})^{\dagger}\mathbf{R}(\boldsymbol{\vartheta})(\mathbf{x} - \mathbf{o})$, so that a rule's square need not be expanded.
