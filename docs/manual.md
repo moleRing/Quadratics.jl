@@ -564,7 +564,7 @@ A rule is one of three kinds, each with what it must implement:
 - Any other `RulePart`: implement `applyRule!(Y, rule, ϑ, X)` and the parameter's protocol, `parameterSize`, `absorbsPorts`, `absorb!` and `combineParameters!` (a `RuleParameter`, with `copy` and `Adapt.adapt_structure`).
 
 `applyRule!(Y, rule, ϑ, X)` applies any rule, $\mathbf{Y} = \mathbf{R}(\boldsymbol{\vartheta})\mathbf{X}$; `ruleNormBound(rule, ϑ)` bounds $\lVert\mathbf{R}(\boldsymbol{\vartheta})\rVert_{2}$ from the rule's bounds (`operatorNormBound`, `portNormBound`; estimated from products where it gives none); `absorb!(ϑ, j, l, v)` adds $\mathbf{L}_{j}^{\dagger}\operatorname{Diagonal}(\mathbf{v})\mathbf{L}_{l}$ and its adjoint, and `combineParameters!(dest, α, sources)` forms $\sum_{t}\alpha_{t}\boldsymbol{\vartheta}_{t}$.
-Optional methods unlock more routes, each behind a trait that is false by default: `rulePreconditioner(rule, ϑ, σ)`, a positive definite $\mathbf{M}\approx\lvert\mathbf{R}(\boldsymbol{\vartheta}) - \sigma\rvert$ given as any object with `ldiv!`; and `ruleFactorization(rule, ϑ, σ)` with `hasRuleFactorization(rule) = true`, a factorization of $\mathbf{R}(\boldsymbol{\vartheta}) - \sigma$ with `ldiv!`, `ruleInertia` and `perturbedPivots` (and optionally `backwardError`).
+Optional methods unlock more routes, each behind a trait that is false by default: `rulePreconditioner(rule, ϑ, σ)`, a positive definite $\mathbf{M}\approx\lvert\mathbf{R}(\boldsymbol{\vartheta}) - \sigma\rvert$ given as any object with `ldiv!`; `ruleFactorization(rule, ϑ, σ)` with `hasRuleFactorization(rule) = true`, a factorization of $\mathbf{R}(\boldsymbol{\vartheta}) - \sigma$ with `ldiv!`, `ruleInertia` and `perturbedPivots` (and optionally `backwardError`); and `ruleWitnesses(rule, ϑ, count)`, candidate vectors for the bottom of $\mathbf{R}(\boldsymbol{\vartheta})$'s spectrum (plane waves at the extremes of a translation-invariant operator's symbol, say), from which `TwoPathDavidson` starts.
 `DenseRule(R₀)` and `DensePortRule(L₂, …)` are the reference rules: dense matrices with every optional method, each withheld on request (`factorization = false`; `preconditioner = :spectral`, `:diagonal` or `:identity`), for tests and small examples.
 
 ```julia
@@ -610,6 +610,9 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
 - `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations.
   `TwoPathDavidson(T; tolerance, maxIterations, paths, …)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`), at its own (`:blockwise`) or both (`:both`, the default).
   Its bracket is `(-Inf, λ)`: from products it certifies a negative eigenvalue, never definiteness.
+- `filteredCertificate(q; lower, upper = normBound(q), failureProbability = 1e-10)` certifies definiteness from products, with a probability: that $\mathbf{A}$ has no eigenvalue at or below zero, except with probability `failureProbability` over its random start, by Lanczos on a Chebyshev filter that is small on $[$`lower`, `upper`$]$ and large on $(-\infty, 0]$ (a `CertificateReport`; developer notes §11).
+  `lower` and `upper` are tentative, a fraction of the $\lambda$ above and the norm bound: a wrong one makes the check inconclusive, never false.
+  It costs about $1.3\sqrt{u/\ell}$ products per Lanczos step, about twenty steps, and labels nothing yet.
 - `ConjugateGradient` and `PreconditionedLanczos` work as without rules, their preconditioners taking each rule's on its rows.
 
 ```julia
@@ -625,6 +628,7 @@ rs = Quad.solve(productsOnly)
 rs.x ≈ rp.x, rs.negativeCount                 # (true, nothing)
 dp = Quad.definiteCheck(productsOnly; method = Quad.TwoPathDavidson())
 dp.λ ≈ eigmin(Symmetric(Ap)), dp.bracket[1]   # (true, -Inf)
+Quad.filteredCertificate(productsOnly; lower = dp.λ / 2).certified   # true
 ```
 
 ### 7.4 Writing a rule: `checkRule`

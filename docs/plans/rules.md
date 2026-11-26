@@ -32,8 +32,7 @@ The plan's four routes, in its order:
 
 - **The energy split of the coupled bordered system** for the Lagrangian's Hessian (§10): with rule parts the direct method takes the solve-based form (`:solve`), which can lose digits along dominant factored directions where the energy split does not; the split needs the rule block's energy $\mathbf{x}^{\dagger}(\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma)\mathbf{x}$ from the rule's solves, and its cancellation report.
 - **Counts from factorizations that perturb pivots.** Today they solve but give no count; a recount with a stricter pivot threshold, or the filtered certificate above, would give one.
-- **The package's bottom eigenvector in `TwoPathDavidson`.** The root near the package's pole is bracketed by the count of the projected matrix (§11, built 2026-11-26); what remains is the pole itself: when the bottom eigenvector of $\mathbf{A}$ is the package's own, barely coupled to the rule basis, the completed vector is ill-conditioned and the method hands over to `PreconditionedLanczos`, losing the basis.
-  Deflating the package's bottom eigenvector $\mathbf{q}_{1}$ (which `_packageLowerBound`'s check already computes) into the search space keeps the products: with $\mathbf{y} = \alpha\mathbf{q}_{1} + \mathbf{y}_{\perp}$ the projected problem has the pole only at $\lambda_{2}(\mathbf{Q})$, and $\mathbf{P}_{\perp}(\mathbf{Q} - \sigma)^{-1}\mathbf{P}_{\perp}$ stays accurate next to $\lambda_{\min}(\mathbf{Q})$, since the solve's error along $\mathbf{q}_{1}$ is projected out.
+- **A cluster at the bottom of the package in `TwoPathDavidson`.** The root near the package's pole is bracketed and the pole itself deflated (§11, built 2026-11-26), one eigenvector deep: a package whose bottom eigenvalues cluster (λ₂(Q) next to λ₁(Q)) needs a block of them deflated, and until then hands over to Lanczos.
 
 ## Experiments
 
