@@ -492,3 +492,37 @@ end
     @test only(big.rules).block == 1
     @test denseRuleA(big)[[1:6; 9:15], [1:6; 9:15]] ≈ A rtol = tolerance(T)
 end
+
+# A port rule from products that knows its port's diagonal and column norms:
+# its default preconditioner is Jacobi's, on the diagonal of R(ϑ).
+struct DiagonalKnowingPortRule{TM} <: PortRule
+    L::TM
+end
+Quadratics.portCount(::DiagonalKnowingPortRule) = 2
+Quadratics.applyPort!(Y, rule::DiagonalKnowingPortRule, j, X) =
+    multiply!(Y, rule.L, X)
+Quadratics.applyPortAdjoint!(Y, rule::DiagonalKnowingPortRule, j, X) =
+    multiply!(Y, rule.L', X)
+Quadratics.portDiagonal(rule::DiagonalKnowingPortRule, j) = diag(rule.L)
+Quadratics.portColumnNorms(rule::DiagonalKnowingPortRule, j) =
+    vec(sum(abs2, rule.L; dims = 1))
+
+@testset "port rules: Jacobi's preconditioner from the ports' diagonals" begin
+    rng = Xoshiro(405)
+    m = 7
+    L = randn(rng, ComplexF64, m, m)
+    blocks = randomPortBlocks(rng, ComplexF64, m, 2)
+    blocks[:, 2, 2] .= 0.7          # a constant ϑ₂₂: the diagonal is exact
+    ϑ = PortParameter(blocks)
+    σ = 0.3
+    d = real.(diag(denseRule(DensePortRule(L), ϑ))) .- σ
+    expected = 1 ./ max.(abs.(d), sqrt(eps()) * maximum(abs, d))
+    X = randn(rng, ComplexF64, m, 2)
+    Y = similar(X)
+    ldiv!(Y, rulePreconditioner(DiagonalKnowingPortRule(L), ϑ, σ), X)
+    @test Y ≈ expected .* X
+    # With a parameter of another kind, the identity.
+    @test rulePreconditioner(DiagonalKnowingPortRule(L),
+                             DiagonalParameter(ones(m)), σ) isa
+          Quadratics._IdentityPreconditioner
+end

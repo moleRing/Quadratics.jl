@@ -95,6 +95,24 @@ function rulePreconditioner(rule::OperatorRule, ϑ, σ)::Any
     return _jacobiPreconditioner(ϑ.weight .* diagonal .+ ϑ.d .- σ)
 end
 
+# A port rule with portDiagonal for every port: Jacobi's preconditioner on
+# the diagonal of R(ϑ), ϑ₁₁ + Σⱼ 2 Re(ϑ₁ⱼ ∘ diag(Lⱼ)) + Σⱼ ϑⱼⱼ ∘ ‖Lⱼeᵢ‖²
+# (the last exact for a constant ϑⱼⱼ, and left out without
+# portColumnNorms; the cross terms between ports j, l ≥ 2 are left out).
+function rulePreconditioner(rule::PortRule, ϑ, σ)::Any
+    ϑ isa PortParameter || return _IdentityPreconditioner()
+    r = portCount(rule)
+    diagonals = [portDiagonal(rule, j) for j in 2:r]
+    any(isnothing, diagonals) && return _IdentityPreconditioner()
+    d = real.(view(ϑ.blocks, :, 1, 1)) .+ zero(real(eltype(ϑ.blocks)))
+    for (j, Lⱼⱼ) in zip(2:r, diagonals)
+        d .+= 2 .* real.(view(ϑ.blocks, :, 1, j) .* Lⱼⱼ)
+        norms = portColumnNorms(rule, j)
+        norms === nothing || (d .+= real.(view(ϑ.blocks, :, j, j)) .* norms)
+    end
+    return _jacobiPreconditioner(d .- σ)
+end
+
 """
     hasRuleFactorization(rule)
 
@@ -175,6 +193,26 @@ needed (a power iteration of about 60 products per call, so a rule used
 often should give one).
 """
 portNormBound(::RulePart, ::Integer)::Union{Nothing, Real} = nothing
+
+"""
+    portDiagonal(rule, j)
+    portColumnNorms(rule, j)
+
+The diagonal of port Lⱼ (j ≥ 2) as a vector on the rule's device, and the
+squared norms of its columns, diag(LⱼᴴLⱼ), as a real vector; `nothing` by
+default. Optional: with `portDiagonal` for every port, the default
+[`rulePreconditioner`](@ref) of a [`PortRule`](@ref) is Jacobi's, on the
+diagonal of R(ϑ) (with `portColumnNorms`, including the ϑⱼⱼ terms, which
+the elimination of couplings on port j fills). For a translation-invariant
+Lⱼ both are constant away from the boundary, so one product with a unit
+vector at a central pixel gives them (developer notes §11).
+"""
+portDiagonal(::RulePart, ::Integer)::Union{Nothing, AbstractVector} = nothing
+
+@doc (@doc portDiagonal) portColumnNorms(::RulePart,
+                                          ::Integer)::Union{Nothing,
+                                                            AbstractVector} =
+    nothing
 
 """
     ruleWitnesses(rule, ϑ, count)
