@@ -48,9 +48,11 @@ nothing, while a negative one certifies a negative eigenvalue (to the
 rounding of one product), and on a Lagrangian's evaluation slot the label
 is `:violated` or stays `:unverified` accordingly; use
 [`DirectEigen`](@ref) with a rule that has a factorization for the
-certified bracket. The Rayleigh functional needs
-σ < λ_min(Q), which the package's counts check at every Newton step; where
-an iterate reaches the package's spectrum the method continues as
+certified bracket. Newton needs σ < λ_min(Q), which the package's counts
+check at every step; where the root lies close to the package's spectrum
+(graded multipliers put it there), the exact count of the projected
+matrix, by Haynsworth, brackets it on either side of the pole, and only if
+that does not converge does the method continue as
 [`PreconditionedLanczos`](@ref) from its best vector.
 
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
@@ -107,15 +109,16 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         H = Array(multiply(V', _denseRows(AV, side.rules)))
         H = (H + H') / 2
         CV = _denseRows(AV, side.package)
-        σ₀ = min(θ, RealT(first(hermitianEigen(H)[1])))
+        upper = min(θ, RealT(first(hermitianEigen(H)[1])))
+        σ₀ = upper
         if Qsystems !== nothing && _countBelow(Qsystems, σ₀) > 0
             belowQ === nothing &&
                 (belowQ = _packageLowerBound(Qy, method, scale, workspace))
             σ₀ = min(σ₀, belowQ)
         end
-        root = _rayleighFunctionalRoot(H, CV, Qsystems, Qy, σ₀, method, scale,
-                                       workspace)
-        if root === nothing                   # the package's spectrum: Lanczos
+        root = _rayleighFunctionalRoot(H, CV, Qsystems, Qy, σ₀, upper, method,
+                                       scale, workspace)
+        if root === nothing                   # no convergence: Lanczos
             fallback = definiteCheck(q; method = PreconditionedLanczos(
                 T; tolerance = method.tolerance),
                 warmStart = best === nothing ? nothing : best, rng, workspace)
@@ -264,38 +267,66 @@ function _productWithoutRules!(out::AbstractVecOrMat, q::Quadratic,
     return out
 end
 
-# The smallest root of g(σ) = λ_min(H − σI − CVᴴ(Q − σ)⁻¹CV) by Newton from
-# the upper bound σ₀, as (θ, c, Z) with c the unit eigenvector at θ and
-# Z = (Q − θ)⁻¹CV; nothing when an iterate is not below λ_min(Q) (by the
-# package's count, from the same bordered system as the solve). Without a
-# package side, λ_min(H).
+# The smallest root θ of g(σ) = λ_min(H − σI − CVᴴ(Q − σ)⁻¹CV), the
+# Rayleigh–Ritz value of A over V ⊕ ℂ^{n_y}, as (θ, c, Z) with c the unit
+# eigenvector at θ and Z = (Q − θ)⁻¹CV; without a package side, λ_min(H).
+# Newton converges monotonically from the right of the root while left of
+# the package's pole (g concave and decreasing there); elsewhere the root is
+# bracketed by the exact count of the projected matrix
+# P = [H CVᴴ; CV Q], which by Haynsworth is #{λ(Q) < σ} + i₋(VᴴT(σ)V) at any
+# σ off Q's spectrum, on either side of the pole: Newton from the left
+# overshoots and is taken only inside the bracket, and bisection on the count
+# does the rest (where θ lies within the package's resolution of λ_min(Q),
+# with graded multipliers, the start below the pole can lie left of θ). A
+# root is accepted only where g vanishes to the method's tolerance: at the
+# pole itself (a bottom eigenvector of A that is the package's own, barely
+# coupled to V) the count changes with Q's, g does not vanish, and the
+# completed vector is ill-conditioned, so nothing is returned and the caller
+# hands over to Lanczos (deflating the package's bottom eigenvector into the
+# search space is the cure, docs/plans/rules.md). Starts at σ₀ (left of the
+# pole), with `upper` ≥ θ; nothing if it does not converge.
 function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
-                                 σ₀::Real, method::TwoPathDavidson,
-                                 scale::Real,
+                                 σ₀::Real, upper::Real,
+                                 method::TwoPathDavidson, scale::Real,
                                  workspace::Workspace)::Union{Nothing, Tuple}
     RealT = real(eltype(H))
     if Qsystems === nothing
         values, vectors = hermitianEigen(H)
         return RealT(values[1]), vectors[:, 1], CV
     end
-    σ = RealT(σ₀)
     work = _subWorkspace(workspace, :rayleighFunctional)
-    for step in 1:100
+    resolution(σ) = method.newtonTolerance * max(abs(σ), scale)
+    vanishes(g) = abs(g) <= method.tolerance * scale
+    lo, hi = RealT(-Inf), RealT(upper)
+    σ = RealT(σ₀)
+    left = nothing             # the last point left of the root and the pole
+    for step in 1:200
         factor, compressed, σᵦ = _shifted(Qsystems, σ, work)
         system = _solvingSystem(Qsystems, factor, compressed, σᵦ, σ)
-        _inertiaCount(compressed, system) == 0 || return nothing
+        countQ = _inertiaCount(compressed, system)
         Z = similar(CV, _shiftedEltype(factor, compressed, CV))
         _shiftedSolve!(Z, factor, compressed, system, Qy, CV, false, work)
         M = H - σ * I - Array(multiply(CV', Z))
         values, vectors = hermitianEigen((M + M') / 2)
-        g, c = RealT(values[1]), vectors[:, 1]
-        Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
-        slope = -1 - RealT(norm(Zc))^2
-        σnext = σ - g / slope
-        if abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale)
-            return σ, c, Z
+        countP = countQ + count(<(0), values)
+        countP == 0 ? (lo = max(lo, σ)) : (hi = min(hi, σ))
+        if countQ == 0
+            g, c = RealT(values[1]), vectors[:, 1]
+            Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
+            σnext = σ + g / (1 + RealT(norm(Zc))^2)
+            abs(σnext - σ) <= resolution(σ) &&
+                return vanishes(g) ? (σ, c, Z) : nothing
+            countP == 0 && (left = (σ, c, Z, g))
+            if lo < σnext < hi
+                σ = σnext
+                continue
+            end
         end
-        σ = σnext
+        if hi - lo <= resolution(hi)
+            (left === nothing || !vanishes(left[4])) && return nothing
+            return left[1], left[2], left[3]
+        end
+        σ = isfinite(lo) ? (lo + hi) / 2 : hi - max(abs(hi), RealT(scale))
     end
     return nothing
 end

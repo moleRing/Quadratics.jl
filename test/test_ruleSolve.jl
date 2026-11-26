@@ -407,8 +407,8 @@ end
         below = Quadratics._packageLowerBound(Qy, method, systems.dMax,
                                               workspace)
         θ, c, Z = Quadratics._rayleighFunctionalRoot(
-            Matrix(H), CV, Qsystems, Qy, min(eigmin(H), below), method,
-            systems.dMax, workspace)
+            Matrix(H), CV, Qsystems, Qy, min(eigmin(H), below), eigmin(H),
+            method, systems.dMax, workspace)
         projected = Hermitian([H CV'; CV A[package, package]])
         @test θ ≈ eigmin(projected) rtol = 1e-12
         lifted = vcat(V, -(A[package, package] - 0.5I) \ CV)
@@ -423,8 +423,9 @@ end
 @testset "two-path Davidson: the package's spectrum, a lone rule block" begin
     rng = Xoshiro(515)
     # The wall direction on the package side: a package diagonal entry far
-    # below everything else, weakly coupled. Newton cannot start below the
-    # pole without a root, and the method continues as Lanczos, correctly.
+    # below everything else, weakly coupled, so that the bottom eigenvector
+    # is the package's own and the root sits at the pole: the method hands
+    # over to Lanczos, correctly.
     qc = ruleQuadratic(rng, Float64; kind = :operator, m = 8,
                        factorization = false, shift = 5.0,
                        couplingScale = 1e-3, groups = false)

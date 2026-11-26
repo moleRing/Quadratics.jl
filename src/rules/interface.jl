@@ -169,8 +169,8 @@ operatorDiagonal(::OperatorRule)::Union{Nothing, AbstractVector} = nothing
 
 A bound on ‖Lⱼ‖₂ for port j ≥ 2 of a rule with ports, or `nothing` (the
 default), in which case it is estimated from products where a scale is
-needed. For a block-Toeplitz Green function, the largest norm of the symbol
-of its circulant embedding is one (developer notes §11).
+needed (a power iteration of about 60 products per call, so a rule used
+often should give one).
 """
 portNormBound(::RulePart, ::Integer)::Union{Nothing, Real} = nothing
 
