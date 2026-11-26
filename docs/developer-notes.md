@@ -1140,6 +1140,7 @@ The aim that shaped every decision below: a new rule, or a new way of working wi
   A factorization that perturbed pivots (PARDISO and cuDSS do, to finish an indefinite factorization) solves, but its count is that of a nearby matrix: the direct methods then report no count rather than a wrong one.
 - **The generic methods constrain only the rule.**
   `rulePreconditioner(rule::OperatorRule, ϑ, σ)` and its kind leave the parameter and the shift untyped, so a rule's own method, on its type with any signature, is always the more specific; typing them (`ϑ::DiagonalParameter, σ::Real`) made a student's natural `rulePreconditioner(::MyRule, ϑ, σ)` ambiguous while this was built.
+  The same trap reappeared in the optional methods' defaults (`portNormBound(::RulePart, ::Integer)`, and so `portDiagonal`, `portColumnNorms`, `ruleWitnesses`) and in the generic `applyRule!` (typed `Y` and `X`, against an operator rule's own fused product), until a test with rules written as a student writes them, every argument but the rule untyped, caught it; that test (`test_rules.jl`) now guards every optional method.
 - **The reference rules.** `DenseRule` and `DensePortRule` hold dense matrices and provide every optional method (exact norms, a host eigendecomposition for the solves with a Bunch–Kaufman count for the inertia, and the preconditioners `:spectral`, the floored $\lvert\mathbf{R} - \sigma\rvert^{-1}$, `:diagonal` and `:identity`), each withheld on request, so that every route is tested against them.
 
 ### Rule terms in a quadratic

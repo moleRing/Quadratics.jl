@@ -526,3 +526,56 @@ Quadratics.portColumnNorms(rule::DiagonalKnowingPortRule, j) =
                              DiagonalParameter(ones(m)), σ) isa
           Quadratics._IdentityPreconditioner
 end
+
+# Rules whose own methods take untyped arguments, as a student writes them:
+# an operator rule with a fused product of its own, and a port rule with
+# every optional method. None may meet the generic defaults in an ambiguity.
+struct FusedOperatorRule{TM} <: OperatorRule
+    R₀::TM
+end
+Quadratics.applyOperator!(Y, rule::FusedOperatorRule, X) =
+    multiply!(Y, rule.R₀, X)
+Quadratics.applyRule!(Y, rule::FusedOperatorRule, ϑ, X) =
+    (multiply!(Y, rule.R₀, X); Y .= ϑ.weight .* Y .+ ϑ.d .* X; Y)
+Quadratics.rulePreconditioner(rule::FusedOperatorRule, ϑ, σ) =
+    Quadratics._IdentityPreconditioner()
+Quadratics.ruleWitnesses(rule::FusedOperatorRule, ϑ, count) =
+    ones(size(rule.R₀, 1), 1)
+struct UntypedPortRule{TM} <: PortRule
+    L::TM
+end
+Quadratics.portCount(rule::UntypedPortRule) = 2
+Quadratics.applyPort!(Y, rule::UntypedPortRule, j, X) = multiply!(Y, rule.L, X)
+Quadratics.applyPortAdjoint!(Y, rule::UntypedPortRule, j, X) =
+    multiply!(Y, rule.L', X)
+Quadratics.portNormBound(rule::UntypedPortRule, j) = opnorm(rule.L)
+Quadratics.portDiagonal(rule::UntypedPortRule, j) = diag(rule.L)
+Quadratics.portColumnNorms(rule::UntypedPortRule, j) =
+    vec(sum(abs2, rule.L; dims = 1))
+Quadratics.ruleWitnesses(rule::UntypedPortRule, ϑ, count) = nothing
+
+@testset "a rule's own untyped methods meet no ambiguity" begin
+    rng = Xoshiro(406)
+    m = 6
+    R₀ = randomHermitian(rng, Float64, m)
+    fused = FusedOperatorRule(R₀)
+    ϑ = DiagonalParameter(0.5, randn(rng, m))
+    X = randn(rng, m, 2)
+    @test applyRule!(similar(X), fused, ϑ, X) ≈ 0.5 .* (R₀ * X) .+ ϑ.d .* X
+    @test rulePreconditioner(fused, ϑ, 0.1) isa
+          Quadratics._IdentityPreconditioner
+    @test Quadratics.ruleWitnesses(fused, ϑ, 1) == ones(m, 1)
+    port = UntypedPortRule(randn(rng, m, m))
+    pϑ = PortParameter(randomPortBlocks(rng, Float64, m, 2))
+    @test ruleNormBound(port, pϑ) > 0
+    @test rulePreconditioner(port, pϑ, 0.1) isa
+          Quadratics._DiagonalPreconditioner
+    @test Quadratics.ruleWitnesses(port, pϑ, 2) === nothing
+    # And in a quadratic: TwoPathDavidson starts from the witness.
+    q = Quadratic(m + 2; D = vcat(zeros(m), ones(2)), blockSizes = [m, 2],
+                  rules = RuleTerm(1, fused, DiagonalParameter(1.0,
+                                                               fill(5.0, m))))
+    check = definiteCheck(q; method = TwoPathDavidson())
+    A = cat(R₀ + 5I, Matrix(1.0I, 2, 2); dims = (1, 2))
+    @test check.λ ≈ eigmin(Hermitian(A)) rtol = 1e-10
+end

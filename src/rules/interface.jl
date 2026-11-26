@@ -83,7 +83,10 @@ identity, or for an [`OperatorRule`](@ref) with [`operatorDiagonal`](@ref)
 the Jacobi preconditioner |w·diag(R₀) + d − σ|.
 """
 # The generic methods constrain only the rule, so that a rule's own method
-# (on its type, with any parameter and shift) is always the more specific.
+# (on its type, with any parameter and shift) is always the more specific:
+# so do the defaults of every optional method below (portNormBound,
+# portDiagonal, portColumnNorms, ruleWitnesses) and the generic applyRule!,
+# whose typed arguments made a rule's untyped methods ambiguous.
 function rulePreconditioner(rule::RulePart, ϑ, σ)::Any
     return _IdentityPreconditioner()
 end
@@ -192,7 +195,7 @@ default), in which case it is estimated from products where a scale is
 needed (a power iteration of about 60 products per call, so a rule used
 often should give one).
 """
-portNormBound(::RulePart, ::Integer)::Union{Nothing, Real} = nothing
+portNormBound(::RulePart, j)::Union{Nothing, Real} = nothing
 
 """
     portDiagonal(rule, j)
@@ -207,11 +210,10 @@ the elimination of couplings on port j fills). For a translation-invariant
 Lⱼ both are constant away from the boundary, so one product with a unit
 vector at a central pixel gives them (developer notes §11).
 """
-portDiagonal(::RulePart, ::Integer)::Union{Nothing, AbstractVector} = nothing
+portDiagonal(::RulePart, j)::Union{Nothing, AbstractVector} = nothing
 
 @doc (@doc portDiagonal) portColumnNorms(::RulePart,
-                                          ::Integer)::Union{Nothing,
-                                                            AbstractVector} =
+                                          j)::Union{Nothing, AbstractVector} =
     nothing
 
 """
@@ -226,8 +228,7 @@ iterations that find them, and a witness with a negative Rayleigh quotient
 on A shows a violation in the first step. They need not be accurate,
 orthonormal or eigenvectors.
 """
-ruleWitnesses(::RulePart, ϑ, count::Integer)::Union{Nothing, AbstractMatrix} =
-    nothing
+ruleWitnesses(::RulePart, ϑ, count)::Union{Nothing, AbstractMatrix} = nothing
 
 """
     ruleNormBound(rule, ϑ)
@@ -267,8 +268,7 @@ end
 
 # w·R₀X + d .* X, without the product with R₀ when the weight is zero (a term
 # of a Lagrangian whose multiplier is inactive).
-function applyRule!(Y::AbstractVecOrMat, rule::OperatorRule, ϑ,
-                    X::AbstractVecOrMat)::AbstractVecOrMat
+function applyRule!(Y, rule::OperatorRule, ϑ, X)::AbstractVecOrMat
     ϑ isa DiagonalParameter || throw(ArgumentError(
         "an OperatorRule takes a DiagonalParameter; got a " *
         "$(nameof(typeof(ϑ))) (define applyRule! for it)"))
@@ -283,8 +283,7 @@ end
 
 # Σⱼₗ Lⱼᴴ (ϑⱼₗ ∘ LₗX): the ports' values Zₗ = LₗX (Z₁ = X), then per port j
 # the pointwise combination Wⱼ = Σₗ ϑⱼₗ Zₗ, and Y = W₁ + Σⱼ LⱼᴴWⱼ.
-function applyRule!(Y::AbstractVecOrMat, rule::PortRule, ϑ,
-                    X::AbstractVecOrMat)::AbstractVecOrMat
+function applyRule!(Y, rule::PortRule, ϑ, X)::AbstractVecOrMat
     ϑ isa PortParameter || throw(ArgumentError(
         "a PortRule takes a PortParameter; got a $(nameof(typeof(ϑ))) " *
         "(define applyRule! for it)"))

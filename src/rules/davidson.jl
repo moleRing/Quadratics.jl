@@ -334,7 +334,8 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
         system = _solvingSystem(Qsystems, factor, compressed, σᵦ, σ)
         countQ = _inertiaCount(compressed, system)
         Z = similar(CV, _shiftedEltype(factor, compressed, CV))
-        _shiftedSolve!(Z, factor, compressed, system, Qy, CV, false, work)
+        _solvedOffSpectrum!(Z, factor, compressed, system, Qy, CV, work) ||
+            return nothing                 # σ on Q's spectrum, to rounding
         M = H - σ * I - Array(multiply(CV', Z))
         values, vectors = hermitianEigen((M + M') / 2)
         countP = countQ + count(<(0), values)
@@ -389,7 +390,9 @@ function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
         system = _solvingSystem(Qdsystems, factor, compressed, σᵦ, σ)
         _inertiaCount(compressed, system) == 0 || return nothing
         Z = similar(PCV, _shiftedEltype(factor, compressed, PCV))
-        _shiftedSolve!(Z, factor, compressed, system, Qd, PCV, false, work)
+        # Singular: λ_Q is a multiple eigenvalue (a cluster to deflate).
+        _solvedOffSpectrum!(Z, factor, compressed, system, Qd, PCV, work) ||
+            return nothing
         Z .-= multiply(q₁, multiply(q₁', Z))           # P⊥
         M = [H - σ * I - Array(multiply(PCV', Z))  b;
              Matrix(b')                            RealT(λQ) - σ]
@@ -405,6 +408,19 @@ function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
         σ = σnext
     end
     return nothing
+end
+
+# Z = (Q − σ)⁻¹B by the package's direct solve at the shift of `system`;
+# false, Z untouched in meaning, when Q − σ is singular there.
+function _solvedOffSpectrum!(Z::AbstractMatrix, factor, compressed, system,
+                             Qy, B::AbstractMatrix, workspace::Workspace)::Bool
+    try
+        _shiftedSolve!(Z, factor, compressed, system, Qy, B, false, workspace)
+    catch err
+        err isa SingularException || rethrow()
+        return false
+    end
+    return true
 end
 
 # The package's bottom eigenpair (q₁ as an n_y × 1 block, λ_Q), by its
