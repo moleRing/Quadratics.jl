@@ -602,14 +602,17 @@ function _directSolve!(Xout::AbstractVecOrMat, setup::_DirectSetup,
 
     # Iterative refinement, column by column, keeping only improvements. The
     # errors come from the raw q in x, so refinement also corrects the
-    # rounding of the factorization.
+    # rounding of the factorization. A rule block solved by MINRES (no
+    # factorization) takes the rule's steps of refinement.
+    inexact = setup.system isa _CoupledSystem && !setup.system.counted
     TE = promote_type(T, eltype(X))
     E = _solveErrors!(_scratch(workspace, :errors, X, TE, size(X)...), q, X,
                       Wmatrix)
     residuals = _residuals(E, X, compressed.normA, rhsNorms)
     products = size(X, 2)
     steps = 0
-    for step in 1:method.refinementSteps
+    for step in 1:(inexact ? method.ruleRefinementSteps :
+                             method.refinementSteps)
         maximum(residuals) <= eps(RealT) && break   # at the rounding level
         correction = _scratch(workspace, :correction, E,
                               _shiftedEltype(factor, compressed, E), size(E)...)
@@ -638,6 +641,9 @@ function _directSolve!(Xout::AbstractVecOrMat, setup::_DirectSetup,
         residuals = min.(residuals, candidateResiduals)
     end
     any(!isfinite, residuals) && (status = :singular)
+    inexact && status !== :singular &&
+        (status = maximum(residuals) <= method.ruleTolerance ? :converged :
+                                                              :maxIterations)
     return SolveResult(Xout, status, Float64(maximum(residuals)), steps,
                        products, nothing, negativeCount,
                        systems.factorizationError[], length(compressed.Λhost))
@@ -910,7 +916,9 @@ function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
              _factorPointwise(q, zero(RealT), method.pointwise; workspace) :
              nothing
     Minv = _diagonalPreconditioner(q, method.preconditioner, normA, factor)
-    return (; normA, factor, Minv)
+    # With rule parts, the rule rows take each rule's preconditioner.
+    rules = method.preconditioner === :diagonal ? _rulePreconditioners(q) : []
+    return (; normA, factor, Minv, rules)
 end
 
 function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
@@ -1160,6 +1168,17 @@ _blockColumns(Z::AbstractMatrix, order::Vector{Int}, a::Integer
 function _precondition!(Z::AbstractMatrix, E::AbstractMatrix,
                         setup::NamedTuple, q::Quadratic, workspace::Workspace;
                         capacity::Integer = size(E, 2))::AbstractMatrix
+    _preconditionPackage!(Z, E, setup, q, workspace; capacity)
+    isempty(setup.rules) || _preconditionRules!(Z, E, setup.rules)
+    return Z
+end
+
+# The package rows of `_precondition!` (all rows without rules).
+function _preconditionPackage!(Z::AbstractMatrix, E::AbstractMatrix,
+                               setup::NamedTuple, q::Quadratic,
+                               workspace::Workspace;
+                               capacity::Integer = size(E, 2)
+                               )::AbstractMatrix
     (; factor, Minv) = setup
     Minv === nothing && return (Z .= E)
     factor === nothing && return (Z .= Minv .* E)
@@ -1200,7 +1219,8 @@ function _preconditionedBound(q::Quadratic{T}, setup::NamedTuple,
                               workspace::Workspace)::real(T) where {T}
     RealT = real(T)
     (; normA, factor, Minv) = setup
-    (Minv === nothing ||
+    # With rule parts the preconditioner is not diagonal: no certified node.
+    (Minv === nothing || q.rules !== nothing ||
      !(eigenMethod isa Union{DirectEigen, InertiaCount})) && return zero(RealT)
     work = _subWorkspace(workspace, :preconditionedBound)
     compressed = factor === nothing ?
@@ -1323,13 +1343,15 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
             factor = _factorPointwise(q, σRun, method.pointwise; pairs,
                                       workspace)
             factorizationError = max(factorizationError, factor.backwardError)
-            F = _Congruence(q, factor, inv.(sqrt.(max.(abs.(factor.d), floor))),
-                            σRun)
+            scaling = inv.(sqrt.(max.(abs.(factor.d), floor)))
+            q.rules === nothing || _scaleRuleRows!(scaling, q)
+            F = _Congruence(q, factor, scaling, σRun)
         else
-            F = _Congruence(q, nothing,
-                            d === nothing ? nothing :
-                                inv.(sqrt.(max.(abs.(d .- σRun), floor))),
-                            σRun)
+            scaling = d === nothing ? nothing :
+                      inv.(sqrt.(max.(abs.(d .- σRun), floor)))
+            q.rules === nothing || scaling === nothing ||
+                _scaleRuleRows!(scaling, q)
+            F = _Congruence(q, nothing, scaling, σRun)
         end
 
         θ₁, x̃, Nx̃, ritzVectors, runProducts =

@@ -1,0 +1,418 @@
+# The minimal eigenpair of a quadratic with rule parts from the rules'
+# products and preconditioners (developer notes §12): generalized Davidson
+# on the rule side with the package side eliminated exactly, its directions
+# from two preconditioners. The type (TwoPathDavidson) is in src/types.jl.
+#
+# Write A = [A_xx C; Cᴴ Q] with x the rule blocks and Q the whole package
+# side (its pointwise part and the factor groups' rows there, which its own
+# direct methods solve and count), and T(σ) = A_xx − σ − C(Q − σ)⁻¹Cᴴ. For
+# σ < λ_min(Q), T is decreasing and concave (T′ ⪯ −I, T″ ⪯ 0), and for a
+# rule-side orthonormal basis V the smallest root θ of
+# g(σ) = λ_min(VᴴT(σ)V) is the Rayleigh–Ritz value of A over V ⊕ ℂ^{n_y}:
+# the package side is always fully in the search space (Voss and Werner's
+# Rayleigh functional; the projection step of nonlinear Arnoldi). Newton from
+# an upper bound decreases to θ, with g′(σ) = −‖ũ‖² for the completed Ritz
+# vector ũ = (u_x, −(Q − σ)⁻¹Cᴴu_x). ũ's residual has zero package rows, and
+# its rule rows give the directions.
+
+"""
+    TwoPathDavidson(T = Float64; tolerance, maxIterations, blockSize,
+                    basisSize, restartSize, paths, couplingCorrection,
+                    newtonTolerance, smallDiagonal, coreTolerance,
+                    pointwise)
+
+The minimum eigenvalue of A and its eigenvector for a quadratic with rule
+parts, from the rules' products and preconditioners alone (developer notes
+§12): generalized Davidson on the rule blocks, with the package side (the
+other blocks, their couplings and the factor groups' rows there) eliminated
+exactly by its direct methods. For a rule-side basis V, the extraction is the
+smallest root θ of λ_min(VᴴT(σ)V) = 0, T(σ) = A_xx − σ − C(Q − σ)⁻¹Cᴴ, found
+by Newton from an upper bound: the Rayleigh–Ritz value of A over V ⊕ ℂ^{n_y},
+at k package solves per Newton step. The completed Ritz vector's residual has
+zero package rows, and its rule rows r_x give up to two directions per step,
+by the two paths of `paths`:
+
+- `:reduced` (path 1): the rule's [`rulePreconditioner`](@ref) at its reduced
+  parameter ϑ_eff(θ), the package side's pointwise part eliminated into it as
+  in the direct methods;
+- `:blockwise` (path 2): the rule's preconditioner at its own parameter, and
+  with `couplingCorrection` its first coupling correction,
+  M⁻¹r_x + M⁻¹C(Q − θ)⁻¹CᴴM⁻¹r_x;
+- `:both` (the default): both, so that the extraction is never worse than
+  either path alone.
+
+λ is the Rayleigh quotient of the returned vector, from a product with A,
+and the residual is measured against it. Products cannot certify that
+nothing lies lower: `bracket` is (−Inf, λ), so a positive λ verifies
+nothing, while a negative one certifies a negative eigenvalue (to the
+rounding of one product); use [`DirectEigen`](@ref) with a rule that has a
+factorization for the certified bracket. The Rayleigh functional needs
+σ < λ_min(Q), which the package's counts check at every Newton step; where
+an iterate reaches the package's spectrum the method continues as
+[`PreconditionedLanczos`](@ref) from its best vector.
+
+Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
+‖Aw − λw‖/‖A‖), `maxIterations = 200` (outer iterations), `blockSize = 2`
+(the start, from the warm start's rule rows and random vectors),
+`basisSize = 30` and `restartSize = 4` (restarts keep the lowest Ritz vectors
+of the projected T(θ)), `couplingCorrection = true`, `newtonTolerance = 10ε`
+(relative to max(|σ|, the scale of A's diagonal)), and the options of the
+package's direct solves, `smallDiagonal = √ε`, `coreTolerance = 100ε` and
+`pointwise = PointwiseFactorization()`.
+"""
+TwoPathDavidson(T::Type{<:Number} = Float64;
+                tolerance = eps(real(T))^(2 / 3), maxIterations = 200,
+                blockSize = 2, basisSize = 30, restartSize = 4,
+                paths = :both, couplingCorrection = true,
+                newtonTolerance = 10 * eps(real(T)),
+                smallDiagonal = sqrt(eps(real(T))),
+                coreTolerance = 100 * eps(real(T)),
+                pointwise = PointwiseFactorization())::TwoPathDavidson =
+    TwoPathDavidson(tolerance, maxIterations, blockSize, basisSize,
+                    restartSize, paths, couplingCorrection, newtonTolerance,
+                    smallDiagonal, coreTolerance, pointwise)
+
+function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
+                        rng, workspace::Workspace)::EigenResult where {T}
+    RealT = real(T)
+    q.rules === nothing && throw(ArgumentError(
+        "TwoPathDavidson is for quadratics with rule parts; use DirectEigen " *
+        "or PreconditionedLanczos"))
+    _checkComposable(q, "TwoPathDavidson")
+    normA = normBound(q)
+    target = method.tolerance * normA
+    systems = _ShiftedSystems(q, method, workspace)
+    side = _ruleSide(q, systems.rules)
+    Qy = side.ny > 0 ? _packageQuadratic(q) : nothing
+    Qsystems = Qy === nothing ? nothing :
+               _ShiftedSystems(Qy, method,
+                               _subWorkspace(workspace, :davidsonPackage))
+    scale = systems.dMax
+
+    V = _davidsonStart(q, side, method.blockSize, warmStart, rng)
+    AV = _embeddedProducts(q, side, V)
+    products = size(V, 2)
+    θ = RealT(Inf)
+    # A certified lower bound on λ_min(Q) (count 0 there), found once when an
+    # upper bound lies in the package's spectrum: Newton starts there, below
+    # the pole of (Q − σ)⁻¹.
+    belowQ = nothing
+    best = nothing
+    status = :maxIterations
+    iterations = 0
+    while iterations < method.maxIterations
+        iterations += 1
+        H = Array(multiply(V', _denseRows(AV, side.rules)))
+        H = (H + H') / 2
+        CV = _denseRows(AV, side.package)
+        σ₀ = min(θ, RealT(first(hermitianEigen(H)[1])))
+        if Qsystems !== nothing && _countBelow(Qsystems, σ₀) > 0
+            belowQ === nothing &&
+                (belowQ = _packageLowerBound(Qy, method, scale, workspace))
+            σ₀ = min(σ₀, belowQ)
+        end
+        root = _rayleighFunctionalRoot(H, CV, Qsystems, Qy, σ₀, method, scale,
+                                       workspace)
+        if root === nothing                   # the package's spectrum: Lanczos
+            fallback = definiteCheck(q; method = PreconditionedLanczos(
+                T; tolerance = method.tolerance),
+                warmStart = best === nothing ? nothing : best, rng, workspace)
+            return EigenResult(fallback.λ, fallback.w, fallback.residual,
+                               fallback.status, iterations + fallback.iterations,
+                               products + fallback.products, nothing,
+                               max(fallback.factorizationError,
+                                   _davidsonError(systems, Qsystems)),
+                               nothing, fallback.bracket)
+        end
+        θ, c, Z = root
+        # The completed Ritz vector and its product, from the stored products
+        # (A u_x) and one product without the rule terms (A u_y).
+        u, Au = _completedVector(q, side, V, AV, c, Z)
+        ρ = _rayleighQuotient(u, Au)
+        r = Au .- ρ .* u
+        best = u
+        if norm(r) <= target
+            # Confirmed with a fresh product, which the reported λ uses.
+            Au = applyA(q, u)
+            products += 1
+            norm(Au .- _rayleighQuotient(u, Au) .* u) <= target &&
+                (status = :converged; break)
+            r = Au .- _rayleighQuotient(u, Au) .* u
+        end
+        directions = _davidsonDirections(method, q, systems, side, Qsystems,
+                                         Qy, _denseRows(r, side.rules), θ,
+                                         workspace)
+        if size(V, 2) + size(directions, 2) > method.basisSize
+            V, AV = _davidsonRestart(V, AV, H, CV, Z, θ, method.restartSize)
+        end
+        new = _orthonormalize(_projectOut(directions, V))
+        if size(new, 2) == 0
+            status = :stagnated
+            break
+        end
+        V = hcat(V, new)
+        AV = hcat(AV, _embeddedProducts(q, side, new))
+        products += size(new, 2)
+    end
+    Aw = applyA(q, best)
+    λ = _rayleighQuotient(best, Aw)
+    residual = normA > 0 ? Float64(norm(Aw .- λ .* best) / normA) : 0.0
+    status === :stagnated && residual <= method.tolerance &&
+        (status = :converged)
+    return EigenResult(λ, vec(best), residual, status, iterations,
+                       products + 1, nothing,
+                       _davidsonError(systems, Qsystems), nothing,
+                       (RealT(-Inf), λ))
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# The rule side and the package side of q: their rows in the flat x (index
+# sets on the device), their sizes, and each rule block's rows within the
+# rule side.
+function _ruleSide(q::Quadratic, base::_RuleBase)::NamedTuple
+    ruleRows = reduce(vcat, (collect(rows) for rows in base.rows))
+    packageRows = setdiff(1:q.n, ruleRows)
+    like = _prototype(q)
+    positions = UnitRange{Int}[]
+    start = 0
+    for rows in base.rows
+        push!(positions, start+1:start+length(rows))
+        start += length(rows)
+    end
+    return (rules = _indexSet(like, ruleRows),
+            package = _indexSet(like, packageRows), nx = length(ruleRows),
+            ny = length(packageRows), positions)
+end
+
+# The package side of q as a quadratic of its own: its blocks' diagonal and
+# couplings, and each factor group's rows on them (support and rows
+# restricted; offsets and cores unchanged). Its A is Q.
+function _packageQuadratic(q::Quadratic{T})::Quadratic where {T}
+    structure = q.ruleStructure
+    packageBlocks = findall(==(0), structure.ruleOf)
+    newIndex = zeros(Int, blockCount(q.layout))
+    newIndex[packageBlocks] .= eachindex(packageBlocks)
+    rows = _indexSet(_prototype(q), _globalRows(q.layout, packageBlocks))
+    D = q.D === nothing ? nothing : q.D.diag[rows]
+    couplings = [(x = q.couplings[c];
+                  PointwiseCoupling(newIndex[x.k], newIndex[x.l], x.rows,
+                                    x.cols, x.ξ))
+                 for c in structure.packageCouplings]
+    groups = LowRank[]
+    for group in something(q.lowRank, ())
+        kept = filter(k -> structure.ruleOf[k] == 0, group.support)
+        isempty(kept) && continue
+        start, _ = _stackingStarts(q.layout.sizes, group.support)
+        local₀ = reduce(vcat, (collect(start[k]+1:start[k]+q.layout.sizes[k])
+                               for k in kept))
+        U = group.U[_indexSet(group.U, local₀), :]
+        push!(groups, LowRank{T}(U, group.β, group.C;
+                                 support = newIndex[kept]))
+    end
+    return Quadratic{T}(length(_globalRows(q.layout, packageBlocks));
+                        D, lowRank = isempty(groups) ? nothing : groups,
+                        couplings = isempty(couplings) ? nothing : couplings,
+                        blockSizes = q.layout.sizes[packageBlocks],
+                        completeSquares = false)
+end
+
+# The start: the warm start's rule rows, filled up with random vectors to the
+# block size, orthonormal (nx × b).
+function _davidsonStart(q::Quadratic{T}, side, blockSize, warmStart,
+                        rng)::AbstractMatrix where {T}
+    proto = _prototype(q)
+    target = min(blockSize, side.nx)
+    X = warmStart === nothing ? _zerosLike(proto, T, side.nx, 0) :
+        _orthonormalize(_copyAs(T, _denseRows(_asMatrix(warmStart),
+                                              side.rules)))
+    size(X, 2) > target && (X = X[:, 1:target])
+    for attempt in 1:5
+        size(X, 2) >= target && break
+        X = hcat(X, _orthonormalize(_projectOut(
+            _randomBlock(rng, proto, T, side.nx, target - size(X, 2)), X)))
+    end
+    return X
+end
+
+# A·embed(V) for a rule-side block V: the full products (one rule product
+# per column), whose rule rows are A_xx V and package rows CᴴV.
+function _embeddedProducts(q::Quadratic{T}, side,
+                           V::AbstractMatrix)::AbstractMatrix where {T}
+    X = fill!(similar(V, T, q.n, size(V, 2)), 0)
+    _rowView(X, side.rules) .= V
+    return applyA(q, X)
+end
+
+# out = (A − the rule terms)·V: the products without any rule term's R(ϑ)
+# (the couplings on rule ports stay), for the coupling blocks C and Cᴴ.
+function _productWithoutRules!(out::AbstractVecOrMat, q::Quadratic,
+                               V::AbstractVecOrMat)::AbstractVecOrMat
+    q.D === nothing ? fill!(out, 0) : (out .= q.D.diag .* V)
+    q.couplings === nothing || _applyCouplings!(out, q, V)
+    for group in something(q.lowRank, ())
+        _addFactorProduct!(out, q.layout, group,
+                           multiply(group.C, _measure(q.layout, group, V)),
+                           true)
+    end
+    _applyPortCouplings!(out, q, V, true)
+    return out
+end
+
+# The smallest root of g(σ) = λ_min(H − σI − CVᴴ(Q − σ)⁻¹CV) by Newton from
+# the upper bound σ₀, as (θ, c, Z) with c the unit eigenvector at θ and
+# Z = (Q − θ)⁻¹CV; nothing when an iterate is not below λ_min(Q) (by the
+# package's count, from the same bordered system as the solve). Without a
+# package side, λ_min(H).
+function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
+                                 σ₀::Real, method::TwoPathDavidson,
+                                 scale::Real,
+                                 workspace::Workspace)::Union{Nothing, Tuple}
+    RealT = real(eltype(H))
+    if Qsystems === nothing
+        values, vectors = hermitianEigen(H)
+        return RealT(values[1]), vectors[:, 1], CV
+    end
+    σ = RealT(σ₀)
+    work = _subWorkspace(workspace, :rayleighFunctional)
+    for step in 1:100
+        factor, compressed, σᵦ = _shifted(Qsystems, σ, work)
+        system = _solvingSystem(Qsystems, factor, compressed, σᵦ, σ)
+        _inertiaCount(compressed, system) == 0 || return nothing
+        Z = similar(CV, _shiftedEltype(factor, compressed, CV))
+        _shiftedSolve!(Z, factor, compressed, system, Qy, CV, false, work)
+        M = H - σ * I - Array(multiply(CV', Z))
+        values, vectors = hermitianEigen((M + M') / 2)
+        g, c = RealT(values[1]), vectors[:, 1]
+        Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
+        slope = -1 - RealT(norm(Zc))^2
+        σnext = σ - g / slope
+        if abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale)
+            return σ, c, Z
+        end
+        σ = σnext
+    end
+    return nothing
+end
+
+# A start for Newton below λ_min(Q): the lower end of the package's
+# bisection bracket (count 0 there; by its direct method to a relative 10⁻⁸),
+# moved down by the bracket's width and 10⁻⁶ of the scale, since the lower
+# end can lie within rounding of λ_min(Q), where Q − σ is singular to working
+# precision and the solves with it are noise. Not a certificate of anything
+# reported.
+function _packageLowerBound(Qy::Quadratic{T}, method::TwoPathDavidson,
+                            scale::Real,
+                            workspace::Workspace)::real(T) where {T}
+    RealT = real(T)
+    check = definiteCheck(Qy; method = DirectEigen(
+        T; tolerance = max(1e-8, 4 * eps(RealT)),
+        smallDiagonal = method.smallDiagonal,
+        coreTolerance = method.coreTolerance, pointwise = method.pointwise),
+        workspace = _subWorkspace(workspace, :davidsonPackageBound))
+    lo, hi = RealT.(check.bracket)
+    return lo - max(hi - lo, RealT(1e-6) * max(abs(lo), RealT(scale)))
+end
+
+# The completed Ritz vector ũ = (V c, −Z c), unit, and its product
+# A ũ = AV c + (A without rules)·(0, −Z c).
+function _completedVector(q::Quadratic{T}, side, V, AV, c,
+                          Z)::Tuple where {T}
+    coefficients = _onDeviceOf(V, reshape(c, :, 1))
+    u = fill!(similar(AV, promote_type(T, eltype(c)), q.n, 1), 0)
+    _rowView(u, side.rules) .= multiply(V, coefficients)
+    Au = multiply(AV, coefficients)
+    if side.ny > 0
+        uy = fill!(similar(u), 0)
+        _rowView(uy, side.package) .= .-multiply(Z, coefficients)
+        u .+= uy
+        Au .+= _productWithoutRules!(similar(u), q, uy)
+    end
+    ν = norm(u)
+    return u ./ ν, Au ./ ν
+end
+
+# The directions of one step from the rule rows r_x of the residual, by the
+# paths of the method, block by block of the rule side (nx × at most 2).
+function _davidsonDirections(method::TwoPathDavidson, q::Quadratic{T},
+                             systems, side, Qsystems, Qy, rx, θ,
+                             workspace::Workspace)::AbstractMatrix where {T}
+    directions = similar(rx, T, side.nx, 0)
+    if method.paths in (:both, :reduced)
+        reduced = _reducedParameters(systems, θ,
+                                     _subWorkspace(workspace, :davidsonReduced))
+        directions = hcat(directions, _blockwisePreconditioned(
+            q, side, rx, θ, r -> reduced[r]))
+    end
+    if method.paths in (:both, :blockwise)
+        own(r) = (ϑ = copy(q.rules[r].ϑ);
+                  q.D === nothing ||
+                      absorb!(ϑ, 1, 1, q.D.diag[blockRange(q.layout,
+                                                           q.rules[r].block)]);
+                  ϑ)
+        parameters = [own(r) for r in eachindex(q.rules)]
+        t = _blockwisePreconditioned(q, side, rx, θ, r -> parameters[r])
+        if method.couplingCorrection && Qsystems !== nothing
+            correction = _couplingCorrection(q, side, Qsystems, Qy, t, θ,
+                                             workspace)
+            correction === nothing ||
+                (t = t .+ _blockwisePreconditioned(q, side, correction, θ,
+                                                   r -> parameters[r]))
+        end
+        directions = hcat(directions, t)
+    end
+    return directions
+end
+
+# M⁻¹X block by block of the rule side, each rule's preconditioner at the
+# parameter `parameter(r)` and the shift θ.
+function _blockwisePreconditioned(q::Quadratic, side, X::AbstractMatrix, θ,
+                                  parameter)::AbstractMatrix
+    out = similar(X)
+    for (r, term) in enumerate(q.rules)
+        positions = side.positions[r]
+        M = rulePreconditioner(term.rule, parameter(r), θ)
+        block = similar(X, length(positions), size(X, 2))
+        ldiv!(block, M, copy(view(X, positions, :)))
+        view(out, positions, :) .= block
+    end
+    return out
+end
+
+# C(Q − θ)⁻¹Cᴴt for a rule-side block t (the rule rows of the products
+# without rule terms around a package solve at θ); nothing when θ is not
+# below λ_min(Q).
+function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
+                             workspace::Workspace
+                             )::Union{Nothing, AbstractMatrix} where {T}
+    X = fill!(similar(t, T, q.n, size(t, 2)), 0)
+    _rowView(X, side.rules) .= t
+    CHt = _denseRows(_productWithoutRules!(similar(X), q, X), side.package)
+    work = _subWorkspace(workspace, :couplingCorrection)
+    factor, compressed, σᵦ = _shifted(Qsystems, θ, work)
+    system = _solvingSystem(Qsystems, factor, compressed, σᵦ, θ)
+    _inertiaCount(compressed, system) == 0 || return nothing
+    Z = similar(CHt, _shiftedEltype(factor, compressed, CHt))
+    _shiftedSolve!(Z, factor, compressed, system, Qy, copy(CHt), false, work)
+    Y = fill!(similar(X), 0)
+    _rowView(Y, side.package) .= Z
+    return copy(_denseRows(_productWithoutRules!(similar(Y), q, Y),
+                           side.rules))
+end
+
+# A restart: the restartSize lowest eigenvectors of the projected T(θ),
+# H − θI − CVᴴZ, rotate the basis and its products.
+function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize)::Tuple
+    M = H - θ * I - (size(Z, 1) == 0 ? zero(H) : Array(multiply(CV', Z)))
+    _, vectors = hermitianEigen((M + M') / 2)
+    keep = _onDeviceOf(V, vectors[:, 1:min(restartSize, size(vectors, 2))])
+    return multiply(V, keep), multiply(AV, keep)
+end
+
+# The largest backward error of the factorizations the method used: the
+# package's (its pointwise part's, in the solves at the Newton shifts).
+_davidsonError(systems, Qsystems)::Float64 =
+    max(systems.factorizationError[],
+        Qsystems === nothing ? 0.0 : Qsystems.factorizationError[])

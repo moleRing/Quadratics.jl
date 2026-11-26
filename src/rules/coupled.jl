@@ -39,7 +39,11 @@ function _ruleShiftedSystems(q::Quadratic{T}, method,
     RealT = real(T)
     _checkComposable(q, "the direct methods")
     for term in q.rules
-        hasRuleFactorization(term.rule) || throw(RuleUnsupportedError(
+        # The direct solve takes a rule without a factorization through
+        # MINRES (src/rules/iterative.jl); the counting methods cannot.
+        (!(method isa Union{DirectEigen, InertiaCount}) ||
+         hasRuleFactorization(term.rule)) ||
+            throw(RuleUnsupportedError(
             nameof(typeof(method)) |> string,
             "the rule on block $(term.block) " *
             "($(nameof(typeof(term.rule)))) provides no factorization; the " *
@@ -199,19 +203,12 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
 
     blocks = map(enumerate(q.rules)) do (r, term)
         rows = base.rows[r]
-        columns = [c for (c, (rr, _)) in enumerate(base.columnOf) if rr == r]
-        ports = [port for (rr, port) in base.columnOf if rr == r]
+        columns, ports = _ruleColumns(base, r)
         K = q.ruleStructure.touching[r]
-        # ϑ_eff: the block's rows of D, then each Schur update.
-        ϑ = copy(term.ϑ)
-        base.diagonals === nothing || absorb!(ϑ, 1, 1, base.diagonals[r])
-        for (j, l) in q.ruleStructure.portPairs[r]
-            cj, cl = columns[findfirst(==(j), ports)],
-                     columns[findfirst(==(l), ports)]
-            absorb!(ϑ, j, l, _pixelSums(K, view(Vpad, :, cj),
-                                        view(Vpad, :, cl), inverse, -1))
-        end
-        F = ruleFactorization(term.rule, ϑ, σ)
+        ϑ = _reducedParameter(q, base, r, Vpad, inverse)
+        F = hasRuleFactorization(term.rule) ?
+            ruleFactorization(term.rule, ϑ, σ) :
+            _krylovRuleSolve(term.rule, ϑ, σ, systems.method)
         # W = [Φᴴ Ξ̃_S, U_x − Φᴴ Ξ̃_S̄ D_S̄⁻¹ Ũ_S̄].
         TW = promote_type(T, TU, eltype(Vpad))
         W = fill!(_scratch(workspace, (:ruleBorder, r),
@@ -248,15 +245,17 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
     end
     equilibration = _equilibration(B)
     B .= equilibration .* B .* transpose(equilibration)
-    negativeRules = sum(block -> ruleInertia(block.factorization)[2], blocks;
-                        init = 0)
+    counted = !any(block -> block.factorization isa _KrylovRuleSolve,
+                   blocks)
+    negativeRules = !counted ? 0 :
+        sum(block -> ruleInertia(block.factorization)[2], blocks; init = 0)
     perturbed = sum(block -> perturbedPivots(block.factorization), blocks;
                     init = 0)
     error = maximum(block -> _ruleSolveError(q, block, σ), blocks;
                     init = 0.0)
     systems.factorizationError[] = max(systems.factorizationError[], error)
     return _CoupledSystem(package, part, blocks, Vpad, B, equilibration,
-                          negativeRules, perturbed)
+                          negativeRules, perturbed, counted)
 end
 
 # The direct solve's setup with rule parts (`_directSetup`): the coupled
@@ -269,7 +268,7 @@ function _ruleDirectSetup(method::DirectSolve, systems::_ShiftedSystems,
     RealT = real(eltype(systems.q))
     system = _coupledSystem(systems, factor, compressed, zero(RealT),
                             zero(RealT), systems.workspace)
-    if system.perturbed > 0
+    if !system.counted || system.perturbed > 0
         negativeCount, status = nothing, :converged
     else
         negativeCount = _inertiaCount(compressed, system)
@@ -308,6 +307,57 @@ function _ruleBracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     return RealT(lo), RealT(hi)
 end
 
+# The columns of the coupling vectors that are rule r's, and their ports.
+function _ruleColumns(base::_RuleBase, r::Integer)::Tuple
+    columns = [c for (c, (rr, _)) in enumerate(base.columnOf) if rr == r]
+    ports = [port for (rr, port) in base.columnOf if rr == r]
+    return columns, ports
+end
+
+# The reduced parameter ϑ_eff of rule r: its parameter with its block's rows
+# of D and, for each pair of ports (j, l) the eliminations touch, the Schur
+# update −Ξ̃ⱼ D_S̄⁻¹ Ξ̃ₗᴴ per pixel, from the padded coupling vectors in the
+# factor basis and the padded inverse diagonal (0 on S and the rule rows).
+function _reducedParameter(q::Quadratic, base::_RuleBase, r::Integer, Vpad,
+                           inverse)
+    term = q.rules[r]
+    columns, ports = _ruleColumns(base, r)
+    K = q.ruleStructure.touching[r]
+    ϑ = copy(term.ϑ)
+    base.diagonals === nothing || absorb!(ϑ, 1, 1, base.diagonals[r])
+    for (j, l) in q.ruleStructure.portPairs[r]
+        cj, cl = columns[findfirst(==(j), ports)],
+                 columns[findfirst(==(l), ports)]
+        absorb!(ϑ, j, l, _pixelSums(K, view(Vpad, :, cj), view(Vpad, :, cl),
+                                    inverse, -1))
+    end
+    return ϑ
+end
+
+# The reduced parameters of every rule block at the shift σ, without the
+# rules' factorizations or the border: what the two-path Davidson's
+# reduced-operator preconditioner takes (src/rules/davidson.jl).
+function _reducedParameters(systems::_ShiftedSystems, σ,
+                            workspace::Workspace)::Vector
+    (; q) = systems
+    base = systems.rules
+    RealT = real(eltype(q))
+    factor, compressed, σᵦ = _shiftedRules(systems, σ, workspace)
+    part = _partition(compressed, σᵦ, _packageThreshold(systems))
+    inverseDiagonal = ifelse.(part.small, zero(RealT),
+                              inv.(compressed.d .- RealT(σᵦ)))
+    inverse = _padded(workspace, :reducedInverse, inverseDiagonal)
+    V = base.couplingColumns
+    if factor !== nothing && size(V, 2) > 0
+        V = _transform!(_scratch(workspace, :reducedVectors, V,
+                                 _transformEltype(factor, V), size(V)...),
+                        factor, q.pointwise, V, :inverse, workspace)
+    end
+    Vpad = _padded(workspace, :reducedVectorsPadded, V)
+    return [_reducedParameter(q, base, r, Vpad, inverse)
+            for r in eachindex(q.rules)]
+end
+
 # The number of eigenvalues of A below the shift of a coupled system, by
 # Haynsworth: the package's negative pivots on S̄, the rules' negative
 # eigenvalues at their reduced parameters, those of B, less i₊(Λ). A count
@@ -315,6 +365,9 @@ end
 # certifies nothing: it throws.
 function _inertiaCount(compressed::_Compressed,
                        system::_CoupledSystem)::Int
+    system.counted || throw(RuleUnsupportedError(
+        "counts", "a rule block solved by MINRES (its rule has no " *
+        "factorization) gives no count"))
     system.perturbed == 0 || throw(RuleUnsupportedError(
         "counts", "a rule's factorization perturbed $(system.perturbed) " *
         "pivots, so its inertia is that of a nearby matrix and certifies " *

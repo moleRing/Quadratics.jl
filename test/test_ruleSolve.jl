@@ -273,3 +273,172 @@ end
     @test_throws RuleUnsupportedError definiteCheck(perturbing;
                                                     method = InertiaCount())
 end
+
+# =============================================================================
+# Rules without a factorization
+# =============================================================================
+
+
+@testset "preconditioned MINRES on indefinite systems: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(510)
+    m = 30
+    # An indefinite Hermitian matrix with a spread spectrum, and the spectral
+    # absolute value of a perturbation of it as the preconditioner.
+    Qm = Matrix(qr(rnd(rng, T, m, m)).Q)
+    values = vcat(-(10.0 .^ range(-1, 2; length = 10)), 10.0 .^ range(-1, 3;
+                                                                    length = 20))
+    A = Qm * Diagonal(real(T).(values)) * Qm'
+    A = (A + A') / 2
+    apply!(Y, X) = (Y .= B.to(A) * X)
+    Bm = rnd(rng, T, m, 3)
+    for preconditioner in (Quadratics._IdentityPreconditioner(),
+                           Quadratics._jacobiPreconditioner(B.to(real.(diag(A)))))
+        X = B.to(zeros(T, m, 3))
+        iterations, converged = Quadratics._minres!(
+            X, apply!, preconditioner, B.to(Bm); tolerance = 1e-10,
+            maxIterations = 200)
+        @test converged
+        @test norm(A * Array(X) - Bm) <= 1e-8 * norm(Bm) * cond(A)^0
+        @test Array(X) ≈ A \ Bm rtol = 1e-6
+    end
+    # A zero column stays zero; a column met exactly stops at once.
+    Bz = hcat(Bm[:, 1], zeros(T, m))
+    X = B.to(zeros(T, m, 2))
+    Quadratics._minres!(X, apply!, Quadratics._IdentityPreconditioner(),
+                        B.to(Bz); tolerance = 1e-12, maxIterations = 100)
+    @test all(iszero, Array(X)[:, 2])
+end
+
+@testset "elimination solve without a factorization: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(511)
+    for shape in RULE_SHAPES[[1, 3, 4, 5]],
+        preconditioner in (:spectral, :diagonal, :identity), shift in (0.0, 6.0)
+        qc = ruleQuadratic(rng, T; shape..., factorization = false,
+                           preconditioner, shift)
+        q = onBackend(B, qc)
+        A = denseRuleA(qc)
+        r = solve(q)
+        @test Array(r.x) ≈ A \ denseLinear(qc) rtol = 1e5 * eps(real(T))
+        @test r.negativeCount === nothing && r.status === :converged
+        @test r.residual <= 10 * eps(real(T))
+        W = rnd(rng, T, qc.n, 2)
+        fields = solve(q, B.to(W))
+        @test Array(fields.x) ≈ A \ W rtol = 1e5 * eps(real(T))
+    end
+    # A MINRES that cannot reach its tolerance in its iterations reports it.
+    qc = ruleQuadratic(rng, T; kind = :operator, m = 20, factorization = false,
+                       preconditioner = :identity)
+    r = solve(onBackend(B, qc);
+              method = DirectSolve(T; ruleIterations = 1,
+                                   ruleRefinementSteps = 1))
+    @test r.status === :maxIterations && r.residual > eps(real(T))
+end
+
+@testset "conjugate gradients and Lanczos with rule parts: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(512)
+    for shape in RULE_SHAPES[[1, 3, 4]]
+        qc = ruleQuadratic(rng, T; shape..., factorization = false,
+                           preconditioner = :diagonal, shift = 10.0)
+        q = onBackend(B, qc)
+        A = denseRuleA(qc)
+        values = real.(eigvals(Hermitian(ComplexF64.(A))))
+        if minimum(values) > 0
+            cg = solve(q; method = ConjugateGradient(T; tolerance = 1e-12))
+            @test cg.status === :converged
+            @test Array(cg.x) ≈ A \ denseLinear(qc) rtol = 1e-9
+        end
+        lanczos = definiteCheck(q; method = PreconditionedLanczos(T))
+        @test lanczos.status === :converged
+        @test abs(lanczos.λ - minimum(values)) <=
+              1e-9 * max(abs(minimum(values)), 1)
+        @test lanczos.bracket[1] <= minimum(values) + 1e-9
+    end
+end
+
+@testset "two-path Davidson: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(513)
+    tolerance = real(T) <: Union{Float32, Float64} ? 1e-10 : 1e-14
+    for shape in RULE_SHAPES, shift in (0.0, 8.0),
+        paths in (:both, :reduced, :blockwise)
+        qc = ruleQuadratic(rng, T; shape..., m = 10, factorization = false,
+                           preconditioner = :diagonal, shift)
+        q = onBackend(B, qc)
+        A = denseRuleA(qc)
+        values = real(T) <: Union{Float32, Float64} ?
+                 real.(eigvals(Hermitian(A))) :
+                 hermitianEigen(JuliaBackend(), A)[1]
+        λmin = minimum(values)
+        check = definiteCheck(q; method = TwoPathDavidson(T; tolerance,
+                                                          paths))
+        @test check.status === :converged
+        @test abs(check.λ - λmin) <= 1e2 * tolerance * opnorm(A)
+        @test check.residual <= tolerance
+        @test check.bracket == (-Inf, check.λ)
+        w = Array(check.w)
+        @test norm(w) ≈ 1
+        @test norm(A * w - check.λ * w) <= 10 * tolerance * opnorm(A)
+    end
+end
+
+@testset "two-path Davidson: the Rayleigh functional's root" begin
+    # The smallest root of λ_min(VᴴT(σ)V) is the Rayleigh–Ritz value of A over
+    # V ⊕ ℂ^{n_y}, and never above that of the vectors lifted at any shift.
+    rng = Xoshiro(514)
+    for shape in RULE_SHAPES[[2, 3, 4]], trial in 1:3
+        q = ruleQuadratic(rng, Float64; shape..., m = 10, shift = 4.0)
+        A = denseRuleA(q)
+        method = TwoPathDavidson()
+        workspace = Workspace()
+        systems = Quadratics._ShiftedSystems(q, method, workspace)
+        side = Quadratics._ruleSide(q, systems.rules)
+        Qy = Quadratics._packageQuadratic(q)
+        rows, package = Array(side.rules), Array(side.package)
+        @test denseRuleA(Qy) ≈ A[package, package]
+        Qsystems = Quadratics._ShiftedSystems(Qy, method, Workspace())
+        V = Matrix(qr(randn(rng, side.nx, 3)).Q)
+        AV = Quadratics._embeddedProducts(q, side, V)
+        H = Hermitian(V' * AV[rows, :])
+        CV = AV[package, :]
+        below = Quadratics._packageLowerBound(Qy, method, systems.dMax,
+                                              workspace)
+        θ, c, Z = Quadratics._rayleighFunctionalRoot(
+            Matrix(H), CV, Qsystems, Qy, min(eigmin(H), below), method,
+            systems.dMax, workspace)
+        projected = Hermitian([H CV'; CV A[package, package]])
+        @test θ ≈ eigmin(projected) rtol = 1e-12
+        lifted = vcat(V, -(A[package, package] - 0.5I) \ CV)
+        basis = Matrix(qr(lifted).Q)[:, 1:3]
+        full = zeros(q.n, 3)
+        full[rows, :] .= basis[1:side.nx, :]
+        full[package, :] .= basis[side.nx+1:end, :]
+        @test θ <= eigmin(Hermitian(full' * A * full)) + 1e-12
+    end
+end
+
+@testset "two-path Davidson: the package's spectrum, a lone rule block" begin
+    rng = Xoshiro(515)
+    # The wall direction on the package side: a package diagonal entry far
+    # below everything else, weakly coupled. Newton cannot start below the
+    # pole without a root, and the method continues as Lanczos, correctly.
+    qc = ruleQuadratic(rng, Float64; kind = :operator, m = 8,
+                       factorization = false, shift = 5.0,
+                       couplingScale = 1e-3, groups = false)
+    qc.D.diag[qc.n] = -50.0
+    A = denseRuleA(qc)
+    check = definiteCheck(qc; method = TwoPathDavidson())
+    @test check.λ ≈ eigmin(Hermitian(A)) rtol = 1e-10
+    # Only rule blocks: Rayleigh–Ritz on the rule side.
+    m = 12
+    lone = Quadratic(m; rules = RuleTerm(1, DenseRule(randomHermitian(
+        rng, Float64, m); factorization = false), DiagonalParameter(randn(rng, m))),
+        lowRank = LowRank(randn(rng, m), 0.0, 1.0))
+    check = definiteCheck(lone; method = TwoPathDavidson())
+    @test check.λ ≈ eigmin(Hermitian(denseRuleA(lone))) rtol = 1e-10
+    # Without rule parts the method refuses; with them DirectEigen without a
+    # factorization names it.
+    @test_throws ArgumentError definiteCheck(Quadratic(3; D = ones(3));
+                                             method = TwoPathDavidson())
+end

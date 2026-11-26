@@ -9,7 +9,8 @@ using Quadratics: RuleTerm, DiagonalParameter, PortParameter, DenseRule,
     DensePortRule, RulePart, OperatorRule, PortRule, RuleCouplingError,
     RuleUnsupportedError, applyRule!, ruleFactorization, ruleInertia,
     hasRuleFactorization, rulePreconditioner, ruleNormBound, absorb!,
-    combineParameters!, parameterSize, absorbsPorts, portCount
+    combineParameters!, parameterSize, absorbsPorts, portCount,
+    TwoPathDavidson
 
 # =============================================================================
 # Helpers shared with test_ruleSolve.jl and test_conformance.jl

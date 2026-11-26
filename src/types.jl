@@ -967,6 +967,45 @@ struct PreconditionedLanczos <: EigenMethod
     end
 end
 
+# The options of the two-path Davidson method, for quadratics with rule parts
+# (rules known by their products and preconditioners). Constructor, defaults
+# and documentation: src/rules/davidson.jl.
+struct TwoPathDavidson <: EigenMethod
+    tolerance::Float64
+    maxIterations::Int
+    blockSize::Int
+    basisSize::Int
+    restartSize::Int
+    paths::Symbol
+    couplingCorrection::Bool
+    newtonTolerance::Float64
+    smallDiagonal::Float64
+    coreTolerance::Float64
+    pointwise::PointwiseFactorization
+    function TwoPathDavidson(tolerance::Real, maxIterations::Integer,
+                             blockSize::Integer, basisSize::Integer,
+                             restartSize::Integer, paths::Symbol,
+                             couplingCorrection::Bool,
+                             newtonTolerance::Real, smallDiagonal::Real,
+                             coreTolerance::Real,
+                             pointwise::PointwiseFactorization
+                             )::TwoPathDavidson
+        _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
+                          smallDiagonal, coreTolerance)
+        blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
+        1 <= restartSize < basisSize || throw(ArgumentError(
+            "need 1 ≤ restartSize < basisSize; got $restartSize and " *
+            "$basisSize"))
+        basisSize >= blockSize + 2 || throw(ArgumentError(
+            "basisSize must be at least blockSize + 2"))
+        paths in (:both, :reduced, :blockwise) || throw(ArgumentError(
+            "paths must be :both, :reduced or :blockwise; got :$paths"))
+        return new(tolerance, maxIterations, blockSize, basisSize,
+                   restartSize, paths, couplingCorrection, newtonTolerance,
+                   smallDiagonal, coreTolerance, pointwise)
+    end
+end
+
 # The options of the definite check by inertia counts alone. Constructor,
 # defaults and documentation: src/solve.jl.
 struct InertiaCount <: EigenMethod
@@ -1151,6 +1190,22 @@ struct _CoupledSystem{BS<:_BorderedSystem, PS<:_Partition, TR, TV, TB, RealT}
     equilibration::Vector{RealT}
     negativeRules::Int
     perturbed::Int
+    counted::Bool        # every rule block factored (not solved by MINRES)
+end
+
+# Internal: R(ϑ) − σ solved by preconditioned MINRES to a relative tolerance,
+# in place of a rule's factorization in the coupled systems
+# (src/rules/iterative.jl): it solves (`ldiv!`) but does not count. It keeps
+# the most iterations a solve took and whether every solve met the tolerance.
+struct _KrylovRuleSolve{R, P, M, RealT}
+    rule::R
+    ϑ::P
+    σ::RealT
+    preconditioner::M
+    tolerance::Float64
+    maxIterations::Int
+    iterations::Base.RefValue{Int}
+    converged::Base.RefValue{Bool}
 end
 
 # What every right-hand side of a direct solve shares, at σ = 0 (src/solve.jl):

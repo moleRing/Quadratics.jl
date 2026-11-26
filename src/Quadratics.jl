@@ -53,7 +53,9 @@ include("rules/reference.jl")       # the reference rules
 include("placement.jl")
 include("pointwise.jl")
 include("solve.jl")
-include("rules/coupled.jl")         # the direct methods with rule parts
+include("rules/coupled.jl")         # the direct methods with rule parts,
+include("rules/iterative.jl")       # and for rules without factorizations,
+include("rules/davidson.jl")        # the two-path Davidson method
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
 include("qcqp/lagrangian.jl")        # the type and its shared state,
 include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
@@ -115,6 +117,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 @compat public solve, solve!, definiteCheck, definiteCheck!
 @compat public DirectSolve, ConjugateGradient, DirectEigen,
                PreconditionedLanczos, InertiaCount, PointwiseFactorization
+#   TwoPathDavidson (with rule parts)                      src/rules/davidson.jl
+@compat public TwoPathDavidson
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (λ_f R_f + ν_f Q_f) of an objective and
