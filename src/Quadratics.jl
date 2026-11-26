@@ -7,8 +7,9 @@ for precise dual solvers. A quadratic
     q(x) = c + 2 Re(bᴴx) − xᴴAx,   A = D + Ξ + U C Uᴴ,
 
 keeps its constant, linear, diagonal, pointwise-coupled and factored parts
-apart (rule parts will join them), so that its solves and definiteness checks
-use the structure and report their certificates. Quadratics combine by
+apart, with rule parts (operators known only through user code) on blocks of
+their own, so that its solves and definiteness checks use the structure and
+report their certificates. Quadratics combine by
 weighted sums into Lagrangians, which are assembled, solved and checked at
 several multiplier points at once, with the certificates of the dual.
 
@@ -45,9 +46,14 @@ include("linalg/device.jl")
 include("workspace.jl")
 include("blocks.jl")
 include("quadratic.jl")
+include("rules/interface.jl")       # rule parts: the interface,
+include("rules/structure.jl")       # how they meet the other parts,
+include("rules/products.jl")        # their products in the operations,
+include("rules/reference.jl")       # the reference rules
 include("placement.jl")
 include("pointwise.jl")
 include("solve.jl")
+include("rules/coupled.jl")         # the direct methods with rule parts
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
 include("qcqp/lagrangian.jl")        # the type and its shared state,
 include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
@@ -66,8 +72,28 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 # Quadratics and their parts.
 #   Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal   src/quadratic.jl
 #   PointwiseCoupling                                      src/blocks.jl
+#   RuleTerm and the parameters of the built-in rules      src/rules/interface.jl
 @compat public Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal,
-               PointwiseCoupling
+               PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter
+
+# Rule parts: operators known only through their own code, and what a rule
+# provides (required: applyRule!, or applyOperator! for an OperatorRule, or
+# portCount, applyPort! and applyPortAdjoint! for a PortRule; optional, by
+# traits: rulePreconditioner, ruleFactorization with ruleInertia and
+# perturbedPivots, the norm bounds), the parameter's protocol (parameterSize,
+# absorbsPorts, absorb!, combineParameters!), the reference rules, and the
+# structured errors.
+#   the interface                                          src/rules/interface.jl
+#   DenseRule, DensePortRule                               src/rules/reference.jl
+@compat public RulePart, OperatorRule, PortRule, RuleParameter
+@compat public applyRule!, applyOperator!, portCount, applyPort!,
+               applyPortAdjoint!, rulePreconditioner, hasRuleFactorization,
+               ruleFactorization, ruleInertia, perturbedPivots, backwardError,
+               operatorNormBound, operatorDiagonal, portNormBound,
+               ruleNormBound
+@compat public parameterSize, absorbsPorts, absorb!, combineParameters!
+@compat public DenseRule, DensePortRule, RuleCouplingError,
+               RuleUnsupportedError
 
 # The blocks of the variable.                              src/blocks.jl
 @compat public blockCount, blockRange, blockView

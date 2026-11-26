@@ -79,12 +79,17 @@ combine as follows:
   patterns merge, ξ = Σₜ αₜξₜ, so a Lagrangian over many constraints that
   share a pattern stores one coupling; the others are appended in order of
   first appearance.
+- Rule terms: a rule term on block k moves to block into[k]. Terms on one
+  container block must share their rule (the same object, `===`), and their
+  parameters combine, ϑ = Σₜ αₜϑₜ (R is linear in ϑ); the rule itself is
+  shared, not copied.
 
 Every term keeps its columns and couplings even when its weight is zero, so
 the structure of the sum depends only on the structure of the terms, which is
-what [`weightedSum!`](@ref) relies on. A term with a rule label throws
-[`RuleUndefinedError`](@ref). The sum lives where the terms do; terms on
-different devices meet on the GPU, with a warning.
+what [`weightedSum!`](@ref) relies on. A term with an undefined rule (a
+`:rule` label without a rule term) throws [`RuleUndefinedError`](@ref). The
+sum lives where the terms do; terms on different devices meet on the GPU,
+with a warning.
 """
 function weightedSum(α::AbstractVector{<:Real}, terms;
                      blockSizes = nothing)::Quadratic
@@ -119,7 +124,7 @@ copied to its device, with a warning.
 """
 function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
                       terms)::Quadratic
-    _checkNoRules(dest, "weightedSum!")
+    _checkRules(dest, "weightedSum!")
     like = _deviceArray(dest)
     _allOnDeviceOf(like, terms) || _warnDeviceCopy(
         "weightedSum!",
@@ -143,7 +148,7 @@ terms, `dest` receives the sum formed with copies of them, with a warning.
 """
 function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
                       plan::SumPlan)::Quadratic
-    _checkNoRules(dest, "weightedSum!")
+    _checkRules(dest, "weightedSum!")
     _checkWeights(α, plan)
     like = _deviceArray(dest)
     if !_allOnDeviceOf(like, plan.terms)
@@ -155,7 +160,7 @@ function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
                        Quadratic[_movedTo(like, q) for q in plan.terms],
                        plan.maps, plan.onContainer, plan.hasLinear,
                        plan.hasDiagonal, plan.groups, plan.merges,
-                       plan.couplings, plan.offsets)
+                       plan.couplings, plan.offsets, plan.rules)
     end
     return _weightedSum!(dest, α, plan)
 end
@@ -214,7 +219,7 @@ function sumPlan(terms; blockSizes = nothing,
         for (support, members) in plan.groups]
     return SumPlan(plan.layout, plan.terms, plan.maps, plan.onContainer,
                    plan.hasLinear, plan.hasDiagonal, plan.groups, merges,
-                   plan.couplings, plan.offsets)
+                   plan.couplings, plan.offsets, plan.rules)
 end
 
 function Base.show(io::IO, plan::SumPlan)::Nothing
@@ -229,6 +234,8 @@ function Base.show(io::IO, plan::SumPlan)::Nothing
     print(io, ", ", couplings, " coupling pattern", couplings == 1 ? "" : "s")
     parts == 0 || print(io, ", ", parts, " diagonal part",
                         parts == 1 ? "" : "s", " with offsets")
+    isempty(plan.rules) ||
+        print(io, ", rule terms on blocks ", [block for (block, _) in plan.rules])
     print(io, ")")
 end
 
@@ -241,11 +248,12 @@ end
     scale(α, q)
 
 Multiply `q` by the real scalar `α`, in place or into a copy. The factored
-part is scaled through its cores `C_g` only, and a diagonal with offsets
-through its parts' entries, the offsets staying.
+part is scaled through its cores `C_g` only, a diagonal with offsets through
+its parts' entries, the offsets staying, and a rule term through its
+parameter.
 """
 function scale!(α::Real, q::Quadratic)::Quadratic
-    _checkNoRules(q, "scale!")
+    _checkRules(q, "scale!")
     q.c *= α
     q.b === nothing || (q.b .*= α)
     if q.offsets === nothing
@@ -256,6 +264,9 @@ function scale!(α::Real, q::Quadratic)::Quadratic
     end
     q.lowRank === nothing || foreach(group -> group.C .*= α, q.lowRank)
     q.couplings === nothing || foreach(x -> x.ξ .*= α, q.couplings)
+    for term in something(q.rules, ())
+        combineParameters!(term.ϑ, [α], [term.ϑ])
+    end
     return q
 end
 
@@ -309,7 +320,7 @@ function _sumPlan(α, terms, blockSizes, operation::String)::SumPlan
         throw(ArgumentError(
             "every term must be a Quadratic or a placed one (see place)"))
     quadratics = Quadratic[_termQuadratic(term) for term in terms]
-    foreach(q -> _checkNoRules(q, operation), quadratics)
+    foreach(q -> _checkRules(q, operation), quadratics)
     layout = _containerLayout(terms, blockSizes)
     K = blockCount(layout)
     maps = map(terms) do term
@@ -346,8 +357,9 @@ function _sumPlan(α, terms, blockSizes, operation::String)::SumPlan
         end
         for (j, x) in enumerate(something(q.couplings, ()))
             k, l = maps[t][x.k], maps[t][x.l]
-            pattern, reversed = k < l ? ((k, l, x.rows, x.cols), false) :
-                                        ((l, k, x.cols, x.rows), true)
+            pattern, reversed =
+                k < l ? ((k, l, x.rows, x.cols, x.ports), false) :
+                        ((l, k, x.cols, x.rows, reverse(x.ports)), true)
             i = get!(couplingOf, pattern) do
                 push!(couplings, (pattern, Tuple{Int, Int, Bool}[]))
                 length(couplings)
@@ -360,7 +372,31 @@ function _sumPlan(α, terms, blockSizes, operation::String)::SumPlan
     return SumPlan(layout, quadratics, maps, onContainer,
                    any(q -> q.b !== nothing, quadratics),
                    any(q -> q.D !== nothing, quadratics), groups, merges,
-                   couplings, offsets)
+                   couplings, offsets, _rulePlan(quadratics, maps))
+end
+
+# The rule terms of a sum: per container block (in block order) the members
+# (term, rule term) placed there, which must share one rule.
+function _rulePlan(quadratics, maps
+                   )::Vector{Tuple{Int, Vector{Tuple{Int, Int}}}}
+    plan = Tuple{Int, Vector{Tuple{Int, Int}}}[]
+    position = Dict{Int, Int}()
+    for (t, q) in enumerate(quadratics), (r, term) in enumerate(something(
+                                                       q.rules, ()))
+        block = maps[t][term.block]
+        i = get!(position, block) do
+            push!(plan, (block, Tuple{Int, Int}[]))
+            length(plan)
+        end
+        lead = isempty(plan[i][2]) ? term.rule :
+               quadratics[plan[i][2][1][1]].rules[plan[i][2][1][2]].rule
+        lead === term.rule || throw(ArgumentError(
+            "the terms put different rules on block $block of the sum; " *
+            "terms on one block must share their rule (the same object), " *
+            "whose parameters then combine"))
+        push!(plan[i][2], (t, r))
+    end
+    return sort!(plan; by = first)
 end
 
 _checkWeights(α, plan::SumPlan)::Nothing =
@@ -530,6 +566,7 @@ function _weightedSum(α, plan::SumPlan)::Quadratic
                         lowRank = _sumGroups(α, plan),
                         blockSizes = plan.layout.sizes,
                         couplings = _sumCouplings(α, plan),
+                        rules = _sumRules(α, plan, T),
                         completeSquares = false)
 end
 
@@ -560,8 +597,16 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     patterns = [_pattern(x) for x in something(dest.couplings, ())]
     sumPatterns = [pattern for (pattern, _) in plan.couplings]
     patterns == sumPatterns || throw(ArgumentError(
-        "dest's coupling patterns differ from the sum's (blocks, rows and " *
-        "columns, in order of first appearance)"))
+        "dest's coupling patterns differ from the sum's (blocks, rows, " *
+        "columns and ports, in order of first appearance)"))
+    destRules = [(term.block, term.rule) for term in something(dest.rules, ())]
+    sumRules = [(block, plan.terms[first(members)[1]].rules[
+                            first(members)[2]].rule)
+                for (block, members) in plan.rules]
+    (length(destRules) == length(sumRules) &&
+     all(((a, b),) -> a[1] == b[1] && a[2] === b[2],
+         zip(destRules, sumRules))) || throw(ArgumentError(
+        "dest's rule terms (blocks and rules) differ from the sum's"))
     eltype(dest) <: Real &&
         mapreduce(eltype, promote_type, plan.terms) <: Complex &&
         throw(ArgumentError(
@@ -586,6 +631,10 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     end
     _sumGroups!(dest.lowRank, α, plan, any(q -> q === dest, plan.terms))
     _sumCouplings!(dest.couplings, α, plan)
+    for (term, (_, members)) in zip(something(dest.rules, ()), plan.rules)
+        combineParameters!(term.ϑ, [α[t] for (t, _) in members],
+                           [plan.terms[t].rules[r].ϑ for (t, r) in members])
+    end
     dest.c = c
     return dest
 end
@@ -817,8 +866,23 @@ end
 
 _sumCouplings(α, plan::SumPlan)::Union{Nothing, Vector{<:PointwiseCoupling}} =
     isempty(plan.couplings) ? nothing :
-    [PointwiseCoupling(pattern..., _sumCouplingValues(α, plan, members))
+    [PointwiseCoupling(pattern[1:4]..., _sumCouplingValues(α, plan, members);
+                       ports = pattern[5])
      for (pattern, members) in plan.couplings]
+
+# The rule terms of the sum: on each block the shared rule with the
+# parameter Σₜ αₜϑₜ, formed in the sum's element type T.
+function _sumRules(α, plan::SumPlan,
+                   ::Type{T})::Union{Nothing, Vector{<:RuleTerm}} where {T}
+    isempty(plan.rules) && return nothing
+    return map(plan.rules) do (block, members)
+        lead = plan.terms[first(members)[1]].rules[first(members)[2]]
+        ϑ = _parameterAs(T, lead.ϑ, nothing)
+        combineParameters!(ϑ, [α[t] for (t, _) in members],
+                           [plan.terms[t].rules[r].ϑ for (t, r) in members])
+        RuleTerm(block, lead.rule, ϑ)
+    end
+end
 
 # Into the couplings of dest, directly where no term's values share storage
 # with them and the element types agree (otherwise through fresh arrays, all

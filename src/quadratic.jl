@@ -263,12 +263,12 @@ with a warning the first time in a session. Only `c` can be reassigned; `b`,
 [`weightedSum!`](@ref) and [`scale!`](@ref).
 """
 function Quadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
-                   lowRank = nothing, couplings = nothing,
+                   lowRank = nothing, couplings = nothing, rules = nothing,
                    kwargs...)::Quadratic
     T = float(promote_type(typeof(c), _eltype(b), _eltype(D),
                            _lowRankEltype(lowRank),
-                           _couplingEltype(couplings)))
-    return Quadratic{T}(n; c, b, D, lowRank, couplings, kwargs...)
+                           _couplingEltype(couplings), _rulesEltype(rules)))
+    return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
 end
 
 """
@@ -336,11 +336,12 @@ is complex even when they are all real.
 """
 function ComplexQuadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, couplings = nothing,
-                          kwargs...)::ComplexQuadratic
+                          rules = nothing, kwargs...)::ComplexQuadratic
     T = complex(float(promote_type(typeof(c), _eltype(b), _eltype(D),
                                    _lowRankEltype(lowRank),
-                                   _couplingEltype(couplings))))
-    return Quadratic{T}(n; c, b, D, lowRank, couplings, kwargs...)
+                                   _couplingEltype(couplings),
+                                   _rulesEltype(rules))))
+    return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
 end
 
 (Base.eltype(::Quadratic{T})::Type{T}) where {T} = T
@@ -360,11 +361,14 @@ function Base.copy(q::Quadratic{T})::Quadratic{T} where {T}
               for group in q.lowRank]
     couplings = q.couplings === nothing ? nothing :
                 [_coupling(x.k, x.l, x.rows, x.cols, copy(x.ξ), x.globalRows,
-                           x.globalCols) for x in q.couplings]
+                           x.globalCols, x.ports) for x in q.couplings]
     offsets = q.offsets === nothing ? nothing :
               [OffsetDiagonal(copy(part.d), copy(part.o), part.support)
                for part in q.offsets]
-    return Quadratic{T}(q, q.c, b, D, groups, couplings, offsets)
+    # The rules are shared, their parameters copied.
+    rules = q.rules === nothing ? nothing :
+            [RuleTerm(term.block, term.rule, copy(term.ϑ)) for term in q.rules]
+    return Quadratic{T}(q, q.c, b, D, groups, couplings, offsets, rules)
 end
 
 # Moving to another device keeps the element type of the adapted arrays, so
@@ -378,13 +382,14 @@ function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
               [adapt(to, group) for group in q.lowRank]
     couplings = q.couplings === nothing ? nothing :
                 [adapt(to, x) for x in q.couplings]
+    rules = q.rules === nothing ? nothing : [adapt(to, term) for term in q.rules]
     T = promote_type(_eltype(b), _eltype(D), _eltype(lowRank),
-                     _couplingEltype(couplings))
+                     _couplingEltype(couplings), _rulesEltype(rules))
     T = T === Bool ? eltype(q) : float(T)                 # nothing adapted
     T = eltype(q) <: Complex ? complex(T) : T
     return Quadratic{T}(q.n; c = q.c, b, D, lowRank,
                         blockSizes = q.layout.sizes, couplings,
-                        labels = q.labels, completeSquares = false)
+                        labels = q.labels, rules, completeSquares = false)
 end
 
 function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
@@ -401,14 +406,18 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
     end
     if q.couplings !== nothing
         count = length(q.couplings)
-        push!(parts, "$count pointwise coupling$(count == 1 ? "" : "s") " *
-                     "(largest component $(q.pointwise.largest))")
+        push!(parts, "$count pointwise coupling$(count == 1 ? "" : "s")" *
+                     (q.pointwise === nothing ? "" :
+                      " (largest component $(q.pointwise.largest))"))
+    end
+    for term in something(q.rules, ())
+        push!(parts, "$(nameof(typeof(term.rule))) on block $(term.block)")
     end
     print(io, "Quadratic{$T}(n = $(q.n)")
     blockCount(q) > 1 &&
         print(io, " in ", blockCount(q), " blocks of sizes ", q.layout.sizes)
     print(io, ": ", join(parts, " + "))
-    rule = _firstRule(q.labels)
+    rule = _firstUndefinedRule(q)
     rule === nothing || print(io, "; rule part in block ", rule)
     print(io, ")")
 end
@@ -425,7 +434,7 @@ Each part is evaluated on its own, the factored part as `ζᴴCζ` with
 `ζ = Uᴴx + β`, which keeps squared residuals exact.
 """
 function evaluate(q::Quadratic, x::AbstractVector)::Real
-    _checkNoRules(q, "evaluate")
+    _checkRules(q, "evaluate")
     _checkLength(q, x)
     x = _matchDevice(_deviceArray(q), x, "evaluate", "x")
     value = q.c
@@ -445,6 +454,7 @@ function evaluate(q::Quadratic, x::AbstractVector)::Real
             value -= real(innerProduct(ζ, multiply(group.C, ζ)))
         end
     end
+    q.rules === nothing || (value -= _ruleEnergy(q, x))
     return value
 end
 
@@ -462,7 +472,7 @@ derivative of the penalized dual; for the objective, the Shor value P̆(X).
 `pair(q, x, nothing) == evaluate(q, x)`.
 """
 function pair(q::Quadratic, x::AbstractVector, Y::AbstractMatrix)::Real
-    _checkNoRules(q, "pair")
+    _checkRules(q, "pair")
     _checkLength(q, x)
     size(Y, 1) == q.n || throw(DimensionMismatch(
         "Y has $(size(Y, 1)) rows; expected n = $(q.n)"))
@@ -481,6 +491,7 @@ function pair(q::Quadratic, x::AbstractVector, Y::AbstractMatrix)::Real
             value -= real(innerProduct(Z, multiply(group.C, Z)))
         end
     end
+    q.rules === nothing || (value -= _ruleEnergy(q, Y))
     return value
 end
 
@@ -519,7 +530,7 @@ end
 [`pair`](@ref), with `pair(q, x, Y) == hPair(q, lift(x, Y))` up to rounding.
 """
 function hPair(q::Quadratic, F̂::Lifted)::Real
-    _checkNoRules(q, "hPair")
+    _checkRules(q, "hPair")
     _checkLifted(q, F̂)
     F̂ = _matchDevice(_deviceArray(q), F̂, "hPair", "F̂")
     t, B = F̂.top, F̂.body
@@ -541,6 +552,7 @@ function hPair(q::Quadratic, F̂::Lifted)::Real
             value -= real(innerProduct(Z, multiply(group.C, Z)))
         end
     end
+    q.rules === nothing || (value -= _ruleEnergy(q, B))
     return value
 end
 
@@ -563,7 +575,7 @@ copied there, `hMul` returns its result there, and a `Ĝ` elsewhere receives a
 copy, each with a warning (the first time in a session).
 """
 function hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted)::Lifted
-    _checkNoRules(q, "hMul!")
+    _checkRules(q, "hMul!")
     (Base.mightalias(Ĝ.top, F̂.top) || Base.mightalias(Ĝ.body, F̂.body)) &&
         throw(ArgumentError("Ĝ must not alias F̂"))
     like = _deviceArray(q)
@@ -606,7 +618,7 @@ quadratic's device, as for [`hMul!`](@ref).
 """
 function applyA!(out::AbstractVecOrMat, q::Quadratic,
                  V::AbstractVecOrMat)::AbstractVecOrMat
-    _checkNoRules(q, "applyA!")
+    _checkRules(q, "applyA!")
     size(V, 1) == q.n || throw(DimensionMismatch(
         "V has $(size(V, 1)) rows; expected n = $(q.n)"))
     size(out) == size(V) || throw(DimensionMismatch(
@@ -636,6 +648,7 @@ function applyA!(out::AbstractVecOrMat, q::Quadratic,
             _addFactorProduct!(out, q.layout, group, Z, true)
         end
     end
+    q.rules === nothing || _applyRules!(out, q, V)
     return out
 end
 
@@ -657,9 +670,11 @@ on the host. The solvers use it as the scale ‖A‖ of their tolerances and
 residuals.
 """
 function normBound(q::Quadratic{T})::real(T) where {T}
-    _checkNoRules(q, "normBound")
+    _checkRules(q, "normBound")
     normC, normU² = _factorNorms(q)
-    return _pointwiseNorm(q) + normC * normU²
+    bound = _pointwiseNorm(q) + normC * normU²
+    q.rules === nothing && return bound
+    return bound + _rulesNormBound(q)
 end
 
 # -----------------------------------------------------------------------------
@@ -680,12 +695,17 @@ quadratics on the same layout. With `Q̂ = H − ÛCÛᴴ`, `H = [c bᴴ; b −D
 
 Unlike the pairing with a moment matrix, it depends on the coordinates: a
 change of variables `x̂ = Tẑ` preserves it only for unitary `T` (developer
-notes §2). Once rule parts exist, the inner product of two of them will throw
-rather than estimate.
+notes §2). A quadratic with rule parts throws [`RuleUnsupportedError`](@ref):
+the products would need entries of the rules' operators, which a rule does
+not provide, and the inner product is not estimated.
 """
 function traceInner(q1::Quadratic, q2::Quadratic)::Real
-    _checkNoRules(q1, "traceInner")
-    _checkNoRules(q2, "traceInner")
+    _checkRules(q1, "traceInner")
+    _checkRules(q2, "traceInner")
+    (q1.rules === nothing && q2.rules === nothing) || throw(
+        RuleUnsupportedError("traceInner",
+            "the trace inner product of a quadratic with rule parts needs " *
+            "entries of the rules' operators, which rules do not provide"))
     q1.n == q2.n || throw(DimensionMismatch(
         "the quadratics have dimensions $(q1.n) and $(q2.n)"))
     q1.layout == q2.layout || throw(DimensionMismatch(
@@ -738,7 +758,7 @@ small examples only: forming it expands the factored part, which loses the
 precision that the factored storage keeps.
 """
 function homogeneousMatrix(q::Quadratic{T})::AbstractMatrix{T} where {T}
-    _checkNoRules(q, "homogeneousMatrix")
+    _checkRules(q, "homogeneousMatrix")
     n = q.n
     Q = similar(_prototype(q), T, n + 1, n + 1)
     fill!(Q, 0)
@@ -758,6 +778,7 @@ function homogeneousMatrix(q::Quadratic{T})::AbstractMatrix{T} where {T}
     end
     if q.couplings !== nothing           # entries (r+1, c+1) and (c+1, r+1)
         for x in q.couplings
+            _isPlain(x) || continue          # on a rule's port: with the rule
             view(Q, 1 .+ x.globalRows .+ (n + 1) .* x.globalCols) .-= x.ξ
             view(Q, 1 .+ x.globalCols .+ (n + 1) .* x.globalRows) .-=
                 conj.(x.ξ)
@@ -778,6 +799,7 @@ function homogeneousMatrix(q::Quadratic{T})::AbstractMatrix{T} where {T}
             end
         end
     end
+    q.rules === nothing || _subtractDenseRules!(Q, q)
     return Q
 end
 
@@ -894,7 +916,8 @@ _absTerm(a::Number, b::Number)::Real = abs(a) * abs(b)
 # against each other and copied as T, on one device: that of the parts, or a
 # GPU when some are there and others on the host (with a warning).
 function _quadraticParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes,
-                         couplings, labels)::NamedTuple where {T}
+                         couplings, labels, rules = nothing
+                         )::NamedTuple where {T}
     RealT = real(T)
     n >= 0 || throw(ArgumentError("the dimension n must be nonnegative"))
     layout = BlockLayout(blockSizes === nothing ? _defaultSizes(n) :
@@ -904,7 +927,7 @@ function _quadraticParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes,
         "expected n = $n"))
     labels = _checkLabels(labels, blockCount(layout))
     # Where the parts meet.
-    like = _meetingArray("Quadratic", b, D, lowRank, couplings)
+    like = _meetingArray("Quadratic", b, D, lowRank, couplings, rules)
     if b !== nothing
         length(b) == n || throw(DimensionMismatch(
             "b has length $(length(b)); expected n = $n"))
@@ -928,10 +951,24 @@ function _quadraticParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes,
     end
     lowRank = _resolveGroups(T, layout, lowRank, like)
     couplings = _resolveCouplings(T, layout, couplings, like)
-    pointwise = couplings === nothing ? nothing :
-                _pointwiseStructure(layout, couplings, lowRank,
-                                    first(couplings).ξ)
-    return (; layout, labels, b, D, offsets, lowRank, couplings, pointwise)
+    rules = _resolveRules(T, layout, rules, like)
+    _checkPorts(layout, couplings, rules)
+    if rules === nothing
+        ruleStructure = nothing
+        pointwise = couplings === nothing ? nothing :
+                    _pointwiseStructure(layout, couplings, lowRank,
+                                        first(couplings).ξ)
+    else
+        # A rule's block is labelled :rule; the package's pointwise
+        # structure leaves the couplings that touch rule blocks out.
+        foreach(term -> (labels[term.block, term.block] = :rule), rules)
+        ruleStructure = _ruleStructure(layout, couplings, rules,
+                                       like === nothing ? Int[] : like)
+        pointwise = _packagePointwise(layout, couplings, lowRank,
+                                      ruleStructure)
+    end
+    return (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
+            rules, ruleStructure)
 end
 
 # The diagonal given as parts with offsets: each part checked and copied as T
@@ -1331,12 +1368,24 @@ end
 # Checks, completed squares and prototypes
 # -----------------------------------------------------------------------------
 
-# Every operation starts here: a quadratic with a rule part cannot be
-# evaluated until rules are defined. Constructors, accessors, `copy`, `adapt`
+# Every operation starts here: a quadratic with a block labelled :rule but no
+# rule term for it (an undefined rule, or a label between two blocks, where no
+# rule can live) cannot be evaluated. Constructors, accessors, `copy`, `adapt`
 # and `show` do not call it.
-function _checkNoRules(q::Quadratic, operation::String)::Nothing
-    rule = _firstRule(q.labels)
+function _checkRules(q::Quadratic, operation::String)::Nothing
+    rule = _firstUndefinedRule(q)
     rule === nothing || throw(RuleUndefinedError(rule[1], rule[2], operation))
+    return nothing
+end
+
+# The first block (k, l), k ≤ l, labelled :rule without a rule term, or
+# nothing.
+function _firstUndefinedRule(q::Quadratic)::Union{Nothing, Tuple{Int, Int}}
+    q.rules === nothing && return _firstRule(q.labels)
+    defined = Set(term.block for term in q.rules)
+    for k in axes(q.labels, 1), l in k:size(q.labels, 2)
+        q.labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
+    end
     return nothing
 end
 
@@ -1356,6 +1405,7 @@ function _deviceArray(q::Quadratic)::Union{Nothing, AbstractArray}
     q.D !== nothing && return q.D.diag
     q.lowRank !== nothing && return first(q.lowRank).U
     q.couplings !== nothing && return first(q.couplings).ξ
+    q.rules !== nothing && return _parameterArray(first(q.rules).ϑ)
     return nothing
 end
 
@@ -1545,11 +1595,13 @@ function _couplingsOn(q::Quadratic, support = _allBlocks(q.layout)
                       )::Union{Tuple{}, Base.Generator, Vector}
     q.couplings === nothing && return ()
     support == _allBlocks(q.layout) &&
-        return ((x.ξ, x.globalRows, x.globalCols) for x in q.couplings)
+        return ((x.ξ, x.globalRows, x.globalCols) for x in q.couplings
+                if _isPlain(x))
     start, _ = _stackingStarts(q.layout.sizes, support)
     return [(x.ξ, _indexSet(x.ξ, start[x.k] .+ x.rows),
              _indexSet(x.ξ, start[x.l] .+ x.cols))
-            for x in q.couplings if haskey(start, x.k) && haskey(start, x.l)]
+            for x in q.couplings
+            if _isPlain(x) && haskey(start, x.k) && haskey(start, x.l)]
 end
 
 # out += α Ξ V for a vector or matrix V, through the given couplings.
@@ -1588,6 +1640,7 @@ function _pointwiseNorm(q::Quadratic{T})::real(T) where {T}
     rowSums = q.D === nothing ?
               fill!(similar(_prototype(q), RealT, q.n), 0) : abs.(q.D.diag)
     for x in q.couplings
+        _isPlain(x) || continue          # on a rule's port: with the rule
         view(rowSums, x.globalRows) .+= abs.(x.ξ)
         view(rowSums, x.globalCols) .+= abs.(x.ξ)
     end
@@ -1659,6 +1712,11 @@ function _hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted, includeLowRank::Bool,
             Ĝ.top .-= conj.(multiply(W', group.β))
             _addFactorProduct!(Ĝ.body, q.layout, group, W, -1, support)
         end
+    end
+    if q.rules !== nothing             # on every block only (not traceInner's)
+        support == _allBlocks(q.layout) || throw(RuleUnsupportedError(
+            "hMul!", "a product restricted to some blocks"))
+        _applyRules!(Ĝ.body, q, B, -1)
     end
     return Ĝ
 end

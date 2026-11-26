@@ -8,12 +8,13 @@
 #   1. Linear algebra backends     src/linalg/
 #   2. Workspaces                  src/workspace.jl
 #   3. Blocks and couplings        src/blocks.jl
-#   4. Quadratics                  src/quadratic.jl
-#   5. Placement                   src/placement.jl
-#   6. The pointwise part          src/pointwise.jl
-#   7. Solve and definiteCheck     src/solve.jl
-#   8. Constraint families         src/qcqp/families.jl
-#   9. The Lagrangian              src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl
+#   4. Rule parts                  src/rules/
+#   5. Quadratics                  src/quadratic.jl
+#   6. Placement                   src/placement.jl
+#   7. The pointwise part          src/pointwise.jl
+#   8. Solve and definiteCheck     src/solve.jl, src/rules/coupled.jl
+#   9. Constraint families         src/qcqp/families.jl
+#  10. The Lagrangian              src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl
 
 # =============================================================================
 # 1. Linear algebra backends (src/linalg/)
@@ -152,7 +153,9 @@ end
 # Pointwise entries of A between two blocks k < l by a one-to-one index map,
 # A[blockRange(k)[rows[i]], blockRange(l)[cols[i]]] = ξ[i], and their
 # Hermitian mirror, with the global indices of the gathers once placed in a
-# quadratic. Constructors and documentation: src/blocks.jl.
+# quadratic. `ports` names the port of each side: port 1 is the block's own
+# coordinates, and port j ≥ 2 of a block with a port rule is that rule's
+# output Lⱼxₗ (src/rules/). Constructors and documentation: src/blocks.jl.
 struct PointwiseCoupling{T<:Number, TV<:AbstractVector{T}, TI}
     k::Int
     l::Int
@@ -161,10 +164,283 @@ struct PointwiseCoupling{T<:Number, TV<:AbstractVector{T}, TI}
     ξ::TV
     globalRows::TI   # oₖ .+ rows (a range, or on ξ's device); nothing unplaced
     globalCols::TI   # oₗ .+ cols
+    ports::Tuple{Int, Int}
+end
+
+# Index sets for gathers and scatters (`_indexSet`): a range where the indices
+# are contiguous, and otherwise a device vector of type TI.
+const _Indices{TI} = Union{UnitRange{Int}, TI}
+
+# =============================================================================
+# 4. Rule parts (src/rules/)
+# =============================================================================
+
+"""
+    RulePart
+
+The abstract type of rules: families R(ϑ) of Hermitian operators on one block
+x_b of the variable, known only through their own code, entering a quadratic
+as −x_bᴴR(ϑ)x_b in addition to its stored parts ([`RuleTerm`](@ref)). A rule
+holds what does not change (an operator, its plans and buffers); its
+parameter ϑ ([`RuleParameter`](@ref)) holds what the multipliers move, and
+lives in the quadratic. Three ways to write one:
+
+- subtype [`OperatorRule`](@ref), for R(ϑ) = w·R₀ + Diagonal(d), and
+  implement the product with R₀, [`applyOperator!`](@ref);
+- subtype [`PortRule`](@ref), for R(ϑ) = Σⱼₗ Lⱼᴴ Diagonal(ϑⱼₗ) Lₗ per pixel,
+  and implement the products with its ports, [`applyPort!`](@ref) and
+  [`applyPortAdjoint!`](@ref), and [`portCount`](@ref);
+- subtype `RulePart` with a parameter of your own, and implement
+  [`applyRule!`](@ref) and the parameter's protocol ([`RuleParameter`](@ref)).
+
+Optional methods make more routes available, each detected by a trait that is
+false by default: [`rulePreconditioner`](@ref) (the identity otherwise),
+[`ruleFactorization`](@ref) with [`hasRuleFactorization`](@ref), and the norm
+bounds ([`operatorNormBound`](@ref), [`portNormBound`](@ref)). Run
+[`checkRule`](@ref) on a new rule first (developer notes §12).
+"""
+abstract type RulePart end
+
+"""
+    OperatorRule <: RulePart
+
+A rule R(ϑ) = w·R₀ + Diagonal(d) with a fixed Hermitian operator R₀ and the
+parameter ϑ = [`DiagonalParameter`](@ref)`(w, d)`. Implement
+[`applyOperator!`](@ref)`(Y, rule, X)`, Y = R₀X; optionally
+[`operatorNormBound`](@ref) (‖R₀‖₂, estimated otherwise),
+[`operatorDiagonal`](@ref) (the diagonal of R₀, which makes the default
+preconditioner the Jacobi one), [`rulePreconditioner`](@ref) and
+[`ruleFactorization`](@ref).
+"""
+abstract type OperatorRule <: RulePart end
+
+"""
+    PortRule <: RulePart
+
+A rule R(ϑ) = Σⱼₗ Lⱼᴴ Diagonal(ϑⱼₗ) Lₗ over r ports, L₁ = I and Lⱼ (j ≥ 2)
+fixed linear maps of the block to itself (the Green function of photonics,
+L₂ = G₀), with the per-pixel parameter ϑ = [`PortParameter`](@ref). Every
+material and multiplier dependence sits in ϑ and the operator enters only
+through the ports, so couplings to the ports' values Lⱼx_b are pointwise
+(`PointwiseCoupling(…; ports)`) and eliminate into ϑ. Implement
+[`portCount`](@ref)`(rule)`, [`applyPort!`](@ref)`(Y, rule, j, X)` and
+[`applyPortAdjoint!`](@ref)`(Y, rule, j, X)` for j ≥ 2; optionally
+[`portNormBound`](@ref), [`rulePreconditioner`](@ref) and
+[`ruleFactorization`](@ref).
+"""
+abstract type PortRule <: RulePart end
+
+"""
+    RuleParameter
+
+The abstract type of the parameters ϑ of rules ([`RulePart`](@ref)): what
+the multipliers move, stored in the quadratic, linear in the rule's operator
+R(ϑ). The built-in ones are [`DiagonalParameter`](@ref) and
+[`PortParameter`](@ref). A parameter of another kind (a new closure pattern)
+implements [`parameterSize`](@ref), [`absorbsPorts`](@ref),
+[`absorb!`](@ref) and [`combineParameters!`](@ref), with `copy` and
+`Adapt.adapt_structure`, and its rule implements [`applyRule!`](@ref).
+"""
+abstract type RuleParameter end
+
+"""
+    DiagonalParameter(weight, d)
+    DiagonalParameter(d)                  # weight = 1
+
+The parameter of an [`OperatorRule`](@ref): R(ϑ) = weight·R₀ + Diagonal(d),
+with the rule's operator R₀, a real weight, and a real vector d over the
+rule's block. It is linear, so weighted sums of rule terms that share a rule
+combine their parameters, and it absorbs per-pixel updates on port 1 (the
+block's own coordinates) into d: the eliminations of couplings to the rule's
+input (developer notes §12).
+"""
+mutable struct DiagonalParameter{RealT<:Real, TD<:AbstractVector{RealT}} <:
+               RuleParameter
+    weight::RealT
+    const d::TD
+    # Internal: the fields as given. `DiagonalParameter(weight, d)`
+    # (src/rules/interface.jl) checks and copies them.
+    function DiagonalParameter{RealT, TD}(weight, d
+                                          )::DiagonalParameter{RealT, TD} where
+                                          {RealT<:Real,
+                                           TD<:AbstractVector{RealT}}
+        return new{RealT, TD}(weight, d)
+    end
+end
+
+"""
+    PortParameter(blocks)
+
+The parameter of a [`PortRule`](@ref) with r ports: for each pixel i of the
+rule's block a Hermitian r × r block ϑᵢ, `blocks` an m × r × r array with
+blocks[i, :, :] = ϑᵢ, so that
+
+    R(ϑ) = Σⱼₗ Lⱼᴴ Diagonal(blocks[:, j, l]) Lₗ,   L₁ = I.
+
+It is linear in the blocks, and absorbs per-pixel updates on any set of its
+ports: eliminated couplings to the rule's input and to its outputs Lⱼx
+(developer notes §12). The diagonal entries must be real.
+"""
+struct PortParameter{T<:Number, TA<:AbstractArray{T, 3}} <: RuleParameter
+    blocks::TA
+    # Internal: the blocks as given. `PortParameter(blocks)`
+    # (src/rules/interface.jl) checks and copies them.
+    function PortParameter{T, TA}(blocks)::PortParameter{T, TA} where
+                                 {T<:Number, TA<:AbstractArray{T, 3}}
+        return new{T, TA}(blocks)
+    end
+end
+
+"""
+    RuleTerm(block, rule, ϑ)
+
+A rule part of a quadratic: the rule `rule` (a [`RulePart`](@ref)) with its
+parameter `ϑ` on block `block`, entering the quadratic as −x_bᴴR(ϑ)x_b in
+addition to its stored parts on that block. Give it to [`Quadratic`](@ref) as
+`rules` (one term, or a vector with at most one per block). The rule is
+shared, not copied, by `copy`, weighted sums and placement; the parameter is
+the quadratic's own.
+"""
+struct RuleTerm{R<:RulePart, P}
+    block::Int
+    rule::R
+    ϑ::P
+end
+
+"""
+    RuleCouplingError(message)
+
+Thrown by the solvers and definite checks when the parts of a quadratic with
+rule parts do not compose: a coupling between two rule blocks, a component of
+the pointwise part that touches several pixels of a rule or two rules, or a
+coupling on a port that the rule's parameter cannot absorb (developer notes
+§12). The products, pairings and sums of such a quadratic still work.
+"""
+struct RuleCouplingError <: Exception
+    message::String
+end
+
+"""
+    RuleUnsupportedError(method, message)
+
+Thrown when a method needs something a rule does not provide: an exact count
+from a rule without [`ruleFactorization`](@ref), say, for which
+[`DirectEigen`](@ref) and [`InertiaCount`](@ref) need one. The message names
+the route that works instead.
+"""
+struct RuleUnsupportedError <: Exception
+    method::String
+    message::String
+end
+
+# Internal: how the rule parts of a quadratic meet its other parts, worked out
+# from the patterns with the quadratic (src/rules/structure.jl). The blocks
+# without rules are the package side. `ruleOf[k]` is the rule term on block k
+# (0 on the package side). Couplings split into the package's (both sides on
+# the package side; the pointwise structure is built from these), the rules'
+# (one side on a rule, as (coupling, rule, port, the package side is block k)),
+# and those between two rules; for each of the rules' couplings, `indices`
+# holds its package side's coordinates in the flat x and its rule side's
+# pixels, as index sets on the device. For each rule: `pixelOf`, the pixel of
+# the rule
+# that each coordinate's package component touches (a device vector over the
+# flat x, the sentinel m + 1 where none), `touching`, the coordinates of the
+# components that touch each pixel (a device m × w index matrix, padded with
+# the sentinel n + 1), and `portPairs`, the pairs (j, l), j ≤ l, of ports that
+# one component touches at one pixel: the entries of ϑ that eliminations
+# update. `problem` is empty when the parts compose for the direct methods
+# (developer notes §12), and otherwise says why not.
+struct _RuleStructure{TI, TM}
+    ruleOf::Vector{Int}
+    packageCouplings::Vector{Int}
+    ruleCouplings::Vector{NTuple{4, Int}}
+    indices::Vector{Tuple{_Indices{TI}, _Indices{TI}}}
+    pixelOf::Vector{TI}
+    touching::Vector{TM}
+    portPairs::Vector{Vector{Tuple{Int, Int}}}
+    problem::String
+end
+
+"""
+    DenseRule(R₀; factorization = true, preconditioner = :spectral)
+
+The reference [`OperatorRule`](@ref): R(ϑ) = w·R₀ + Diagonal(d) for a dense
+Hermitian matrix R₀ (on the host or a device), with
+[`DiagonalParameter`](@ref)s. It provides the optional methods, so that every
+route can be tested against it: the exact norm, the diagonal,
+[`ruleFactorization`](@ref) (a dense eigendecomposition on the host for the
+solves and a Bunch–Kaufman count for the inertia, both exact to rounding),
+which `factorization = false` withholds, and a preconditioner: `:spectral`
+(|R(ϑ) − σ|⁻¹ from the eigendecomposition, floored at √ε of its largest
+entry: the ideal one), `:diagonal` (the Jacobi one) or `:identity`. For tests
+and small examples: it costs O(m³) per factorization.
+"""
+struct DenseRule{TM<:AbstractMatrix, RealT<:Real} <: OperatorRule
+    R₀::TM
+    normR₀::RealT
+    factorization::Bool
+    preconditioner::Symbol
+end
+
+"""
+    DensePortRule(L₂, L₃, …; factorization = true, preconditioner = :spectral)
+
+The reference [`PortRule`](@ref): ports given as dense square matrices
+(L₁ = I implied), with [`PortParameter`](@ref)s, the optional methods as for
+[`DenseRule`](@ref): exact port norms, [`ruleFactorization`](@ref) on the
+dense R(ϑ) (withheld by `factorization = false`) and the preconditioners
+`:spectral`, `:diagonal` and `:identity`. For tests and small examples.
+"""
+struct DensePortRule{TL<:AbstractMatrix, RealT<:Real} <: PortRule
+    ports::Vector{TL}
+    norms::Vector{RealT}
+    factorization::Bool
+    preconditioner::Symbol
+end
+
+# Internal: what the reference rules return. A factorization of the dense
+# R(ϑ) − σ (on the host: the eigendecomposition for solves, the inertia from
+# a Bunch–Kaufman factorization, and the backward error of the
+# eigendecomposition), with an array on the rule's device for the results;
+# and the preconditioners as the inverses they apply: from an
+# eigendecomposition (V |λ|⁻¹ Vᴴ, floored), a diagonal (on the device), or the
+# identity.
+struct _DenseFactorization{T, RealT, TP}
+    vectors::Matrix{T}
+    values::Vector{RealT}
+    inertia::NTuple{3, Int}
+    backwardError::Float64
+    like::TP
+end
+
+struct _SpectralPreconditioner{T, RealT, TP}
+    vectors::Matrix{T}
+    inverseValues::Vector{RealT}
+    like::TP
+end
+
+struct _DiagonalPreconditioner{TV<:AbstractVector}
+    inverse::TV
+end
+
+struct _IdentityPreconditioner end
+
+"""
+    RuleReport
+
+What [`checkRule`](@ref) found: `checks`, one named tuple per check
+`(name, value, threshold, passed, detail)`, with the measured value against
+its threshold (both relative, in the units the check names), and `passed`,
+whether every check passed. Printed as a table.
+"""
+struct RuleReport
+    checks::Vector{NamedTuple{(:name, :value, :threshold, :passed, :detail),
+                              Tuple{Symbol, Float64, Float64, Bool, String}}}
+    passed::Bool
 end
 
 # =============================================================================
-# 4. Quadratics (src/quadratic.jl)
+# 5. Quadratics (src/quadratic.jl)
 # =============================================================================
 
 # A factored part, −(Uᴴx + β)ᴴ C (Uᴴx + β): the directions U (the rows of the
@@ -229,15 +505,20 @@ end
 # when absent; the diagonal's parts with offsets (`nothing` when every offset
 # is zero, so that D is the whole diagonal part; otherwise OffsetDiagonals with
 # distinct offsets whose entries sum to D); the block layout, the pointwise
-# couplings Ξ between blocks and the rule labels; and the structure of the
-# pointwise part D + Ξ. Constructors and documentation: src/quadratic.jl.
+# couplings Ξ between blocks and the rule labels; the structure of the
+# pointwise part D + Ξ of the blocks without rules; and the rule parts, each
+# −x_bᴴR(ϑ)x_b on its block, with the structure of how they meet the other
+# parts (`nothing` without rules). Constructors and documentation:
+# src/quadratic.jl.
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
                          TL<:Union{Nothing, Vector{<:LowRank{T}}},
                          TX<:Union{Nothing, Vector{<:PointwiseCoupling{T}}},
                          TP,
-                         TO<:Union{Nothing, Vector{<:OffsetDiagonal}}}
+                         TO<:Union{Nothing, Vector{<:OffsetDiagonal}},
+                         TR<:Union{Nothing, Vector{<:RuleTerm}},
+                         TS}
     const n::Int
     c::RealT
     const b::TB
@@ -248,37 +529,42 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     const labels::Matrix{Symbol}
     const pointwise::TP   # nothing, or the couplings' PointwiseStructure
     const offsets::TO     # nothing, or the diagonal's parts (their d sum to D)
+    const rules::TR       # nothing, or the rule terms (one per rule block)
+    const ruleStructure::TS   # nothing, or their _RuleStructure
     function Quadratic{T}(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, blockSizes = nothing,
                           couplings = nothing, labels = nothing,
-                          completeSquares::Bool = true
+                          rules = nothing, completeSquares::Bool = true
                           )::Quadratic{T} where {T<:Number}
         RealT = real(T)
         # Checked and copied as T, on one device (src/quadratic.jl).
-        (; layout, labels, b, D, offsets, lowRank, couplings, pointwise) =
+        (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
+         rules, ruleStructure) =
             _quadraticParts(T, n, b, D, lowRank, blockSizes, couplings,
-                            labels)
+                            labels, rules)
         c = RealT(c)
         # The offsets of an expanded square (src/quadratic.jl).
         if completeSquares && b !== nothing && lowRank !== nothing
             c, b, lowRank = _completeSquares(c, b, lowRank, layout)
         end
         return new{T, RealT, typeof(b), typeof(D), typeof(lowRank),
-                   typeof(couplings), typeof(pointwise), typeof(offsets)}(
+                   typeof(couplings), typeof(pointwise), typeof(offsets),
+                   typeof(rules), typeof(ruleStructure)}(
             n, c, b, D, lowRank, layout, couplings, labels, pointwise,
-            offsets)
+            offsets, rules, ruleStructure)
     end
-    # Internal: a quadratic with the layout, labels and pointwise structure of
+    # Internal: a quadratic with the layout, labels and the structures of
     # `like` and new values for its parts, which have its structure (`copy`).
-    # The structure holds no numbers, so it is shared rather than rebuilt.
+    # The structures hold no numbers, so they are shared rather than rebuilt.
     function Quadratic{T}(like::Quadratic, c::Real, b, D, lowRank, couplings,
-                          offsets)::Quadratic{T} where {T<:Number}
+                          offsets, rules)::Quadratic{T} where {T<:Number}
         RealT = real(T)
         return new{T, RealT, typeof(b), typeof(D), typeof(lowRank),
                    typeof(couplings), typeof(like.pointwise),
-                   typeof(offsets)}(
+                   typeof(offsets), typeof(rules),
+                   typeof(like.ruleStructure)}(
             like.n, RealT(c), b, D, lowRank, like.layout, couplings,
-            like.labels, like.pointwise, offsets)
+            like.labels, like.pointwise, offsets, rules, like.ruleStructure)
     end
 end
 
@@ -313,9 +599,10 @@ end
 const _RangePairs = Vector{Tuple{UnitRange{Int}, UnitRange{Int}}}
 
 # A member of a sum plan's factor group, (term, group, row copies), and a
-# coupling pattern, (k, l, rows, cols) (src/placement.jl).
+# coupling pattern, (k, l, rows, cols, ports) (src/placement.jl).
 const _GroupMember = Tuple{Int, Int, _RangePairs}
-const _CouplingPattern = Tuple{Int, Int, Vector{Int}, Vector{Int}}
+const _CouplingPattern = Tuple{Int, Int, Vector{Int}, Vector{Int},
+                               Tuple{Int, Int}}
 
 """
     SumPlan
@@ -351,6 +638,10 @@ struct SumPlan
     # offsets are compared when the plan is built and copied at every sum,
     # like fixed columns, so they must not change in between.
     offsets::Vector{Tuple{Vector{Int}, Vector{Tuple{Int, Int}}}}
+    # The rule parts, one per container block that has one, in order of first
+    # appearance: the block and its members (term, rule term), which share
+    # one rule, so that the sum's parameter is Σₜ αₜϑₜ.
+    rules::Vector{Tuple{Int, Vector{Tuple{Int, Int}}}}
 end
 
 # =============================================================================
@@ -358,10 +649,6 @@ end
 # =============================================================================
 
 # Internal: the structure, built with the quadratic from the coupling patterns.
-
-# Index sets for gathers and scatters (`_indexSet`): a range where the indices
-# are contiguous, and otherwise a device vector of type TI.
-const _Indices{TI} = Union{UnitRange{Int}, TI}
 
 # The pairs: the coordinates of each, first < second, as index sets (ranges
 # for the pairs of an identity coupling between two blocks); and for each
@@ -538,14 +825,25 @@ struct DirectSolve <: SolveMethod
     refinementSteps::Int
     pointwise::PointwiseFactorization
     statusCounts::Bool
+    # With a rule part that has no factorization: the relative tolerance and
+    # the iterations of the preconditioned MINRES solves of its block, and
+    # the steps of refinement around them (src/rules/iterative.jl).
+    ruleTolerance::Float64
+    ruleIterations::Int
+    ruleRefinementSteps::Int
     function DirectSolve(smallDiagonal::Real, coreTolerance::Real,
                          singularTolerance::Real, refinementSteps::Integer,
                          pointwise::PointwiseFactorization,
-                         statusCounts::Bool = true)::DirectSolve
+                         statusCounts::Bool = true,
+                         ruleTolerance::Real = sqrt(eps(Float64)),
+                         ruleIterations::Integer = 1000,
+                         ruleRefinementSteps::Integer = 10)::DirectSolve
         _checkNonnegative(; smallDiagonal, coreTolerance, singularTolerance,
-                          refinementSteps)
+                          refinementSteps, ruleTolerance, ruleIterations,
+                          ruleRefinementSteps)
         return new(smallDiagonal, coreTolerance, singularTolerance,
-                   refinementSteps, pointwise, statusCounts)
+                   refinementSteps, pointwise, statusCounts, ruleTolerance,
+                   ruleIterations, ruleRefinementSteps)
     end
 end
 
@@ -778,7 +1076,7 @@ end
 
 # The shifted systems A − σ of one call of a direct method, with what does not
 # depend on the shift computed once (src/solve.jl).
-struct _ShiftedSystems{Q, M, P, G, F, RealT}
+struct _ShiftedSystems{Q, M, P, G, F, RealT, RS}
     q::Q
     method::M
     workspace::Workspace
@@ -792,6 +1090,67 @@ struct _ShiftedSystems{Q, M, P, G, F, RealT}
     # same at every shift).
     factorizationError::Base.RefValue{Float64}
     coreRank::Base.RefValue{Int}
+    rules::RS            # nothing, or the _RuleBase of q's rule parts
+end
+
+# Internal: what the coupled direct methods share at every shift of one call
+# with rule parts (src/rules/coupled.jl): the rule blocks' rows and their mask
+# on the device; the couplings to the rules as vectors over the flat x, one
+# column per (rule, port) that receives couplings, gⱼ = Σᵢ Ξ[(j, i), :]ᴴ
+# (columns of `couplingColumns`, their (rule, port) in `columnOf`); the
+# rule blocks' rows of D (nothing without D); the package side's
+# factorization and compression when they hold at every shift (no couplings
+# among package blocks, or pairs only: (factor or nothing, compressed)); and
+# the scale of the rules, maxᵣ ruleNormBound.
+struct _RuleBase{TM, TG, TD, TF, RealT}
+    rows::Vector{UnitRange{Int}}
+    mask::TM
+    couplingColumns::TG
+    columnOf::Vector{Tuple{Int, Int}}
+    diagonals::TD
+    fixedPackage::TF
+    ruleScale::RealT
+end
+
+# Internal: one rule block in a coupled bordered system at a shift: the rule
+# term's index and rows, its rule, the reduced parameter ϑ_eff (its parameter
+# with the block's rows of D and the Schur updates of the eliminated package
+# coordinates absorbed), the rule's factorization of R(ϑ_eff) − σ, the border
+# W (m × (|S| + p): the couplings to the small set, then the factor groups'
+# rows reduced by the elimination) and Z = (R(ϑ_eff) − σ)⁻¹W, the columns of
+# the coupling vectors that are this rule's, with their ports, and the rule's
+# index maps from the structure (`touching`, `pixelOf`).
+struct _RuleBlockSystem{R, P, F, TW, TK, TI}
+    index::Int
+    rows::UnitRange{Int}
+    rule::R
+    ϑ::P
+    factorization::F
+    W::TW
+    Z::TW
+    columns::Vector{Int}
+    ports::Vector{Int}
+    touching::TK
+    pixelOf::TI
+end
+
+# Internal: the bordered system of A − σ with rule parts (src/rules/coupled.jl):
+# the package side's bordered system B₀ (its inverse diagonal on S̄ and its
+# count of negative pivots there) and partition, the rule blocks, the
+# coupling vectors in the factor basis padded with a zero row (vⱼ = T⁻¹gⱼ,
+# (n + 1) × columns, for the gathers through the sentinel n + 1), the coupled
+# matrix B = B₀ − Σᵣ WᵣᴴZᵣ equilibrated, Σᵣ i₋(R(ϑ_eff) − σ) and the number
+# of pivots the rules' factorizations perturbed (a count is certified only
+# when it is 0).
+struct _CoupledSystem{BS<:_BorderedSystem, PS<:_Partition, TR, TV, TB, RealT}
+    package::BS
+    partition::PS
+    rules::Vector{TR}
+    vectors::TV
+    B::TB
+    equilibration::Vector{RealT}
+    negativeRules::Int
+    perturbed::Int
 end
 
 # What every right-hand side of a direct solve shares, at σ = 0 (src/solve.jl):
@@ -801,13 +1160,13 @@ end
 # status from the counts. A Lagrangian's evaluation slot keeps the setup of its
 # last solve for its Hessian and its definite checks (src/qcqp/evalSlots.jl).
 struct _DirectSetup{SS<:_ShiftedSystems, F, C<:_Compressed, P<:_Partition,
-                    B<:_BorderedSystem}
+                    B}
     systems::SS
     factor::F
     compressed::C
     partition::P
-    system::B
-    negativeCount::Int
+    system::B            # a _BorderedSystem, or with rules a _CoupledSystem
+    negativeCount::Union{Nothing, Int}
     status::Symbol
 end
 

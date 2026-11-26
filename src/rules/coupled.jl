@@ -1,0 +1,500 @@
+# The direct methods with rule parts (developer notes §12): solves, counts
+# and the minimum eigenvalue of a quadratic whose rule blocks are coupled to
+# the package's parts, from the rules' own factorizations. The types
+# (_RuleBase, _RuleBlockSystem, _CoupledSystem) are in src/types.jl.
+#
+# With the package side y split at the shift σ into the small set S and the
+# rest S̄ as in §6, in the factor basis z = Tᴴy of its pointwise part, and a
+# rule block x with R(ϑ) coupled to z through Ξ̃ = ΞT⁻ᴴ (on the rule's ports,
+# R(ϑ) = ΦᴴϑΦ), eliminating z_S̄ and then x from §6's H gives
+#
+#     ϑ_eff = ϑ + D_x − Ξ̃_S̄ D_S̄⁻¹ Ξ̃_S̄ᴴ          (per pixel: the closure)
+#     W = [Φᴴ Ξ̃_S,  U_x − Φᴴ Ξ̃_S̄ D_S̄⁻¹ Ũ_S̄]
+#     B(σ) = B₀(σ) − Wᴴ (R(ϑ_eff) − σ)⁻¹ W,
+#
+# with B₀ the package's bordered system of §6, and by Haynsworth
+#
+#     #{eigenvalues of A below σ}
+#         = #{i ∈ S̄: dᵢ < σ} + Σᵣ i₋(R(ϑ_eff) − σ) + i₋(B(σ)) − i₊(Λ).
+#
+# Each package component touches one pixel of one rule (the structure checks
+# it), so Ξ̃ is computed with one vector per rule port, gⱼ = Σᵢ Ξ[(j,i), :]ᴴ
+# mapped by T⁻¹, and the per-pixel sums over the coordinates of the touching
+# components are gathers through each rule's index matrix (`touching`).
+# Rule coordinates are kept out of the package's partition and bordered
+# system by an infinite diagonal there: |dᵢ − σ| exceeds every threshold and
+# 1/(dᵢ − σ) = 0.
+
+# =============================================================================
+# The shifted systems
+# =============================================================================
+
+# The shifted systems of a quadratic with rule parts (`_ShiftedSystems`): the
+# package side's pairs and groups on them as without rules, the couplings to
+# the rules as vectors, the scales, and the package's compression when it
+# holds at every shift. Throws when the parts do not compose or a rule has no
+# factorization.
+function _ruleShiftedSystems(q::Quadratic{T}, method,
+                             workspace::Workspace)::_ShiftedSystems where {T}
+    RealT = real(T)
+    _checkComposable(q, "the direct methods")
+    for term in q.rules
+        hasRuleFactorization(term.rule) || throw(RuleUnsupportedError(
+            nameof(typeof(method)) |> string,
+            "the rule on block $(term.block) " *
+            "($(nameof(typeof(term.rule)))) provides no factorization; the " *
+            "direct counts need one. Solve with DirectSolve (it then " *
+            "eliminates the package side and solves the rule block by " *
+            "preconditioned MINRES), and check definiteness with " *
+            "TwoPathDavidson"))
+    end
+    pairs = q.pointwise === nothing ? nothing : _pairEigen(q, workspace)
+    onPairs = q.pointwise === nothing ? nothing :
+              _groupsOnPairs(q, pairs, workspace)
+    normA, scale = normBound(q), _pointwiseNorm(q)
+    ruleScale = maximum(term -> RealT(ruleNormBound(term.rule, term.ϑ)),
+                        q.rules)
+    dMax = max(scale, ruleScale)
+    dMax > 0 || (dMax = normA)
+    factorizationError = Ref(0.0)
+    coreRank = Ref(-1)
+    base = _ruleBase(q, method, workspace, pairs, onPairs, normA, scale,
+                     ruleScale, factorizationError, coreRank)
+    return _ShiftedSystems(q, method, workspace, pairs, onPairs, nothing,
+                           normA, scale, dMax, factorizationError, coreRank,
+                           base)
+end
+
+# What does not depend on the shift: the rule rows and their mask, the
+# coupling vectors, the rule blocks' rows of D, and the package's
+# compression when it holds at every shift.
+function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
+                   onPairs, normA, scale, ruleScale, factorizationError,
+                   coreRank)::_RuleBase where {T}
+    RealT = real(T)
+    structure = q.ruleStructure
+    rows = [blockRange(q.layout, term.block) for term in q.rules]
+    mask = fill!(similar(_prototype(q), Bool, q.n), false)
+    foreach(range -> fill!(view(mask, range), true), rows)
+    # One column per (rule, port) that receives couplings: gⱼ[k] = a, the
+    # entry A[k, (j, pixel)] of each coupling at its package coordinate k.
+    columnOf = sort!(unique([(r, port) for (_, r, port, _) in
+                             structure.ruleCouplings]))
+    G = fill!(similar(_prototype(q), T, q.n, length(columnOf)), 0)
+    for (position, (_, r, port, _)) in enumerate(structure.ruleCouplings)
+        (packageSide, _), a = _portEntries(q, position)
+        column = findfirst(==((r, port)), columnOf)
+        view(G, packageSide, column) .+= a
+    end
+    diagonals = q.D === nothing ? nothing :
+                [q.D.diag[range] for range in rows]
+    fixedPackage = nothing
+    if q.pointwise === nothing || _shiftInvariant(q)
+        factor = q.pointwise === nothing ? nothing :
+                 _factorPointwise(q, zero(RealT), method.pointwise; pairs,
+                                  workspace)
+        factor === nothing ||
+            (factorizationError[] = max(factorizationError[],
+                                        factor.backwardError))
+        compressed = _ruleCompression(q, method, factor, mask, normA, scale,
+                                      onPairs, workspace)
+        coreRank[] = length(compressed.Λhost)
+        fixedPackage = (factor, compressed)
+    end
+    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage,
+                     RealT(ruleScale))
+end
+
+# The compression of q's factor groups beside the package's diagonal (in the
+# factor basis of its pointwise part when there is one), with an infinite
+# diagonal on the rule rows, which keeps them out of the package's partition
+# and eliminations.
+function _ruleCompression(q::Quadratic{T}, method, factor, mask, normA,
+                          scale, onPairs,
+                          workspace::Workspace)::_Compressed where {T}
+    RealT = real(T)
+    dMax = scale > 0 ? scale : normA
+    if factor === nothing
+        d = _scratch(workspace, :ruleDiagonal, _prototype(q), RealT, q.n)
+        q.D === nothing ? fill!(d, 0) : copyto!(d, q.D.diag)
+        d .= ifelse.(mask, RealT(Inf), d)
+        like = q.lowRank === nothing ? _prototype(q) : first(q.lowRank).U
+        return _compress(q.layout, d, q.lowRank, scale, method.coreTolerance,
+                         _zerosLike(like, T, q.n, 0); normA, dMax)
+    end
+    factor.d .= ifelse.(mask, RealT(Inf), factor.d)
+    return _compress(q, method.coreTolerance, factor, normA, scale, onPairs,
+                     workspace)
+end
+
+# The structure at the shift σ (`_shifted`) with rule parts: the package's
+# factorization and compression (shifted, so that its bordered systems take
+# σᵦ = 0, unless they hold at every shift and take σ).
+function _shiftedRules(systems::_ShiftedSystems, σ,
+                       workspace::Workspace
+                       )::Tuple{Union{Nothing, _PointwiseFactor}, _Compressed,
+                                Real}
+    base = systems.rules
+    base.fixedPackage === nothing || return (base.fixedPackage..., σ)
+    (; q, method) = systems
+    factor = _factorPointwise(q, σ, method.pointwise; pairs = systems.pairs,
+                              workspace)
+    systems.factorizationError[] = max(systems.factorizationError[],
+                                       factor.backwardError)
+    compressed = _ruleCompression(q, method, factor, base.mask, systems.normA,
+                                  systems.scale, systems.onPairs, workspace)
+    systems.coreRank[] = length(compressed.Λhost)
+    return factor, compressed, zero(σ)
+end
+
+# The number of eigenvalues of A below σ, with rule parts.
+function _ruleCountBelow(systems::_ShiftedSystems, σ)::Int
+    work = _subWorkspace(systems.workspace, :count)
+    factor, compressed, σᵦ = _shiftedRules(systems, σ, work)
+    system = _coupledSystem(systems, factor, compressed, σᵦ, σ, work)
+    return _inertiaCount(compressed, system)
+end
+
+# The threshold of the package's small set: relative to the package's own
+# scale, the row-sum bound on ‖D + Ξ‖ (d_max when it is zero), not to the
+# rules', so that a large rule does not move package coordinates into S.
+_packageThreshold(systems::_ShiftedSystems)::Real =
+    systems.method.smallDiagonal *
+    (systems.scale > 0 ? systems.scale : systems.dMax)
+
+# =============================================================================
+# The coupled bordered system
+# =============================================================================
+
+# The bordered system of A − σ with rule parts, at the package's structure
+# (factor, compressed, σᵦ) for the shift σ, in `workspace` (see
+# _CoupledSystem): the package's B₀, the rule blocks' reduced parameters and
+# factorizations, their borders and solves, and B.
+function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
+                        workspace::Workspace)::_CoupledSystem
+    (; q) = systems
+    base = systems.rules
+    T, RealT = eltype(q), real(eltype(q))
+    part = _partition(compressed, σᵦ, _packageThreshold(systems))
+    package = _borderedSystem(compressed, σᵦ, part, workspace)
+    n = q.n
+    s, p = length(part.S), length(compressed.Λhost)
+    # The inverse diagonal (0 on S and the rule rows), the coupling vectors in
+    # the factor basis and the stacked factor groups, padded with a zero row
+    # for the sentinel n + 1 of the gathers.
+    inverse = _padded(workspace, :ruleInverse, package.inverseDiagonal)
+    V = base.couplingColumns
+    if factor !== nothing && size(V, 2) > 0
+        V = _transform!(_scratch(workspace, :ruleVectors, V,
+                                 _transformEltype(factor, V), size(V)...),
+                        factor, q.pointwise, V, :inverse, workspace)
+    end
+    Vpad = _padded(workspace, :ruleVectorsPadded, V)
+    TU = eltype(compressed.prototype)
+    Upad = fill!(_scratch(workspace, :ruleGroups, compressed.prototype, TU,
+                          n + 1, p), 0)
+    p > 0 && _factorTimes!(view(Upad, 1:n, :), compressed,
+                           Matrix{TU}(I, p, p))
+    Shost = Array(part.S)
+
+    blocks = map(enumerate(q.rules)) do (r, term)
+        rows = base.rows[r]
+        columns = [c for (c, (rr, _)) in enumerate(base.columnOf) if rr == r]
+        ports = [port for (rr, port) in base.columnOf if rr == r]
+        K = q.ruleStructure.touching[r]
+        # ϑ_eff: the block's rows of D, then each Schur update.
+        ϑ = copy(term.ϑ)
+        base.diagonals === nothing || absorb!(ϑ, 1, 1, base.diagonals[r])
+        for (j, l) in q.ruleStructure.portPairs[r]
+            cj, cl = columns[findfirst(==(j), ports)],
+                     columns[findfirst(==(l), ports)]
+            absorb!(ϑ, j, l, _pixelSums(K, view(Vpad, :, cj),
+                                        view(Vpad, :, cl), inverse, -1))
+        end
+        F = ruleFactorization(term.rule, ϑ, σ)
+        # W = [Φᴴ Ξ̃_S, U_x − Φᴴ Ξ̃_S̄ D_S̄⁻¹ Ũ_S̄].
+        TW = promote_type(T, TU, eltype(Vpad))
+        W = fill!(_scratch(workspace, (:ruleBorder, r),
+                           _parameterArray(term.ϑ), TW, length(rows), s + p),
+                  0)
+        for (c, j) in zip(columns, ports)
+            if s > 0                               # Ξ̃_S on port j
+                P = _smallSetPorts(q.ruleStructure.pixelOf[r], Vpad, c, Shost,
+                                   length(rows), W)
+                _addPortAdjoint!(view(W, :, 1:s), term.rule, j, P, 1)
+            end
+            if p > 0                               # Ξ̃_S̄ D_S̄⁻¹ Ũ_S̄ on port j
+                M = _pixelRowSums(K, view(Vpad, :, c), inverse, Upad)
+                _addPortAdjoint!(view(W, :, s+1:s+p), term.rule, j, M, -1)
+            end
+        end
+        p > 0 && (view(W, :, s+1:s+p) .+= view(Upad, rows, :))
+        Z = _scratch(workspace, (:ruleBorderSolve, r), W, TW, size(W)...)
+        s + p > 0 && ldiv!(Z, F, W)
+        _RuleBlockSystem(r, rows, term.rule, ϑ, F, W, Z, columns, ports, K,
+                         q.ruleStructure.pixelOf[r])
+    end
+
+    # B = B₀ − Σᵣ WᵣᴴZᵣ, from B₀ without its equilibration (powers of two:
+    # exact), equilibrated again.
+    B = package.B ./ (package.equilibration .* transpose(package.equilibration))
+    B = Matrix{promote_type(eltype(B), mapreduce(block -> eltype(block.Z),
+                                                 promote_type, blocks;
+                                                 init = eltype(B)))}(B)
+    for block in blocks
+        s + p > 0 || break
+        correction = Array(multiply(block.W', block.Z))
+        B .-= (correction .+ correction') ./ 2
+    end
+    equilibration = _equilibration(B)
+    B .= equilibration .* B .* transpose(equilibration)
+    negativeRules = sum(block -> ruleInertia(block.factorization)[2], blocks;
+                        init = 0)
+    perturbed = sum(block -> perturbedPivots(block.factorization), blocks;
+                    init = 0)
+    error = maximum(block -> _ruleSolveError(q, block, σ), blocks;
+                    init = 0.0)
+    systems.factorizationError[] = max(systems.factorizationError[], error)
+    return _CoupledSystem(package, part, blocks, Vpad, B, equilibration,
+                          negativeRules, perturbed)
+end
+
+# The direct solve's setup with rule parts (`_directSetup`): the coupled
+# system at σ = 0, its count of negative eigenvalues, and the status from the
+# counts at ±window, as without rules. A rule factorization that perturbed
+# pivots solves but does not count: the setup then has no count, and the
+# status certifies nothing.
+function _ruleDirectSetup(method::DirectSolve, systems::_ShiftedSystems,
+                          factor, compressed::_Compressed)::_DirectSetup
+    RealT = real(eltype(systems.q))
+    system = _coupledSystem(systems, factor, compressed, zero(RealT),
+                            zero(RealT), systems.workspace)
+    if system.perturbed > 0
+        negativeCount, status = nothing, :converged
+    else
+        negativeCount = _inertiaCount(compressed, system)
+        window = method.singularTolerance * systems.dMax
+        if !method.statusCounts
+            status = :converged
+        else
+            count = _countBelow(systems, negativeCount > 0 ? -window : window)
+            status = negativeCount > 0 ?
+                     (count > 0 ? :notConcave : :singular) :
+                     (count > 0 ? :singular : :converged)
+        end
+    end
+    return _DirectSetup(systems, factor, compressed, system.partition, system,
+                        negativeCount, status)
+end
+
+# The initial bracket of λ_min with rule parts: −‖A‖ below (normBound, an
+# estimate where a rule gives no bounds; bisection widens a bound that a count
+# refutes), and above the smallest Rayleigh quotient among the package's
+# coordinate vectors, dᵢ + (UCUᴴ)ᵢᵢ (couplings and rules have no diagonal
+# there), and that of one random vector.
+function _ruleBracket(systems::_ShiftedSystems)::Tuple{Real, Real}
+    q = systems.q
+    T, RealT = eltype(q), real(eltype(q))
+    lo = -systems.normA
+    x = _randomBlock(Xoshiro(23), _prototype(q), T, q.n, 1)
+    hi = _rayleighQuotient(x ./ norm(x), applyA(q, x ./ norm(x)))
+    package = .!systems.rules.mask
+    if any(package)
+        compressed = _compress(q, systems.method.coreTolerance)
+        diagonal = compressed.d .+ (isempty(compressed.Λhost) ?
+                                    zero(RealT) : _factorDiagonal(compressed))
+        hi = min(hi, minimum(ifelse.(package, diagonal, RealT(Inf))))
+    end
+    return RealT(lo), RealT(hi)
+end
+
+# The number of eigenvalues of A below the shift of a coupled system, by
+# Haynsworth: the package's negative pivots on S̄, the rules' negative
+# eigenvalues at their reduced parameters, those of B, less i₊(Λ). A count
+# from a factorization that perturbed pivots is that of a nearby matrix and
+# certifies nothing: it throws.
+function _inertiaCount(compressed::_Compressed,
+                       system::_CoupledSystem)::Int
+    system.perturbed == 0 || throw(RuleUnsupportedError(
+        "counts", "a rule's factorization perturbed $(system.perturbed) " *
+        "pivots, so its inertia is that of a nearby matrix and certifies " *
+        "nothing; the solves still hold"))
+    negativeB = isempty(system.B) ? 0 : hermitianInertia(system.B)[2]
+    return system.package.negativeRest + system.negativeRules + negativeB -
+           count(>(0), compressed.Λhost)
+end
+
+# Solve (A − σ)X = rhs (the stationarity system with the groups' offsets when
+# `offsets`) through a coupled system, in the factor basis of the package's
+# pointwise part (as `_borderedSolve!` for a _BorderedSystem): eliminate S̄,
+# reduce each rule block's right-hand side and solve with its factorization,
+# solve the small system B for (z_S, η), and back-substitute x, then z_S̄
+# pointwise.
+function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
+                         system::_CoupledSystem, rhs::AbstractMatrix,
+                         offsets::Bool, workspace::Workspace)::AbstractMatrix
+    (; layout, groups, Λhost) = compressed
+    (; package, vectors, B, equilibration) = system
+    (; inverseDiagonal, S) = package
+    s, p = length(S), length(Λhost)
+    k = size(rhs, 2)
+    X .= inverseDiagonal .* rhs                 # D_S̄⁻¹ rhs_S̄, zero elsewhere
+    Xpad = _padded(workspace, :ruleSolvePadded, X)
+    smallRhs = zeros(promote_type(eltype(rhs), eltype(B)), s + p, k)
+    s > 0 && (smallRhs[1:s, :] .= Array(rhs[S, :]))
+    for group in groups
+        top = _measure(layout, group, X)
+        offsets && (top .+= group.β)
+        smallRhs[s .+ group.columns, :] .= .-Array(top)
+    end
+    # Each rule block's reduced right-hand side, rhs_x − Φᴴ Ξ̃_S̄ D_S̄⁻¹ rhs_S̄,
+    # and its solve.
+    solves = map(system.rules) do block
+        g = copy(_rowView(rhs, block.rows))
+        for (c, j) in zip(block.columns, block.ports)
+            h = _pixelRowSums(block.touching, view(vectors, :, c), nothing,
+                              Xpad)
+            _addPortAdjoint!(g, block.rule, j, h, -1)
+        end
+        Y = similar(g, promote_type(eltype(g), eltype(block.Z)))
+        ldiv!(Y, block.factorization, g)
+        s + p > 0 && (smallRhs .-= Array(multiply(block.W', Y)))
+        Y
+    end
+    ω = s + p == 0 ? smallRhs :
+        equilibration .* solveLU(B, equilibration .* smallRhs)
+    ωDevice = _onDeviceOf(X, ω)
+    for (block, Y) in zip(system.rules, solves)
+        s + p > 0 && multiply!(Y, block.Z, ωDevice, -1, true)  # x = Y − Zω
+        _rowView(X, block.rows) .= Y
+        # z_S̄ −= D_S̄⁻¹ Ξ̃_S̄ᴴ Φx: vⱼ[k] (Lⱼx)[pixel(k)] at each coordinate.
+        for (c, j) in zip(block.columns, block.ports)
+            Px = _paddedPortValues(block.rule, j, Y)
+            X .-= inverseDiagonal .* view(vectors, 1:size(X, 1), c) .*
+                  _rowView(Px, block.pixelOf)
+        end
+    end
+    if p > 0
+        correction = _scratch(workspace, :factorTimes, X,
+                              promote_type(eltype(compressed.prototype),
+                                           eltype(ω)), size(X)...)
+        X .-= inverseDiagonal .*
+              _factorTimes!(correction, compressed, ω[s+1:s+p, :])
+    end
+    s > 0 && (view(X, S, :) .+= _onDeviceOf(rhs, ω[1:s, :]))
+    return X
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# A vector or matrix with a zero row appended, in workspace storage: the
+# target of gathers through the sentinel index n + 1.
+function _padded(workspace::Workspace, role, X::AbstractVecOrMat
+                 )::AbstractVecOrMat
+    n = size(X, 1)
+    padded = X isa AbstractVector ?
+             _scratch(workspace, role, X, eltype(X), n + 1) :
+             _scratch(workspace, role, X, eltype(X), n + 1, size(X, 2))
+    copyto!(_rowView(padded, 1:n), X)
+    fill!(_rowView(padded, n+1:n+1), 0)
+    return padded
+end
+
+# Per pixel i, α Σ_w conj(a[K[i, w]]) b[K[i, w]] w[K[i, w]] over the row i of
+# the index matrix K (sentinel entries hit the zero row): the sum over the
+# coordinates of the components that touch each pixel, as one gather per
+# column of K. `weights` is a padded vector, or nothing for ones.
+function _pixelSums(K::AbstractMatrix, a::AbstractVector, b::AbstractVector,
+                    weights, α::Real)::AbstractVector
+    T = promote_type(eltype(a), eltype(b))
+    total = fill!(similar(a, T, size(K, 1)), 0)
+    for w in axes(K, 2)
+        index = view(K, :, w)
+        if weights === nothing
+            total .+= conj.(a[index]) .* b[index]
+        else
+            total .+= conj.(a[index]) .* b[index] .* weights[index]
+        end
+    end
+    total .*= α
+    return total
+end
+
+# Per pixel i, Σ_w conj(a[K[i, w]]) w[K[i, w]] M[K[i, w], :], the rows of the
+# padded matrix M summed over the coordinates that touch each pixel (m × k).
+function _pixelRowSums(K::AbstractMatrix, a::AbstractVector, weights,
+                       M::AbstractMatrix)::AbstractMatrix
+    T = promote_type(eltype(a), eltype(M))
+    total = fill!(similar(M, T, size(K, 1), size(M, 2)), 0)
+    for w in axes(K, 2)
+        index = view(K, :, w)
+        factor = weights === nothing ? conj.(a[index]) :
+                                       conj.(a[index]) .* weights[index]
+        total .+= factor .* M[index, :]
+    end
+    return total
+end
+
+# The couplings of the small set's coordinates on one port, as a port-space
+# matrix (m × |S|): column t holds conj(vⱼ[S[t]]) at the pixel S[t]'s
+# component touches (none for a coordinate that touches no pixel of this
+# rule). Built on the host (|S| is small) and copied to the device of `like`.
+function _smallSetPorts(pixelOf::AbstractVector, Vpad::AbstractMatrix,
+                        column::Integer, S::Vector{Int}, m::Integer,
+                        like)::AbstractMatrix
+    pixels = Array(pixelOf[S])
+    values = Array(view(Vpad, :, column)[S])
+    P = zeros(eltype(values), m, length(S))
+    for (t, (pixel, value)) in enumerate(zip(pixels, values))
+        pixel <= m && (P[pixel, t] = conj(value))
+    end
+    return _onDeviceOf(like, P)
+end
+
+# Y += α LⱼᴴP for port j of a rule (L₁ = I).
+function _addPortAdjoint!(Y::AbstractVecOrMat, rule::RulePart, j::Integer,
+                          P::AbstractVecOrMat, α::Real)::AbstractVecOrMat
+    if j == 1
+        Y .+= α .* P
+    else
+        Y .+= α .* _applied(applyPortAdjoint!, similar(P), rule, j, P)
+    end
+    return Y
+end
+
+# The values LⱼX of port j (X itself for j = 1) with a zero row appended.
+function _paddedPortValues(rule::RulePart, j::Integer,
+                           X::AbstractMatrix)::AbstractMatrix
+    values = j == 1 ? X : _applied(applyPort!, similar(X), rule, j, X)
+    padded = similar(values, size(values, 1) + 1, size(values, 2))
+    view(padded, 1:size(values, 1), :) .= values
+    fill!(view(padded, size(values, 1)+1:size(values, 1)+1, :), 0)
+    return padded
+end
+
+# The backward error of a rule block's solves: the factorization's own when
+# it reports one, and otherwise the residual of one random combination of the
+# border's solves, ‖(R(ϑ_eff) − σ)z − w‖/(‖R‖‖z‖ + ‖w‖), from one product
+# (one random right-hand side when the border is empty).
+function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem,
+                         σ::Real)::Float64
+    reported = backwardError(block.factorization)
+    reported === nothing || return Float64(reported)
+    term = q.rules[block.index]
+    W, Z = block.W, block.Z
+    rng = Xoshiro(29)
+    if size(W, 2) == 0
+        w = _randomBlock(rng, W, eltype(W), size(W, 1), 1)
+        z = similar(w)
+        ldiv!(z, block.factorization, w)
+    else
+        coefficients = _onDeviceOf(W, randn(rng, size(W, 2), 1))
+        w, z = multiply(W, coefficients), multiply(Z, coefficients)
+    end
+    Rz = _applied(applyRule!, similar(z), term.rule, block.ϑ, z)
+    residual = norm(Rz .- σ .* z .- w)
+    scale = ruleNormBound(term.rule, block.ϑ) * norm(z) + norm(w)
+    return scale > 0 ? Float64(residual / scale) : 0.0
+end

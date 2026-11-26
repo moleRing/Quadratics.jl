@@ -49,7 +49,7 @@ quadratic's device, and a `W` elsewhere is copied there, with a warning.
 """
 function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
                workspace::Workspace = Workspace())::SolveResult
-    _checkNoRules(q, "solve")
+    _checkRules(q, "solve")
     return _solve!(method, q, similar(_prototype(q), eltype(q), q.n),
                    nothing, workspace)
 end
@@ -57,7 +57,7 @@ end
 function solve(q::Quadratic, W::AbstractVecOrMat;
                method::SolveMethod = DirectSolve(eltype(q)),
                workspace::Workspace = Workspace())::SolveResult
-    _checkNoRules(q, "solve")
+    _checkRules(q, "solve")
     size(W, 1) == q.n || throw(DimensionMismatch(
         "W has $(size(W, 1)) rows; expected n = $(q.n)"))
     W = _matchDevice(_deviceArray(q), W, "solve", "W")
@@ -94,7 +94,7 @@ copy of the solution, formed there, with a warning.
 function solve!(x::AbstractVector, q::Quadratic;
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace())::SolveResult
-    _checkNoRules(q, "solve!")
+    _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     _checkUnaliased(q, nothing, x)
     return _intoCallerArrays(q, "solve!", x) do X
@@ -105,7 +105,7 @@ end
 function solve!(Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat;
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace())::SolveResult
-    _checkNoRules(q, "solve!")
+    _checkRules(q, "solve!")
     _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, Y)
     W = _matchDevice(_deviceArray(q), W, "solve!", "W")
@@ -119,7 +119,7 @@ function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace()
                 )::Tuple{SolveResult, SolveResult}
-    _checkNoRules(q, "solve!")
+    _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, x, Y)
@@ -228,6 +228,16 @@ system.
   bit for bit the same either way. This is the solve of a dual loop that
   checks definiteness only when it asks for it ([`InertiaCount`](@ref) gives
   the classification on its own).
+- `ruleTolerance = √ε`, `ruleIterations = 1000`, `ruleRefinementSteps = 10`:
+  with rule parts (developer notes §12) the package side is eliminated
+  exactly and each rule block solved with its own factorization; a rule
+  without one ([`hasRuleFactorization`](@ref)) is solved instead by MINRES
+  preconditioned with its [`rulePreconditioner`](@ref), to `ruleTolerance`
+  relative in the preconditioner's norm in at most `ruleIterations`
+  iterations, inside up to `ruleRefinementSteps` steps of refinement on the
+  true residual. Such a solve has no counts: `negativeCount` is `nothing` and
+  the status is `:converged` once the residual is at most `ruleTolerance`,
+  `:maxIterations` otherwise.
 
 The elimination is accurate unless the right-hand side forces cancellation
 between D⁻¹rhs and the factored correction: a right-hand side along a
@@ -238,9 +248,11 @@ DirectSolve(T::Type{<:Number} = Float64; smallDiagonal = sqrt(eps(real(T))),
             coreTolerance = 100 * eps(real(T)),
             singularTolerance = 100 * eps(real(T)), refinementSteps = 1,
             pointwise = PointwiseFactorization(),
-            statusCounts = true)::DirectSolve =
+            statusCounts = true, ruleTolerance = sqrt(eps(real(T))),
+            ruleIterations = 1000, ruleRefinementSteps = 10)::DirectSolve =
     DirectSolve(smallDiagonal, coreTolerance, singularTolerance,
-                refinementSteps, pointwise, statusCounts)
+                refinementSteps, pointwise, statusCounts, ruleTolerance,
+                ruleIterations, ruleRefinementSteps)
 
 """
     ConjugateGradient(T = Float64; tolerance, maxIterations,
@@ -502,7 +514,7 @@ end
 function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
                              method::DirectSolve, workspace::Workspace,
                              setupWorkspace::Workspace)::Tuple
-    _checkNoRules(q, "solve!")
+    _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     Y === nothing || _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, (Y === nothing ? (x,) : (x, Y))...)
@@ -523,6 +535,8 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
     RealT = real(T)
     systems = _ShiftedSystems(q, method, workspace)
     factor, compressed, _ = _shifted(systems, zero(RealT))
+    systems.rules === nothing ||
+        return _ruleDirectSetup(method, systems, factor, compressed)
     threshold = _threshold(systems)
     part = _partition(compressed, zero(RealT), threshold)
     system = _borderedSystem(compressed, zero(RealT), part, workspace)
@@ -1481,7 +1495,7 @@ end
 function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
                                rng::AbstractRNG, workspace::Workspace,
                                systems)::EigenResult
-    _checkNoRules(q, "definiteCheck")
+    _checkRules(q, "definiteCheck")
     q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
     warmStart === nothing || size(warmStart, 1) == q.n ||
         throw(DimensionMismatch(
@@ -1602,6 +1616,7 @@ function _solveErrors!(E::AbstractMatrix, q::Quadratic, X::AbstractMatrix,
             _addFactorProduct!(E, q.layout, group, multiply(group.C, ζ), -1)
         end
     end
+    q.rules === nothing || _applyRules!(E, q, X, -1)
     q.b === nothing || (E .+= q.b)
     return E
 end
@@ -2331,12 +2346,14 @@ end
 function _ShiftedSystems(q::Quadratic{T}, method,
                          workspace::Workspace)::_ShiftedSystems where {T}
     RealT = real(T)
+    # With rule parts: the coupled systems (src/rules/coupled.jl).
+    q.rules === nothing || return _ruleShiftedSystems(q, method, workspace)
     if q.pointwise === nothing
         compressed = _compress(q, method.coreTolerance)
         return _ShiftedSystems(q, method, workspace, nothing, nothing,
                                (nothing, compressed), compressed.normA,
                                zero(RealT), compressed.dMax, Ref(0.0),
-                               Ref(length(compressed.Λhost)))
+                               Ref(length(compressed.Λhost)), nothing)
     end
     pairs = _pairEigen(q, workspace)
     onPairs = _groupsOnPairs(q, pairs, workspace)
@@ -2354,7 +2371,7 @@ function _ShiftedSystems(q::Quadratic{T}, method,
     end
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, fixed, normA,
                            scale, scale > 0 ? scale : normA,
-                           factorizationError, coreRank)
+                           factorizationError, coreRank, nothing)
 end
 
 # The shifted systems of a later direct call at the same quadratic, from those
@@ -2371,20 +2388,23 @@ function _ShiftedSystems(systems::_ShiftedSystems, method,
                          workspace::Workspace)::_ShiftedSystems
     _sharesCompression(systems, method) || throw(ArgumentError(
         "the shifted systems were compressed with another coreTolerance"))
-    (; q, pairs, onPairs, fixed, normA, scale, dMax) = systems
+    (; q, pairs, onPairs, fixed, normA, scale, dMax, rules) = systems
+    held = fixed !== nothing ? fixed :
+           rules !== nothing ? rules.fixedPackage : nothing
     factorizationError, coreRank =
-        fixed === nothing ? (0.0, -1) :
-        (first(fixed) === nothing ? 0.0 : first(fixed).backwardError,
-         length(last(fixed).Λhost))
+        held === nothing ? (0.0, -1) :
+        (first(held) === nothing ? 0.0 : first(held).backwardError,
+         length(last(held).Λhost))
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, fixed, normA,
                            scale, dMax, Ref(factorizationError),
-                           Ref(coreRank))
+                           Ref(coreRank), rules)
 end
 
 # Whether `method` compresses as `systems` did where the compression is shared
-# (with a fixed one, at every shift).
+# (with a fixed one, at every shift; with rules, the package's).
 _sharesCompression(systems::_ShiftedSystems, method)::Bool =
-    systems.fixed === nothing ||
+    (systems.fixed === nothing &&
+     (systems.rules === nothing || systems.rules.fixedPackage === nothing)) ||
     systems.method.coreTolerance == method.coreTolerance
 
 # Coordinates with |dᵢ − σ| below this stay in the bordered systems (S).
@@ -2400,6 +2420,7 @@ _threshold(systems::_ShiftedSystems)::Real =
 function _shifted(systems::_ShiftedSystems, σ,
                   workspace::Workspace = systems.workspace
                   )::Tuple{Union{Nothing, _PointwiseFactor}, _Compressed, Real}
+    systems.rules === nothing || return _shiftedRules(systems, σ, workspace)
     systems.fixed === nothing || return (systems.fixed..., σ)
     (; q, method) = systems
     factor = _factorPointwise(q, σ, method.pointwise; pairs = systems.pairs,
@@ -2414,15 +2435,24 @@ end
 
 # The number of eigenvalues of A below σ.
 function _countBelow(systems::_ShiftedSystems, σ)::Int
+    systems.rules === nothing || return _ruleCountBelow(systems, σ)
     _, compressed, σᵦ = _shifted(systems, σ,
                                  _subWorkspace(systems.workspace, :count))
     return _inertiaCount(compressed, σᵦ, _threshold(systems),
                          systems.workspace)
 end
 
-# The bordered system of `compressed` at the shift σᵦ, for solving.
-_solvingSystem(systems::_ShiftedSystems, compressed, σᵦ)::_BorderedSystem =
-    _borderedSystem(compressed, σᵦ, _threshold(systems), systems.workspace)
+# The bordered system of `compressed` (from the factorization `factor`) at
+# the shift σᵦ, for solving at the shift σ; with rule parts, the coupled
+# system (src/rules/coupled.jl).
+function _solvingSystem(systems::_ShiftedSystems, factor, compressed, σᵦ,
+                        σ)::Union{_BorderedSystem, _CoupledSystem}
+    systems.rules === nothing ||
+        return _coupledSystem(systems, factor, compressed, σᵦ, σ,
+                              systems.workspace)
+    return _borderedSystem(compressed, σᵦ, _threshold(systems),
+                           systems.workspace)
+end
 
 # (A − σ)X = rhs into X (which must not alias rhs) through the bordered
 # system of `compressed` at the shift, with the groups' offsets β when
@@ -2463,6 +2493,7 @@ _shiftedEltype(factor, compressed, rhs)::Type =
 function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     q = systems.q
     RealT = real(eltype(q))
+    systems.rules === nothing || return _ruleBracket(systems)
     if systems.fixed !== nothing
         compressed = last(systems.fixed)
         (; d, Λhost, normU²) = compressed
@@ -2512,7 +2543,7 @@ function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
         σ = (ρ !== nothing && lo < ρ < hi) ? ρ : _bisectionPoint(lo, hi)
         (σ <= lo || σ >= hi) && break       # no representable point inside
         factor, compressed, σᵦ = _shifted(systems, σ)
-        system = _solvingSystem(systems, compressed, σᵦ)
+        system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
         _inertiaCount(compressed, system) == 0 ? (lo = σ) : (hi = σ)
         counts += 1
         y = try
@@ -2612,7 +2643,7 @@ function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
     for attempt in 0:20
         σ = lo - gap * RealT(4)^attempt
         factor, compressed, σᵦ = _shifted(systems, σ)
-        system = _solvingSystem(systems, compressed, σᵦ)
+        system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
         w = start
         residual = RealT(Inf)
         try

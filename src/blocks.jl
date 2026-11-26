@@ -60,6 +60,10 @@ function Base.showerror(io::IO, err::RuleUndefinedError)::Nothing
     print(io, "RuleUndefinedError: block (", err.k, ", ", err.l,
           ") has a rule part; rule-based operations must be user defined")
     isempty(err.operation) || print(io, " (in ", err.operation, ")")
+    print(io, err.k == err.l ?
+              ". Give the block's rule as `rules = RuleTerm(block, rule, ϑ)`" :
+              ". A rule lives on one block; couple other blocks to its " *
+              "ports instead (PointwiseCoupling with `ports`)")
     return nothing
 end
 
@@ -68,8 +72,8 @@ end
 # -----------------------------------------------------------------------------
 
 """
-    PointwiseCoupling(k, l, rows, cols, ξ)
-    PointwiseCoupling(k, l, ξ)          # the identity map, rows = cols = 1:n
+    PointwiseCoupling(k, l, rows, cols, ξ; ports = (1, 1))
+    PointwiseCoupling(k, l, ξ; ports = (1, 1))   # the identity map, 1:n
 
 Pointwise entries of A between two blocks k ≠ l, given by a one-to-one
 (partial) index map: for each i,
@@ -83,50 +87,63 @@ map), the symmetric duplicates of lifting (entry j of block i with entry i of
 block j) and idempotence (one entry of a block with one entry of x).
 
 A coupling has rank up to its length, so it cannot go into the factored part;
-many-to-one couplings will be rules. There are no couplings inside a block:
-the pointwise part of block (k, k) is its diagonal. With couplings, A's
-pointwise part is P = D + Ξ, which the solvers factor (developer notes §5).
+many-to-one couplings are rules ([`RulePart`](@ref)). There are no couplings
+inside a block: the pointwise part of block (k, k) is its diagonal. With
+couplings, A's pointwise part is P = D + Ξ, which the solvers factor
+(developer notes §5).
+
+`ports` = (pₖ, pₗ) couples the ports of the two sides: port 1 is a block's
+own coordinates, and port j ≥ 2 of a block with a [`PortRule`](@ref) is that
+rule's output Lⱼx (its pixels), so that the entries above read
+x_k[rows[i]]ᴴ ξ[i] (Lⱼx_l)[cols[i]] for pₗ = j: the coupling of a density to
+the field G₀p of a polarization, for instance (developer notes §12). Only a
+side with a port rule has ports beyond 1.
 
 The pair of blocks is stored with k < l: a coupling given with k > l swaps
-`rows` and `cols` and conjugates ξ. Couplings with equal *patterns*
-`(k, l, rows, cols)` merge, their values adding, in a quadratic and in a
-[`weightedSum`](@ref). The constructor copies ξ, keeping its device; placed in
-a quadratic, ξ takes the quadratic's element type and the coupling gains the
-global indices of its gathers: ranges when both maps are contiguous (as for
-the identity map), so that the gathers are strided views, and device vectors
-otherwise.
+`rows` and `cols` (and the ports) and conjugates ξ. Couplings with equal
+*patterns* `(k, l, rows, cols, ports)` merge, their values adding, in a
+quadratic and in a [`weightedSum`](@ref). The constructor copies ξ, keeping
+its device; placed in a quadratic, ξ takes the quadratic's element type and
+the coupling gains the global indices of its gathers: ranges when both maps
+are contiguous (as for the identity map), so that the gathers are strided
+views, and device vectors otherwise.
 """
 function PointwiseCoupling(k::Integer, l::Integer,
                            rows::AbstractVector{<:Integer},
                            cols::AbstractVector{<:Integer},
-                           ξ::AbstractVector)::PointwiseCoupling
+                           ξ::AbstractVector;
+                           ports::Tuple{Integer, Integer} = (1, 1)
+                           )::PointwiseCoupling
     k == l && throw(ArgumentError(
         "a coupling joins two different blocks; got k = l = $k " *
         "(the pointwise part of a block is its diagonal)"))
     (k >= 1 && l >= 1) || throw(ArgumentError(
         "blocks are numbered from 1; got ($k, $l)"))
+    all(>=(1), ports) || throw(ArgumentError(
+        "ports are numbered from 1; got $ports"))
     _checkCouplingMaps(rows, cols, length(ξ))
     T = float(eltype(ξ))
     values = _copyAs(T, ξ)
     k < l && return PointwiseCoupling{T, typeof(values), Nothing}(
         k, l, collect(Int, rows), collect(Int, cols), values, nothing,
-        nothing)
+        nothing, (Int(ports[1]), Int(ports[2])))
     values .= conj.(values)
     return PointwiseCoupling{T, typeof(values), Nothing}(
         l, k, collect(Int, cols), collect(Int, rows), values, nothing,
-        nothing)
+        nothing, (Int(ports[2]), Int(ports[1])))
 end
 
-PointwiseCoupling(k::Integer, l::Integer, ξ::AbstractVector
+PointwiseCoupling(k::Integer, l::Integer, ξ::AbstractVector;
+                  ports::Tuple{Integer, Integer} = (1, 1)
                   )::PointwiseCoupling =
-    PointwiseCoupling(k, l, 1:length(ξ), 1:length(ξ), ξ)
+    PointwiseCoupling(k, l, 1:length(ξ), 1:length(ξ), ξ; ports)
 
 (Base.eltype(::PointwiseCoupling{T})::Type{T}) where {T} = T
 Base.length(x::PointwiseCoupling)::Int = length(x.rows)
 
 Adapt.adapt_structure(to, x::PointwiseCoupling)::PointwiseCoupling =
     _coupling(x.k, x.l, x.rows, x.cols, adapt(to, x.ξ), adapt(to, x.globalRows),
-              adapt(to, x.globalCols))
+              adapt(to, x.globalCols), x.ports)
 
 # =============================================================================
 # Helpers
@@ -309,11 +326,18 @@ function _noRepeats(indices)::Bool
 end
 
 # The pattern, on which couplings merge.
-_pattern(x::PointwiseCoupling)::_CouplingPattern = (x.k, x.l, x.rows, x.cols)
+_pattern(x::PointwiseCoupling)::_CouplingPattern =
+    (x.k, x.l, x.rows, x.cols, x.ports)
 
-_coupling(k, l, rows, cols, ξ, globalRows, globalCols)::PointwiseCoupling =
+# Whether a coupling joins the blocks' own coordinates (ports 1 on both
+# sides): a plain pointwise entry of A, applied by gathers and scatters. The
+# others involve a rule's outputs and are applied with the rule (src/rules/).
+_isPlain(x::PointwiseCoupling)::Bool = x.ports == (1, 1)
+
+_coupling(k, l, rows, cols, ξ, globalRows, globalCols,
+          ports = (1, 1))::PointwiseCoupling =
     PointwiseCoupling{eltype(ξ), typeof(ξ), typeof(globalRows)}(
-        k, l, rows, cols, ξ, globalRows, globalCols)
+        k, l, rows, cols, ξ, globalRows, globalCols, ports)
 
 # A coupling placed in a quadratic on `layout`: checked against the layout,
 # ξ copied as T, and the global indices on the device of ξ. Host patterns are
@@ -343,5 +367,5 @@ function _placeCoupling(::Type{T}, layout::BlockLayout,
         globalRows, globalCols = _onDeviceOf(ξ, rows), _onDeviceOf(ξ, cols)
     end
     return _coupling(x.k, x.l, copy(x.rows), copy(x.cols), ξ, globalRows,
-                     globalCols)
+                     globalCols, x.ports)
 end

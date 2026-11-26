@@ -689,14 +689,18 @@ function _slotSetup(s::_EvalSlot, method::DirectSolve,
     return _directSetup(DirectSolve(method.smallDiagonal, method.coreTolerance,
                                     method.singularTolerance,
                                     method.refinementSteps, method.pointwise,
-                                    false),
+                                    false, method.ruleTolerance,
+                                    method.ruleIterations,
+                                    method.ruleRefinementSteps),
                         s.quadratic, workspace)
 end
 
 _sameSetup(a::DirectSolve, b::DirectSolve)::Bool =
     a.smallDiagonal == b.smallDiagonal &&
     a.coreTolerance == b.coreTolerance &&
-    a.pointwise == b.pointwise
+    a.pointwise == b.pointwise &&
+    a.ruleTolerance == b.ruleTolerance &&
+    a.ruleIterations == b.ruleIterations
 
 # The shifted systems of the solved evaluation slot's kept setup, for a direct
 # definite check in the workspace (`_ShiftedSystems(systems, method,
