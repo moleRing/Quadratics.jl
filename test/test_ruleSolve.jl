@@ -503,6 +503,6 @@ Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
     # d = 3: the alternating mode has R's eigenvalue −1, a violation that
     # the witness shows in the first Rayleigh–Ritz step.
     violated = definiteCheck(build(true, 3.0); method)
-    @test violated.λ < 0 && violated.λ ≈ eigmin(Symmetric(dense(3.0))) rtol =
-        1e-10
+    @test violated.λ < 0
+    @test violated.λ ≈ eigmin(Symmetric(dense(3.0))) rtol = 1e-10
 end
