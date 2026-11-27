@@ -335,7 +335,7 @@ _pattern(x::PointwiseCoupling)::_CouplingPattern =
 _isPlain(x::PointwiseCoupling)::Bool = x.ports == (1, 1)
 
 _coupling(k, l, rows, cols, ξ, globalRows, globalCols,
-          ports = (1, 1))::PointwiseCoupling =
+          ports)::PointwiseCoupling =
     PointwiseCoupling{eltype(ξ), typeof(ξ), typeof(globalRows)}(
         k, l, rows, cols, ξ, globalRows, globalCols, ports)
 

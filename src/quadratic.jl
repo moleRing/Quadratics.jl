@@ -1216,7 +1216,8 @@ end
 # there already (placement recomputes the global indices from the values).
 _couplingOnDeviceOf(like, x::PointwiseCoupling)::PointwiseCoupling =
     (like === nothing || _sameDevice(like, x.ξ)) ? x :
-    _coupling(x.k, x.l, x.rows, x.cols, _movedTo(like, x.ξ), nothing, nothing)
+    _coupling(x.k, x.l, x.rows, x.cols, _movedTo(like, x.ξ), nothing, nothing,
+              x.ports)
 
 # One group from several on the same support: columns concatenated, offsets
 # stacked, cores joined block-diagonally. Exact (copies only).

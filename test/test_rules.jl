@@ -366,6 +366,21 @@ end
     qd = adapt(JLArray, q)
     @test only(qd.rules).ϑ.d isa JLArray && only(qd.rules).rule.R₀ isa JLArray
     @test Array(only(adapt(Array, qd).rules).ϑ.d) == only(q.rules).ϑ.d
+
+    # A port coupling whose values meet the other parts on the device keeps
+    # its ports (it was stored as a plain coupling).
+    ported = PointwiseCoupling(2, 1, [1, 2], [1, 3], [0.3, -0.2];
+                               ports = (1, 2))
+    onHost = Quadratic(m + 3; D = ones(m + 3), blockSizes = [m, 3],
+                       couplings = ported, rules = RuleTerm(1, prule, pϑ))
+    mixed = @test_logs (:warn, r"different devices") match_mode = :any (
+        Quadratic(m + 3; D = adapt(JLArray, ones(m + 3)), blockSizes = [m, 3],
+                  couplings = ported,
+                  rules = RuleTerm(1, adapt(JLArray, prule), pϑ)))
+    @test only(mixed.couplings).ξ isa JLArray
+    @test only(mixed.couplings).ports == only(onHost.couplings).ports == (2, 1)
+    x₀ = randn(rng, m + 3)
+    @test evaluate(mixed, adapt(JLArray, x₀)) ≈ evaluate(onHost, x₀)
 end
 
 @testset "operations with rule parts against dense references: \
