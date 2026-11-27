@@ -12,7 +12,7 @@ randomHermitianPD(rng, T, n) = (M = rnd(rng, T, n, n); M * M' + n * I)
 
 # The host backends with the element types each one supports.
 hostCases(types) = [(backend, T) for backend in HOST_BACKENDS for T in types
-                    if backend isa JuliaBackend || T <: Quadratics.FaerTypes]
+                    if backend isa JuliaBackend || T <: Quadratics._FaerTypes]
 
 @testset "backend selection" begin
     A, x = randn(4, 3), randn(4)
@@ -100,10 +100,14 @@ end
     multiply!(backend, Cv, A', B, 1, 0)
     @test Cv ≈ A' * B rtol = tol
 
-    # A destination that shares memory with an operand.
+    # A destination that shares memory with an operand, also through an
+    # adjoint and with β ≠ 0 (the operand is copied before C is scaled).
     S = rnd(rng, T, 3, 3)
     expected = S * S
     @test multiply!(backend, S, S, copy(S), 1, 0) ≈ expected rtol = tol
+    S, R = rnd(rng, T, 3, 3), rnd(rng, T, 3, 3)
+    expected = S' * R + 2 * S
+    @test multiply!(backend, S, S', R, 1, 2) ≈ expected rtol = tol
 
     # Empty inner dimension.
     @test multiply!(backend, ones(T, 2, 2), zeros(T, 2, 0), zeros(T, 0, 2),
@@ -128,12 +132,16 @@ end
 
     @test norm(M * solveLU(backend, M, b) - b) <=
           tol * norm(M) * norm(solveLU(backend, M, b))
+    # An adjoint is its conjugate transpose, not the data as stored.
+    @test norm(M' * solveLU(backend, M', b) - b) <=
+          tol * norm(M) * norm(solveLU(backend, M', b))
     X = solveLU(backend, M, B)
     @test size(X) == size(B) && norm(M * X - B) <= tol * norm(M) * norm(X)
     @test_throws SingularException solveLU(backend, T[1 2; 2 4], T[1, 1])
 
     X = choleskySolve(backend, H, B)
     @test norm(H * X - B) <= tol * norm(H) * norm(X)
+    @test choleskySolve(backend, H', B) ≈ X rtol = tol
     # Only the lower triangle is read.
     garbage = copy(H)
     for j in 2:n, i in 1:j-1
@@ -159,12 +167,19 @@ end
     @test issorted(values)
     @test norm(H * V - V * Diagonal(values)) <= tol * norm(H)
     @test norm(V' * V - I) <= tol
+    valuesᴴ, Vᴴ = hermitianEigen(backend, H')        # H' == H
+    @test norm(H * Vᴴ - Vᴴ * Diagonal(valuesᴴ)) <= tol * norm(H)
     # The minimum eigenpair, as at the PSD wall.
     @test real(dot(V[:, 1], H * V[:, 1])) ≈ values[1] atol = tol * norm(H)
     # Only the lower triangle is read.
     garbage = copy(H)
     garbage[1, end] = T(NaN)
     @test hermitianEigen(backend, garbage)[1] ≈ values rtol = tol
+    # Diagonals whose product overflows still rotate (the Jacobi reference
+    # had skipped every pair).
+    huge, off = floatmax(real(T)) / 4, real(T)(0.1)
+    values₂ = hermitianEigen(backend, huge .* T[1 off; off 1])[1]
+    @test values₂ ≈ huge .* [1 - off, 1 + off] rtol = tol
 end
 
 @testset "Hermitian inertia: $(nameof(typeof(backend))), $T" for (backend, T) in

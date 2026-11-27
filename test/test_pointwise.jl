@@ -318,6 +318,21 @@ end
     end
 end
 
+@testset "pointwise: pairs with a subnormal coupling" begin
+    # |ξ| of a subnormal ξ rounds to few bits, so ξ/|ξ| is not a unit phase
+    # (here |φ| = 1.054) and T⁻¹ = Qᴴ of the pair would be wrong.
+    for T in (ComplexF32, ComplexF64)
+        RealT = real(T)
+        ξ = T(1, 3) * nextfloat(zero(RealT))
+        φ = Quadratics._eigen2(one(RealT), one(RealT), ξ)[5]
+        @test abs(abs(φ) - 1) <= 4 * eps(RealT)
+        q = ComplexQuadratic(2; b = T[1, 1], D = RealT[1, 1],
+                             blockSizes = [1, 1],
+                             couplings = PointwiseCoupling(1, 2, [ξ]))
+        @test solve(q).x ≈ T[1, 1] rtol = 10 * eps(RealT)
+    end
+end
+
 @testset "pointwise: high-precision tiers" begin
     # One structure with pairs and larger components, in the pure-Julia tiers:
     # reconstruction at their own precision, and root blocks diagonalized by the

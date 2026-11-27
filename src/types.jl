@@ -8,11 +8,12 @@
 #   1. Linear algebra backends     src/linalg/
 #   2. Workspaces                  src/workspace.jl
 #   3. Blocks and couplings        src/blocks.jl
-#   4. Rule parts                  src/rules/
+#   4. Rule parts                  src/rules/, src/certificate.jl
 #   5. Quadratics                  src/quadratic.jl
 #   6. Placement                   src/placement.jl
 #   7. The pointwise part          src/pointwise.jl
-#   8. Solve and definiteCheck     src/solve.jl, src/rules/coupled.jl
+#   8. Solve and definiteCheck     src/solve.jl, src/rules/coupled.jl,
+#                                  src/rules/iterative.jl, src/rules/davidson.jl
 #   9. Constraint families         src/qcqp/families.jl
 #  10. The Lagrangian              src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl
 
@@ -85,7 +86,7 @@ machine floats, for comparing pipelines.
 struct JuliaBackend <: LinearAlgebraBackend end
 
 # The element types that faer and LAPACK take.
-const FaerTypes = Union{Float32, Float64, ComplexF32, ComplexF64}
+const _FaerTypes = Union{Float32, Float64, ComplexF32, ComplexF64}
 
 # Internal: a strided view for faer, its data pointer, shape, strides in
 # elements, and conjugation.
@@ -138,11 +139,11 @@ end
 """
     RuleUndefinedError(k, l, operation)
 
-Thrown by every operation on a quadratic whose block (k, l) is labelled
-`:rule`: that block has a rule part (a matrix-free operator, such as the Green
-function of photonic design) in addition to its stored parts, and rule-based
-operations are not defined yet. Constructors, accessors, `copy`, `adapt` and
-`show` do not throw.
+Thrown by every operation on a quadratic with a block (k, l) labelled
+`:rule` but no rule term for it: a diagonal label without a
+[`RuleTerm`](@ref), or an off-diagonal one (a rule lives on one block, and
+other blocks couple to its ports). Constructors, accessors, `copy`, `adapt`
+and `show` do not throw.
 """
 struct RuleUndefinedError <: Exception
     k::Int
@@ -172,7 +173,7 @@ end
 const _Indices{TI} = Union{UnitRange{Int}, TI}
 
 # =============================================================================
-# 4. Rule parts (src/rules/)
+# 4. Rule parts (src/rules/, src/certificate.jl)
 # =============================================================================
 
 """
@@ -602,7 +603,7 @@ end
 const ComplexQuadratic{RealT} = Quadratic{Complex{RealT}, RealT}
 
 # =============================================================================
-# 5. Placement (src/placement.jl)
+# 6. Placement (src/placement.jl)
 # =============================================================================
 
 # A quadratic placed into a container with more (or reordered) blocks: block k
@@ -674,7 +675,7 @@ struct SumPlan
 end
 
 # =============================================================================
-# 6. The pointwise part (src/pointwise.jl)
+# 7. The pointwise part (src/pointwise.jl)
 # =============================================================================
 
 # Internal: the structure, built with the quadratic from the coupling patterns.
@@ -834,7 +835,7 @@ struct _PointwiseFactor{TV, TP, TS}
 end
 
 # =============================================================================
-# 7. Solve and definiteCheck (src/solve.jl)
+# 8. Solve and definiteCheck (src/solve.jl, src/rules/)
 # =============================================================================
 
 """
@@ -1266,7 +1267,7 @@ struct _Congruence{Q, F, S, RealT}
 end
 
 # =============================================================================
-# 8. Constraint families (src/qcqp/families.jl)
+# 9. Constraint families (src/qcqp/families.jl)
 # =============================================================================
 
 # A collection of underlying constraints that share one structure: the
@@ -1339,7 +1340,7 @@ const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
                                              Nothing, <:_ScalarErrors}
 
 # =============================================================================
-# 9. The Lagrangian (src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl)
+# 10. The Lagrangian (src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl)
 # =============================================================================
 
 """

@@ -15,9 +15,7 @@ const _blasCopies = Threads.Atomic{Int}(0)
 function multiply!(::LapackBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
                    B::AbstractVecOrMat, α::Real, β::Real)::AbstractVecOrMat
     _checkProduct(C, A, B)
-    # BLAS must not write into an operand it is reading.
-    Base.mightalias(C, _storage(A)) && (A = copy(A))
-    Base.mightalias(C, _storage(B)) && (B = copy(B))
+    A, B = _unaliased(C, A, B)
     A, B = _blasOperand(A), _blasOperand(B)
     # A matrix-vector product stays one (gemv): B is a vector exactly when C
     # is.

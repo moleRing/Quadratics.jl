@@ -63,7 +63,7 @@ function linearAlgebraBackend(arrays...)::LinearAlgebraBackend
     storages = map(_storage, arrays)
     any(a -> a isa AnyGPUArray, storages) && return DeviceBackend()
     T = eltype(first(storages))
-    if T <: FaerTypes && all(a -> a isa StridedArray && eltype(a) === T,
+    if T <: _FaerTypes && all(a -> a isa StridedArray && eltype(a) === T,
                              storages)
         return _cpuBackend[]
     end
@@ -206,6 +206,16 @@ end
 _storage(A::Union{Adjoint, Transpose})::AbstractArray = parent(A)
 _storage(A)::AbstractArray = A
 
+# The operands of a product into C, copied where they share memory with C:
+# no backend writes into an operand it is reading. Every multiply! takes them
+# first, before C is touched.
+function _unaliased(C::AbstractVecOrMat, A::AbstractVecOrMat,
+                    B::AbstractVecOrMat)::Tuple
+    Base.mightalias(C, _storage(A)) && (A = copy(A))
+    Base.mightalias(C, _storage(B)) && (B = copy(B))
+    return A, B
+end
+
 # A strided vector with the entries of a vector or matrix, in column order.
 _asColumn(v::StridedVector)::AbstractVector = v
 _asColumn(A::AbstractArray)::AbstractVector =
@@ -261,6 +271,11 @@ function _blockInertia(d::AbstractVector{<:Real},
     return positive, negative, length(d) - positive - negative
 end
 
+# The phase of x with unit modulus even for subnormal x: computed as
+# x/|x|, a complex phase loses orthogonality there (developer notes §8).
+_unitPhase(x::Real)::Real = sign(x)
+_unitPhase(z::Complex)::Complex = cis(angle(z))
+
 # Bunch and Kaufman's pivoting constant, (1 + √17)/8: it minimizes the bound
 # on element growth per step.
 (_bunchKaufmanα(::Type{RealT})::RealT) where {RealT} = (1 + sqrt(RealT(17))) / 8
@@ -276,7 +291,9 @@ function _eigen2(a::RealT, c::RealT,
                                                                    T<:Number}
     h = abs(ξ)
     iszero(h) && return (a, c, one(RealT), zero(RealT), one(T))
-    φ = ξ / h
+    # ξ/h is a unit phase to rounding unless ξ is subnormal, where its few
+    # significant bits would leave |φ| ≠ 1 and Q not unitary.
+    φ = h >= floatmin(RealT) ? ξ / h : _unitPhase(ξ)
     τ = (c - a) / (2h)
     t = (τ >= 0 ? one(RealT) : -one(RealT)) / (abs(τ) + sqrt(1 + τ^2))
     cs = 1 / sqrt(1 + t^2)

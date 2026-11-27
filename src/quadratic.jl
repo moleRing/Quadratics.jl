@@ -426,7 +426,7 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
         print(io, " in ", blockCount(q), " blocks of sizes ", q.layout.sizes)
     print(io, ": ", join(parts, " + "))
     rule = _firstUndefinedRule(q)
-    rule === nothing || print(io, "; rule part in block ", rule)
+    rule === nothing || print(io, "; :rule label without a rule term at ", rule)
     print(io, ")")
 end
 
@@ -565,16 +565,18 @@ function hPair(q::Quadratic, F̂::Lifted)::Real
 end
 
 # -----------------------------------------------------------------------------
-# The homogeneous matrix–vector product (the operator primitive)
+# The homogeneous matrix–vector product
 # -----------------------------------------------------------------------------
 
 """
     hMul!(Ĝ::Lifted, q, F̂::Lifted)
     hMul(q, F̂::Lifted)
 
-The homogeneous matrix applied column by column, `Ĝ = Q̂ F̂`: the primitive of
-the iterative methods and of rule parts to come. With `F̂ = lift(x)`, `Ĝ.body`
-is `b − Dx − UC(Uᴴx + β)`, half the gradient of q.
+The homogeneous matrix applied column by column, `Ĝ = Q̂ F̂`, with every part
+of q (the iterative methods use [`applyA!`](@ref) instead; the Lagrangian's
+Hessian builds its columns with this). With `F̂ = lift(x)`, `Ĝ.body` is half
+the gradient of q at x: `b − Dx − UC(Uᴴx + β)`, with `−D_t(x − o_t)` for a
+diagonal part with offsets, and `−Ξx` and `−R(ϑ)x` for couplings and rules.
 
 `Ĝ` must not alias `F̂`. To evaluate q itself, prefer [`evaluate`](@ref):
 recombining `f̂ᴴ(Q̂f̂)` reintroduces the cancellation that the factored storage
@@ -617,12 +619,12 @@ end
     applyA!(out, q, V)
     applyA(q, V)
 
-The product with the quadratic part, `out = A·V = D·V + Ξ·V + U·C·(Uᴴ·V)`,
-for a vector or a matrix `V`, column by column. The iterative methods touch
-the quadratic only through this function, so it is where rule parts will
-plug in; the factored part is applied as two thin products, never as the
-dense UCUᴴ. `out` must not alias `V`. The product is formed on the
-quadratic's device, as for [`hMul!`](@ref).
+The product with the quadratic part,
+`out = A·V = D·V + Ξ·V + U·C·(Uᴴ·V) + R(ϑ)·V`, for a vector or a matrix `V`,
+column by column. The iterative methods touch A only through this function;
+the factored part is applied as two thin products, never as the dense UCUᴴ,
+and each rule part through its own products. `out` must not alias `V`. The
+product is formed on the quadratic's device, as for [`hMul!`](@ref).
 """
 function applyA!(out::AbstractVecOrMat, q::Quadratic,
                  V::AbstractVecOrMat)::AbstractVecOrMat
@@ -670,12 +672,13 @@ end
     normBound(q)
 
 An upper bound on the spectral norm of A from its structure,
-`‖D + Ξ‖ + ‖C‖₂·‖U‖₂²`: the pointwise part by row sums,
-maxᵢ (|dᵢ| + Σ |ξ| over the couplings at i), which is max|dᵢ| without
-couplings; ‖C‖₂ = max_g ‖C_g‖₂ over the factor groups and ‖U‖₂² the largest
-eigenvalue of the Gram matrix of the stacked U, from small eigendecompositions
-on the host. The solvers use it as the scale ‖A‖ of their tolerances and
-residuals.
+`‖D + Ξ‖ + ‖C‖₂·‖U‖₂²`, plus the rule parts' bounds: the pointwise part by
+row sums, maxᵢ (|dᵢ| + Σ |ξ| over the couplings at i), which is max|dᵢ|
+without couplings; ‖C‖₂ = max_g ‖C_g‖₂ over the factor groups and ‖U‖₂² the
+largest eigenvalue of the Gram matrix of the stacked U, from small
+eigendecompositions on the host; and for each rule part
+[`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupling on its port j.
+The solvers use it as the scale ‖A‖ of their tolerances and residuals.
 """
 function normBound(q::Quadratic{T})::real(T) where {T}
     _checkRules(q, "normBound")

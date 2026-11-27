@@ -7,9 +7,7 @@
 function multiply!(::JuliaBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
                    B::AbstractVecOrMat, α::Real, β::Real)::AbstractVecOrMat
     _checkProduct(C, A, B)
-    # Read from copies if C shares memory with an operand.
-    Base.mightalias(C, _storage(A)) && (A = copy(A))
-    Base.mightalias(C, _storage(B)) && (B = copy(B))
+    A, B = _unaliased(C, A, B)
     T = eltype(C)
     for j in 1:size(C, 2), i in 1:size(C, 1)
         s = zero(T)
@@ -144,9 +142,12 @@ function hermitianEigen(::JuliaBackend, A::AbstractMatrix;
         rotated = false
         for p in 1:n-1, q in p+1:n
             magnitude = abs(H[p, q])
-            if magnitude <= eps(RealT) * sqrt(abs(real(H[p, p])) *
-                                              abs(real(H[q, q]))) ||
-               magnitude < tiny
+            # √(|a_pp||a_qq|), from the factors where the product overflows
+            # (an infinite threshold would skip every pair).
+            diagonals = abs(real(H[p, p])) * abs(real(H[q, q]))
+            scale = isfinite(diagonals) ? sqrt(diagonals) :
+                    sqrt(abs(real(H[p, p]))) * sqrt(abs(real(H[q, q])))
+            if magnitude <= eps(RealT) * scale || magnitude < tiny
                 continue
             end
             rotated = true
@@ -258,7 +259,3 @@ function _swapRowsColumns!(H, i, j)::AbstractMatrix
     end
     return H
 end
-
-# The phase of an off-diagonal entry, with unit modulus by construction.
-_unitPhase(x::Real)::Real = sign(x)
-_unitPhase(z::Complex)::Complex = cis(angle(z))

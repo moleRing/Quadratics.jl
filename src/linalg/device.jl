@@ -1,14 +1,18 @@
 # The device pipeline, GPU arrays, and the copies between host and device
-# (developer notes §8 and §9). Products and inner products stay on the device
-# and go through the GPU package's implementations (CUBLAS for CUDA).
+# (developer notes §8 and §9). Products stay on the device and go through
+# `mul!` (CUBLAS for CUDA); inner products are one reduction of their
+# broadcast (`_sumOf`, developer notes §9).
 # Factorizations are only ever needed for the small r × r systems of the
 # factored parts, so they are copied to the host, solved there with the
 # backend that suits the element type (faer for machine floats), and copied
 # back.
 
-multiply!(::DeviceBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
-          B::AbstractVecOrMat, α::Real, β::Real)::AbstractVecOrMat =
-    (_checkProduct(C, A, B); mul!(C, A, B, α, β))
+function multiply!(::DeviceBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
+                   B::AbstractVecOrMat, α::Real, β::Real)::AbstractVecOrMat
+    _checkProduct(C, A, B)
+    A, B = _unaliased(C, A, B)
+    return mul!(C, A, B, α, β)
+end
 
 # One reduction of the broadcast aᴴb, which forms no product array
 # (developer notes §9).

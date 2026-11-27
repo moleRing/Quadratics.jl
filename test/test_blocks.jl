@@ -120,9 +120,8 @@ end
             @test err isa RuleUndefinedError
             if err isa RuleUndefinedError
                 @test (err.k, err.l) == ruleBlock
-                @test occursin("block $ruleBlock has a rule part; rule-based " *
-                               "operations must be user defined",
-                               sprint(showerror, err))
+                @test occursin("block $ruleBlock is labelled :rule but has " *
+                               "no rule term", sprint(showerror, err))
             else
                 @info "no RuleUndefinedError" name ruleBlock err
             end
@@ -130,7 +129,8 @@ end
         # Constructors, accessors, copy, adapt and show do not throw.
         @test copy(q).labels == q.labels
         @test adapt(JLArray, q).labels == q.labels
-        @test occursin("rule part in block $ruleBlock", sprint(show, q))
+        @test occursin(":rule label without a rule term at $ruleBlock",
+                       sprint(show, q))
         @test blockCount(q) == 2 && blockRange(q, 2) == 3:5
         @test q.lowRank !== nothing
     end

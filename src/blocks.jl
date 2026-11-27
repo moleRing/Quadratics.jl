@@ -58,7 +58,7 @@ blockView(X::AbstractMatrix, layout::BlockLayout, k::Integer)::AbstractMatrix =
 
 function Base.showerror(io::IO, err::RuleUndefinedError)::Nothing
     print(io, "RuleUndefinedError: block (", err.k, ", ", err.l,
-          ") has a rule part; rule-based operations must be user defined")
+          ") is labelled :rule but has no rule term")
     isempty(err.operation) || print(io, " (in ", err.operation, ")")
     print(io, err.k == err.l ?
               ". Give the block's rule as `rules = RuleTerm(block, rule, ϑ)`" :

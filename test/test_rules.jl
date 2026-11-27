@@ -310,7 +310,7 @@ end
     @test only(q.rules).rule === rule && only(q.rules).ϑ.d == ϑ.d &&
           only(q.rules).ϑ.d !== ϑ.d
     @test occursin("DenseRule on block 1", sprint(show, q))
-    @test !occursin("rule part in block", sprint(show, q))
+    @test !occursin(":rule label without", sprint(show, q))
     @test eltype(Quadratic(m; rules = RuleTerm(1, DenseRule(
         randomHermitian(rng, ComplexF64, m)), ϑ))) == ComplexF64
     # The checks.
@@ -351,7 +351,8 @@ end
                               labels, rules = RuleTerm(1, rule, ϑ))
         @test_throws RuleUndefinedError evaluate(undefined, ones(m + 3))
         @test_throws RuleUndefinedError solve(undefined)
-        @test occursin("rule part in block", sprint(show, undefined))
+        @test occursin(":rule label without a rule term",
+                       sprint(show, undefined))
     end
     # traceInner does not take rules.
     @test_throws RuleUnsupportedError traceInner(q, q)

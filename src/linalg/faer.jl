@@ -2,8 +2,9 @@
 # ComplexF64, handed to the Rust library built from rust/ (rust/src/lib.rs;
 # developer notes §8). Arrays are passed as a pointer, a shape and row and
 # column strides, so any strided array or view goes through without a copy;
-# an adjoint or a transpose is the same data with shape and strides swapped,
-# and conjugation is a flag.
+# an adjoint or a transpose is the same data with shape and strides swapped.
+# Conjugation is a flag of the products only: the factorizations read the
+# data as it is stored, so an adjoint of complex data is materialized first.
 
 const _faerLibrary = normpath(joinpath(@__DIR__, "..", "..", "rust", "target",
                                        "release",
@@ -26,6 +27,7 @@ function multiply!(::FaerBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
                    B::AbstractVecOrMat, α::Real, β::Real)::AbstractVecOrMat
     _checkProduct(C, A, B)
     _requireFaer()
+    A, B = _unaliased(C, A, B)
     m, n, k = size(C, 1), size(C, 2), size(A, 2)
     (m == 0 || n == 0) && return C
     if k == 0
@@ -35,9 +37,6 @@ function multiply!(::FaerBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
     # faer forms C = αAB or C += αAB, so a general β scales C first.
     accumulate = !iszero(β)
     accumulate && !isone(β) && (C .*= β)
-    # faer must not write into an operand it is reading.
-    Base.mightalias(C, _storage(A)) && (A = copy(A))
-    Base.mightalias(C, _storage(B)) && (B = copy(B))
     T = eltype(C)
     GC.@preserve C A B begin
         _faerMatmul!(_faerView(C), _faerView(A), _faerView(B), real(T)(α),
@@ -76,6 +75,7 @@ function hermitianEigen(::FaerBackend, A::AbstractMatrix)::Tuple{Vector, Matrix}
     values = Vector{real(T)}(undef, n)
     vectors = Matrix{T}(undef, n, n)
     n == 0 && return values, vectors
+    A = _factorizable(A)
     status = GC.@preserve A vectors _faerEigen!(_faerView(A), values,
                                                 _faerView(vectors))
     status == _faerNoConvergence &&
@@ -90,6 +90,7 @@ function hermitianInertia(::FaerBackend, A::AbstractMatrix)::NTuple{3, Int}
     _requireFaer()
     T = eltype(A)
     diagonal, subdiagonal = Vector{real(T)}(undef, n), Vector{T}(undef, n)
+    A = _factorizable(A)
     status = GC.@preserve A _faerLblt!(_faerView(A), diagonal, subdiagonal)
     _checkFaerStatus(status, "hermitianInertia")
     return _blockInertia(diagonal, subdiagonal)
@@ -141,11 +142,17 @@ function _faerSolveCopy(kind::Symbol, A::AbstractMatrix,
     _requireFaer()
     X = copyto!(similar(B, eltype(A), size(B)), B)
     isempty(X) && return X, _faerOk
+    A = _factorizable(A)
     status = GC.@preserve A X _faerSolve!(Val(kind), _faerView(A),
                                           _faerView(X))
     status == _faerPanicked && _checkFaerStatus(status, String(kind))
     return X, status
 end
+
+# A matrix for faer's factorizations, which read pointer and strides only:
+# an adjoint of complex data (conjugation flagged) is materialized.
+_factorizable(A::AbstractMatrix)::AbstractMatrix =
+    _faerView(A).conjugate ? copy(A) : A
 
 # Strided views (the type _FaerView is in src/types.jl).
 (_faerView(A::StridedMatrix{T})::_FaerView{T}) where {T} =

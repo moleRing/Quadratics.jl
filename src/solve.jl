@@ -2263,8 +2263,11 @@ end
 function _equilibration(B::AbstractMatrix{T})::Vector{real(T)} where {T}
     RealT = real(T)
     scaling = ones(RealT, size(B, 1))
+    # The largest entry of each row, swept down the columns: a maximum is
+    # exact in any order, and a row of a column-major B is a strided walk.
+    rowMaxima = vec(maximum(abs, B; dims = 2))
     for i in axes(B, 1)
-        largest = maximum(abs, view(B, i, :))
+        largest = rowMaxima[i]
         if largest > 0 && isfinite(largest)
             scaling[i] = RealT(2)^(-fld(exponent(largest), 2))
         end

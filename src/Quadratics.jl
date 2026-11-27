@@ -114,7 +114,7 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 # Combination: weighted sums (Lagrangians) and their plans, scaling, placement
 # into a larger set of blocks.                             src/placement.jl
 @compat public weightedSum, weightedSum!, sumPlan, SumPlan, scale, scale!,
-               place, embed
+               place, PlacedQuadratic, embed
 
 # Solving with A and checking its definiteness, with certificates.
 #   solve(!), definiteCheck(!), the methods, their results src/solve.jl

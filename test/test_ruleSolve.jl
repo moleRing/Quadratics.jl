@@ -474,14 +474,13 @@ Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
     ξ = 0.1 .* randn(rng, ny)
     Dy = 3 .+ rand(rng, ny)
     b = randn(rng, m + ny)
-    build(witnesses, d) = Quadratic(m + ny; b, D = vcat(zeros(m), Dy),
-                                    blockSizes = [m, ny],
-                                    rules = RuleTerm(1, CirculantRule(m,
-                                                                      witnesses),
-                                                     DiagonalParameter(-1.0,
-                                                                       fill(d, m))),
-                                    couplings = PointwiseCoupling(2, 1, 1:ny,
-                                                                  1:ny, ξ))
+    function build(witnesses, d)
+        rule = CirculantRule(m, witnesses)
+        ϑ = DiagonalParameter(-1.0, fill(d, m))
+        return Quadratic(m + ny; b, D = vcat(zeros(m), Dy),
+                         blockSizes = [m, ny], rules = RuleTerm(1, rule, ϑ),
+                         couplings = PointwiseCoupling(2, 1, 1:ny, 1:ny, ξ))
+    end
     function dense(d)
         A = zeros(m + ny, m + ny)
         A[1:m, 1:m] .= -R₀ + d * I
