@@ -29,6 +29,7 @@ Base.show(io::IO, layout::BlockLayout)::Nothing =
 The number of blocks K.
 """
 blockCount(layout::BlockLayout)::Int = length(layout.sizes)
+blockCount(q::Quadratic)::Int = blockCount(q.layout)
 
 """
     blockRange(q, k)
@@ -40,6 +41,7 @@ function blockRange(layout::BlockLayout, k::Integer)::UnitRange{Int}
     1 <= k <= blockCount(layout) || throw(BoundsError(layout.sizes, k))
     return layout.offsets[k]+1:layout.offsets[k]+layout.sizes[k]
 end
+blockRange(q::Quadratic, k::Integer)::UnitRange{Int} = blockRange(q.layout, k)
 
 """
     blockView(X, q, k)
@@ -51,6 +53,8 @@ blockView(X::AbstractVector, layout::BlockLayout, k::Integer)::AbstractVector =
     view(X, blockRange(layout, k))
 blockView(X::AbstractMatrix, layout::BlockLayout, k::Integer)::AbstractMatrix =
     view(X, blockRange(layout, k), :)
+blockView(X::AbstractVecOrMat, q::Quadratic, k::Integer)::AbstractVecOrMat =
+    blockView(X, q.layout, k)
 
 # -----------------------------------------------------------------------------
 # Rule labels
