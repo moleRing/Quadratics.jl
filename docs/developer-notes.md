@@ -645,6 +645,7 @@ A lesson from CI: a test had asked a random instance for several components, and
 ### The harnesses
 
 The repository's `experiments/` holds the harnesses, in their own environment with a committed Manifest, so results are reproducible.
+Since 2026-11-28 that is subSetSum-playground's, with Quadratics a dependency from its own repository whose version the Manifest pins: a version under development is developed into the environment and compared with the pinned one (the experiments' README), and `referenceFrom.sh` and `abFrom.sh` set up a commit of any of the layouts (`worktree.sh`).
 `instances.jl` builds the instances, with fixed seeds and the sizes as knobs: L0 (a subset-sum Lagrangian on one block, $n = 10^{4}$ to $10^{6}$, $\kappa = 0.5$ and 1, multipliers of order one and graded), L1pairs (L0 with an auxiliary block coupled entrywise, up to $10^{6}$ pairs), L1chains and L1random (sparse components: chains of 4 to 5 coordinates, random one-to-one maps with components up to about 22; $10^{5}$ to $4\times 10^{5}$ coordinates) and L2mock (the shape of level-2 lifting, §12: $K = n + 1$ blocks, symmetric-duplicate and idempotence couplings, groups on supports $\lbrace \mathbf{x}, \text{block } i\rbrace$, $n = 20$ to 300).
 Subset sum at $\kappa$ draws weights from $\lbrace 1,\dots,2^{\kappa n}\rbrace$, which Float64 cannot hold past $n\approx 50$; the large instances keep the magnitudes of $n = 40$ (weights of $40\kappa$ bits).
 

@@ -39,9 +39,10 @@ before changing any solver, and keep both documents in step with the code.
   resolution. Pure refactors stay bit for bit, which the bit-identity harness
   checks exactly; a change that moves results records the size of the moves in
   the developer notes (§9). The harness, the benchmarks and the experiments
-  are in subSetSum-playground's `experiments/` until they move here (its
-  README says how to run them): run them from a checkout of that repository
-  whose `Quadratics/` holds this repository's tree.
+  are in subSetSum-playground's `experiments/`, whose environment pins a
+  version of this package: to measure a version under development, develop
+  its checkout into that environment and compare with the pinned one (that
+  directory's README says how).
 - Plans for work not yet built go in `docs/plans/`; once a plan is built, its
   decisions move into the developer notes and the plan is deleted.
 

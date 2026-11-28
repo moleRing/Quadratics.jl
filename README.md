@@ -23,8 +23,9 @@ The manual (`docs/manual.md`) describes the interface, and the developer notes
 package grew out of the
 [subSetSum-playground](https://github.com/moleRing/subSetSum-playground)
 repository, where subset sum is the model problem and where the package's
-harnesses and experiments (bit-identity, benchmarks, the photonic toy) still
-live, in `experiments/`; it holds nothing specific to subset sum.
+harnesses and experiments (bit-identity, benchmarks, the photonic toy) live,
+in `experiments/`, on this repository as a dependency; it holds nothing
+specific to subset sum.
 
 To use it from another project (adding it builds the faer bridge, which needs
 Rust: see Building):
