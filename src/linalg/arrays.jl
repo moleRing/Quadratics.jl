@@ -1,0 +1,96 @@
+# Array helpers shared across the package: copies in an element type and onto
+# a device, the largest magnitude, and sums of broadcasts that form no
+# temporaries (developer notes §9). All are broadcasts and reductions, so they
+# run on GPU arrays.
+
+# -----------------------------------------------------------------------------
+# Copies and magnitudes
+# -----------------------------------------------------------------------------
+
+# A copy of `a` with element type T, on the same device as `a`. Broadcasting
+# converts the element type and materializes wrappers such as `Hermitian`.
+function _copyAs(::Type{T}, a::AbstractArray)::AbstractArray{T} where {T}
+    out = similar(a, T, size(a))
+    out .= a
+    return out
+end
+
+# The same on the device of `like` (that of `a` when `like` is nothing):
+# converted where `a` lives, then copied over if it must be.
+(_copyAs(::Type{T}, a::AbstractArray, like)::AbstractArray{T}) where {T} =
+    _movedTo(like, _copyAs(T, a))
+
+# The largest magnitude of the entries of v, zero when v is empty.
+_maxAbs(v)::Real = isempty(v) ? zero(real(eltype(v))) : maximum(abs, v)
+
+# -----------------------------------------------------------------------------
+# Sums of broadcasts, without their temporaries
+# -----------------------------------------------------------------------------
+#
+# The pairings reduce broadcasts such as dᵢ|yᵢₖ|², which formed as arrays
+# would be n × K temporaries (developer notes §9, lazy sums). `_sumOf`
+# reduces the broadcast itself: on a device in one reduction; on the host a
+# vector pairwise, as Base reduces an array, and a matrix column by column,
+# each pairwise, then the columns' sums, since Base reduces a matrix's
+# broadcast in sequence, with an error that grows with nK. The order of the
+# sums is not the materialized array's, so results move within rounding (§9).
+
+# Σ f(args…) over the entries of their broadcast, a vector or a matrix (an
+# argument of one row or one column repeats, as the broadcast repeats it);
+# zero when it is empty. The arguments are a Vararg{Any, N} so that the
+# method is specialized on them: Julia does not specialize on varargs that it
+# only passes on, and the dispatch that follows would cost more than a small
+# sum.
+function _sumOf(f::F, args::Vararg{Any, N})::Number where {F, N}
+    broadcast = _lazy(f, args...)
+    length(broadcast) == 0 && return zero(f(map(_zeroEntry, args)...))
+    (ndims(broadcast) == 1 || _isDeviceBroadcast(broadcast)) &&
+        return sum(broadcast)
+    return sum(j -> sum(_lazy(f, map(arg -> _columnOf(arg, j), args)...)),
+               axes(broadcast, 2))
+end
+
+# The sums of f(args…) over the columns of their broadcast, as a 1 × m
+# array on the arguments' device. On a device one reduction of the broadcast
+# along its first dimension, which forms no n × m array; on the host the
+# reduction of the array formed, Base's columns pairwise, as before. The
+# device's order along the columns is not the formed array's for every shape,
+# so its results move within rounding (developer notes §9).
+function _columnSums(f::F,
+                     args::Vararg{Any, N})::AbstractMatrix where {F, N}
+    broadcast = _lazy(f, args...)
+    _isDeviceBroadcast(broadcast) && return sum(broadcast; dims = 1)
+    return sum(f.(args...); dims = 1)
+end
+
+# The broadcast of f over args, not materialized: what a reduction reads.
+(_lazy(f::F, args::Vararg{Any, N})::Broadcast.Broadcasted) where {F, N} =
+    Broadcast.instantiate(Broadcast.broadcasted(f, args...))
+
+# Whether a broadcast runs on a device (its style is a GPU array's), by
+# dispatch: `isa` against the parametric type would build that type at every
+# call.
+_isDeviceBroadcast(::Broadcast.Broadcasted{<:AbstractGPUArrayStyle})::Bool =
+    true
+_isDeviceBroadcast(::Broadcast.Broadcasted)::Bool = false
+
+_zeroEntry(argument)::Number = zero(eltype(argument))
+
+# Column j of a matrix argument (its only column when it has one, which the
+# broadcast repeats), or the argument itself for a vector or a number. A view
+# of rows gives a view of its parent: a view of the view would copy the row
+# indices.
+_columnOf(argument, ::Integer)::Any = argument
+_columnOf(argument::AbstractMatrix, j::Integer)::AbstractVector =
+    view(argument, :, size(argument, 2) == 1 ? 1 : j)
+function _columnOf(argument::SubArray{<:Any, 2, <:AbstractMatrix},
+                   j::Integer)::AbstractVector
+    rows, columns = parentindices(argument)
+    return view(parent(argument), rows,
+                columns[size(argument, 2) == 1 ? 1 : j])
+end
+
+# The summand of an inner product of arrays, conj(a) b, and of its
+# magnitudes, |a||b|.
+_innerTerm(a::Number, b::Number)::Number = conj(a) * b
+_absTerm(a::Number, b::Number)::Real = abs(a) * abs(b)

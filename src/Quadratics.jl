@@ -1,0 +1,195 @@
+"""
+    Quadratics
+
+Quadratics and the Lagrangians of quadratically constrained programs (QCQPs),
+for precise dual solvers. A quadratic
+
+    q(x) = c + 2 Re(bᴴx) − xᴴAx,   A = D + Ξ + U C Uᴴ,
+
+keeps its constant, linear, diagonal, pointwise-coupled and factored parts
+apart, with rule parts (operators known only through user code) on blocks of
+their own, so that its solves and definiteness checks use the structure and
+report their certificates. Quadratics combine by
+weighted sums into Lagrangians, which are assembled, solved and checked at
+several multiplier points at once, with the certificates of the dual.
+
+The module exports nothing and declares its interface `public`:
+
+    import Quadratics as Quad
+    result = Quad.solve(q)
+
+    using Quadratics: Quadratic, solve
+
+The manual (`docs/manual.md`) describes the interface; the developer notes
+(`docs/developer-notes.md`) the design and the measurements behind it. The
+conventions, in brief: maximization (q is maximized, the dual minimized);
+camelCase, with Greek letters and capitals for matrices as in the notes; every
+type and operation works with GPU arrays; every struct is in `src/types.jl`.
+"""
+module Quadratics
+
+using Adapt
+using Compat: @compat
+using DoubleFloats: Double64
+using GPUArraysCore: AbstractGPUArray, AbstractGPUArrayStyle, AnyGPUArray
+using Libdl
+using LinearAlgebra
+using Random: AbstractRNG, Xoshiro, randn, randn!
+using SuiteSparse_jll: libamd
+
+include("types.jl")                  # every struct and abstract type
+include("linalg/backends.jl")        # the linear algebra pipelines
+include("linalg/faer.jl")
+include("linalg/lapack.jl")
+include("linalg/julia.jl")
+include("linalg/device.jl")
+include("linalg/arrays.jl")          # array helpers: copies and lazy sums
+include("workspace.jl")
+include("blocks.jl")
+include("quadratic.jl")
+include("rules/interface.jl")       # rule parts: the interface,
+include("rules/structure.jl")       # how they meet the other parts,
+include("rules/products.jl")        # their products in the operations,
+include("rules/reference.jl")       # the reference rules
+include("placement.jl")
+include("pointwise.jl")
+include("solve.jl")
+include("rules/coupled.jl")         # the direct methods with rule parts,
+include("rules/iterative.jl")       # and for rules without factorizations,
+include("rules/davidson.jl")        # the two-path Davidson method,
+include("rules/conformance.jl")     # and the conformance kit
+include("certificate.jl")            # the filtered one-sided certificate
+include("qcqp/families.jl")          # the Lagrangian: constraint families,
+include("qcqp/lagrangian.jl")        # the type and its shared state,
+include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
+
+# =============================================================================
+# The public interface
+# =============================================================================
+#
+# Building quadratics (objectives, constraints, Lagrangians), evaluating and
+# combining them, and the dual solves with their certificates: the names meant
+# to stay. They are declared public (`@compat public`, a no-op on Julia 1.10,
+# which has no `public`) rather than exported, so callers qualify them or
+# import what they use. The comment above each group names the file that
+# defines it; every type is in src/types.jl.
+
+# Quadratics and their parts.
+#   Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal  src/quadratic.jl
+#   PointwiseCoupling                                     src/blocks.jl
+#   RuleTerm and the built-in rules' parameters           src/rules/interface.jl
+@compat public Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal,
+               PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter
+
+# Rule parts: operators known only through their own code, and what a rule
+# provides (required: applyRule!, or applyOperator! for an OperatorRule, or
+# portCount, applyPort! and applyPortAdjoint! for a PortRule; optional, by
+# traits: rulePreconditioner, ruleFactorization with ruleInertia and
+# perturbedPivots, the norm bounds), the parameter's protocol (parameterSize,
+# absorbsPorts, absorb!, combineParameters!), the reference rules, and the
+# structured errors.
+#   the interface                                         src/rules/interface.jl
+#   DenseRule, DensePortRule                              src/rules/reference.jl
+@compat public RulePart, OperatorRule, PortRule, RuleParameter
+@compat public applyRule!, applyOperator!, portCount, applyPort!,
+               applyPortAdjoint!, rulePreconditioner, hasRuleFactorization,
+               ruleFactorization, ruleInertia, perturbedPivots, backwardError,
+               operatorNormBound, operatorDiagonal, portNormBound,
+               ruleNormBound, ruleWitnesses, portDiagonal, portColumnNorms
+@compat public parameterSize, absorbsPorts, absorb!, combineParameters!
+@compat public DenseRule, DensePortRule, RuleCouplingError,
+               RuleUnsupportedError
+#   checkRule, RuleReport (the conformance kit)         src/rules/conformance.jl
+@compat public checkRule, RuleReport
+#   filteredCertificate, CertificateReport              src/certificate.jl
+@compat public filteredCertificate, CertificateReport
+
+# The blocks of the variable.                              src/blocks.jl
+@compat public blockCount, blockRange, blockView
+
+# Evaluation: the value q(x), the pairing with the moment matrix of a point and
+# its fields, and the constant and linear coefficient of q as a polynomial,
+# whatever its storage.                                    src/quadratic.jl
+@compat public evaluate, pair, constantTerm, linearTerm
+
+# Combination: weighted sums (Lagrangians) and their plans, scaling, placement
+# into a larger set of blocks.                             src/placement.jl
+@compat public weightedSum, weightedSum!, sumPlan, SumPlan, scale, scale!,
+               place, PlacedQuadratic, embed
+
+# Solving with A and checking its definiteness, with certificates.
+#   solve(!), definiteCheck(!), the methods, their results src/solve.jl
+#   PointwiseFactorization (an option of every method)     src/pointwise.jl
+#   Workspace, workspaceArray (storage reused across calls) src/workspace.jl
+@compat public solve, solve!, definiteCheck, definiteCheck!
+@compat public DirectSolve, ConjugateGradient, DirectEigen,
+               PreconditionedLanczos, InertiaCount, PointwiseFactorization
+#   TwoPathDavidson (with rule parts)                      src/rules/davidson.jl
+@compat public TwoPathDavidson
+@compat public SolveResult, EigenResult, Workspace, workspaceArray
+
+# The Lagrangian L(λ, ν) = q₀ + Σ_f (λ_f R_f + ν_f Q_f) of an objective and
+# constraint families.
+#   the families and the built-in structures              src/qcqp/families.jl
+#   the type, its accessors, the operations on its shared state, and embedding
+#   it into a larger layout (embed, above)                src/qcqp/lagrangian.jl
+#   the operations on an evaluation slot                  src/qcqp/evalSlots.jl
+@compat public ConstraintFamily, DiagonalFamily, ProductFamily,
+               ScalarConstraint
+@compat public Lagrangian, StaleEvalSlotError
+@compat public currentEvalSlot, quadratic, moments, multipliers,
+               activeMultipliers, labels, definiteness, wallDirection,
+               wallSources, hessianReport
+@compat public updateRepresentative!, compress!, addWallSource!,
+               removeWallSource!, setWallMagnitudes!, accept!
+@compat public setMultipliers!, assemble!, certificates, DualCertificates,
+               gradient!, errors!, hessian!, hessianTimes!, HessianReport
+
+# Moving a quadratic, or any array, between host and device: Adapt.adapt,
+# reachable as Quadratics.adapt (the methods for this module's types are in
+# src/quadratic.jl, src/blocks.jl and src/qcqp/families.jl).
+@compat public adapt
+
+# The double-double precision tier, DoubleFloats.jl's Double64.
+@compat public Double64
+
+# The linear algebra backend for CPU arrays: faer (the default) or LAPACK.
+#                                                         src/linalg/backends.jl
+@compat public setCPUBackend!, cpuBackend, FaerBackend, LapackBackend
+
+# =============================================================================
+# Lower-level names
+# =============================================================================
+#
+# The machinery under the interface, public for the tests, the experiments and
+# the port to dolphindes. It may change as the solvers do.
+
+# The homogeneous form: lifted arrays, their pairing and the product with Q̂,
+# the trace inner product, and the dense Q̂ (tests and small examples only).
+#                                                          src/quadratic.jl
+@compat public Lifted, lift, liftedFactor, hPair, hMul, hMul!, traceInner,
+               homogeneousMatrix
+
+# The operator A, the primitive of the iterative methods, and the bound on ‖A‖
+# that scales the tolerances.                              src/quadratic.jl
+@compat public applyA, applyA!, normBound
+
+# The structure behind blocks, rules and the pointwise part.
+#   BlockLayout, RuleUndefinedError                        src/blocks.jl
+#   PointwiseStructure                                     src/pointwise.jl
+@compat public BlockLayout, RuleUndefinedError, PointwiseStructure
+
+# The abstract types of the methods.                       src/types.jl
+@compat public SolveMethod, EigenMethod
+
+# The linear algebra pipelines, behind one interface.      src/linalg/
+@compat public LinearAlgebraBackend, DeviceBackend, JuliaBackend,
+               linearAlgebraBackend
+@compat public multiply, multiply!, innerProduct, solveLU, choleskySolve,
+               isPositiveDefinite, hermitianEigen, hermitianInertia
+
+# The CPU backend that QUADRATICS_CPU_BACKEND names, if any, when the module
+# loads.
+__init__()::Nothing = (_cpuBackend[] = _cpuBackendFromEnvironment(); nothing)
+
+end # module

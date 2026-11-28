@@ -1,0 +1,47 @@
+# Quadratics exports nothing: the tests import what they use, and reach
+# internals as Quadratics._name.
+import Quadratics
+using Quadratics: BlockLayout, ComplexQuadratic, ConjugateGradient,
+    DeviceBackend, DirectEigen, DirectSolve, Double64, FaerBackend,
+    JuliaBackend, LapackBackend, Lifted, LowRank, PointwiseCoupling,
+    PointwiseFactorization, PointwiseStructure, PreconditionedLanczos,
+    Quadratic, RuleUndefinedError, Workspace, applyA, applyA!, blockCount,
+    blockRange, blockView, choleskySolve, cpuBackend, definiteCheck, embed,
+    evaluate, hMul, hMul!, hPair, hermitianEigen, hermitianInertia,
+    homogeneousMatrix, innerProduct, isPositiveDefinite, lift,
+    linearAlgebraBackend, multiply, multiply!, normBound, pair, place, scale,
+    scale!, setCPUBackend!, solve, solveLU, traceInner, weightedSum,
+    weightedSum!, solve!, definiteCheck!, sumPlan, SumPlan, InertiaCount,
+    workspaceArray, constantTerm, linearTerm, OffsetDiagonal
+using Adapt
+using JLArrays
+using LinearAlgebra
+using Random
+using Test
+
+# JLArrays is GPUArrays' reference backend: it runs on the CPU but behaves like
+# a GPU array. With scalar indexing disallowed, any code path that would be
+# slow or illegal on a real GPU throws.
+JLArrays.allowscalar(false)
+
+@info "Test tier: " *
+      (get(ENV, "QUADRATICS_EXTENDED", "false") == "true" ? "extended" :
+                                                            "default") *
+      " (set QUADRATICS_EXTENDED=true for the extended tier)"
+
+@testset "Quadratics" begin
+    include("test_quadratic.jl")       # defines the shared helpers (rnd, …)
+    include("test_blocks.jl")
+    include("test_pointwise.jl")
+    include("test_linalg.jl")          # defines the structured families
+    include("test_solve.jl")
+    include("test_blockedSolve.jl")
+    include("test_lagrangianNeeds.jl") # in-place solves, sum plans, counts
+    include("test_lagrangian.jl")      # families and the Lagrangian
+    include("test_rules.jl")           # rule parts (defines their helpers)
+    include("test_ruleSolve.jl")       # the solvers with rule parts
+    include("test_conformance.jl")     # the conformance kit for rules
+    include("test_ruleLagrangian.jl")  # the Lagrangian with rule parts
+    include("test_certificate.jl")     # the filtered one-sided certificate
+    include("test_manual.jl")          # the manual's examples
+end

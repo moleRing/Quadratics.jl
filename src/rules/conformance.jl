@@ -1,0 +1,389 @@
+# The conformance kit (developer notes §11): the checks every new rule runs
+# first, against references built from its own products. The type
+# (RuleReport) is in src/types.jl.
+
+"""
+    checkRule(rule, ϑ; σ = 0, T = nothing, rng = Xoshiro(0), tolerance,
+              denseLimit = 300, ϑ₂ = nothing) -> RuleReport
+
+Check a rule at the parameter `ϑ` (and the shift σ where a method takes
+one) against references built from its own products, and return a
+[`RuleReport`](@ref): every check with its measured value and threshold
+(relative errors, by default `tolerance = 1e4·ε` of the rule's element
+type). Run it on every new rule, on the device it will run on, before using
+the rule in a quadratic; a new variation passes it as changes pass the
+bit-identity harness (developer notes §11). The checks:
+
+- `:hermitian`: ⟨X, R(ϑ)Y⟩ = ⟨R(ϑ)X, Y⟩ for random blocks, relative to
+  ‖R‖‖X‖‖Y‖ (‖R‖ from [`ruleNormBound`](@ref)).
+- `:linear`: R(αϑ + βϑ₂) = αR(ϑ) + βR(ϑ₂), the property weighted sums rely
+  on ([`combineParameters!`](@ref)), with ϑ₂ a random parameter of the kind
+  of ϑ (built in for the built-in parameters; give `ϑ₂` for another kind, or
+  the check is skipped).
+- `:absorb`: for each pair of ports (j, l) the parameter absorbs
+  ([`absorbsPorts`](@ref)), [`absorb!`](@ref) adds Lⱼᴴ Diagonal(v) Lₗ (and
+  its adjoint): the closure the eliminations rely on.
+- `:ports` (a [`PortRule`](@ref)): each port's adjoint,
+  ⟨LⱼX, Y⟩ = ⟨X, LⱼᴴY⟩.
+- `:preconditioner`: [`rulePreconditioner`](@ref) at (ϑ, σ) is Hermitian,
+  positive definite (the smallest Re⟨x, M⁻¹x⟩/(‖x‖‖M⁻¹x‖) over random x, which
+  must be positive), and a fixed linear map (linear, and the same twice).
+- `:normBound`: [`ruleNormBound`](@ref) at least ‖R(ϑ)‖₂ (dense when
+  m ≤ `denseLimit`, else estimated), unless it is itself an estimate.
+- `:witnesses` (with [`ruleWitnesses`](@ref)): an m × k block of finite
+  vectors, k at most the count asked for, the best Rayleigh quotient against
+  λ_min(R) in the detail.
+- `:factorization`, `:inertia`, `:perturbedPivots` (with
+  [`hasRuleFactorization`](@ref)): the residual of its solves, its inertia
+  against the dense count of R(ϑ) − σ (m ≤ `denseLimit`), and no perturbed
+  pivots (a count from perturbed pivots certifies nothing).
+- `:coupledSolve`, `:coupledCounts`, `:coupledEigen` (m ≤ `denseLimit`): the
+  rule in a small coupled quadratic, an auxiliary block coupled to it on
+  every port its parameter absorbs, with a factor group across both, solved
+  by the direct methods (the elimination into ϑ_eff, the border and B), with
+  the rule's factorization and with it withheld (MINRES), and its minimal
+  eigenvalue by [`TwoPathDavidson`](@ref) (and the counts at shifts across
+  the spectrum, with a factorization), against the dense quadratic.
+
+`T` is the element type of the coupled quadratic (by default promoted from
+the rule's and the parameter's); give it for a complex rule with a real
+parameter. The kit converts the built-in parameters to T, as a quadratic
+converts its rule terms' (a Float64 parameter of a Double64 rule is checked
+in Double64); a parameter of another kind is checked as it is, so one that
+rounds to a coarser type than T fails `:linear` and `:absorb`, as it would
+lose those digits in the solves.
+"""
+function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
+                   rng::AbstractRNG = Xoshiro(0), tolerance = nothing,
+                   denseLimit::Integer = 300, ϑ₂ = nothing)::RuleReport
+    like = _parameterArray(ϑ)
+    like === nothing && throw(ArgumentError(
+        "checkRule needs a parameter with arrays (on the rule's device)"))
+    T = something(T, float(promote_type(_ruleEltype(rule),
+                                        _parameterEltype(ϑ),
+                                        eltype(like))))
+    RealT = real(T)
+    tolerance = something(tolerance, 1e4 * eps(RealT))
+    ϑ = _parameterAs(T, ϑ, like)
+    ϑ₂ === nothing || (ϑ₂ = _parameterAs(T, ϑ₂, like))
+    m = parameterSize(ϑ)
+    checks = NamedTuple{(:name, :value, :threshold, :passed, :detail),
+                        Tuple{Symbol, Float64, Float64, Bool, String}}[]
+    record(name, value, threshold, detail = "") =
+        push!(checks, (name = name, value = Float64(value),
+                       threshold = Float64(threshold),
+                       passed = isfinite(value) && value <= threshold,
+                       detail = detail))
+    apply(parameter, X) = _applied(applyRule!, similar(X), rule, parameter, X)
+    random(k) = _randomBlock(rng, like, T, m, k)
+    bound = RealT(ruleNormBound(rule, ϑ))
+    dense = m <= denseLimit ? _denseOperator(X -> apply(ϑ, X), like, T, m) :
+                              nothing
+    normR = dense === nothing ? bound : RealT(opnorm(Hermitian(
+                                            (dense + dense') / 2)))
+    scale = max(normR, floatmin(RealT))
+
+    # The products: Hermitian, linear in ϑ, closed under the updates.
+    X, Y = random(3), random(3)
+    record(:hermitian,
+           abs(sum(conj.(X) .* apply(ϑ, Y)) - sum(conj.(apply(ϑ, X)) .* Y)) /
+           (scale * norm(X) * norm(Y)), tolerance)
+    ϑ₂ = something(ϑ₂, _randomParameterLike(ϑ, rng), Some(nothing))
+    if ϑ₂ === nothing
+        record(:linear, 0, tolerance,
+               "skipped: give ϑ₂, a second parameter of this kind")
+    else
+        α, β = RealT(0.7), RealT(-1.3)
+        combined = combineParameters!(copy(ϑ), [α, β], [ϑ, ϑ₂])
+        expected = α .* apply(ϑ, X) .+ β .* apply(ϑ₂, X)
+        record(:linear, norm(apply(combined, X) .- expected) /
+                        (max(normR, RealT(ruleNormBound(rule, ϑ₂))) *
+                         norm(X) * (abs(α) + abs(β))), tolerance)
+    end
+    r = portCount(rule)
+    absorbed = [(j, l) for j in 1:r for l in j:r
+                if absorbsPorts(ϑ, Tuple(unique([j, l])))]
+    worst = zero(RealT)
+    for (j, l) in absorbed
+        v = j == l ? real.(_randomBlock(rng, like, RealT, m, 1)) :
+                     _randomBlock(rng, like, T, m, 1)
+        v = vec(v)
+        updated = absorb!(copy(ϑ), j, l, v)
+        Lj = X -> _portProduct(rule, j, X, false)
+        Ll = X -> _portProduct(rule, l, X, false)
+        Lᴴ = (k, X) -> _portProduct(rule, k, X, true)
+        expected = apply(ϑ, X) .+ Lᴴ(j, v .* Ll(X))
+        j == l || (expected .+= Lᴴ(l, conj.(v) .* Lj(X)))
+        worst = max(worst, norm(apply(updated, X) .- expected) /
+                           ((scale + _maxAbs(v)) * norm(X)))
+    end
+    record(:absorb, worst, tolerance,
+           "port pairs " * join(string.(absorbed), ", "))
+    if r > 1
+        worst = zero(RealT)
+        for j in 2:r
+            LX = _portProduct(rule, j, X, false)
+            LᴴY = _portProduct(rule, j, Y, true)
+            normL = RealT(_portNorm(rule, ϑ, j))
+            worst = max(worst, abs(sum(conj.(LX) .* Y) -
+                                   sum(conj.(X) .* LᴴY)) /
+                               (max(normL, floatmin(RealT)) * norm(X) *
+                                norm(Y)))
+        end
+        record(:ports, worst, tolerance)
+    end
+
+    # The preconditioner: Hermitian, positive definite, a fixed linear map.
+    M = rulePreconditioner(rule, ϑ, σ)
+    precondition(Z) = (out = similar(Z); ldiv!(out, M, Z); out)
+    P = random(8)
+    MP = precondition(P)
+    positivity = minimum(real.(_columnDots(P, MP)) ./
+                         (_columnNorms(P) .* _columnNorms(MP)))
+    record(:preconditioner, positivity > 0 ? zero(RealT) : RealT(Inf), 0,
+           "smallest Re⟨x, M⁻¹x⟩/(‖x‖‖M⁻¹x‖) = $(positivity)")
+    hermitian = abs(sum(conj.(X) .* precondition(Y)) -
+                    sum(conj.(precondition(X)) .* Y)) /
+                (norm(precondition(X)) * norm(Y) + norm(X) *
+                 norm(precondition(Y)))
+    record(:preconditionerHermitian, hermitian, tolerance)
+    linear = norm(precondition(X .+ 2 .* Y) .- precondition(X) .-
+                  2 .* precondition(Y)) / (3 * norm(precondition(X)) +
+                                           3 * norm(precondition(Y)))
+    record(:preconditionerLinear, linear, tolerance)
+    record(:preconditionerFixed, norm(precondition(X) .- precondition(X)) /
+                                 norm(precondition(X)), 0)
+
+    # The norm bound.
+    if dense !== nothing
+        estimated = rule isa OperatorRule ?
+                    operatorNormBound(rule) === nothing :
+                    rule isa PortRule ? any(j -> portNormBound(rule, j) ===
+                                                 nothing, 2:r) : true
+        record(:normBound, normR > bound * (1 + 10 * eps(RealT)) ?
+                           (normR - bound) / normR : zero(RealT),
+               estimated ? RealT(Inf) : tolerance,
+               estimated ? "an estimate (the rule gives no bounds)" : "")
+    end
+
+    # The witnesses: an m × k block of finite vectors, k ≤ the count asked
+    # for; the detail compares the best Rayleigh quotient with λ_min(R).
+    W = ruleWitnesses(rule, ϑ, 2)
+    if W !== nothing
+        Wh = Array(W)
+        good = size(Wh, 1) == m && size(Wh, 2) <= 2 && all(isfinite, Wh)
+        detail = ""
+        if good && size(Wh, 2) > 0 && dense !== nothing
+            quotients = [real(dot(w, Hermitian((dense + dense') / 2) * w)) /
+                         real(dot(w, w)) for w in eachcol(Wh)]
+            detail = "best Rayleigh quotient $(minimum(quotients)), λ_min " *
+                     "$(eigmin(Hermitian((dense + dense') / 2)))"
+        end
+        record(:witnesses, good ? 0 : Inf, 0, detail)
+    end
+
+    # The factorization: residual, inertia, perturbed pivots.
+    if hasRuleFactorization(rule)
+        F = ruleFactorization(rule, ϑ, σ)
+        Z = similar(X)
+        ldiv!(Z, F, X)
+        residual = norm(apply(ϑ, Z) .- σ .* Z .- X) /
+                   (scale * norm(Z) + norm(X))
+        record(:factorization, residual, tolerance)
+        if dense !== nothing
+            shifted = (dense + dense') / 2 - σ * I
+            reference = hermitianInertia(shifted)
+            record(:inertia, ruleInertia(F) == reference ? 0 : Inf, 0,
+                   "the factorization's $(ruleInertia(F)), the dense " *
+                   "count's $reference")
+        end
+        record(:perturbedPivots, perturbedPivots(F), 0)
+    end
+
+    # The rule in a coupled quadratic, against the dense quadratic. A check
+    # that throws is a failed check, with the error as its detail.
+    if dense !== nothing
+        guarded(name, threshold, check) =
+            try
+                check()
+            catch err
+                record(name, Inf, threshold, "threw: " * sprint(showerror,
+                                                                err))
+            end
+        _checkCoupled!(record, guarded, rule, ϑ, T, dense, rng, tolerance,
+                       like)
+    end
+    return RuleReport(checks, all(check -> check.passed, checks))
+end
+
+function Base.show(io::IO, report::RuleReport)::Nothing
+    println(io, "RuleReport: ", report.passed ? "passed" : "FAILED")
+    for check in report.checks
+        println(io, "  ", rpad(string(check.name), 24),
+                rpad(check.passed ? "ok" : "FAIL", 6),
+                rpad(string(round(check.value; sigdigits = 3)), 12), "≤ ",
+                rpad(string(round(check.threshold; sigdigits = 3)), 10),
+                check.detail)
+    end
+    return nothing
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# The coupled checks: a quadratic of the rule's block and an auxiliary block
+# of the same size coupled entrywise on every port the parameter absorbs (a
+# separate auxiliary coordinate per port, all at the same pixel, so that the
+# eliminations exercise every port pair), a diagonal, and a factor group
+# across both blocks; solved and counted against its dense form.
+function _checkCoupled!(record, guarded, rule::RulePart, ϑ, ::Type{T}, dense,
+                        rng, tolerance, like)::Nothing where {T}
+    RealT = real(T)
+    m = parameterSize(ϑ)
+    r = portCount(rule)
+    ports = [j for j in 1:r if absorbsPorts(ϑ, (j,))]
+    scale = max(RealT(opnorm(Hermitian((dense + dense') / 2))), one(RealT))
+    k = length(ports)
+    n = m + k * m
+    # Block 1 is the rule; block 2 the auxiliaries, its g-th run of m coupled
+    # to the rule's port ports[g] at pixel i: the term conj((Lⱼx)ᵢ) ξᵢ yᵢ.
+    ξs = [(scale / 2) .* _hostRandom(rng, T, m) for _ in ports]
+    couplings = [PointwiseCoupling(1, 2, 1:m, (g - 1) * m .+ (1:m),
+                                   _onDeviceOf(like, ξs[g]); ports = (port, 1))
+                 for (g, port) in enumerate(ports)]
+    D = vcat(zeros(RealT, m), RealT(scale) .* (2 .+ rand(rng, RealT, k * m)))
+    U = _hostRandom(rng, T, n, 2)
+    β = _hostRandom(rng, T, 2)
+    C = Matrix{T}([1 0; 0 -1] .* scale / n)
+    b = _hostRandom(rng, T, n)
+    build(route) = Quadratic{T}(n; b = _onDeviceOf(like, b),
+                                D = _onDeviceOf(like, D),
+                                lowRank = LowRank(_onDeviceOf(like, U),
+                                                  _onDeviceOf(like, β),
+                                                  _onDeviceOf(like, C)),
+                                couplings, blockSizes = [m, k * m],
+                                rules = RuleTerm(1, route, ϑ),
+                                completeSquares = false)
+    q = build(rule)
+    withheld = build(_WithoutFactorization(rule))
+    # The dense quadratic: the rule's dense matrix, its dense ports, the
+    # couplings as the columns Lⱼᴴeᵢξᵢ (rule rows) and their mirrors.
+    A = zeros(T, n, n)
+    A[1:m, 1:m] .= (dense + dense') / 2
+    for i in 1:n
+        A[i, i] += D[i]
+    end
+    A .+= U * C * U'
+    for (g, port) in enumerate(ports)
+        L = port == 1 ? Matrix{T}(I, m, m) :
+            _denseOperator(X -> _portProduct(rule, port, X, false), like, T, m)
+        for i in 1:m
+            column = conj.(L[i, :]) .* ξs[g][i]
+            A[1:m, m + (g - 1) * m + i] .+= column
+            A[m + (g - 1) * m + i, 1:m] .+= conj.(column)
+        end
+    end
+    product = Array(applyA(q, _identityOn(like, T, n)))
+    record(:coupledProducts, norm(product - A) / norm(A), tolerance,
+           "the quadratic's products against its dense form")
+    reference = A \ (b .- U * (C * β))
+    values = sort(real.(eigvals(Hermitian(ComplexF64.(A)))))
+    guarded(:coupledSolve, tolerance * cond(A), () -> begin
+        worst = zero(RealT)
+        for route in (hasRuleFactorization(rule) ? (q, withheld) :
+                                                   (withheld,))
+            x = Array(solve(route).x)
+            worst = max(worst, norm(x - reference) / norm(reference))
+        end
+        record(:coupledSolve, worst, tolerance * cond(A),
+               "the direct solve" * (hasRuleFactorization(rule) ?
+                                     " (factored and by MINRES)" :
+                                     " (by MINRES)") *
+               " against the dense one; threshold scaled by cond(A)")
+    end)
+    hasRuleFactorization(rule) && guarded(:coupledCounts, 0, () -> begin
+        systems = _ShiftedSystems(q, DirectEigen(T), Workspace())
+        spread = maximum(abs, values) + 1
+        shifts = vcat(values[1] - spread,
+                      (values[1:end-1] .+ values[2:end]) ./ 2)
+        wrong = count(σ -> _countBelow(systems, RealT(σ)) !=
+                           count(<(σ), values), shifts)
+        record(:coupledCounts, wrong, 0,
+               "shifts with a count other than the dense one, of " *
+               "$(length(shifts))")
+    end)
+    guarded(:coupledEigen, 1e-7, () -> begin
+        check = definiteCheck(withheld; method = TwoPathDavidson(
+            T; tolerance = 1e-9))
+        record(:coupledEigen, abs(check.λ - values[1]) /
+                              max(abs(values[1]), scale), 1e-7,
+               "TwoPathDavidson against the dense λ_min")
+    end)
+    return nothing
+end
+
+# A rule with its factorization withheld: the same products, ports,
+# preconditioner and bounds, no factorization (the MINRES route).
+struct _WithoutFactorization{R<:RulePart} <: RulePart
+    rule::R
+end
+applyRule!(Y, wrapper::_WithoutFactorization, ϑ, X)::AbstractVecOrMat =
+    applyRule!(Y, wrapper.rule, ϑ, X)
+portCount(wrapper::_WithoutFactorization)::Int = portCount(wrapper.rule)
+applyPort!(Y, wrapper::_WithoutFactorization, j, X)::AbstractVecOrMat =
+    applyPort!(Y, wrapper.rule, j, X)
+applyPortAdjoint!(Y, wrapper::_WithoutFactorization, j,
+                  X)::AbstractVecOrMat =
+    applyPortAdjoint!(Y, wrapper.rule, j, X)
+rulePreconditioner(wrapper::_WithoutFactorization, ϑ, σ)::Any =
+    rulePreconditioner(wrapper.rule, ϑ, σ)
+ruleNormBound(wrapper::_WithoutFactorization, ϑ)::Real =
+    ruleNormBound(wrapper.rule, ϑ)
+portNormBound(wrapper::_WithoutFactorization,
+              j::Integer)::Union{Nothing, Real} =
+    portNormBound(wrapper.rule, j)
+_ruleEltype(wrapper::_WithoutFactorization)::Type = _ruleEltype(wrapper.rule)
+
+# Y = LⱼX (or LⱼᴴX) for port j of any rule, X itself for port 1.
+function _portProduct(rule::RulePart, j::Integer, X::AbstractVecOrMat,
+                      adjoint::Bool)::AbstractVecOrMat
+    j == 1 && return copy(X)
+    return adjoint ? _applied(applyPortAdjoint!, similar(X), rule, j, X) :
+                     _applied(applyPort!, similar(X), rule, j, X)
+end
+
+# The dense matrix of an operator on vectors of size m, from one product with
+# the identity on the device of `like`, on the host.
+_denseOperator(apply, like, ::Type{T}, m::Integer) where {T} =
+    Matrix{T}(Array(apply(_identityOn(like, T, m))))
+
+# Random data in T on the host (drawn in Float64, as the tests draw it).
+_hostRandom(rng, ::Type{T}, dims...) where {T} =
+    T.(randn(rng, T <: Complex ? ComplexF64 : Float64, dims...))
+
+# A random parameter of the kind of ϑ (same size and device), for the
+# linearity check; nothing for a kind the kit does not know.
+function _randomParameterLike(ϑ::DiagonalParameter, rng)::DiagonalParameter
+    d = _onDeviceOf(ϑ.d, _hostRandom(rng, real(eltype(ϑ.d)), length(ϑ.d)))
+    return DiagonalParameter{eltype(d), typeof(d)}(eltype(d)(randn(rng)), d)
+end
+
+function _randomParameterLike(ϑ::PortParameter, rng)::PortParameter
+    m, r = size(ϑ.blocks, 1), size(ϑ.blocks, 2)
+    T = eltype(ϑ.blocks)
+    blocks = zeros(T, m, r, r)
+    for j in 1:r, l in j:r
+        v = _hostRandom(rng, T, m)
+        if j == l
+            blocks[:, j, j] .= real.(v)
+        else
+            blocks[:, j, l] .= v
+            blocks[:, l, j] .= conj.(v)
+        end
+    end
+    device = _onDeviceOf(ϑ.blocks, blocks)
+    return PortParameter{T, typeof(device)}(device)
+end
+
+_randomParameterLike(ϑ, rng)::Nothing = nothing
