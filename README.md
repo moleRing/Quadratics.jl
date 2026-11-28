@@ -1,9 +1,10 @@
 # Quadratics
 
-Quadratics with diagonal, low-rank and (to come) rule parts, their solves and
-definiteness checks with certificates, and the Lagrangians of quadratically
-constrained programs (QCQPs), assembled, solved and checked at several
-multiplier points at once: the building blocks of precise QCQP dual solvers.
+Quadratics with diagonal, low-rank, pointwise and rule parts, their solves
+and definiteness checks with certificates, and the Lagrangians of
+quadratically constrained programs (QCQPs), assembled, solved and checked at
+several multiplier points at once: the building blocks of precise QCQP dual
+solvers.
 
 ```julia
 import Quadratics as Quad
@@ -67,7 +68,7 @@ depends on Quadratics builds it with its own `Pkg.build()`.
 julia --project=. -e 'import Quadratics as Quad; println(Quad.linearAlgebraBackend(rand(3, 3))); println(Quad.multiply(rand(3, 3), rand(3)))'
 ```
 
-The first line should print `FaerBackend()`.
+The first line should print `Quadratics.FaerBackend()`.
 
 **Troubleshooting.**
 
@@ -89,11 +90,11 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 
 runs the default tier: every operation on plain arrays and on JLArrays (a
 CPU-hosted GPU array, with scalar indexing disabled), in Float64, ComplexF64
-and Double64, against dense, closed-form and high-precision references. It
-takes 25 to 40 minutes on one core, mostly compilation, a quarter of it the
-Lagrangian's two files. `QUADRATICS_EXTENDED=true` adds the extended tier
-(every element type in every battery, and the full precision grids), which CI
-runs nightly. Where the Julia package server is unreachable,
+and Double64, against dense, closed-form and high-precision references, and
+every example of the manual. It takes about 50 minutes with two
+threads, mostly compilation. `QUADRATICS_EXTENDED=true` adds the extended
+tier (every element type in every battery, and the full precision grids),
+which CI runs nightly. Where the Julia package server is unreachable,
 `JULIA_PKG_SERVER=""` makes Pkg use the git registry instead.
 
 ## Layout
@@ -114,22 +115,29 @@ runs nightly. Where the Julia package server is unreachable,
   blocks (`blocks.jl`), smaller quadratics are placed into larger ones by
   weighted sums (`placement.jl`), and `pointwise.jl` factors the pointwise part
   D + Ξ at the shifts the solvers need. `solve.jl` holds the solves and
-  definiteness checks, direct and iterative, `workspace.jl` the storage they
-  reuse, and `linalg/` the linear algebra pipelines behind one interface: faer
-  or LAPACK for CPU arrays of machine floats, the vendor libraries for GPU
-  arrays, and plain Julia for everything else, in particular the
-  high-precision tiers Double64 and BigFloat. `qcqp/` holds the Lagrangian:
-  constraint families (`families.jl`), the type and its shared state
-  (`lagrangian.jl`), and the operations on an evaluation slot
-  (`evalSlots.jl`).
+  definiteness checks, direct and iterative, `certificate.jl` the filtered
+  certificate from products alone, `workspace.jl` the storage they reuse, and
+  `linalg/` the linear algebra pipelines behind one interface: faer or LAPACK
+  for CPU arrays of machine floats, the vendor libraries for GPU arrays, and
+  plain Julia for everything else, in particular the high-precision tiers
+  Double64 and BigFloat (`arrays.jl` holds the array helpers they share).
+  `rules/` holds the rule parts: operators known only through their own code,
+  such as Green functions, with their interface, solvers and conformance kit.
+  `qcqp/` holds the Lagrangian: constraint families (`families.jl`), the type
+  and its shared state (`lagrangian.jl`), and the operations on an evaluation
+  slot (`evalSlots.jl`).
 - `test/`: the tests, one file per source file or theme.
-- `docs/`: the manual, the developer notes, and `supportingMaterial.tex`, the
-  proofs that the definiteness checks rest on (Sylvester's law of inertia,
-  Haynsworth's inertia additivity).
+- `docs/`: the manual, the developer notes, `supportingMaterial.tex` (the
+  proofs that the definiteness checks rest on: Sylvester's law of inertia,
+  Haynsworth's inertia additivity), `checkManual.jl` (prints each value the
+  manual's comments quote, for checking them by eye) and `plans/` (work
+  planned and not built).
 - `rust/` and `deps/build.jl`: the faer bridge, a C-ABI library around faer,
   and its build.
-- Threads: the sparse factorization of the pointwise part and its maps run on
-  Julia's threads (start Julia with `-t N`), with the same results for any
-  number of threads. Several computations can run at once in Julia tasks, each
-  with its own `Workspace`; set BLAS to one thread then
-  (`BLAS.set_num_threads(1)`).
+
+## Threads
+
+The sparse factorization of the pointwise part and its maps run on Julia's
+threads (start Julia with `-t N`), with the same results for any number of
+threads. Several computations can run at once in Julia tasks, each with its
+own `Workspace`; set BLAS to one thread then (`BLAS.set_num_threads(1)`).

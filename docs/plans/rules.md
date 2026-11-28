@@ -2,6 +2,7 @@
 
 The first steps of the plan "Rule blocks coupled to the package's parts" (discussions of 2026-11-24 and 2026-11-25) are built and documented in the developer notes, §11: the interface with its traits, rule terms in quadratics, ports on pointwise couplings, the closure check, the elimination solve with the generalized bordered system and its Haynsworth count, MINRES in place of a missing factorization, the two-path Davidson method, the reference rules, the conformance kit, and the Lagrangian with rule families.
 This file keeps the rest of the plan, and what building the first steps turned up, until each item is built; its decisions then move into §11 and the item leaves this file.
+The review of 2026-11-28 found more on the rules, kept with its other findings in `docs/plans/review.md`: a rule with a parameter of its own does not run yet, `TwoPathDavidson`'s restart in deflated mode can drop the Ritz vector, the rule's norm is estimated again at every call site, and rule products allocate.
 
 ## Certificates without a factorization
 
@@ -17,7 +18,7 @@ The plan's four routes, in its order:
 ## Preconditioners and their policies
 
 - **Decoupling preconditioner builders.** The first one is built (2026-11-26): Jacobi's for a port rule from `portDiagonal` and `portColumnNorms`, which one probe gives for a Green function and which on the photonic toy matched Jacobi with the exact diagonal. Left: the plan's sparse approximate inverses of the reduced rule block (path 1) and of the rule at its own parameter with the coupling correction (path 2), built from a rule's sparse model (the FDFD stencil and the absorbing closure of §12 of the developer notes) rather than by each rule's author; the toy's spectral preconditioner, at about two thirds of Jacobi's solves, bounds what they can gain there.
-- **Rebuild policies.** When the dual loop moves the multipliers, the preconditioner (and a rule factorization) at the old parameter may serve again: the lazy-drift rule measured on the photonic toy (§12 of the developer notes) is the candidate. `TwoPathDavidson` rebuilds the path-1 preconditioner at $\boldsymbol{\vartheta}_{\text{eff}}(\theta)$ at every iteration; keeping it while $\theta$ moves by less than a fraction of the gap is the first saving to measure.
+- **Rebuild policies.** When the dual loop moves the multipliers, the preconditioner (and a rule factorization) at the old parameter may serve again: the lazy refactorization measured in the experiments of §12 of the developer notes is the candidate. `TwoPathDavidson` rebuilds the path-1 preconditioner at $\boldsymbol{\vartheta}_{\text{eff}}(\theta)$ at every iteration; keeping it while $\theta$ moves by less than a fraction of the gap is the first saving to measure.
 - **Which path carries the convergence** on a real Green function, and whether `:both` is worth its second preconditioner application: the 2D toy below.
 
 ## Rules and parameters

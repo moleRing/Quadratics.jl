@@ -2,7 +2,7 @@
 
 The general machinery of the subSetSum-playground repository, and a package of
 its own that will move to a repository of its own: quadratics with diagonal,
-low-rank and (to come) rule parts, their solves and definiteness checks with
+low-rank, pointwise and rule parts, their solves and definiteness checks with
 certificates, and the Lagrangians of quadratically constrained programs
 (QCQPs) and their duals. It holds nothing specific to subset sum; the
 repository's `CLAUDE.md` describes the project around it.
@@ -124,4 +124,9 @@ before changing any solver, and keep both documents in step with the code.
   closed forms.
 - `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
   that stops running fails the tests; the values its comments quote are
-  checked by hand when the manual changes.
+  checked by hand when the manual changes, with `docs/checkManual.jl`, which
+  prints each value beside its comment.
+- The default tier takes about 50 minutes with two threads, mostly
+  compilation. The test files share helpers defined by the files before them
+  (`test_quadratic.jl`, `test_linalg.jl`, `test_rules.jl`), so a file run
+  alone needs those, after the imports of `test/runtests.jl`.

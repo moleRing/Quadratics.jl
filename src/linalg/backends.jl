@@ -122,7 +122,9 @@ innerProduct(a::AbstractArray, b::AbstractArray)::Number =
     solveLU(backend, A, B)
 
 `A⁻¹B` for a square `A`, by LU factorization with partial pivoting, in a new
-array. Throws `SingularException` when `A` is singular to working precision.
+array. Throws `SingularException` on an exactly zero pivot or a solution that
+is not finite; it estimates no condition number, so a matrix singular only to
+working precision gives a large, inaccurate solution.
 """
 solveLU(A::AbstractMatrix, B::AbstractVecOrMat)::AbstractVecOrMat =
     solveLU(linearAlgebraBackend(A, B), A, B)
@@ -180,8 +182,10 @@ hermitianEigen(A::AbstractMatrix)::Tuple{AbstractVector, AbstractMatrix} =
 
 The inertia `(i₊, i₋, i₀)` of the Hermitian matrix `A` (lower triangle read):
 the numbers of its positive, negative and zero eigenvalues, from a
-Bunch–Kaufman factorization PAPᵀ = LBLᴴ (B block diagonal with 1 × 1 and
-2 × 2 blocks) by Sylvester's law of inertia: each 1 × 1 block counts by its
+factorization PAPᵀ = LBLᴴ with symmetric pivoting (B block diagonal with
+1 × 1 and 2 × 2 blocks; Bunch–Kaufman's partial pivoting in LAPACK and the
+reference, faer's `PartialDiag`, which also searches the rest of the
+diagonal) by Sylvester's law of inertia: each 1 × 1 block counts by its
 sign and each 2 × 2 block by the signs of its two eigenvalues. About a ninth
 of the work of [`hermitianEigen`](@ref), and as reliable: both are backward
 stable, so the inertia is exact for a matrix within a small multiple of

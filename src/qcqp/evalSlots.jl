@@ -854,9 +854,9 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
 end
 
 # The solve-based form: every column solved, Z = A⁻¹G, and Σₖ 2 Re GₖᴴZₖ, with
-# the solve's status and residual in a report of form :solve. hessian! no
-# longer uses it (iterative methods use the quadrature bounds since
-# 2026-11-25); it is the reference of the tests and experiments.
+# the solve's status and residual in a report of form :solve. It is hessian!'s
+# form for a direct method with rule parts (developer notes §11), and the
+# reference of the tests and experiments.
 function _solvedHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
                         K::Integer, method::SolveMethod, workspace::Workspace
                         )::Tuple{Matrix, HessianReport} where {T}
