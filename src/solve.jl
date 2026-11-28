@@ -1076,8 +1076,11 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
         applyA!(view(AP, :, 1:width), q, view(P, :, 1:width))
         products += width
         curvature = real.(_columnDots(Pb, APb))
-        lengths² = _columnNorms(Pb) .^ 2
-        if any(curvature .<= flat .* lengths²)
+        # With a certified node (flat = 0) the test is the sign alone, and
+        # the lengths cost a reduction and a transfer for nothing.
+        breakdown = iszero(flat) ? any(curvature .<= 0) :
+                    any(curvature .<= flat .* _columnNorms(Pb) .^ 2)
+        if breakdown
             status = :negativeCurvature
             break
         end
@@ -2885,13 +2888,19 @@ function _lanczosRun(applyN, X̃₀, method::PreconditionedLanczos,
     while true
         values, G = hermitianEigen(projected)    # Ritz values, coefficients
         θ₁ = values[1]
-        g = _onDeviceOf(V, G[:, 1:1])
-        x̃, Nx̃ = multiply(V, g), multiply(NV, g)
         # The rounding level, relative to ‖N‖.
         rounding = _dependenceThreshold(RealT) * maximum(abs, values)
-        converged = norm(Nx̃ .- θ₁ .* x̃) <=
-                    max(method.innerTolerance * abs(θ₁), rounding)
         full = size(V, 2) + method.blockSize > method.krylovDimension
+        # The lowest Ritz pair and its convergence, which only a run that is
+        # not exhaustive reads before it returns: an exhaustive (confirming)
+        # run, the longest, forms the pair once, at its return.
+        x̃ = Nx̃ = nothing
+        converged = false
+        if !exhaustive || full
+            x̃, Nx̃ = _lowestRitzPair(V, NV, G)
+            converged = norm(Nx̃ .- θ₁ .* x̃) <=
+                        max(method.innerTolerance * abs(θ₁), rounding)
+        end
         # The next block: N times the newest block, orthogonal to the basis;
         # columns that vanish to the rounding level mean an invariant
         # subspace.
@@ -2903,6 +2912,7 @@ function _lanczosRun(applyN, X̃₀, method::PreconditionedLanczos,
             next !== nothing && size(next, 2) == 0 && (next = nothing)
         end
         if next === nothing
+            x̃ === nothing && ((x̃, Nx̃) = _lowestRitzPair(V, NV, G))
             keep = min(method.blockSize, size(G, 2))
             ritzVectors = multiply(V, _onDeviceOf(V, G[:, 1:keep]))
             return θ₁, x̃, Nx̃, ritzVectors, products
@@ -2917,6 +2927,14 @@ function _lanczosRun(applyN, X̃₀, method::PreconditionedLanczos,
         NV = _appendColumns(workspace, :krylovImage, NV, Nnext)
         newest = Nnext
     end
+end
+
+# The lowest Ritz vector x̃ = Vg and its image Nx̃ = NVg, g the first column
+# of the Ritz coefficients G.
+function _lowestRitzPair(V::AbstractMatrix, NV::AbstractMatrix,
+                         G::AbstractMatrix)::Tuple
+    g = _onDeviceOf(V, G[:, 1:1])
+    return multiply(V, g), multiply(NV, g)
 end
 
 # [V next] as `hcat` forms it (the promoted element type, the same values),

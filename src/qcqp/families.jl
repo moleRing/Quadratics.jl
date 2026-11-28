@@ -278,10 +278,12 @@ end
 function (errors::_ProductErrors)(E::AbstractMatrix, x::AbstractVector,
                                   Y::AbstractMatrix)::AbstractMatrix
     (; s, t, a, α) = errors
-    fixedSide = sum(conj.(a) .* x) + α                   # aᴴx + α
+    # The fixed side's values as sums of broadcasts (developer notes §9):
+    # nothing of size n (or n × K) is formed for them on a device.
+    fixedSide = _sumOf(_innerTerm, a, x) + α             # aᴴx + α
     view(E, :, 1) .= real.(conj.(s .* x .+ t) .* fixedSide)
     if size(Y, 2) > 0
-        fixedSides = sum(conj.(a) .* Y; dims = 1)        # aᴴyₖ, 1 × K
+        fixedSides = _columnSums(_innerTerm, a, Y)       # aᴴyₖ, 1 × K
         view(E, :, 2:size(E, 2)) .= real.(conj.(s .* Y) .* fixedSides)
     end
     return E

@@ -1488,21 +1488,24 @@ end
 
 # The Gram matrix UᴴU of the stacked U = [E₁U₁ E₂U₂ …] on the host, built from
 # the blocks U_gᴴU_h over shared supports (zero otherwise). The columns of
-# group g are the range `_groupColumns(groups)[g]`.
+# group g are the range `_groupColumns(groups)[g]`. The blocks are assembled
+# on the groups' device and brought to the host in one transfer, where one
+# per pair of groups would make O(G²) synchronizations.
 function _stackedGram(layout::BlockLayout, groups)::Matrix
     length(groups) == 1 &&
         return Array(_crossGram(layout, only(groups), only(groups)))
     columns = _groupColumns(groups)
     T = mapreduce(group -> eltype(group.U), promote_type, groups)
-    G = zeros(T, last(last(columns)), last(last(columns)))
+    p = last(last(columns))
+    G = fill!(similar(first(groups).U, T, p, p), 0)
     for g in eachindex(groups), h in g:length(groups)
         isempty(_sharedRuns(layout, groups[g].support, groups[h].support)) &&
             continue
-        block = Array(_crossGram(layout, groups[g], groups[h]))
-        G[columns[g], columns[h]] .= block
-        g == h || (G[columns[h], columns[g]] .= block')
+        block = _crossGram(layout, groups[g], groups[h])
+        view(G, columns[g], columns[h]) .= block
+        g == h || (view(G, columns[h], columns[g]) .= block')
     end
-    return G
+    return Array(G)
 end
 
 # The columns of each group in the stacked U.
