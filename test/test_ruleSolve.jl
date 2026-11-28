@@ -420,8 +420,11 @@ end
         AV = Quadratics._embeddedProducts(q, side, V)
         H = Hermitian(V' * AV[rows, :])
         CV = AV[package, :]
+        packageError = Ref(0.0)
         below = Quadratics._packageLowerBound(Qy, method, systems.dMax,
-                                              workspace)
+                                              workspace, packageError)
+        # The package's check reports its factorization error to the caller.
+        @test 0 <= packageError[] < 1e-10
         θ, c, Z = Quadratics._rayleighFunctionalRoot(
             Matrix(H), CV, Qsystems, Qy, min(eigmin(H), below), eigmin(H),
             method, systems.dMax, workspace)
