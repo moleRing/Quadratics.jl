@@ -20,8 +20,19 @@ Quad.certificates(L, 1)                    # D(λ), R, the Shor value, λᵀe, �
 
 The manual (`docs/manual.md`) describes the interface, and the developer notes
 (`docs/developer-notes.md`) the design and the measurements behind it. The
-package grew out of the subSetSum-playground repository, where subset sum is
-the model problem; it holds nothing specific to subset sum.
+package grew out of the
+[subSetSum-playground](https://github.com/moleRing/subSetSum-playground)
+repository, where subset sum is the model problem and where the package's
+harnesses and experiments (bit-identity, benchmarks, the photonic toy) still
+live, in `experiments/`; it holds nothing specific to subset sum.
+
+To use it from another project (adding it builds the faer bridge, which needs
+Rust: see Building):
+
+```julia
+using Pkg
+Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")
+```
 
 ## Building
 
@@ -51,7 +62,7 @@ needs a recent compiler, so update an existing installation with:
 rustup update
 ```
 
-**2. Build.** From this directory (`Quadratics/`):
+**2. Build.** From the repository's root:
 
 ```bash
 julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.build()'

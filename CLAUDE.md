@@ -1,11 +1,13 @@
 # Quadratics
 
-The general machinery of the subSetSum-playground repository, and a package of
-its own that will move to a repository of its own: quadratics with diagonal,
-low-rank, pointwise and rule parts, their solves and definiteness checks with
-certificates, and the Lagrangians of quadratically constrained programs
-(QCQPs) and their duals. It holds nothing specific to subset sum; the
-repository's `CLAUDE.md` describes the project around it.
+A Julia package: quadratics with diagonal, low-rank, pointwise and rule parts,
+their solves and definiteness checks with certificates, and the Lagrangians of
+quadratically constrained programs (QCQPs) and their duals. It grew out of the
+subSetSum-playground repository (moleRing/subSetSum-playground), where subset
+sum is the model problem and where its harnesses and experiments still live;
+it holds nothing specific to subset sum. Ideas that work here are ported to
+[dolphindes](https://github.com/physical-design-bounds/dolphindes) (Python) by
+a grad student, so favour clear, documented code over clever code.
 
 The interface is documented in `docs/manual.md`; the design, its reasons and
 its measurements in `docs/developer-notes.md`; the proofs that the definiteness
@@ -14,11 +16,18 @@ before changing any solver, and keep both documents in step with the code.
 
 ## Working agreements
 
+- Never push to `main`. Work on a branch and open a pull request for Sean to
+  review.
 - Maximization convention throughout---maximize the primal and minimize the dual.
 - Precision is the point. Every solver reports its certificates, not just a
   final value, and the Lagrangian reports the dual's: the dual value D(λ), the
   wall-source energy R, the point errors ‖e‖∞ and the gap term λᵀe. Tolerances
   are explicit parameters, never hard-coded.
+- Julia comes from the cloud environment's setup script (juliaup, with
+  `*.julialang.org` allowed). If `julia` is missing, say so instead of working
+  around it. The package server redirects downloads to `storage.julialang.net`;
+  while that host is blocked, `JULIA_PKG_SERVER=""` makes Pkg use the git
+  registry.
 - The faer bridge in `rust/` needs Rust's `cargo`; `Pkg.build()` compiles it
   (`deps/build.jl`), and it must be rebuilt after changes to `rust/`. If
   `cargo` is missing, say so instead of working around it.
@@ -27,17 +36,20 @@ before changing any solver, and keep both documents in step with the code.
   value, R, ‖e‖∞, λᵀe, residuals, eigenvalue brackets, factorization errors)
   stays within a small multiple of its type's ε times its scale, and statuses
   and eigenvalue counts change only where the problem is within the method's
-  resolution. Pure refactors stay bit for bit, which the repository's
-  bit-identity harness checks exactly (`experiments/bitIdentity.jl`); a change
-  that moves results records the size of the moves in the developer notes
-  (§9).
+  resolution. Pure refactors stay bit for bit, which the bit-identity harness
+  checks exactly; a change that moves results records the size of the moves in
+  the developer notes (§9). The harness, the benchmarks and the experiments
+  are in subSetSum-playground's `experiments/` until they move here (its
+  README says how to run them): run them from a checkout of that repository
+  whose `Quadratics/` holds this repository's tree.
 - Plans for work not yet built go in `docs/plans/`; once a plan is built, its
   decisions move into the developer notes and the plan is deleted.
 
 ## Structure
 
 - Layout: `src/` (the module, `src/Quadratics.jl`), `test/`, `docs/`,
-  `deps/build.jl` and `rust/` (the faer bridge).
+  `deps/build.jl` and `rust/` (the faer bridge), and the CI in
+  `.github/workflows/ci.yml`.
 - The Lagrangian (`src/qcqp/`) builds on the quadratics, their solves and
   checks, and belongs with them.
 - Nothing is exported. The module declares its interface with `@compat public`
@@ -94,9 +106,10 @@ before changing any solver, and keep both documents in step with the code.
   Ŵ with magnitudes μ, K active of at most K_max, and their fields Ŷ (K counts
   sources here, as in §1 of the developer notes; blocks are counted by
   `blockCount`). The vector an update writes is r, as for the free vectors r₁,
-  …, r₄ of subsetSum.tex, and a compressed constraint's vector is r_Q. The point
-  errors are E_f, n_f × (1 + K), with e_f = E_f·1: the discussion's point
-  violations, named errors as residual vectors are here, by `errors!`.
+  …, r₄ of subSetSum-playground's `docs/subsetSum.tex`, and a compressed
+  constraint's vector is r_Q. The point errors are E_f, n_f × (1 + K), with
+  e_f = E_f·1: the discussion's point violations, named errors as residual
+  vectors are here, by `errors!`.
 
 ## Style
 
