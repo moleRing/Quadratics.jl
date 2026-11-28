@@ -44,6 +44,11 @@ bit-identity harness (developer notes §11). The checks:
   the rule's factorization and with it withheld (MINRES), and its minimal
   eigenvalue by [`TwoPathDavidson`](@ref) (and the counts at shifts across
   the spectrum, with a factorization), against the dense quadratic.
+- `:shiftInvertEigen` (m ≤ `denseLimit`): its minimal eigenvalue by
+  [`ShiftInvertDavidson`](@ref), whose solves eliminate into the rule's
+  reduced parameter and take MINRES with the rule's preconditioner there
+  (and with a factorization, exact solves and a bracket that must hold the
+  dense λ_min).
 
 `T` is the element type of the coupled quadratic (by default promoted from
 the rule's and the parameter's); give it for a complex rule with a real
@@ -319,6 +324,33 @@ function _checkCoupled!(record, guarded, rule::RulePart, ϑ, ::Type{T}, dense,
         record(:coupledEigen, abs(check.λ - values[1]) /
                               max(abs(values[1]), scale), 1e-7,
                "TwoPathDavidson against the dense λ_min")
+    end)
+    # Shift-and-invert Davidson: the elimination with MINRES on the rule
+    # block at its reduced parameter (the rule's preconditioner there, the
+    # border and the coupled solve at shifts below λ_min), and with a
+    # factorization exact, its bracket certified by counts.
+    guarded(:shiftInvertEigen, 1e-7, () -> begin
+        method = ShiftInvertDavidson(T; tolerance = 1e-9)
+        worst = zero(RealT)
+        detail = "ShiftInvertDavidson against the dense λ_min"
+        for route in (hasRuleFactorization(rule) ? (withheld, q) :
+                                                   (withheld,))
+            check = definiteCheck(route; method)
+            worst = max(worst, abs(check.λ - values[1]) /
+                               max(abs(values[1]), scale))
+            lower, upper = check.bracket
+            # A counted bracket must hold λ_min, to the rounding of the
+            # counts, of the Rayleigh quotient at its upper end and of the
+            # dense reference (in Float64).
+            slack = 1e3 * max(eps(RealT), eps(Float64)) * scale
+            isfinite(lower) &&
+                !(lower <= values[1] + slack && upper >= values[1] - slack) &&
+                (worst = RealT(Inf);
+                 detail *= "; the counted bracket misses it")
+        end
+        record(:shiftInvertEigen, worst, 1e-7,
+               detail * (hasRuleFactorization(rule) ?
+                         " (by MINRES and factored)" : " (by MINRES)"))
     end)
     return nothing
 end

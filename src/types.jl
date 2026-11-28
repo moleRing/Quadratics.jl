@@ -1040,6 +1040,87 @@ struct TwoPathDavidson <: EigenMethod
     end
 end
 
+# The options of the shift-and-invert Davidson method: Davidson on full
+# vectors, its directions from inexact solves with A − σ through the coupled
+# system of the direct methods. Constructor, defaults and documentation:
+# src/rules/shiftInvert.jl.
+struct ShiftInvertDavidson <: EigenMethod
+    tolerance::Float64
+    maxIterations::Int
+    blockSize::Int
+    basisSize::Int
+    restartSize::Int
+    # MINRES on a rule block without a factorization: the expansions' solves
+    # (m iterations, or fewer at innerTolerance) and the border's at each
+    # shift.
+    innerIterations::Int
+    innerTolerance::Float64
+    borderIterations::Int
+    borderTolerance::Float64
+    # The shift policy: σ = θ₁ − margin, margin = gapFraction·(θ₂ − θ₁)
+    # once the lowest Ritz pair is resolved (‖r‖ ≤ resolution·(θ₂ − θ₁)) and
+    # ‖r‖ before, floored at minimumMargin·max(|θ₁|, d_max); a new shift once
+    # the estimated contraction |θ₁ − σ|/(θ₂ − σ) exceeds reshift.
+    gapFraction::Float64
+    resolution::Float64
+    reshift::Float64
+    minimumMargin::Float64
+    smallDiagonal::Float64
+    coreTolerance::Float64
+    pointwise::PointwiseFactorization
+    # The method that starts it, its vector the start of the basis (nothing:
+    # a cold start).
+    startMethod::Union{Nothing, EigenMethod}
+    function ShiftInvertDavidson(tolerance::Real, maxIterations::Integer,
+                                 blockSize::Integer, basisSize::Integer,
+                                 restartSize::Integer,
+                                 innerIterations::Integer,
+                                 innerTolerance::Real,
+                                 borderIterations::Integer,
+                                 borderTolerance::Real, gapFraction::Real,
+                                 resolution::Real, reshift::Real,
+                                 minimumMargin::Real,
+                                 smallDiagonal::Real, coreTolerance::Real,
+                                 pointwise::PointwiseFactorization,
+                                 startMethod::Union{Nothing, EigenMethod}
+                                 )::ShiftInvertDavidson
+        _checkNonnegative(; tolerance, maxIterations, innerTolerance,
+                          borderTolerance, resolution, reshift,
+                          minimumMargin, smallDiagonal, coreTolerance)
+        blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
+        innerIterations >= 1 && borderIterations >= 1 || throw(ArgumentError(
+            "innerIterations and borderIterations must be at least 1"))
+        1 <= restartSize < basisSize || throw(ArgumentError(
+            "need 1 ≤ restartSize < basisSize; got $restartSize and " *
+            "$basisSize"))
+        basisSize >= blockSize + 1 || throw(ArgumentError(
+            "basisSize must be at least blockSize + 1"))
+        gapFraction > 0 || throw(ArgumentError(
+            "gapFraction must be positive; got $gapFraction"))
+        return new(tolerance, maxIterations, blockSize, basisSize,
+                   restartSize, innerIterations, innerTolerance,
+                   borderIterations, borderTolerance, gapFraction,
+                   resolution, reshift, minimumMargin, smallDiagonal,
+                   coreTolerance, pointwise, startMethod)
+    end
+end
+
+# Internal: the work of one call of ShiftInvertDavidson, for its `products`
+# and `details` (src/rules/shiftInvert.jl).
+mutable struct _ShiftInvertCost
+    products::Int
+    shifts::Int
+    factorizations::Int
+    counts::Int
+    innerIterations::Int
+    borderIterations::Int
+    ruleProducts::Int
+    portProducts::Int
+    startIterations::Int
+    startProducts::Int
+    _ShiftInvertCost() = new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+end
+
 # The options of the definite check by inertia counts alone. Constructor,
 # defaults and documentation: src/solve.jl.
 struct InertiaCount <: EigenMethod
@@ -1074,8 +1155,11 @@ certificates:
   below what the products resolve); or `:maxIterations`. For `InertiaCount`,
   the classification: `:definite`, `:singular` or `:notConcave`.
 - `iterations`: counts of bisection, accelerated or not (direct), shift
-  updates (iterative), or counts (`InertiaCount`).
-- `products`: products of A with a single vector.
+  updates (preconditioned Lanczos), outer iterations (the Davidson
+  methods), or counts (`InertiaCount`).
+- `products`: products of A with a single vector; for
+  `ShiftInvertDavidson` also the products with a rule block (one per column)
+  of its MINRES solves and of the error checks of its rule solves.
 - `negativeCount`: the number of negative eigenvalues of A (direct only;
   `InertiaCount`: those below −singularTolerance·d_max), otherwise `nothing`.
 - `factorizationError` and `coreRank`: as in [`SolveResult`](@ref).
@@ -1086,7 +1170,13 @@ certificates:
   `PreconditionedLanczos`: below, the shift of the confirming run, under
   which it found no eigenvalue (−Inf without a confirmed fixed point); above,
   λ, a Rayleigh quotient. `InertiaCount`: ±singularTolerance·d_max, as its
-  counts place λ_min.
+  counts place λ_min. `ShiftInvertDavidson`: above, λ; below, the count
+  that closed it when every rule has a factorization (or there are none),
+  −Inf otherwise.
+- `details`: a method's counts of its own work, which certify nothing (an
+  empty NamedTuple for most methods). `ShiftInvertDavidson`: `shifts`,
+  `factorizations`, `counts`, `innerIterations`, `borderIterations`,
+  `ruleProducts` and `portProducts`.
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
@@ -1099,6 +1189,7 @@ struct EigenResult{TR, TW, TB}
     factorizationError::Float64
     coreRank::Union{Int, Nothing}
     bracket::Tuple{TB, TB}
+    details::NamedTuple
 end
 
 # Internal: the direct methods' compressed structure and bordered systems.
@@ -1228,7 +1319,9 @@ end
 # Internal: R(ϑ) − σ solved by preconditioned MINRES to a relative tolerance,
 # in place of a rule's factorization in the coupled systems
 # (src/rules/iterative.jl): it solves (`ldiv!`) but does not count. It keeps
-# the most iterations a solve took and whether every solve met the tolerance.
+# the most iterations a solve took and whether every solve met the tolerance,
+# and for the cost measures the iterations summed over its solves and the
+# products with R(ϑ) they took (one per column per iteration).
 struct _KrylovRuleSolve{R, P, M, RealT}
     rule::R
     ϑ::P
@@ -1238,6 +1331,8 @@ struct _KrylovRuleSolve{R, P, M, RealT}
     maxIterations::Int
     iterations::Base.RefValue{Int}
     converged::Base.RefValue{Bool}
+    iterationSum::Base.RefValue{Int}
+    products::Base.RefValue{Int}
 end
 
 # What every right-hand side of a direct solve shares, at σ = 0 (src/solve.jl):

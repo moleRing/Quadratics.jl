@@ -57,6 +57,7 @@ include("solve.jl")
 include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
 include("rules/davidson.jl")        # the two-path Davidson method,
+include("rules/shiftInvert.jl")     # shift-and-invert Davidson,
 include("rules/conformance.jl")     # and the conformance kit
 include("certificate.jl")            # the filtered one-sided certificate
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
@@ -125,7 +126,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 @compat public DirectSolve, ConjugateGradient, DirectEigen,
                PreconditionedLanczos, InertiaCount, PointwiseFactorization
 #   TwoPathDavidson (with rule parts)                      src/rules/davidson.jl
-@compat public TwoPathDavidson
+#   ShiftInvertDavidson (any quadratic)                 src/rules/shiftInvert.jl
+@compat public TwoPathDavidson, ShiftInvertDavidson
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (λ_f R_f + ν_f Q_f) of an objective and

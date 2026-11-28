@@ -20,6 +20,7 @@ failed(report) = Set(check.name for check in report.checks if !check.passed)
                            σ = 0.4, rng)
         @test report.passed
         report.passed || @info "DenseRule" factorization preconditioner report
+        @test :shiftInvertEigen in Set(check.name for check in report.checks)
         prule = B.to(DensePortRule(rnd(rng, T, m, m), rnd(rng, T, m, m);
                                    factorization, preconditioner))
         report = checkRule(prule, B.to(PortParameter(randomPortBlocks(

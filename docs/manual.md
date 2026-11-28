@@ -354,12 +354,13 @@ Quad.solve(Quad.Quadratic(2)).status          # :singular: A = 0
 ### 3.3 `definiteCheck`: the minimum eigenvalue
 
 `definiteCheck(q; method, warmStart, workspace)` is the minimum eigenvalue of $\mathbf{A}$ and its eigenvector: $q$ is concave exactly when $\mathbf{A}\succeq 0$, and the eigenvector at the wall is the wall direction, a candidate wall source.
-It returns an `EigenResult`: `λ`, `w` (a unit eigenvector), `residual` ($\lVert\mathbf{A}\mathbf{w} - \lambda\mathbf{w}\rVert/\lVert\mathbf{A}\rVert$), `status` (`:converged`, `:stagnated` or `:maxIterations`; `InertiaCount`'s below), `iterations`, `products`, `negativeCount`, `factorizationError`, `coreRank` and `bracket`, the bounds on $\lambda_{\min}$ that the method certifies.
+It returns an `EigenResult`: `λ`, `w` (a unit eigenvector), `residual` ($\lVert\mathbf{A}\mathbf{w} - \lambda\mathbf{w}\rVert/\lVert\mathbf{A}\rVert$), `status` (`:converged`, `:stagnated` or `:maxIterations`; `InertiaCount`'s below), `iterations`, `products`, `negativeCount`, `factorizationError`, `coreRank` and `bracket`, the bounds on $\lambda_{\min}$ that the method certifies, and `details`, a method's counts of its own work (empty for most).
 
 - `DirectEigen(T; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default.
 - `PreconditionedLanczos(T; blockSize, tolerance, krylovDimension, maxIterations, innerTolerance, preconditioner, smallDiagonal, pointwise)`: products only, with a congruence built from the structure and a confirming run that certifies nothing lies below; `warmStart` (a vector or a block) starts it (developer notes §7).
 - `InertiaCount(T; singularTolerance, smallDiagonal, coreTolerance, pointwise)`: one or two counts around zero, the status `:definite`, `:singular` or `:notConcave`, and no eigenpair (`λ` and `w` are `nothing`); much cheaper when no wall direction is needed.
 - `TwoPathDavidson(T; …)`: for quadratics with rule parts, from the rules' products and preconditioners (§7.3).
+- `ShiftInvertDavidson(T; …)`: Davidson on full vectors whose directions solve with $\mathbf{A} - \sigma$ through the direct methods' elimination, inexactly (MINRES on a rule block) or exactly (with a rule's factorization, or without rule parts, when its counts close a certified bracket); for quadratics with rule parts above all (§7.3).
 
 ```julia
 check = Quad.definiteCheck(L0)
@@ -373,7 +374,7 @@ counts = Quad.definiteCheck(indefinite; method = Quad.InertiaCount())
 counts.status, counts.λ                       # (:notConcave, nothing)
 ```
 
-- **Gotcha.** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies only the lower end of its confirming run (−Inf without one), and its `λ` is a Rayleigh quotient, accurate to `tolerance`$\cdot\lVert\mathbf{A}\rVert$ and no better (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing.
+- **Gotcha.** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies only the lower end of its confirming run (−Inf without one), and its `λ` is a Rayleigh quotient, accurate to `tolerance`$\cdot\lVert\mathbf{A}\rVert$ and no better (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
 
 ### 3.4 Choosing a method
 
@@ -385,6 +386,7 @@ counts.status, counts.λ                       # (:notConcave, nothing)
 | $\lambda_{\min}$, products only | `PreconditionedLanczos` | `applyA!` | no eigenvalue below its confirming shift |
 | definite or not, cheaply | `InertiaCount` | the structure | the sign, by counts |
 | $\lambda_{\min}$ with rules known by products | `TwoPathDavidson` | rule products | a negative eigenvalue, never definiteness |
+| $\lambda_{\min}$ with rules that factor, in few factorizations | `ShiftInvertDavidson` | rule products and factorizations | $\lambda_{\min}$ in its bracket, by a closing count |
 | definiteness with rules known by products | `filteredCertificate` | products | definiteness, with a stated failure probability |
 
 The direct methods are the ground truth and work in $O(n)$ per count on diagonal-plus-factored quadratics; the iterative ones are for problems with no structure to factor (developer notes §6, §7).
@@ -768,6 +770,11 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
 - `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations (a `RuleUnsupportedError` names the route that works otherwise).
   `TwoPathDavidson(T; tolerance, maxIterations, blockSize, basisSize, restartSize, paths, couplingCorrection, newtonTolerance, smallDiagonal, coreTolerance, pointwise)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`), at its own (`:blockwise`) or both (`:both`, the default).
   Its bracket is $(-\infty, \lambda)$: from products it certifies a negative eigenvalue, never definiteness.
+- `ShiftInvertDavidson(T; tolerance, innerIterations, startMethod, …)` is Davidson on full vectors whose new direction solves $(\mathbf{A} - \sigma)\mathbf{t} = \mathbf{r}$ for the Ritz residual at a shift below the estimate, through `DirectSolve`'s elimination: the other blocks eliminated exactly into the rule's reduced parameter, and the rule block solved by `innerIterations` (2) of MINRES with `rulePreconditioner` there (the preconditioner of `TwoPathDavidson`'s `:reduced` path), or exactly by the rule's factorization.
+  By default `TwoPathDavidson` at $10^{-6}$ finds the neighbourhood first (`startMethod`; `nothing` starts cold), and one or two shifts lock in.
+  With a factorization of every rule (or without rule parts, the exact shift-and-invert of `DirectEigen`'s systems) each shift counts, and a closing count at $\lambda - \delta$ certifies the bracket $(\lambda - \delta, \lambda)$: on the photonic toy in two or three factorizations where `DirectEigen` took 5 to 12 (developer notes §11).
+  Without one it certifies nothing below, as `TwoPathDavidson`, and costs more than it on the toy.
+  `details` holds its shifts, factorizations, counts and MINRES iterations; `products` counts the rule products inside MINRES too.
 - `filteredCertificate(q; lower, upper = normBound(q), failureProbability = 1e-10)` certifies definiteness from products, with a probability: that $\mathbf{A}$ has no eigenvalue at or below zero, except with probability `failureProbability` over its random start, by Lanczos on a Chebyshev filter that is small on $[$`lower`, `upper`$]$ and large on $(-\infty, 0]$ (a `CertificateReport`; developer notes §11).
   `lower` and `upper` are tentative, a fraction of the $\lambda$ above and the norm bound: a wrong one makes the check inconclusive, never false.
   It costs about $1.3\sqrt{u/\ell}$ products per Lanczos step, about twenty steps, and labels nothing.
@@ -786,6 +793,10 @@ rs = Quad.solve(productsOnly)
 rs.x ≈ rp.x, rs.negativeCount                 # (true, nothing)
 dp = Quad.definiteCheck(productsOnly; method = Quad.TwoPathDavidson())
 dp.λ ≈ eigmin(Symmetric(Ap)), dp.bracket[1]   # (true, -Inf)
+si = Quad.definiteCheck(productsOnly; method = Quad.ShiftInvertDavidson())
+si.λ ≈ eigmin(Symmetric(Ap)), si.bracket[1]   # (true, -Inf)
+sf = Quad.definiteCheck(qp; method = Quad.ShiftInvertDavidson())
+sf.λ ≈ eigmin(Symmetric(Ap)), isfinite(sf.bracket[1])   # (true, true): counted
 Quad.filteredCertificate(productsOnly; lower = dp.λ / 2).certified   # true
 try Quad.definiteCheck(productsOnly) catch err; err isa Quad.RuleUnsupportedError end   # true
 ```
@@ -910,5 +921,5 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `accept!` | §6.4 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `DenseRule`, `DensePortRule` | §7.1 |
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
-| `TwoPathDavidson`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
+| `TwoPathDavidson`, `ShiftInvertDavidson`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
 | `checkRule`, `RuleReport` | §7.4 |

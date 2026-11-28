@@ -35,6 +35,16 @@ The plan's four routes, in its order:
 - **Counts from factorizations that perturb pivots.** Today they solve but give no count; a recount with a stricter pivot threshold, or the filtered certificate above, would give one.
 - **A cluster at the bottom of the package in `TwoPathDavidson`.** The root near the package's pole is bracketed and the pole itself deflated (§11, built 2026-11-26), one eigenvector deep: a package whose bottom eigenvalues cluster (λ₂(Q) next to λ₁(Q)) needs a block of them deflated, and until then hands over to Lanczos.
 
+## Shift-and-invert Davidson: what is left
+
+Built 2026-11-28 from the group's plan of that day (`ShiftInvertDavidson`, developer notes §11, "Shift-and-invert Davidson", with the measurements and the plan's decision); left:
+
+- **The group's decisions** on the plan's criteria, from the toy's measurements in the notes: whether it replaces `TwoPathDavidson`'s special machinery (it does not without a start, which itself runs that machinery), and whether it becomes the recommended certified check for rules with factorizations, the photonic augmented system of §12 (two factorizations against `DirectEigen`'s 4 to 13 on the toy).
+- **Across a dual loop.** The previous wall direction as the start, and the shift's factorization (or border) kept while the multipliers move by less than a fraction of the gap: §12's lazy refactorization, which the counts here guard; to measure with the dual policies.
+- **The start's tolerance** is relative to $\lVert\mathbf{A}\rVert$, loose for graded spectra (at $10^{-4}$ two graded instances took 3 and 5 factorizations, at $10^{-6}$ two); a tolerance relative to the bottom of the spectrum, or a start that stops once the lowest pair is resolved, would follow the spectrum rather than the norm.
+- **On a GPU**: MINRES makes seven transfers per iteration (the review), and the inner effort pays them; fused reductions of its column dots would cut them (`gpuCounts.jl`, developer notes §9).
+- **Clusters at the bottom of A** (not of the package): one direction per step, the cluster's members resolved by Rayleigh–Ritz; a block expansion if a cluster is slow.
+
 ## Experiments
 
 - **The 2D toy**, built 2026-11-26 (`experiments/photonicToy.jl`, first results in §11 of the developer notes): what is left is a sparse factorization with inertia of the augmented system (for counts in production; the toy prices one by UMFPACK's LU and counts with the dense rule), preconditioner policies across dual iterations, an integral-equation $\mathbf{G}_{0}$, and larger regions.

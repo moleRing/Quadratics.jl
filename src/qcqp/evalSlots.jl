@@ -155,7 +155,10 @@ result:
 vector and, at a confirmed fixed point, below by the confirming run's shift,
 and `InertiaCount` by its counts. `TwoPathDavidson` (with rule parts,
 developer notes §11) bounds λ_min only above: a negative λ labels the slot
-`:violated`, and a positive one leaves it `:unverified`. On a solved
+`:violated`, and a positive one leaves it `:unverified`;
+`ShiftInvertDavidson` does the same, unless every rule has a factorization
+(or there are no rule parts), when a closing count bounds λ_min below and the
+slot is labelled as by `DirectEigen`'s bracket. On a solved
 evaluation slot the direct methods start from the setup its direct solve
 kept (the compression, the
 pairs' eigendecompositions, and where they hold at every shift the
@@ -483,6 +486,16 @@ function _definitenessLabel(result::EigenResult,
                             ::TwoPathDavidson)::Symbol
     lower, upper = result.bracket
     !(lower > 0) && upper > 0 && return :unverified
+    return _definitenessLabel(result)
+end
+# Shift-and-invert Davidson certifies its lower end by a count when every rule
+# has a factorization and leaves it at −Inf otherwise, where a positive λ
+# leaves the slot unverified, as for the two-path method; a counted bracket
+# around zero is the wall, resolved to the bracket's width.
+function _definitenessLabel(result::EigenResult,
+                            ::ShiftInvertDavidson)::Symbol
+    lower, upper = result.bracket
+    lower == -Inf && upper > 0 && return :unverified
     return _definitenessLabel(result)
 end
 

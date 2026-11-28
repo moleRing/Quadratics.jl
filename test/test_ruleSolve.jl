@@ -524,3 +524,206 @@ Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
     @test violated.λ < 0
     @test violated.λ ≈ eigmin(Symmetric(dense(3.0))) rtol = 1e-10
 end
+
+# =============================================================================
+# Shift-and-invert Davidson
+# =============================================================================
+
+@testset "shift-and-invert Davidson, products only: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(517)
+    tolerance = real(T) <: Union{Float32, Float64} ? 1e-10 : 1e-14
+    for shape in RULE_SHAPES, shift in (0.0, 8.0),
+        (innerIterations, cold) in ((1, true), (5, true), (2, false))
+        qc = ruleQuadratic(rng, T; shape..., m = 10, factorization = false,
+                           preconditioner = :diagonal, shift)
+        q = onBackend(B, qc)
+        A = denseRuleA(qc)
+        values = real(T) <: Union{Float32, Float64} ?
+                 real.(eigvals(Hermitian(A))) :
+                 hermitianEigen(JuliaBackend(), A)[1]
+        λmin = minimum(values)
+        method = cold ?
+                 ShiftInvertDavidson(T; tolerance, innerIterations,
+                                     startMethod = nothing) :
+                 ShiftInvertDavidson(T; tolerance, innerIterations)
+        check = definiteCheck(q; method)
+        @test check.status === :converged
+        @test abs(check.λ - λmin) <= 1e2 * tolerance * opnorm(A)
+        @test check.residual <= tolerance
+        @test check.bracket == (-Inf, check.λ)
+        @test check.negativeCount === nothing
+        w = Array(check.w)
+        @test norm(w) ≈ 1
+        @test norm(A * w - check.λ * w) <= 10 * tolerance * opnorm(A)
+        # The products: those with A and the rule products of MINRES (each
+        # expansion takes innerIterations of them per column). A start that
+        # met the tolerance on its own leaves no shift to take.
+        d = check.details
+        @test d.factorizations == 0 && d.counts == 0
+        @test d.innerIterations <= innerIterations * check.iterations
+        @test d.ruleProducts < check.products
+        @test cold == (d.startProducts == 0)
+        if cold
+            @test d.shifts >= 1 && d.borderIterations > 0 &&
+                  d.ruleProducts > 0
+        end
+    end
+end
+
+@testset "shift-and-invert Davidson, factored: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(518)
+    tolerance = real(T) <: Union{Float32, Float64} ? 1e-10 : 1e-14
+    for shape in RULE_SHAPES, shift in (0.0, 8.0)
+        qc = ruleQuadratic(rng, T; shape..., m = 10, shift)
+        q = onBackend(B, qc)
+        A = denseRuleA(qc)
+        values = real(T) <: Union{Float32, Float64} ?
+                 real.(eigvals(Hermitian(A))) :
+                 hermitianEigen(JuliaBackend(), A)[1]
+        λmin = minimum(values)
+        check = definiteCheck(q; method = ShiftInvertDavidson(T; tolerance))
+        scale = max(abs(λmin), 1)
+        @test check.status === :converged
+        @test abs(check.λ - λmin) <= 1e2 * tolerance * opnorm(A)
+        # The bracket is certified by a count (to the rounding of the counts
+        # and of the Rayleigh quotient), and as narrow as the residual.
+        lower, upper = check.bracket
+        @test lower <= λmin + 1e3 * eps(real(T)) * scale
+        @test upper >= λmin - 1e3 * eps(real(T)) * scale
+        @test upper - lower <= 10 * tolerance * opnorm(A)
+        @test upper == check.λ
+        lower > 0 && @test check.negativeCount == 0
+        # At least the closing count (a start that met the tolerance leaves
+        # no shift to take), each with its factorization.
+        d = check.details
+        @test d.counts >= 1 && d.factorizations >= d.counts
+        @test d.innerIterations == 0 && d.borderIterations == 0
+        @test check.factorizationError < 1e3 * eps(real(T))
+    end
+end
+
+@testset "shift-and-invert Davidson without rule parts: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    # Exact shift-and-invert through the bordered systems of DirectEigen,
+    # with or without couplings, and its counts.
+    rng = Xoshiro(519)
+    tolerance = real(T) <: Union{Float32, Float64} ? 1e-10 : 1e-14
+    for structure in (:groups, :pairs, :chains, :diagonal)
+        n = 24
+        couplings = structure === :pairs ?
+                    PointwiseCoupling(1, 2, 1:6, 1:6, rnd(rng, T, 6)) :
+                    structure === :chains ?
+                    [PointwiseCoupling(1, 2, 1:6, 1:6, rnd(rng, T, 6)),
+                     PointwiseCoupling(2, 3, 1:6, 1:6, rnd(rng, T, 6))] :
+                    nothing
+        lowRank = structure === :diagonal ? nothing :
+                  LowRank(rnd(rng, T, n, 2), rnd(rng, T, 2),
+                          T[1 0; 0 -1])
+        qc = Quadratic{T}(n; b = rnd(rng, T, n),
+                          D = real(T).(randn(rng, n)), lowRank, couplings,
+                          blockSizes = [8, 8, 8])
+        q = B.to(qc)
+        reference = definiteCheck(qc)
+        check = definiteCheck(q; method = ShiftInvertDavidson(T; tolerance))
+        A = homogeneousMatrix(qc)[2:end, 2:end]
+        normA = opnorm(Matrix{T}(A))
+        @test check.status === :converged
+        @test abs(check.λ - reference.λ) <= 1e2 * tolerance * normA
+        # The brackets overlap, the upper end (a Rayleigh quotient) to the
+        # rounding of one product.
+        slack = 1e2 * eps(real(T)) * normA
+        lower, upper = check.bracket
+        @test lower <= reference.bracket[2] + slack
+        @test upper >= reference.bracket[1] - slack
+        @test isfinite(lower)
+        @test check.details.factorizations == 0
+    end
+end
+
+@testset "shift-and-invert Davidson: the pole, a cluster, a missed one" begin
+    rng = Xoshiro(520)
+    # The bottom eigenvector the package's own, weakly coupled (where
+    # TwoPathDavidson deflates), and a cluster of two at the bottom of the
+    # package (where it hands over to Lanczos): full vectors need neither.
+    for cluster in (false, true), factorization in (false, true)
+        qc = ruleQuadratic(rng, Float64; kind = :operator, m = 8,
+                           factorization, preconditioner = :diagonal,
+                           shift = 5.0, couplingScale = 1e-3, groups = false)
+        qc.D.diag[qc.n] = -50.0
+        cluster && (qc.D.diag[qc.n - 1] = -50.0 + 1e-9)
+        A = denseRuleA(qc)
+        λmin = eigmin(Hermitian(A))
+        # From a cold start (a start by TwoPathDavidson would bring its own
+        # deflation and, for the cluster, its handover).
+        check = definiteCheck(qc; method = ShiftInvertDavidson(
+            ; startMethod = nothing))
+        @test check.status === :converged
+        @test check.λ ≈ λmin rtol = 1e-10
+        slack = 1e2 * eps() * opnorm(A)
+        factorization &&
+            @test check.bracket[1] - slack <= λmin <= check.bracket[2] + slack
+        @test check.iterations < 50 && check.details.startProducts == 0
+        started = definiteCheck(qc; method = ShiftInvertDavidson())
+        @test started.λ ≈ λmin rtol = 1e-10
+    end
+    # A warm start exactly on a higher eigenvector of a factored quadratic:
+    # the residual vanishes at once, and the closing count finds the missed
+    # minimum below it and carries on.
+    qc = ruleQuadratic(rng, Float64; kind = :ports, m = 10, shift = 3.0)
+    A = Hermitian(denseRuleA(qc))
+    F = eigen(A)
+    check = definiteCheck(qc; method = ShiftInvertDavidson(
+        ; blockSize = 1, startMethod = nothing), warmStart = F.vectors[:, 3])
+    @test check.status === :converged
+    @test check.λ ≈ F.values[1] rtol = 1e-10
+    slack = 1e2 * eps() * opnorm(A)
+    @test check.bracket[1] - slack <= F.values[1] <= check.bracket[2] + slack
+    @test check.details.counts >= 3
+end
+
+@testset "shift-and-invert Davidson started by another method" begin
+    # Started by TwoPathDavidson at a loose tolerance: its vector starts the
+    # basis, its products are counted, and the shifts lock in.
+    rng = Xoshiro(521)
+    for factorization in (false, true), shift in (0.0, 8.0)
+        qc = ruleQuadratic(rng, Float64; kind = :ports, m = 12,
+                           factorization, preconditioner = :diagonal, shift)
+        A = denseRuleA(qc)
+        λmin = eigmin(Hermitian(A))
+        startMethod = TwoPathDavidson(; tolerance = 1e-3)
+        check = definiteCheck(qc; method = ShiftInvertDavidson(
+            ; tolerance = 1e-10, startMethod))
+        @test check.status === :converged
+        @test abs(check.λ - λmin) <= 1e-8 * opnorm(A)
+        d = check.details
+        @test d.startIterations >= 1 && d.startProducts >= 1
+        @test check.products >= d.startProducts + d.ruleProducts
+        slack = 1e2 * eps() * opnorm(A)
+        factorization &&
+            @test check.bracket[1] - slack <= λmin <= check.bracket[2] + slack
+        factorization || @test check.bracket[1] == -Inf
+    end
+end
+
+@testset "shift-and-invert Davidson: options and the Lagrangian's label" begin
+    @test_throws ArgumentError ShiftInvertDavidson(; innerIterations = 0)
+    @test_throws ArgumentError ShiftInvertDavidson(; restartSize = 30)
+    @test_throws ArgumentError ShiftInvertDavidson(; gapFraction = 0)
+    @test_throws ArgumentError ShiftInvertDavidson(; tolerance = -1)
+    products = EigenResult(1.0, zeros(2), 0.0, :converged, 3, 10, nothing,
+                           0.0, nothing, (-Inf, 1.0))
+    @test isempty(products.details)
+    @test Quadratics._definitenessLabel(products, ShiftInvertDavidson()) ===
+          :unverified
+    counted = EigenResult(1.0, zeros(2), 0.0, :converged, 3, 10, 0, 0.0,
+                          nothing, (0.9, 1.0), (shifts = 1,))
+    @test Quadratics._definitenessLabel(counted, ShiftInvertDavidson()) ===
+          :verified
+    negative = EigenResult(-1.0, zeros(2), 0.0, :converged, 3, 10, nothing,
+                           0.0, nothing, (-Inf, -1.0))
+    @test Quadratics._definitenessLabel(negative, ShiftInvertDavidson()) ===
+          :violated
+    @test occursin("details", sprint(show, counted))
+end
