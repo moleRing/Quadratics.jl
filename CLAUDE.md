@@ -1,0 +1,146 @@
+# Quadratics
+
+A Julia package: quadratics with diagonal, low-rank, pointwise and rule parts,
+their solves and definiteness checks with certificates, and the Lagrangians of
+quadratically constrained programs (QCQPs) and their duals. It grew out of the
+subSetSum-playground repository (moleRing/subSetSum-playground), where subset
+sum is the model problem and where its harnesses and experiments still live;
+it holds nothing specific to subset sum. Ideas that work here are ported to
+[dolphindes](https://github.com/physical-design-bounds/dolphindes) (Python) by
+a grad student, so favour clear, documented code over clever code.
+
+The interface is documented in `docs/manual.md`; the design, its reasons and
+its measurements in `docs/developer-notes.md`; the proofs that the definiteness
+checks rest on in `docs/supportingMaterial.tex`. Read the developer notes
+before changing any solver, and keep both documents in step with the code.
+
+## Working agreements
+
+- Never push to `main`. Work on a branch and open a pull request for Sean to
+  review.
+- Maximization convention throughout---maximize the primal and minimize the dual.
+- Precision is the point. Every solver reports its certificates, not just a
+  final value, and the Lagrangian reports the dual's: the dual value D(λ), the
+  wall-source energy R, the point errors ‖e‖∞ and the gap term λᵀe. Tolerances
+  are explicit parameters, never hard-coded.
+- Julia comes from the cloud environment's setup script (juliaup, with
+  `*.julialang.org` allowed). If `julia` is missing, say so instead of working
+  around it. The package server redirects downloads to `storage.julialang.net`;
+  while that host is blocked, `JULIA_PKG_SERVER=""` makes Pkg use the git
+  registry.
+- The faer bridge in `rust/` needs Rust's `cargo`; `Pkg.build()` compiles it
+  (`deps/build.jl`), and it must be rebuilt after changes to `rust/`. If
+  `cargo` is missing, say so instead of working around it.
+- Certificates to rounding (since 2026-11-23): a change may move results only
+  within the precision of their element type. Every certificate (the dual
+  value, R, ‖e‖∞, λᵀe, residuals, eigenvalue brackets, factorization errors)
+  stays within a small multiple of its type's ε times its scale, and statuses
+  and eigenvalue counts change only where the problem is within the method's
+  resolution. Pure refactors stay bit for bit, which the bit-identity harness
+  checks exactly; a change that moves results records the size of the moves in
+  the developer notes (§9). The harness, the benchmarks and the experiments
+  are in subSetSum-playground's `experiments/`, whose environment pins a
+  version of this package: to measure a version under development, develop
+  its checkout into that environment and compare with the pinned one (that
+  directory's README says how).
+- Plans for work not yet built go in `docs/plans/`; once a plan is built, its
+  decisions move into the developer notes and the plan is deleted.
+
+## Structure
+
+- Layout: `src/` (the module, `src/Quadratics.jl`), `test/`, `docs/`,
+  `deps/build.jl` and `rust/` (the faer bridge), and the CI in
+  `.github/workflows/ci.yml`.
+- The Lagrangian (`src/qcqp/`) builds on the quadratics, their solves and
+  checks, and belongs with them.
+- Nothing is exported. The module declares its interface with `@compat public`
+  (Compat.jl; a no-op on Julia 1.10), and callers qualify names or import them:
+  `import Quadratics as Quad`, `Quad.solve(q)`. Tests import what they use
+  explicitly and reach internals as `Quadratics._name`.
+- Every struct and abstract type is defined in `src/types.jl`; every other file
+  puts its core functions first and the helpers they share after them; every
+  function definition declares its return type (abstract where an exact type
+  would convert a value). The module file lists the public interface apart
+  from the lower-level names, each group naming its file.
+- Do not commit the package's `Manifest.toml`.
+
+## Conventions
+
+- "Moving up the hierarchy" means Lasserre-style lifting.
+- Every type and operation supports GPU arrays: arrays are type parameters, and
+  operations are broadcasts, reductions and matrix products, never scalar
+  indexing. Tests run each operation on JLArrays with scalar indexing disabled.
+  All arrays of a quadratic live on one device: an operation copies an
+  argument on another device to the quadratic's, and parts on different
+  devices meet on the GPU, with a warning either way (`src/linalg/device.jl`).
+- Build on structure first (diagonal and low-rank parts), then run the remaining
+  low-level CPU linear algebra through faer, called from Rust, wherever faer
+  supports the element type. This includes pre-packaged routines
+  (factorizations, solvers, eigendecompositions). faer is the default CPU
+  backend; `LapackBackend` (`setCPUBackend!`, or `QUADRATICS_CPU_BACKEND=lapack`)
+  runs the same routines through Julia's LinearAlgebra, for comparing the full
+  stack and for an install without Rust (developer notes §8). Keep the two in
+  step: new routines go through the shared interface, for both.
+- Keep a separate pure-Julia pipeline for the high-precision tiers, double-double
+  (`Double64`) and BigFloat, as an independent reference for testing. faer's own
+  double-double (`fx128`) is broken in faer 0.24.4 (developer notes §8); do not
+  route double-double through faer until that is fixed upstream.
+- Naming: camelCase for functions and variables; Greek letters where the notes
+  use them (`β`, not `beta`); capitals for matrices and operators (`D`, not
+  `d`); notation from the notes, e.g. `wₖ` for the wall sources and
+  `yₖ = A_λ⁻¹wₖ` for their fields, the columns of `Y`. Residual vectors (point
+  residuals, the errors of a solve) are errors, `e` and `E`; the scalar
+  certificate of a solve or eigenpair keeps the name `residual`. Eigenvalue
+  shifts are `σ` (`μ` is the wall-source magnitude), weights of sums are `α`,
+  inertia is (i₊, i₋, i₀), and the direct methods' small set is S with its
+  complement S̄.
+- Blocks: K blocks with sizes nₖ and offsets oₖ, xₖ = x[oₖ+1 : oₖ+nₖ]; factor
+  groups g with support supp(g) and parts U_g, β_g, C_g; pointwise couplings Ξ
+  with values ξ (the letters e and E stay errors); the pointwise part
+  P = D + Ξ and its factorization P − σ = T D_T Tᴴ (Bunch–Kaufman, with every
+  2 × 2 pivot diagonalized, so D_T is real diagonal), whose coordinates
+  z = Tᴴx are the factor basis.
+- The Lagrangian (`src/qcqp/`): families f = 1, …, F, with representatives R_f,
+  compressed constraints Q_f, global multipliers λ_f and ν_f (laid out λ₁, …,
+  λ_F, ν₁, …, ν_F), and n_f underlying constraints; N workspaces, the number of
+  evaluation slots (`evalSlots`) set separately; wall sources as unit directions
+  Ŵ with magnitudes μ, K active of at most K_max, and their fields Ŷ (K counts
+  sources here, as in §1 of the developer notes; blocks are counted by
+  `blockCount`). The vector an update writes is r, as for the free vectors r₁,
+  …, r₄ of subSetSum-playground's `docs/subsetSum.tex`, and a compressed
+  constraint's vector is r_Q. The point errors are E_f, n_f × (1 + K), with
+  e_f = E_f·1: the discussion's point violations, named errors as residual
+  vectors are here, by `errors!`.
+
+## Style
+
+- Lines are at most 80 characters, so that two files fit side by side.
+- A statement that does not fit continues on the next lines in one of two ways.
+  When its first line holds the first arguments after an opening bracket, the
+  continuation lines align with them; when its first line ends with the opening
+  bracket, the continuation lines are indented four spaces past the statement's
+  start. A function signature that does not fit puts its return type on the
+  last line, after the closing bracket.
+- A comment that does not fit beside its code goes on its own line above it.
+- Docstrings open with the signatures, then say what the function computes and
+  returns in the notation of the developer notes, then its options and
+  certificates; the reasons behind the design go in the developer notes, cited
+  by section, rather than in the docstring.
+
+## Tests
+
+- `test/runtests.jl` runs the default tier (`Pkg.test()`); the extended tier,
+  `QUADRATICS_EXTENDED=true`, adds every element type to every battery and the
+  full precision grids, and CI runs it nightly.
+- Every operation is tested on plain arrays and on JLArrays with scalar
+  indexing disabled, against references that are independent of the code under
+  test: dense matrices, the pure-Julia pipeline in BigFloat or Double64, and
+  closed forms.
+- `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
+  that stops running fails the tests; the values its comments quote are
+  checked by hand when the manual changes, with `docs/checkManual.jl`, which
+  prints each value beside its comment.
+- The default tier takes about 50 minutes with two threads, mostly
+  compilation. The test files share helpers defined by the files before them
+  (`test_quadratic.jl`, `test_linalg.jl`, `test_rules.jl`), so a file run
+  alone needs those, after the imports of `test/runtests.jl`.

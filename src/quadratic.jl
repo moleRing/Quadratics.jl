@@ -1,0 +1,1684 @@
+# Quadratic functions with separately stored constant, linear, diagonal,
+# pointwise-coupled and factored parts (developer notes §2). The types are in
+# src/types.jl.
+#
+# In the maximization convention of the notes and of dolphindes,
+#
+#     q(x) = c + 2 Re(bᴴx) − xᴴ D x − xᴴ Ξ x − (Uᴴx + β)ᴴ C (Uᴴx + β),
+#
+# so the quadratic part is −xᴴAx with A = D + Ξ + U C Uᴴ, and q is concave
+# exactly when A ⪰ 0. The variable may be real or complex; for complex x the
+# form is Hermitian and q real-valued (see `ComplexQuadratic`). ζ = Uᴴx + β are
+# the measurements of the factored part.
+#
+# The homogeneous form exists only inside the evaluation methods, never in
+# storage: with x̂ = (1, x),
+#
+#     q(x) = x̂ᴴ Q̂ x̂,   Q̂ = [c  bᴴ; b  −D − Ξ] − Û C Ûᴴ,   Û = [βᴴ; U],
+#
+# so the pairing Tr(Q̂ X̂) with a moment matrix is c + 2 Re(bᴴx) − Tr(A X).
+# Lifted arrays are stored as the pair (top row, body) of a `Lifted`, so that
+# the homogeneous coordinate is never indexed out of a device array.
+#
+# Structure comes first: the dense work is r × n and r × r products, which go
+# through the linear algebra pipelines of src/linalg (`multiply`,
+# `innerProduct`); elementwise work stays as broadcasts and reductions, so
+# every operation runs on GPU arrays. An argument on another device than the
+# quadratic is copied to the quadratic's, with a warning (src/linalg/device.jl).
+
+# -----------------------------------------------------------------------------
+# The factored part
+# -----------------------------------------------------------------------------
+
+"""
+    LowRank{T}(U, β, C; support = nothing)
+    LowRank(U, β, C; support = nothing)
+    LowRank(U, C; support = nothing)                 # no offsets (β = 0)
+    LowRank(u::AbstractVector, β = 0, α = 1; support = nothing)  # α |uᴴx + β|²
+    LowRank(pairs; weights = nothing, blockSizes = nothing)      # see below
+
+A factored part of a quadratic, entering as `−(Uᴴx + β)ᴴ C (Uᴴx + β)`:
+
+- `U` (n × r): the directions; the measurements `ζ = Uᴴx + β` are r affine
+  functions of x.
+- `β` (length r): one offset per direction, so that each term is centred along
+  its own directions.
+- `C` (r × r, Hermitian): the core. Scaling the term scales `C` only, so
+  arithmetic never touches `U` or `β`.
+- `support`: the blocks of x that the directions live on, a strictly
+  increasing list, or `nothing` for every block. `U` then holds only the rows
+  of those blocks, stacked in block order, and is zero elsewhere; the support
+  is checked when the part is placed in a quadratic.
+
+Give squares with their offsets: the subset-sum objective `−(sᵀx − v)²` is
+`LowRank(s, -v)`, which never forms v² (developer notes §2). The constructor
+copies its arguments, keeping their device (parts on different devices meet
+on the GPU, with a warning), and checks that `C` is exactly Hermitian; wrap a
+computed core in `Hermitian(C)`. A quadratic stores its factored part as a
+vector of these, its *factor groups*, one per distinct support (developer
+notes §3).
+"""
+LowRank(U::AbstractMatrix, β::AbstractVector, C::AbstractMatrix;
+        support = nothing)::LowRank =
+    LowRank{float(promote_type(eltype(U), eltype(β), eltype(C)))}(
+        U, β, C; support)
+
+function LowRank(U::AbstractMatrix, C::AbstractMatrix;
+                 support = nothing)::LowRank
+    β = similar(U, eltype(U), size(U, 2))
+    fill!(β, 0)
+    return LowRank(U, β, C; support)
+end
+
+function LowRank(u::AbstractVector{<:Number}, β::Number = 0, α::Real = 1;
+                 support = nothing)::LowRank
+    T = float(promote_type(eltype(u), typeof(β), typeof(α)))
+    βs = similar(u, T, 1)
+    fill!(βs, β)
+    C = similar(u, T, 1, 1)
+    fill!(C, α)
+    return LowRank{T}(reshape(u, :, 1), βs, C; support)
+end
+
+"""
+    LowRank(pairs; weights = nothing, blockSizes = nothing)
+    LowRank{T}(pairs; weights = nothing, blockSizes = nothing)
+
+The factored part of a weighted sum of outer products. `pairs` is a vector of
+pairs `(uₖ, vₖ)` of affine forms, each side given as
+
+- a vector `u`, for the linear form `uᴴx` over all of x;
+- a tuple `(u, β)`, for `uᴴx + β`;
+- `k => u`, for `uᴴxₖ` with `u` on block k only;
+- a tuple `(k => u, β)`, for `uᴴxₖ + β`.
+
+With weights αₖ (all 1 by default), the result satisfies
+
+    (Uᴴx + β)ᴴ C (Uᴴx + β) = Σₖ αₖ Re[ conj(uₖᴴx + βᵤ) (vₖᴴx + βᵥ) ],
+
+the Hermitian part of Σₖ αₖ ûₖv̂ₖᴴ in homogeneous coordinates. The element
+type is promoted from the sides and weights, or given as `T`.
+
+The support is the union of the blocks of the sides: every block when a side
+is a full vector, and otherwise the blocks the sides name, whose sizes are
+read off the vectors; `blockSizes` is needed only to split full vectors when
+they are mixed with block sides. Sides that are the same array (`===`) on the
+same block with the same offset share one column of `U`: a square `(u, u)`
+costs one column, and K products `(rₖ, 1)` with a common factor K + 1 columns
+rather than 2K. The result lives where the sides do, built with broadcasts
+and copies only; sides on different devices meet on the GPU, with a warning,
+and the weights are read on the host.
+
+For example, the interval constraint `(rᵀx)(1ᵀx − l) ≥ 0` is `q(x) ≥ 0` with
+(the factored part enters q with a minus sign)
+
+    q = Quadratic(n; lowRank = LowRank([(r, (ones(n), -l))]; weights = [-1]))
+
+and the product `(1ᵀx)(1ᵀy)` of a block x (block 1) and an auxiliary y
+(block 2) is `LowRank([(1 => ones(n₁), 2 => ones(n₂))])`, on the support
+`[1, 2]`.
+"""
+LowRank(pairs::AbstractVector; weights = nothing,
+        blockSizes = nothing)::LowRank =
+    _outerProducts(nothing, pairs, weights, blockSizes)
+
+(LowRank{T}(pairs::AbstractVector; weights = nothing,
+            blockSizes = nothing)::LowRank{T}) where {T<:Number} =
+    _outerProducts(T, pairs, weights, blockSizes)
+
+(Base.eltype(::LowRank{T})::Type{T}) where {T} = T
+
+Adapt.adapt_structure(to, lowRank::LowRank)::LowRank =
+    LowRank(adapt(to, lowRank.U), adapt(to, lowRank.β), adapt(to, lowRank.C);
+            support = lowRank.support)
+
+"""
+    liftedFactor(lowRank::LowRank)
+
+The factor `Û = [βᴴ; U]` as a [`Lifted`](@ref), so that the factored part of
+`Q̂` is `−Û C Ûᴴ`.
+"""
+liftedFactor(lowRank::LowRank)::Lifted =
+    Lifted(conj.(lowRank.β), lowRank.U)
+
+# -----------------------------------------------------------------------------
+# Lifted (homogeneous) arrays
+# -----------------------------------------------------------------------------
+
+Base.size(F̂::Lifted)::Tuple{Int, Int} =
+    (size(F̂.body, 1) + 1, size(F̂.body, 2))
+Base.eltype(F̂::Lifted)::Type = promote_type(eltype(F̂.top), eltype(F̂.body))
+(Base.similar(F̂::Lifted, ::Type{T})::Lifted) where {T} =
+    Lifted(similar(F̂.top, T), similar(F̂.body, T))
+Adapt.adapt_structure(to, F̂::Lifted)::Lifted =
+    Lifted(adapt(to, F̂.top), adapt(to, F̂.body))
+
+"""
+    lift(x)
+    lift(x, Y)
+
+Homogeneous lifts: `lift(x)` is x̂ = (1, x) as a one-column
+[`Lifted`](@ref), sharing memory with `x`; `lift(x, Y)` is the factor F̂ of
+the moment matrix `X̂ = F̂F̂ᴴ = x̂x̂ᴴ + Σₖ ŷₖŷₖᴴ`, where the fields `ŷₖ = (0, yₖ)`
+of the wall sources are the columns of `Y`, with no homogeneous component.
+"""
+function lift(x::AbstractVector)::Lifted
+    top = similar(x, eltype(x), 1)
+    fill!(top, 1)
+    return Lifted(top, reshape(x, :, 1))
+end
+
+function lift(x::AbstractVector, Y::AbstractMatrix)::Lifted
+    size(Y, 1) == length(x) || throw(DimensionMismatch(
+        "x has length $(length(x)) but Y has $(size(Y, 1)) rows"))
+    like = _meetingArray("lift", x, Y)                   # x and Y on one device
+    x, Y = _movedTo(like, x), _movedTo(like, Y)
+    T = promote_type(eltype(x), eltype(Y))
+    top = similar(x, T, 1 + size(Y, 2))
+    fill!(top, 0)
+    fill!(view(top, 1:1), 1)
+    return Lifted(top, hcat(x, Y))
+end
+
+# -----------------------------------------------------------------------------
+# Quadratic
+# -----------------------------------------------------------------------------
+
+"""
+    Quadratic{T}(n; c = 0, b = nothing, D = nothing, lowRank = nothing,
+                 blockSizes = [n], couplings = nothing, labels = nothing,
+                 rules = nothing, completeSquares = true)
+    Quadratic(n; …)
+
+A real-valued quadratic function of x ∈ 𝔽ⁿ, with 𝔽 = ℝ or ℂ set by the
+element type `T`, in the maximization convention:
+
+    q(x) = c + 2 Re(bᴴx) − xᴴ D x − (Uᴴx + β)ᴴ C (Uᴴx + β).
+
+Its parts are stored separately, each `nothing` when absent (and then free):
+
+- `c`: the real constant.
+- `b`: the linear part, a length-n vector.
+- `D`: the diagonal of A, as the real vector of its entries (wrapped in a
+  `Diagonal`) or a real `Diagonal`; or the diagonal part with offsets,
+  −Σ_t (x − o_t)ᴴD_t(x − o_t), as an [`OffsetDiagonal`](@ref) or a vector of
+  them, `q.D` then being the diagonal of A, Σ_t D_t, and `q.offsets` the parts.
+- `lowRank`: the factored part, a [`LowRank`](@ref) or a vector of them.
+
+Without `{T}` the element type is promoted from the parts (Float64 when all
+are absent); for complex x see [`ComplexQuadratic`](@ref).
+
+!!! warning "Give squares with their offsets"
+    Write a squared residual such as −(sᵀx − v)² as `lowRank = LowRank(s, -v)`,
+    not expanded into `c = -v^2`, `b = v .* s` and `LowRank([(s, s)])`: the
+    expanded form adds and subtracts terms of size v², so near the root its
+    evaluation loses about log₁₀(v²) digits. The constructor repairs an
+    expanded factored part (below), but not an expanded diagonal: give
+    −Σᵢ dᵢ(xᵢ − aᵢ)² as `D = OffsetDiagonal(d, a)`. Couplings have no offsets.
+
+**Completed squares.** A constant and linear part that complete the square of
+a factor group are stored as its offsets: given `c = -v^2`, `b = v .* s` and
+`LowRank([(s, s)])`, the constructor stores `LowRank(s, -v)`, up to rounding.
+Group by group, with t the shift for which UCt is the least-squares
+projection of b onto the group's columns, it rewrites
+
+    c + 2 Re(bᴴx) − ζᴴCζ = c′ + 2 Re(b′ᴴx) − ζ′ᴴCζ′,   ζ′ = Uᴴx + β − t,
+
+with b′ = b − UCt and c′ = c + tᴴCt − 2 Re(tᴴCβ), the same quadratic, when
+that does not enlarge the constant (|c′| ≤ |c|); a weak core, whose square is
+centred far away, keeps its terms. So `q.c` and `q.b` are the stored parts,
+and [`constantTerm`](@ref) and [`linearTerm`](@ref) report the polynomial's.
+`completeSquares = false` keeps the parts as given; the operations that build
+quadratics from others (`weightedSum`, `adapt`, `copy`) never rewrite.
+
+**Blocks** (developer notes §3). The variable splits into blocks, one per
+optimization variable (the design variable and its auxiliaries):
+
+- `blockSizes`: the sizes nₖ, positive and summing to n; one block by default.
+  The blocks are index ranges into the flat x, b and D (see
+  [`BlockLayout`](@ref), [`blockRange`](@ref), [`blockView`](@ref)).
+- `couplings`: pointwise entries of A between two blocks, a
+  [`PointwiseCoupling`](@ref) or a vector of them. The pointwise part of A is
+  then P = D + Ξ, and q gains −xᴴΞx = −2 Re Σ conj(x_r) ξ x_c over the coupled
+  pairs. Couplings with equal patterns merge.
+- `rules`: rule parts, a [`RuleTerm`](@ref)`(block, rule, ϑ)` or a vector of
+  them, at most one per block: block b gains −x_bᴴR(ϑ)x_b in addition to its
+  stored parts, R(ϑ) known only through the rule's own code (developer notes
+  §11). The parameters are converted to T and copied; the rules are shared.
+  Couplings attach to a rule's input (port 1) or, for a [`PortRule`](@ref),
+  to its outputs (`PointwiseCoupling(…; ports)`).
+- `labels`: a symmetric K × K matrix of `:matrix` or `:rule` (all `:matrix` by
+  default); `:rule` marks a block with a rule part in addition to its stored
+  parts. A block with a rule term is labelled `:rule`; a `:rule` label
+  without one (or off the diagonal) makes every operation throw
+  [`RuleUndefinedError`](@ref).
+
+The factored part is stored as factor groups: group g keeps U_g on the rows
+of its support only, with its own β_g and C_g, so that A contains U C Uᴴ with
+the stacked U and the block-diagonal core blockdiag(C_g). Groups with the same
+support merge (columns concatenated, cores joined block-diagonally), so there
+is one group per distinct support, in order of first appearance; groups
+without columns are dropped.
+
+The constructor copies its arguments, keeping their array types, so a
+quadratic owns its storage and lives on the device its arrays came from;
+`adapt(CuArray, q)` moves one. Parts on different devices meet on the GPU,
+copied there with a warning, and so do the arguments of every operation on q:
+an argument on another device is copied to q's and the result lives there,
+with a warning the first time in a session. Only `c` can be reassigned; `b`,
+`D` and the factored part are overwritten in place by
+[`weightedSum!`](@ref) and [`scale!`](@ref).
+"""
+function Quadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
+                   lowRank = nothing, couplings = nothing, rules = nothing,
+                   kwargs...)::Quadratic
+    T = float(promote_type(typeof(c), _eltype(b), _eltype(D),
+                           _lowRankEltype(lowRank),
+                           _couplingEltype(couplings), _rulesEltype(rules)))
+    return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
+end
+
+"""
+    OffsetDiagonal(d, o; support = nothing)
+
+A diagonal part with offsets, −(x − o)ᴴ Diagonal(d) (x − o) = −Σᵢ dᵢ|xᵢ − oᵢ|²,
+to give as the `D` of a [`Quadratic`](@ref), alone or in a vector of them:
+the real entries `d` and the offsets `o`, vectors over the flat x, zero
+outside `support` (a list of blocks; every block by default). A pointwise term
+centred away from the origin then evaluates from xᵢ − oᵢ instead of cancelling
+terms of size oᵢ²: the box (xᵢ − l)(u − xᵢ) is ((u − l)/2)² − (xᵢ − (l + u)/2)²,
+so the box constraints of n coordinates are
+
+    Quadratic(n; c = n * ((u - l) / 2)^2,
+              D = OffsetDiagonal(ones(n), fill((l + u) / 2, n)))
+
+A quadratic keeps its diagonal as parts with distinct offsets: parts whose
+offsets agree wherever their supports overlap merge, their entries adding (as
+do parts on disjoint blocks), and parts that differ stay apart, so that
+nothing is divided. `q.D` is the diagonal of A, the sum of the parts' entries,
+and `q.offsets` the parts (`nothing` when every offset is zero).
+"""
+function OffsetDiagonal(d::AbstractVector, o::AbstractVector;
+                        support = nothing)::OffsetDiagonal
+    length(d) == length(o) || throw(DimensionMismatch(
+        "d has length $(length(d)) and o has length $(length(o)); they must " *
+        "match"))
+    all(isreal, d) || throw(ArgumentError(
+        "d must be real (the form is Hermitian)"))
+    return OffsetDiagonal(real.(d), o, _checkSupport(support))
+end
+
+Adapt.adapt_structure(to, part::OffsetDiagonal)::OffsetDiagonal =
+    OffsetDiagonal(adapt(to, part.d), adapt(to, part.o), part.support)
+
+# So that partially specified types, such as ComplexQuadratic{Float64},
+# construct.
+function Quadratic{T, RealT}(n::Integer; kwargs...
+                             )::Quadratic{T, RealT} where {T<:Number,
+                                                           RealT<:Real}
+    RealT === real(T) || throw(ArgumentError(
+        "the second parameter must be real($T)"))
+    return Quadratic{T}(n; kwargs...)
+end
+
+"""
+    ComplexQuadratic{RealT}
+    ComplexQuadratic(n; c = 0, b = nothing, D = nothing, lowRank = nothing)
+    ComplexQuadratic{RealT}(n; …)
+
+A [`Quadratic`](@ref) of a complex variable x ∈ ℂⁿ: the same type with element
+type `Complex{RealT}`, so every operation applies unchanged. The form is
+Hermitian and q real-valued,
+
+    q(x) = c + 2 Re(bᴴx) − xᴴ D x − (Uᴴx + β)ᴴ C (Uᴴx + β),
+
+which is what the complex constraints of photonic design reduce to: the real
+and imaginary parts of a complex quadratic expression are each such a form.
+For example, `Im(sᴴx) − xᴴ diag(ρ) x`, with `Im(sᴴx) = 2 Re((i s/2)ᴴx)`, is
+
+    ComplexQuadratic(n; b = im .* s ./ 2, D = ρ)
+
+Without a parameter the precision is promoted from the parts, and the result
+is complex even when they are all real.
+"""
+function ComplexQuadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
+                          lowRank = nothing, couplings = nothing,
+                          rules = nothing, kwargs...)::ComplexQuadratic
+    T = complex(float(promote_type(typeof(c), _eltype(b), _eltype(D),
+                                   _lowRankEltype(lowRank),
+                                   _couplingEltype(couplings),
+                                   _rulesEltype(rules))))
+    return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
+end
+
+(Base.eltype(::Quadratic{T})::Type{T}) where {T} = T
+
+# A copy of the values; the layout, labels, coupling patterns and pointwise
+# structure are shared, as nothing changes them.
+function Base.copy(q::Quadratic{T})::Quadratic{T} where {T}
+    b = q.b === nothing ? nothing : copy(q.b)
+    D = q.D === nothing ? nothing : Diagonal(copy(q.D.diag))
+    groups = q.lowRank === nothing ? nothing :
+             [LowRank{T}(group.U, group.β, group.C; support = group.support)
+              for group in q.lowRank]
+    couplings = q.couplings === nothing ? nothing :
+                [_coupling(x.k, x.l, x.rows, x.cols, copy(x.ξ), x.globalRows,
+                           x.globalCols, x.ports) for x in q.couplings]
+    offsets = q.offsets === nothing ? nothing :
+              [OffsetDiagonal(copy(part.d), copy(part.o), part.support)
+               for part in q.offsets]
+    # The rules are shared, their parameters copied.
+    rules = q.rules === nothing ? nothing :
+            [RuleTerm(term.block, term.rule, copy(term.ϑ)) for term in q.rules]
+    return Quadratic{T}(q, q.c, b, D, groups, couplings, offsets, rules)
+end
+
+# Moving to another device keeps the element type of the adapted arrays, so
+# adaptors that also convert precision (such as CUDA's `cu`) are respected.
+# The layout and the labels stay on the host.
+function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
+    b = adapt(to, q.b)
+    D = q.offsets === nothing ? adapt(to, q.D) :
+        [adapt(to, part) for part in q.offsets]
+    lowRank = q.lowRank === nothing ? nothing :
+              [adapt(to, group) for group in q.lowRank]
+    couplings = q.couplings === nothing ? nothing :
+                [adapt(to, x) for x in q.couplings]
+    rules = q.rules === nothing ? nothing :
+            [adapt(to, term) for term in q.rules]
+    T = promote_type(_eltype(b), _eltype(D), _eltype(lowRank),
+                     _couplingEltype(couplings), _rulesEltype(rules))
+    T = T === Bool ? eltype(q) : float(T)                 # nothing adapted
+    T = eltype(q) <: Complex ? complex(T) : T
+    return Quadratic{T}(q.n; c = q.c, b, D, lowRank,
+                        blockSizes = q.layout.sizes, couplings,
+                        labels = q.labels, rules, completeSquares = false)
+end
+
+function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
+    parts = ["c"]
+    q.b === nothing || push!(parts, "linear")
+    if q.D !== nothing
+        push!(parts, q.offsets === nothing ? "diagonal" :
+                     "diagonal with offsets" * (length(q.offsets) > 1 ?
+                     " in $(length(q.offsets)) parts" : ""))
+    end
+    if q.lowRank !== nothing
+        groups = length(q.lowRank) > 1 ? " in $(length(q.lowRank)) groups" : ""
+        push!(parts, "rank-$(_rank(q.lowRank)) factored$groups")
+    end
+    if q.couplings !== nothing
+        count = length(q.couplings)
+        push!(parts, "$count pointwise coupling$(count == 1 ? "" : "s")" *
+                     (q.pointwise === nothing ? "" :
+                      " (largest component $(q.pointwise.largest))"))
+    end
+    for term in something(q.rules, ())
+        push!(parts, "$(nameof(typeof(term.rule))) on block $(term.block)")
+    end
+    print(io, "Quadratic{$T}(n = $(q.n)")
+    blockCount(q) > 1 &&
+        print(io, " in ", blockCount(q), " blocks of sizes ", q.layout.sizes)
+    print(io, ": ", join(parts, " + "))
+    rule = _firstUndefinedRule(q)
+    rule === nothing || print(io, "; :rule label without a rule term at ", rule)
+    print(io, ")")
+end
+
+# -----------------------------------------------------------------------------
+# Pairing with moment matrices (the primary operation)
+# -----------------------------------------------------------------------------
+
+"""
+    evaluate(q, x)
+
+The value q(x), the pairing of `q` with the rank-one moment matrix `x̂x̂ᴴ`.
+Each part is evaluated on its own, the factored part as `ζᴴCζ` with
+`ζ = Uᴴx + β`, which keeps squared residuals exact.
+"""
+function evaluate(q::Quadratic, x::AbstractVector)::Real
+    _checkRules(q, "evaluate")
+    _checkLength(q, x)
+    x = _matchDevice(_deviceArray(q), x, "evaluate", "x")
+    value = q.c
+    if q.b !== nothing
+        value += 2 * real(innerProduct(q.b, x))
+    end
+    if q.offsets !== nothing                  # −(x − o)ᴴD(x − o), part by part
+        value -= sum(part -> _sumOf(_centredEnergy, part.d, x, part.o),
+                     q.offsets)
+    elseif q.D !== nothing
+        value -= _sumOf(_diagonalEnergy, q.D.diag, x)
+    end
+    q.couplings === nothing || (value -= _couplingEnergy(q, x))
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            ζ = _measure(q.layout, group, x) .+ group.β
+            value -= real(innerProduct(ζ, multiply(group.C, ζ)))
+        end
+    end
+    q.rules === nothing || (value -= _ruleEnergy(q, x))
+    return value
+end
+
+"""
+    pair(q, x, Y)
+
+The trace pairing `Tr(Q̂ X̂)` with the moment matrix `X̂ = x̂x̂ᴴ + Σₖ ŷₖŷₖᴴ` of
+the point `x` and the fields `yₖ = A_λ⁻¹wₖ` of the wall sources `wₖ`, the
+columns of `Y`:
+
+    c + 2 Re(bᴴx) − Tr(A X),   X = xxᴴ + Σₖ yₖyₖᴴ.
+
+For a constraint this is the point error of the developer notes, §1, a
+derivative of the penalized dual; for the objective, the Shor value P̆(X).
+`pair(q, x, nothing) == evaluate(q, x)`.
+"""
+function pair(q::Quadratic, x::AbstractVector, Y::AbstractMatrix)::Real
+    _checkRules(q, "pair")
+    _checkLength(q, x)
+    size(Y, 1) == q.n || throw(DimensionMismatch(
+        "Y has $(size(Y, 1)) rows; expected n = $(q.n)"))
+    like = _deviceArray(q)
+    x = _matchDevice(like, x, "pair", "x")
+    Y = _matchDevice(like, Y, "pair", "Y")
+    value = evaluate(q, x)
+    # The fields ŷₖ = (0, yₖ) see only the quadratic part.
+    if q.D !== nothing
+        value -= _sumOf(_diagonalEnergy, q.D.diag, Y)
+    end
+    q.couplings === nothing || (value -= _couplingEnergy(q, Y))
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            Z = _measure(q.layout, group, Y)     # measurements Uᴴyₖ, columns
+            value -= real(innerProduct(Z, multiply(group.C, Z)))
+        end
+    end
+    q.rules === nothing || (value -= _ruleEnergy(q, Y))
+    return value
+end
+
+pair(q::Quadratic, x::AbstractVector, ::Nothing)::Real = evaluate(q, x)
+
+"""
+    constantTerm(q)
+    linearTerm(q)
+
+The constant and the linear coefficient of q as a polynomial, whatever its
+storage:
+
+    q(x) = constantTerm(q) + 2 Re(linearTerm(q)ᴴx) − xᴴAx.
+
+The constructor may move part of `c` and `b` into the offsets of the factor
+groups (completed squares, see [`Quadratic`](@ref)), so `q.c` and `q.b` are
+the stored parts and these the polynomial's: `constantTerm(q)` is q(0) =
+c − Σ_t o_tᴴD_t o_t − Σ_g β_gᴴC_gβ_g, with the diagonal's offsets o_t, and
+`linearTerm(q)` is b + Σ_t D_t o_t − Σ_g U_gC_gβ_g, a new length-n vector on
+q's device.
+"""
+function constantTerm(q::Quadratic)::Real
+    q.lowRank === nothing && return _explicitConstant(q)
+    return _explicitConstant(q) -
+           sum(group -> real(innerProduct(group.β, multiply(group.C, group.β))),
+               q.lowRank)
+end
+
+(linearTerm(q::Quadratic{T})::AbstractVector) where {T} =
+    _stationaryRightHandSide!(similar(_prototype(q), T, q.n), q)
+
+@doc (@doc constantTerm) linearTerm
+
+"""
+    hPair(q, F̂::Lifted)
+
+`Tr(Q̂ F̂F̂ᴴ)` for a lifted array with any top row: the general form of
+[`pair`](@ref), with `pair(q, x, Y) == hPair(q, lift(x, Y))` up to rounding.
+"""
+function hPair(q::Quadratic, F̂::Lifted)::Real
+    _checkRules(q, "hPair")
+    _checkLifted(q, F̂)
+    F̂ = _matchDevice(_deviceArray(q), F̂, "hPair", "F̂")
+    t, B = F̂.top, F̂.body
+    value = q.c * sum(abs2.(t))
+    if q.b !== nothing                            # Σⱼ 2 Re(conj(tⱼ) bᴴbodyⱼ)
+        value += 2 * real(sum(t .* multiply(B', q.b)))
+    end
+    if q.offsets !== nothing        # −(bodyⱼ − o tⱼ)ᴴD(bodyⱼ − o tⱼ), by part
+        value -= sum(part -> _sumOf(_liftedEnergy, part.d, B, part.o,
+                                    transpose(t)),
+                     q.offsets)
+    elseif q.D !== nothing
+        value -= _sumOf(_diagonalEnergy, q.D.diag, B)
+    end
+    q.couplings === nothing || (value -= _couplingEnergy(q, B))
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            Z = _measurements(q.layout, group, F̂)
+            value -= real(innerProduct(Z, multiply(group.C, Z)))
+        end
+    end
+    q.rules === nothing || (value -= _ruleEnergy(q, B))
+    return value
+end
+
+# -----------------------------------------------------------------------------
+# The homogeneous matrix–vector product
+# -----------------------------------------------------------------------------
+
+"""
+    hMul!(Ĝ::Lifted, q, F̂::Lifted)
+    hMul(q, F̂::Lifted)
+
+The homogeneous matrix applied column by column, `Ĝ = Q̂ F̂`, with every part
+of q (the iterative methods use [`applyA!`](@ref) instead; the Lagrangian's
+Hessian builds its columns with this). With `F̂ = lift(x)`, `Ĝ.body` is half
+the gradient of q at x: `b − Dx − UC(Uᴴx + β)`, with `−D_t(x − o_t)` for a
+diagonal part with offsets, and `−Ξx` and `−R(ϑ)x` for couplings and rules.
+
+`Ĝ` must not alias `F̂`. To evaluate q itself, prefer [`evaluate`](@ref):
+recombining `f̂ᴴ(Q̂f̂)` reintroduces the cancellation that the factored storage
+avoids. The product is formed on the quadratic's device: an `F̂` elsewhere is
+copied there, `hMul` returns its result there, and a `Ĝ` elsewhere receives a
+copy, each with a warning (the first time in a session).
+"""
+function hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted)::Lifted
+    _checkRules(q, "hMul!")
+    (Base.mightalias(Ĝ.top, F̂.top) || Base.mightalias(Ĝ.body, F̂.body)) &&
+        throw(ArgumentError("Ĝ must not alias F̂"))
+    like = _deviceArray(q)
+    F̂ = _matchDevice(like, F̂, "hMul!", "F̂")
+    if like !== nothing && !_sameDevice(like, Ĝ.body)  # formed there, copied
+        _warnDeviceCopy(
+            "hMul!",
+            "Ĝ is on $(_deviceName(Ĝ.body)) but the quadratic is on " *
+            "$(_deviceName(like)), so the product is formed there and " *
+            "copied into Ĝ")
+        product = hMul!(Lifted(_similarOnDeviceOf(like, Ĝ.top),
+                               _similarOnDeviceOf(like, Ĝ.body)), q, F̂)
+        Ĝ.top .= _copyToDeviceOf(Ĝ.top, product.top)
+        Ĝ.body .= _copyToDeviceOf(Ĝ.body, product.body)
+        return Ĝ
+    end
+    return _hMul!(Ĝ, q, F̂, true)
+end
+
+function hMul(q::Quadratic, F̂::Lifted)::Lifted
+    # The product lives with the quadratic.
+    F̂ = _matchDevice(_deviceArray(q), F̂, "hMul", "F̂")
+    return hMul!(similar(F̂, promote_type(eltype(q), eltype(F̂))), q, F̂)
+end
+
+@doc (@doc hMul!) hMul
+
+# -----------------------------------------------------------------------------
+# The operator A (the primitive of the iterative methods)
+# -----------------------------------------------------------------------------
+
+"""
+    applyA!(out, q, V)
+    applyA(q, V)
+
+The product with the quadratic part,
+`out = A·V = D·V + Ξ·V + U·C·(Uᴴ·V) + R(ϑ)·V`, for a vector or a matrix `V`,
+column by column. The iterative methods touch A only through this function;
+the factored part is applied as two thin products, never as the dense UCUᴴ,
+and each rule part through its own products. `out` must not alias `V`. The
+product is formed on the quadratic's device, as for [`hMul!`](@ref).
+"""
+function applyA!(out::AbstractVecOrMat, q::Quadratic,
+                 V::AbstractVecOrMat)::AbstractVecOrMat
+    _checkRules(q, "applyA!")
+    size(V, 1) == q.n || throw(DimensionMismatch(
+        "V has $(size(V, 1)) rows; expected n = $(q.n)"))
+    size(out) == size(V) || throw(DimensionMismatch(
+        "out has size $(size(out)); V has size $(size(V))"))
+    Base.mightalias(out, V) && throw(ArgumentError("out must not alias V"))
+    like = _deviceArray(q)
+    V = _matchDevice(like, V, "applyA!", "V")
+    if like !== nothing && !_sameDevice(like, out)     # formed there, copied
+        _warnDeviceCopy(
+            "applyA!",
+            "out is on $(_deviceName(out)) but the quadratic is on " *
+            "$(_deviceName(like)), so the product is formed there and " *
+            "copied into out")
+        out .= _copyToDeviceOf(out,
+                               applyA!(_similarOnDeviceOf(like, out), q, V))
+        return out
+    end
+    if q.D !== nothing
+        out .= q.D.diag .* V
+    else
+        fill!(out, 0)
+    end
+    q.couplings === nothing || _applyCouplings!(out, q, V)
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            Z = multiply(group.C, _measure(q.layout, group, V))   # C Uᴴ V
+            _addFactorProduct!(out, q.layout, group, Z, true)
+        end
+    end
+    q.rules === nothing || _applyRules!(out, q, V)
+    return out
+end
+
+function applyA(q::Quadratic, V::AbstractVecOrMat)::AbstractVecOrMat
+    # The product lives with the quadratic.
+    V = _matchDevice(_deviceArray(q), V, "applyA", "V")
+    return applyA!(similar(V, promote_type(eltype(q), eltype(V))), q, V)
+end
+
+@doc (@doc applyA!) applyA
+
+"""
+    normBound(q)
+
+An upper bound on the spectral norm of A from its structure,
+`‖D + Ξ‖ + ‖C‖₂·‖U‖₂²`, plus the rule parts' bounds: the pointwise part by
+row sums, maxᵢ (|dᵢ| + Σ |ξ| over the couplings at i), which is max|dᵢ|
+without couplings; ‖C‖₂ = max_g ‖C_g‖₂ over the factor groups and ‖U‖₂² the
+largest eigenvalue of the Gram matrix of the stacked U, from small
+eigendecompositions on the host; and for each rule part
+[`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupling on its port j.
+The solvers use it as the scale ‖A‖ of their tolerances and residuals.
+"""
+function normBound(q::Quadratic{T})::real(T) where {T}
+    _checkRules(q, "normBound")
+    normC, normU² = _factorNorms(q)
+    bound = _pointwiseNorm(q) + normC * normU²
+    q.rules === nothing && return bound
+    return bound + _rulesNormBound(q)
+end
+
+# -----------------------------------------------------------------------------
+# Trace inner product
+# -----------------------------------------------------------------------------
+
+"""
+    traceInner(q1, q2)
+
+The trace inner product `Tr(Q̂₁Q̂₂)` of the homogeneous matrices, for
+quadratics on the same layout. With `Q̂ = H − ÛCÛᴴ`, `H = [c bᴴ; b −D − Ξ]`:
+
+- `Tr(H₁H₂) = c₁c₂ + 2 Re(b₁ᴴb₂) + Tr(D₁D₂) + 2 Re Σ conj(ξ¹)ξ²`, in closed
+  form, the last sum over the coupled entries present in both (matched on the
+  host; Ξ has no diagonal, so Tr(DΞ) = 0);
+- a term with a factored side reduces to pairings, `Tr(Q̂ ÛCÛᴴ) = Tr(C ÛᴴQ̂Û)`,
+  one factor group at a time and over the rows of its support.
+
+Unlike the pairing with a moment matrix, it depends on the coordinates: a
+change of variables `x̂ = Tẑ` preserves it only for unitary `T` (developer
+notes §2). A quadratic with rule parts throws [`RuleUnsupportedError`](@ref):
+the products would need entries of the rules' operators, which a rule does
+not provide, and the inner product is not estimated.
+"""
+function traceInner(q1::Quadratic, q2::Quadratic)::Real
+    _checkRules(q1, "traceInner")
+    _checkRules(q2, "traceInner")
+    (q1.rules === nothing && q2.rules === nothing) || throw(
+        RuleUnsupportedError("traceInner",
+            "the trace inner product of a quadratic with rule parts needs " *
+            "entries of the rules' operators, which rules do not provide"))
+    q1.n == q2.n || throw(DimensionMismatch(
+        "the quadratics have dimensions $(q1.n) and $(q2.n)"))
+    q1.layout == q2.layout || throw(DimensionMismatch(
+        "the quadratics have block sizes $(q1.layout.sizes) and " *
+        "$(q2.layout.sizes)"))
+    q2 = _matchDevice(_deviceArray(q1), q2, "traceInner", "q2", "q1")
+    # Tr(H₁H₂), with the offsets in the border.
+    value = _explicitConstant(q1) * _explicitConstant(q2)
+    b1, b2 = _explicitLinear(q1), _explicitLinear(q2)
+    if b1 !== nothing && b2 !== nothing
+        value += 2 * real(innerProduct(b1, b2))
+    end
+    if q1.D !== nothing && q2.D !== nothing
+        value += sum(q1.D.diag .* q2.D.diag)
+    end
+    # Tr(Ξ₁Ξ₂) over the entries present in both.
+    if q1.couplings !== nothing && q2.couplings !== nothing
+        onBlocks = Dict{Tuple{Int, Int}, Vector{Int}}()   # q2's, by blocks
+        for (j, x2) in enumerate(q2.couplings)
+            push!(get!(onBlocks, (x2.k, x2.l), Int[]), j)
+        end
+        for x1 in q1.couplings, j in get(onBlocks, (x1.k, x1.l), ())
+            x2 = q2.couplings[j]
+            i1, i2 = _matchingPairs(x1, x2)
+            isempty(i1) && continue
+            value += 2 * real(sum(conj.(x1.ξ[_onDeviceOf(x1.ξ, i1)]) .*
+                                  x2.ξ[_onDeviceOf(x2.ξ, i2)]))
+        end
+    end
+    if q1.lowRank !== nothing          # Tr(L₁H₂) = −Σ_g Tr(C_g Û_gᴴH₂Û_g)
+        for group in q1.lowRank
+            G = _gram(q2, liftedFactor(group), false, group.support)
+            value -= real(_traceProduct(group.C, G))
+        end
+    end
+    if q2.lowRank !== nothing          # Tr(Q̂₁L₂) = −Σ_h Tr(C_h Û_hᴴQ̂₁Û_h)
+        for group in q2.lowRank
+            G = _gram(q1, liftedFactor(group), true, group.support)
+            value -= real(_traceProduct(group.C, G))
+        end
+    end
+    return value
+end
+
+"""
+    homogeneousMatrix(q)
+
+The dense (n+1) × (n+1) matrix `Q̂`, on the quadratic's device. For tests and
+small examples only: forming it expands the factored part, which loses the
+precision that the factored storage keeps.
+"""
+function homogeneousMatrix(q::Quadratic{T})::AbstractMatrix{T} where {T}
+    _checkRules(q, "homogeneousMatrix")
+    n = q.n
+    Q = similar(_prototype(q), T, n + 1, n + 1)
+    fill!(Q, 0)
+    fill!(view(Q, 1:1, 1:1), q.c)
+    if q.b !== nothing
+        view(Q, 2:n+1, 1) .= q.b
+        view(Q, 1, 2:n+1) .= conj.(q.b)
+    end
+    if q.D !== nothing
+        view(Q, (n+3):(n+2):(n+1)^2) .-= q.D.diag      # entries (i+1, i+1)
+    end
+    for part in something(q.offsets, ())        # −oᴴDo, and Do in the border
+        Do = part.d .* part.o
+        view(Q, 1:1, 1:1) .-= real(sum(conj.(part.o) .* Do))
+        view(Q, 2:n+1, 1) .+= Do
+        view(Q, 1, 2:n+1) .+= conj.(Do)
+    end
+    if q.couplings !== nothing           # entries (r+1, c+1) and (c+1, r+1)
+        for x in q.couplings
+            _isPlain(x) || continue          # on a rule's port: with the rule
+            view(Q, 1 .+ x.globalRows .+ (n + 1) .* x.globalCols) .-= x.ξ
+            view(Q, 1 .+ x.globalCols .+ (n + 1) .* x.globalRows) .-=
+                conj.(x.ξ)
+        end
+    end
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            rows = size(group.U, 1)
+            Û = similar(group.U, T, rows + 1, _rank(group))
+            view(Û, 1, :) .= conj.(group.β)
+            view(Û, 2:rows+1, :) .= group.U
+            M = multiply(multiply(Û, group.C), Û')
+            if rows == n                  # every block: the whole matrix
+                Q .-= M
+            else                          # the top row and the support's rows
+                indices = vcat(1, 1 .+ _globalRows(q.layout, group.support))
+                view(Q, indices, indices) .-= M
+            end
+        end
+    end
+    q.rules === nothing || _subtractDenseRules!(Q, q)
+    return Q
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Small helpers (all GPU safe)
+# -----------------------------------------------------------------------------
+
+# Tr(AB) for square matrices of matching size.
+_traceProduct(A, B)::Number = sum(transpose(A) .* B)
+
+# The summands of the pairings: the diagonal's dᵢ|xᵢ|², centred
+# dᵢ|xᵢ − oᵢ|², and on a lifted array's body dᵢ|bᵢⱼ − oᵢtⱼ|²; a coupling's
+# conj(f[r]) ξ f[c].
+_diagonalEnergy(d::Real, x::Number)::Real = d * abs2(x)
+_centredEnergy(d::Real, x::Number, o::Number)::Real = d * abs2(x - o)
+_liftedEnergy(d::Real, b::Number, o::Number, t::Number)::Real =
+    d * abs2(b - o * t)
+_couplingTerm(a::Number, ξ::Number, b::Number)::Number = conj(a) * ξ * b
+
+# -----------------------------------------------------------------------------
+# Construction: parts, element types, factor groups and couplings
+# -----------------------------------------------------------------------------
+
+# The parts of a new quadratic (`Quadratic{T}(n; …)`, src/types.jl), checked
+# against each other and copied as T, on one device: that of the parts, or a
+# GPU when some are there and others on the host (with a warning).
+function _quadraticParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes,
+                         couplings, labels, rules = nothing
+                         )::NamedTuple where {T}
+    RealT = real(T)
+    n >= 0 || throw(ArgumentError("the dimension n must be nonnegative"))
+    layout = BlockLayout(blockSizes === nothing ? _defaultSizes(n) :
+                                                  blockSizes)
+    _dimension(layout) == n || throw(DimensionMismatch(
+        "the block sizes $(layout.sizes) sum to $(_dimension(layout)); " *
+        "expected n = $n"))
+    labels = _checkLabels(labels, blockCount(layout))
+    # Where the parts meet.
+    like = _meetingArray("Quadratic", b, D, lowRank, couplings, rules)
+    if b !== nothing
+        length(b) == n || throw(DimensionMismatch(
+            "b has length $(length(b)); expected n = $n"))
+        b = _copyAs(T, b, like)
+    end
+    offsets = nothing
+    # No parts, as no factor groups or couplings, is no diagonal.
+    D isa AbstractVector{<:OffsetDiagonal} && isempty(D) && (D = nothing)
+    if D isa OffsetDiagonal || D isa AbstractVector{<:OffsetDiagonal}
+        D, offsets = _diagonalParts(T, layout,
+                                    D isa OffsetDiagonal ? [D] : collect(D),
+                                    like)
+    elseif D !== nothing
+        d = D isa Diagonal ? D.diag : D
+        d isa AbstractVector || throw(ArgumentError(
+            "D must be the vector of the diagonal entries, a Diagonal, or " *
+            "OffsetDiagonals; got a $(typeof(D))"))
+        length(d) == n || throw(DimensionMismatch(
+            "D has $(length(d)) diagonal entries; expected n = $n"))
+        all(isreal, d) || throw(ArgumentError(
+            "D must be real (the form is Hermitian)"))
+        D = Diagonal(_copyAs(RealT, real.(d), like))
+    end
+    lowRank = _resolveGroups(T, layout, lowRank, like)
+    couplings = _resolveCouplings(T, layout, couplings, like)
+    rules = _resolveRules(T, layout, rules, like)
+    _checkPorts(layout, couplings, rules)
+    if rules === nothing
+        ruleStructure = nothing
+        pointwise = couplings === nothing ? nothing :
+                    _pointwiseStructure(layout, couplings, lowRank,
+                                        first(couplings).ξ)
+    else
+        # A rule's block is labelled :rule; the package's pointwise
+        # structure leaves the couplings that touch rule blocks out.
+        foreach(term -> (labels[term.block, term.block] = :rule), rules)
+        ruleStructure = _ruleStructure(layout, couplings, rules,
+                                       like === nothing ? Int[] : like)
+        pointwise = _packagePointwise(layout, couplings, lowRank,
+                                      ruleStructure)
+    end
+    return (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
+            rules, ruleStructure)
+end
+
+# The diagonal given as parts with offsets: each part checked and copied as T
+# (its entries real) on the device of `like`, zero outside its support, then
+# merged into the parts before it where their offsets agree on the blocks both
+# cover (`_mergeOffsets!`), and D, the sum of the parts' entries in their
+# order. The parts are dropped when every offset is zero: D is then the whole
+# diagonal part, stored as without offsets.
+function _diagonalParts(::Type{T}, layout::BlockLayout, given::AbstractVector,
+                        like)::Tuple where {T}
+    RealT, n = real(T), _dimension(layout)
+    merged = OffsetDiagonal[]
+    for part in given
+        (length(part.d) == n && length(part.o) == n) ||
+            throw(DimensionMismatch(
+                "an OffsetDiagonal has entries and offsets of lengths " *
+                "$(length(part.d)) and $(length(part.o)); expected n = $n"))
+        T <: Real && eltype(part.o) <: Complex && throw(ArgumentError(
+            "an OffsetDiagonal has complex offsets, but the quadratic is " *
+            "real"))
+        d, o = _copyAs(RealT, real.(part.d), like), _copyAs(T, part.o, like)
+        support = part.support
+        support === nothing || isempty(support) ||
+            last(support) <= blockCount(layout) || throw(ArgumentError(
+                "an OffsetDiagonal has the support $support, but there are " *
+                "only $(blockCount(layout)) blocks"))
+        if support !== nothing                    # zero outside the support
+            outside = setdiff(_allBlocks(layout), support)
+            foreach(k -> (fill!(view(d, blockRange(layout, k)), 0);
+                          fill!(view(o, blockRange(layout, k)), 0)), outside)
+        end
+        _mergeOffsets!(merged, OffsetDiagonal(d, o, support), layout)
+    end
+    D = Diagonal(_sumEntries(merged))
+    (length(merged) == 1 && all(iszero, only(merged).o)) && return D, nothing
+    # A concrete element type when the parts share one.
+    return D, [part for part in merged]
+end
+
+# Merge `part` into the first of `parts` whose offsets agree with its own on
+# every block both supports cover (on disjoint supports they always do): the
+# entries add, the offsets of each block come from whichever part covers it,
+# and the support is the union. Otherwise `part` joins the list. Equal
+# offsets are compared entry for entry, so nothing is ever divided.
+function _mergeOffsets!(parts::Vector, part::OffsetDiagonal,
+                        layout::BlockLayout)::Vector
+    blocks(p)::Vector{Int} =
+        p.support === nothing ? collect(_allBlocks(layout)) : p.support
+    for (i, existing) in enumerate(parts)
+        shared = intersect(blocks(existing), blocks(part))
+        all(k -> view(existing.o, blockRange(layout, k)) ==
+                 view(part.o, blockRange(layout, k)), shared) || continue
+        o = copy(existing.o)
+        for k in setdiff(blocks(part), blocks(existing))
+            copyto!(view(o, blockRange(layout, k)),
+                    view(part.o, blockRange(layout, k)))
+        end
+        support = union(blocks(existing), blocks(part))
+        parts[i] = OffsetDiagonal(existing.d .+ part.d, o,
+                                  length(support) == blockCount(layout) ?
+                                  nothing : sort(support))
+        return parts
+    end
+    return push!(parts, part)
+end
+
+# The sum of the parts' entries, in their order: a new vector, or into
+# `total`.
+_sumEntries(parts::AbstractVector)::AbstractVector =
+    _sumEntries!(similar(first(parts).d), parts)
+
+function _sumEntries!(total::AbstractVector,
+                      parts::AbstractVector)::AbstractVector
+    copyto!(total, first(parts).d)
+    foreach(part -> (total .+= part.d), Iterators.drop(parts, 1))
+    return total
+end
+
+# The constant and the linear part of q's explicit part (all but the factored
+# part), with the diagonal's offsets expanded: c − Σ_t o_tᴴD_t o_t and
+# b + Σ_t D_t o_t (b itself, or nothing, without offsets). For the quantities
+# that are expanded by nature: the dense lifted matrix, the explicit
+# right-hand side of the solve, the polynomial's terms.
+function _explicitConstant(q::Quadratic)::Real
+    q.offsets === nothing && return q.c
+    return q.c - sum(part -> real(sum(conj.(part.o) .* part.d .* part.o)),
+                     q.offsets)
+end
+
+function _explicitLinear(q::Quadratic{T}
+                         )::Union{Nothing, AbstractVector} where {T}
+    q.offsets === nothing && return q.b
+    b = q.b === nothing ? fill!(similar(first(q.offsets).o, T, q.n), 0) :
+                          copy(q.b)
+    foreach(part -> (b .+= part.d .* part.o), q.offsets)
+    return b
+end
+
+# The parts of a new factored part (`LowRank{T}(U, β, C; support)`,
+# src/types.jl), checked and copied as T, on one device: that of the parts,
+# or a GPU when some are there and others on the host (with a warning).
+function _lowRankParts(::Type{T}, U::AbstractMatrix, β::AbstractVector,
+                       C::AbstractMatrix, support)::NamedTuple where {T}
+    r = size(U, 2)
+    length(β) == r || throw(DimensionMismatch(
+        "β has length $(length(β)); expected one offset per column of U " *
+        "(r = $r)"))
+    size(C) == (r, r) || throw(DimensionMismatch(
+        "C is $(size(C, 1))×$(size(C, 2)); expected $r×$r"))
+    support = _checkSupport(support)
+    like = _meetingArray("LowRank", U, β, C)
+    Uc, βc, Cc = _copyAs(T, U, like), _copyAs(T, β, like), _copyAs(T, C, like)
+    all(Cc .== adjoint(Cc)) || throw(ArgumentError(
+        "C must be Hermitian (symmetric when real); wrap it in " *
+        "`Hermitian(C)` to symmetrize"))
+    return (; U = Uc, β = βc, C = Cc, support)
+end
+
+# The parts of a lifted array (`Lifted(top, body)`, src/types.jl), checked
+# and on one device: the arrays themselves, not copies, when they are on one
+# already (`lift(x)` shares memory with x).
+function _liftedParts(top::AbstractVector, body::AbstractMatrix)::NamedTuple
+    length(top) == size(body, 2) || throw(DimensionMismatch(
+        "top has length $(length(top)) but body has $(size(body, 2)) " *
+        "columns"))
+    _sameDevice(top, body) && return (; top, body)
+    like = _meetingArray("Lifted", top, body)
+    return (; top = _movedTo(like, top), body = _movedTo(like, body))
+end
+
+# A support is nothing (every block) or a strictly increasing list of blocks.
+_checkSupport(::Nothing)::Nothing = nothing
+function _checkSupport(support)::Vector{Int}
+    blocks = collect(Int, support)
+    (isempty(blocks) || first(blocks) >= 1) || throw(ArgumentError(
+        "a support lists blocks 1, 2, …; got $blocks"))
+    all(i -> blocks[i] < blocks[i+1], 1:length(blocks)-1) ||
+        throw(ArgumentError(
+            "a support must be strictly increasing (U stacks its blocks in " *
+            "order); got $blocks"))
+    return blocks
+end
+
+# The number of factored terms r (0 when the part is absent), summed over
+# groups.
+_rank(::Nothing)::Int = 0
+_rank(lowRank::LowRank)::Int = size(lowRank.U, 2)
+_rank(groups::AbstractVector)::Int = sum(_rank, groups; init = 0)
+
+_eltype(::Nothing)::Type = Bool          # neutral under promotion
+_eltype(x)::Type = eltype(x)
+_eltype(groups::AbstractVector{<:LowRank})::Type =
+    mapreduce(eltype, promote_type, groups; init = Bool)
+_eltype(part::OffsetDiagonal)::Type =
+    promote_type(eltype(part.d), eltype(part.o))
+_eltype(parts::AbstractVector{<:OffsetDiagonal})::Type =
+    mapreduce(_eltype, promote_type, parts; init = Bool)
+
+# The element type of a lowRank argument, checked to be nothing, a LowRank or
+# a vector of them before anything is promoted.
+_lowRankEltype(::Nothing)::Type = Bool
+_lowRankEltype(group::LowRank)::Type = eltype(group)
+function _lowRankEltype(groups)::Type
+    (groups isa AbstractVector && all(group -> group isa LowRank, groups)) ||
+        throw(ArgumentError(
+            "lowRank must be a LowRank, a vector of them, or nothing"))
+    return mapreduce(eltype, promote_type, groups; init = Bool)
+end
+
+# The element type of a couplings argument, checked like lowRank's.
+_couplingEltype(::Nothing)::Type = Bool
+_couplingEltype(x::PointwiseCoupling)::Type = eltype(x)
+function _couplingEltype(couplings)::Type
+    (couplings isa AbstractVector &&
+     all(x -> x isa PointwiseCoupling, couplings)) || throw(ArgumentError(
+        "couplings must be a PointwiseCoupling, a vector of them, or nothing"))
+    return mapreduce(eltype, promote_type, couplings; init = Bool)
+end
+
+# The couplings placed on the layout (checked, ξ copied as T on the device of
+# `like`, global indices there), with equal patterns merged in order of first
+# appearance.
+function _resolveCouplings(::Type{T}, layout::BlockLayout, couplings,
+                           like = nothing
+                           )::Union{Nothing,
+                                    Vector{<:PointwiseCoupling{T}}} where {T}
+    couplings === nothing && return nothing
+    terms = couplings isa PointwiseCoupling ? [couplings] : couplings
+    _couplingEltype(terms)                         # checks the argument
+    isempty(terms) && return nothing
+    placed = [_placeCoupling(T, layout, _couplingOnDeviceOf(like, x))
+              for x in terms]
+    patterns = unique(_pattern(x) for x in placed)
+    length(patterns) == length(placed) && return placed
+    return map(patterns) do pattern
+        members = filter(x -> _pattern(x) == pattern, placed)
+        lead = first(members)
+        for x in members[2:end]
+            lead.ξ .+= x.ξ
+        end
+        lead
+    end
+end
+
+# The factored part as groups: supports resolved (nothing is every block) and
+# checked against the layout, each group converted to T (a copy, on the
+# device of `like`), groups without columns dropped, and groups with equal
+# supports merged. Returns nothing or a vector of LowRank{T}.
+function _resolveGroups(::Type{T}, layout::BlockLayout, lowRank,
+                        like = nothing
+                        )::Union{Nothing, Vector{<:LowRank{T}}} where {T}
+    lowRank === nothing && return nothing
+    terms = lowRank isa LowRank ? [lowRank] : lowRank
+    terms isa AbstractVector && all(g -> g isa LowRank, terms) ||
+        throw(ArgumentError(
+            "lowRank must be a LowRank, a vector of them, or nothing"))
+    K = blockCount(layout)
+    groups = map(terms) do group
+        support = group.support === nothing ? collect(1:K) : group.support
+        isempty(support) || last(support) <= K || throw(ArgumentError(
+            "a factor group has the support $support, but there are only " *
+            "$K blocks"))
+        rows = _supportSize(layout, support)
+        size(group.U, 1) == rows || throw(DimensionMismatch(
+            "a factor group on blocks $support has $(size(group.U, 1)) " *
+            "rows; expected $rows (the sizes of its blocks, " *
+            "$(layout.sizes[support]))"))
+        LowRank{T}(_movedTo(like, group.U), _movedTo(like, group.β),
+                   _movedTo(like, group.C); support)
+    end
+    filter!(group -> _rank(group) > 0, groups)
+    isempty(groups) && return nothing
+    supports = unique(group.support for group in groups)
+    length(supports) == length(groups) && return groups
+    return [_concatenateGroups(filter(group -> group.support == support,
+                                      groups))
+            for support in supports]
+end
+
+# A coupling with its values on the device of `like`: itself when they are
+# there already (placement recomputes the global indices from the values).
+_couplingOnDeviceOf(like, x::PointwiseCoupling)::PointwiseCoupling =
+    (like === nothing || _sameDevice(like, x.ξ)) ? x :
+    _coupling(x.k, x.l, x.rows, x.cols, _movedTo(like, x.ξ), nothing, nothing,
+              x.ports)
+
+# One group from several on the same support: columns concatenated, offsets
+# stacked, cores joined block-diagonally. Exact (copies only).
+function _concatenateGroups(groups)::LowRank
+    length(groups) == 1 && return only(groups)
+    lead = first(groups)
+    T, r = eltype(lead), _rank(groups)
+    U = similar(lead.U, T, size(lead.U, 1), r)
+    β = similar(lead.β, T, r)
+    C = fill!(similar(lead.C, T, r, r), 0)
+    offset = 0
+    for group in groups
+        cols = offset+1:offset+_rank(group)
+        view(U, :, cols) .= group.U
+        view(β, cols) .= group.β
+        view(C, cols, cols) .= group.C
+        offset += _rank(group)
+    end
+    return LowRank{T}(U, β, C; support = lead.support)
+end
+
+# -----------------------------------------------------------------------------
+# Outer products
+# -----------------------------------------------------------------------------
+
+# The factored part of Σₖ αₖ Re[conj(uₖᴴx + βᵤ)(vₖᴴx + βᵥ)]
+# (`LowRank(pairs; …)`), of element type T, or promoted from the sides and
+# weights when T is nothing. Distinct sides become the columns of U, each pair
+# adds to two entries of C, and U is filled on the device where the sides
+# meet.
+function _outerProducts(T::Union{Nothing, Type}, pairs::AbstractVector,
+                        weights, blockSizes)::LowRank
+    isempty(pairs) && throw(ArgumentError("need at least one pair"))
+    # The weights, on the host (read one by one).
+    αs = weights === nothing ? ones(Int, length(pairs)) : collect(weights)
+    length(αs) == length(pairs) || throw(DimensionMismatch(
+        "$(length(pairs)) pairs but $(length(αs)) weights"))
+    all(isreal, αs) || throw(ArgumentError(
+        "the weights must be real (the form is Hermitian)"))
+
+    columns = _AffineForm[]          # the distinct sides: the columns of U
+    entries = Tuple{Int, Int, Real}[] # what each pair adds to C
+    for (pair, α) in zip(pairs, αs)
+        (pair isa Tuple && length(pair) == 2) || throw(ArgumentError(
+            "each pair must be a tuple (u, v) of two sides; got " *
+            "$(typeof(pair))"))
+        i = _columnIndex!(columns, _affineForm(pair[1]))
+        j = _columnIndex!(columns, _affineForm(pair[2]))
+        push!(entries, (i, j, real(α)))
+    end
+
+    blocks = [column[1] for column in columns]
+    vectors = [column[2] for column in columns]
+    T = something(T, float(promote_type(map(eltype, vectors)...,
+                                        map(typeof ∘ last, columns)...,
+                                        eltype(αs))))
+    r = length(columns)
+    support, rowsOf, rows = _outerProductRows(blocks, vectors, blockSizes)
+    like = _meetingArray("LowRank", vectors...)   # where the sides meet
+    U = similar(like, T, rows, r)
+    support === nothing || fill!(U, 0)
+    for (j, (block, u)) in enumerate(zip(blocks, vectors))
+        view(U, rowsOf(block), j) .= _movedTo(like, u)
+    end
+    CHost = zeros(T, r, r)           # small: built on the host, then copied
+    for (i, j, α) in entries
+        if i == j
+            CHost[i, i] += α
+        else
+            CHost[i, j] += α / 2
+            CHost[j, i] += α / 2
+        end
+    end
+    β = _onDeviceOf(U, T[last(column) for column in columns])
+    return LowRank{T}(U, β, _onDeviceOf(U, CHost); support)
+end
+
+# The support of an outer-product factored part, the rows of U that each
+# side's vector fills (`rowsOf(block)`, with block === nothing for a full
+# vector), and the number of rows of U.
+function _outerProductRows(blocks, vectors, blockSizes)::Tuple
+    if all(isnothing, blocks)                # full vectors only: every block
+        n = length(first(vectors))
+        all(length(u) == n for u in vectors) || throw(DimensionMismatch(
+            "all vectors must have the same length"))
+        blockSizes === nothing || sum(blockSizes; init = 0) == n ||
+            throw(DimensionMismatch(
+                "the vectors have length $n, but the block sizes " *
+                "$(collect(blockSizes)) sum to $(sum(blockSizes))"))
+        return nothing, block -> Colon(), n
+    end
+    # The size of every block named by a side, read off its vectors.
+    sizes = Dict{Int, Int}()
+    for (block, u) in zip(blocks, vectors)
+        block === nothing && continue
+        size = get!(sizes, block, length(u))
+        size == length(u) || throw(DimensionMismatch(
+            "the vectors on block $block have different lengths, $size and " *
+            "$(length(u))"))
+    end
+    if blockSizes !== nothing
+        layout = BlockLayout(blockSizes)
+        for (block, size) in sizes
+            block <= blockCount(layout) || throw(ArgumentError(
+                "a side is on block $block, but there are " *
+                "$(blockCount(layout)) blocks"))
+            layout.sizes[block] == size || throw(DimensionMismatch(
+                "block $block has size $(layout.sizes[block]), but a vector " *
+                "on it has length $size"))
+        end
+    end
+    if any(isnothing, blocks)                # full vectors too: every block
+        blockSizes === nothing && throw(ArgumentError(
+            "full vectors and block sides (k => u) are mixed; pass " *
+            "blockSizes to split the full vectors"))
+        support = collect(1:blockCount(layout))
+        sizeOf = layout.sizes
+        n = _dimension(layout)
+        all(length(u) == n for (block, u) in zip(blocks, vectors)
+            if block === nothing) || throw(DimensionMismatch(
+            "the full vectors must have length n = $n"))
+    else
+        support = sort(collect(keys(sizes)))
+        sizeOf = sizes
+    end
+    # Block k of the support fills rows start[k]+1 : start[k]+nₖ of U.
+    start, rows = _stackingStarts(sizeOf, support)
+    rowsOf(block)::Union{Colon, UnitRange{Int}} =
+        block === nothing ? Colon() :
+                            (start[block]+1:start[block]+sizeOf[block])
+    return support, rowsOf, rows
+end
+
+_affineForm(side::AbstractVector)::_AffineForm = (nothing, side, 0)
+_affineForm(side::Tuple{AbstractVector, Number})::_AffineForm =
+    (nothing, side[1], side[2])
+_affineForm(side::Pair{<:Integer, <:AbstractVector})::_AffineForm =
+    (Int(side.first), side.second, 0)
+_affineForm(side::Tuple{Pair{<:Integer, <:AbstractVector}, Number}
+            )::_AffineForm =
+    (Int(side[1].first), side[1].second, side[2])
+_affineForm(side)::_AffineForm = throw(ArgumentError(
+    "each side of a pair must be a vector u, a tuple (u, β), k => u or " *
+    "(k => u, β); got $(typeof(side))"))
+
+function _columnIndex!(columns, (block, u, β))::Int
+    block === nothing || block >= 1 || throw(ArgumentError(
+        "blocks are numbered from 1; got $block"))
+    for (j, (other, w, γ)) in enumerate(columns)
+        (other == block && w === u && γ == β) && return j
+    end
+    push!(columns, (block, u, β))
+    return length(columns)
+end
+
+# -----------------------------------------------------------------------------
+# Checks, completed squares and prototypes
+# -----------------------------------------------------------------------------
+
+# Every operation starts here: a quadratic with a block labelled :rule but no
+# rule term for it (an undefined rule, or a label between two blocks, where no
+# rule can live) cannot be evaluated. Constructors, accessors, `copy`, `adapt`
+# and `show` do not call it.
+function _checkRules(q::Quadratic, operation::String)::Nothing
+    rule = _firstUndefinedRule(q)
+    rule === nothing || throw(RuleUndefinedError(rule[1], rule[2], operation))
+    return nothing
+end
+
+# The first block (k, l), k ≤ l, labelled :rule without a rule term, or
+# nothing.
+function _firstUndefinedRule(q::Quadratic)::Union{Nothing, Tuple{Int, Int}}
+    q.rules === nothing && return _firstRule(q.labels)
+    defined = Set(term.block for term in q.rules)
+    for k in axes(q.labels, 1), l in k:size(q.labels, 2)
+        q.labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
+    end
+    return nothing
+end
+
+_checkLength(q::Quadratic, x)::Bool = length(x) == q.n ||
+    throw(DimensionMismatch(
+        "expected a vector of length n = $(q.n), got $(length(x))"))
+
+_checkLifted(q::Quadratic, F̂::Lifted)::Bool = size(F̂.body, 1) == q.n ||
+    throw(DimensionMismatch(
+        "expected a lifted array over n = $(q.n) variables, got " *
+        "$(size(F̂.body, 1))"))
+
+# An array of the quadratic's, which says where it lives, or nothing when it
+# holds none (it then works with arrays on any device).
+function _deviceArray(q::Quadratic)::Union{Nothing, AbstractArray}
+    q.b !== nothing && return q.b
+    q.D !== nothing && return q.D.diag
+    q.lowRank !== nothing && return first(q.lowRank).U
+    q.couplings !== nothing && return first(q.couplings).ξ
+    q.rules !== nothing && return _parameterArray(first(q.rules).ϑ)
+    return nothing
+end
+
+# The constant and linear part moved into the factor groups' offsets where
+# they complete a group's square (completed squares, in the docstring of
+# Quadratic): group by group, each on what the earlier ones left, the shift t
+# of `_squareShift` is taken when the rewritten constant
+# c′ = c + tᴴCt − 2 Re(tᴴCβ) is no larger in magnitude than c. The offsets
+# then hold what the constant and linear part cancelled; a weak core, whose t
+# is large, keeps its terms. The identity holds for any t, so t is the shift
+# as computed (in T), and what cancels is formed so that each result is
+# rounded once, at its own size: c′, Ct and β − t in BigFloat, and b − UCt
+# with fused multiply-adds, so that b′ keeps what the input b holds beyond
+# UCt, its rounding included. The rewritten quadratic is the given one up to
+# those roundings.
+function _completeSquares(c::RealT, b::AbstractVector{T},
+                          groups::AbstractVector, layout::BlockLayout
+                          )::Tuple{RealT, AbstractVector,
+                                   AbstractVector} where {RealT<:Real, T}
+    groups = copy(groups)
+    for (k, group) in enumerate(groups)
+        t = _squareShift(layout, group, b)
+        t === nothing && continue
+        tW, CW, βW = big.(t), big.(Array(group.C)), big.(Array(group.β))
+        shifted = big(c) + real(dot(tW, CW * tW)) - 2 * real(dot(tW, CW * βW))
+        (isfinite(shifted) && abs(shifted) <= abs(c)) || continue
+        b = _subtractFactorProduct!(copy(b), layout, group,
+                                    T.(CW * tW))             # b − UCt
+        groups[k] = LowRank{T}(group.U,
+                               copyto!(similar(group.β), T.(βW .- tW)),
+                               group.C; support = group.support)
+        c = RealT(shifted)
+    end
+    return c, b, groups
+end
+
+# b − U_g w on the rows of the flat b that the group covers (w on the host),
+# column by column with fused multiply-adds: where U_g w cancels b, each entry
+# is rounded once, at the size of what is left.
+function _subtractFactorProduct!(b::AbstractVector, layout::BlockLayout,
+                                 group, w::Vector)::AbstractVector
+    U = group.U
+    for (rowsU, rowsB) in _sharedRuns(layout, group.support,
+                                      _allBlocks(layout))
+        target = view(b, rowsB)
+        for k in axes(U, 2)
+            target .= _fusedSubtract.(target, view(U, rowsU, k), w[k])
+        end
+    end
+    return b
+end
+
+# b − u·w with one rounding for real numbers, and for complex ones each part
+# from two fused steps.
+_fusedSubtract(b::Real, u::Real, w::Real)::Real = fma(-u, w, b)
+function _fusedSubtract(b::Complex, u::Complex, w::Complex)::Complex
+    re = fma(-real(u), real(w), fma(imag(u), imag(w), real(b)))
+    im = fma(-real(u), imag(w), fma(-imag(u), real(w), imag(b)))
+    return complex(re, im)
+end
+
+# The shift t = C⁻¹(UᴴU)⁻¹Uᴴb of a factor group, on the host: UCt is the
+# least-squares projection of b onto the group's columns. Nothing when b has
+# no component on them, or when UᴴU or C is singular.
+function _squareShift(layout::BlockLayout, group,
+                      b::AbstractVector)::Union{Nothing, Vector}
+    y = Array(_measure(layout, group, b))
+    all(iszero, y) && return nothing
+    t = try
+        solveLU(Array(group.C),
+                solveLU(Array(_crossGram(layout, group, group)), y))
+    catch err
+        err isa SingularException || rethrow()
+        return nothing
+    end
+    return all(isfinite, t) ? t : nothing
+end
+
+# An array on the quadratic's device, for allocating results (on the host
+# when the quadratic holds no arrays).
+function _prototype(q::Quadratic{T})::AbstractArray where {T}
+    array = _deviceArray(q)
+    return array === nothing ? Vector{T}() : array
+end
+
+# -----------------------------------------------------------------------------
+# Factor groups: products by block
+# -----------------------------------------------------------------------------
+#
+# Group g stores U_g on the rows of its support only. Every product with it
+# runs over the rows it shares with the other operand, whose rows are those
+# of a support too (every block, i.e. the flat x, unless given): one product
+# per run of shared blocks (`_sharedRuns`). A group on every block against the
+# flat x is a single product with the whole arrays, which is the code of a
+# quadratic with one block, rounding included.
+
+# U_gᴴX: the measurements of the columns of X (a vector or a matrix whose rows
+# stack `support`), r × m, or r for a vector.
+function _measure(layout::BlockLayout, group, X::AbstractVecOrMat,
+                  support = _allBlocks(layout))::AbstractVecOrMat
+    U = group.U
+    runs = _sharedRuns(layout, group.support, support)
+    _coversAll(runs, axes(U, 1), axes(X, 1)) && return multiply(U', X)
+    T = promote_type(eltype(U), eltype(X))
+    Z = fill!(X isa AbstractVector ? similar(X, T, size(U, 2)) :
+                                     similar(X, T, size(U, 2), size(X, 2)), 0)
+    for (rowsU, rowsX) in runs
+        multiply!(Z, view(U, rowsU, :)', _rowView(X, rowsX), true, true)
+    end
+    return Z
+end
+
+# The measurements Ûᴴf̂ⱼ = β tⱼ + Uᴴbodyⱼ of every column of a lifted array
+# (r × m).
+_measurements(layout::BlockLayout, group, F̂::Lifted,
+              support = _allBlocks(layout))::AbstractMatrix =
+    _measure(layout, group, F̂.body, support) .+ group.β .* transpose(F̂.top)
+
+# out += α U_g W on the rows of out (which stack `support`) that the group
+# shares.
+function _addFactorProduct!(out::AbstractVecOrMat, layout::BlockLayout, group,
+                            W::AbstractVecOrMat, α::Real,
+                            support = _allBlocks(layout))::AbstractVecOrMat
+    U = group.U
+    runs = _sharedRuns(layout, group.support, support)
+    _coversAll(runs, axes(U, 1), axes(out, 1)) &&
+        return multiply!(out, U, W, α, true)
+    for (rowsU, rowsOut) in runs
+        multiply!(_rowView(out, rowsOut), view(U, rowsU, :), W, α, true)
+    end
+    return out
+end
+
+# U_aᴴU_b over the rows two groups share (r_a × r_b, on the device), zero
+# when their supports are disjoint.
+function _crossGram(layout::BlockLayout, a, b)::AbstractMatrix
+    runs = _sharedRuns(layout, a.support, b.support)
+    _coversAll(runs, axes(a.U, 1), axes(b.U, 1)) && return multiply(a.U', b.U)
+    G = fill!(similar(a.U, promote_type(eltype(a.U), eltype(b.U)),
+                      size(a.U, 2), size(b.U, 2)), 0)
+    for (rowsA, rowsB) in runs
+        multiply!(G, view(a.U, rowsA, :)', view(b.U, rowsB, :), true, true)
+    end
+    return G
+end
+
+# The Gram matrix UᴴU of the stacked U = [E₁U₁ E₂U₂ …] on the host, built from
+# the blocks U_gᴴU_h over shared supports (zero otherwise). The columns of
+# group g are the range `_groupColumns(groups)[g]`. The blocks are assembled
+# on the groups' device and brought to the host in one transfer, where one
+# per pair of groups would make O(G²) synchronizations.
+function _stackedGram(layout::BlockLayout, groups)::Matrix
+    length(groups) == 1 &&
+        return Array(_crossGram(layout, only(groups), only(groups)))
+    columns = _groupColumns(groups)
+    T = mapreduce(group -> eltype(group.U), promote_type, groups)
+    p = last(last(columns))
+    G = fill!(similar(first(groups).U, T, p, p), 0)
+    for g in eachindex(groups), h in g:length(groups)
+        isempty(_sharedRuns(layout, groups[g].support, groups[h].support)) &&
+            continue
+        block = _crossGram(layout, groups[g], groups[h])
+        view(G, columns[g], columns[h]) .= block
+        g == h || (view(G, columns[h], columns[g]) .= block')
+    end
+    return Array(G)
+end
+
+# The columns of each group in the stacked U.
+function _groupColumns(groups)::Vector{UnitRange{Int}}
+    ends = cumsum([size(group.U, 2) for group in groups])
+    return [end_-size(group.U, 2)+1:end_
+            for (group, end_) in zip(groups, ends)]
+end
+
+# -----------------------------------------------------------------------------
+# Pointwise couplings: gathers and scatters
+# -----------------------------------------------------------------------------
+#
+# A coupling is applied as two broadcasts over gathered rows,
+# out[r] += ξ V[c] and out[c] += conj(ξ) V[r], with the global indices r, c on
+# the device. Indices do not repeat within one coupling, so each scatter is
+# collision-free, and couplings are applied one after another, so a target
+# shared by two couplings is safe.
+
+# The couplings with both blocks in `support`, as (ξ, rows, cols) with the
+# rows and columns in that support's stacking (index sets); for every block
+# these are the stored global indices.
+function _couplingsOn(q::Quadratic, support = _allBlocks(q.layout)
+                      )::Union{Tuple{}, Base.Generator, Vector}
+    q.couplings === nothing && return ()
+    support == _allBlocks(q.layout) &&
+        return ((x.ξ, x.globalRows, x.globalCols) for x in q.couplings
+                if _isPlain(x))
+    start, _ = _stackingStarts(q.layout.sizes, support)
+    return [(x.ξ, _indexSet(x.ξ, start[x.k] .+ x.rows),
+             _indexSet(x.ξ, start[x.l] .+ x.cols))
+            for x in q.couplings
+            if _isPlain(x) && haskey(start, x.k) && haskey(start, x.l)]
+end
+
+# out += α Ξ V for a vector or matrix V, through the given couplings.
+function _applyCouplings!(out::AbstractVecOrMat, couplings,
+                          V::AbstractVecOrMat,
+                          α::Real = true)::AbstractVecOrMat
+    for (ξ, rows, cols) in couplings
+        _rowView(out, rows) .+= α .* ξ .* _rowView(V, cols)
+        _rowView(out, cols) .+= α .* conj.(ξ) .* _rowView(V, rows)
+    end
+    return out
+end
+
+_applyCouplings!(out::AbstractVecOrMat, q::Quadratic, V::AbstractVecOrMat,
+                 α::Real = true)::AbstractVecOrMat =
+    _applyCouplings!(out, _couplingsOn(q), V, α)
+
+# Σⱼ fⱼᴴΞfⱼ = 2 Re Σⱼ Σ conj(fⱼ[r]) ξ fⱼ[c] over the columns fⱼ of F (or a
+# vector).
+function _couplingEnergy(q::Quadratic, F::AbstractVecOrMat,
+                         couplings = _couplingsOn(q))::Real
+    energy = zero(real(promote_type(eltype(q), eltype(F))))
+    for (ξ, rows, cols) in couplings
+        energy += 2 * real(_sumOf(_couplingTerm, _rowView(F, rows), ξ,
+                                  _rowView(F, cols)))
+    end
+    return energy
+end
+
+# A bound on ‖D + Ξ‖₂ by row sums: maxᵢ (|dᵢ| + Σ |ξ| over the couplings at
+# i), which is max|dᵢ| without couplings.
+function _pointwiseNorm(q::Quadratic{T})::real(T) where {T}
+    RealT = real(T)
+    q.couplings === nothing &&
+        return q.D === nothing ? zero(RealT) : _maxAbs(q.D.diag)
+    rowSums = q.D === nothing ?
+              fill!(similar(_prototype(q), RealT, q.n), 0) : abs.(q.D.diag)
+    for x in q.couplings
+        _isPlain(x) || continue          # on a rule's port: with the rule
+        view(rowSums, x.globalRows) .+= abs.(x.ξ)
+        view(rowSums, x.globalCols) .+= abs.(x.ξ)
+    end
+    return _maxAbs(rowSums)
+end
+
+# The pairs of two couplings on the same blocks that hit the same entry, as
+# index vectors into their values (on the host).
+function _matchingPairs(x1::PointwiseCoupling,
+                        x2::PointwiseCoupling)::Tuple{Vector{Int}, Vector{Int}}
+    (x1.k, x1.l) == (x2.k, x2.l) || return Int[], Int[]
+    position = Dict(zip(zip(x1.rows, x1.cols), eachindex(x1.rows)))
+    i1, i2 = Int[], Int[]
+    for (j, pair) in enumerate(zip(x2.rows, x2.cols))
+        i = get(position, pair, 0)
+        i == 0 && continue
+        push!(i1, i)
+        push!(i2, j)
+    end
+    return i1, i2
+end
+
+# -----------------------------------------------------------------------------
+# Products and norms behind the operations
+# -----------------------------------------------------------------------------
+
+# The product restricted to the rows of `support`: F̂ has the rows of that
+# support's stacking (zero implied elsewhere) and Ĝ receives the same rows of
+# Q̂F̂. With every block this is hMul!; the trace inner product uses it for the
+# lifted factor of one group, so that no group is padded to the flat x.
+function _hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted, includeLowRank::Bool,
+                support = _allBlocks(q.layout))::Lifted
+    rows = _supportSize(q.layout, support)
+    (size(F̂.body, 1) == rows && size(Ĝ.body, 1) == rows) ||
+        throw(DimensionMismatch(
+            "expected lifted arrays over $rows variables, got " *
+            "$(size(F̂.body, 1)) and $(size(Ĝ.body, 1))"))
+    size(Ĝ.body, 2) == size(F̂.body, 2) || throw(DimensionMismatch(
+        "Ĝ has $(size(Ĝ.body, 2)) columns; F̂ has $(size(F̂.body, 2))"))
+    (Base.mightalias(Ĝ.top, F̂.top) || Base.mightalias(Ĝ.body, F̂.body)) &&
+        throw(ArgumentError("Ĝ must not alias F̂"))
+    t, B = F̂.top, F̂.body
+    Ĝ.top .= q.c .* t
+    fill!(Ĝ.body, 0)
+    if q.b !== nothing
+        b = _supportRows(q.b, q.layout, support)
+        Ĝ.top .+= conj.(multiply(B', b))            # bᴴbodyⱼ
+        Ĝ.body .+= b .* transpose(t)                # b tⱼ
+    end
+    if q.offsets !== nothing       # [oᴴD(f − oτ); −D(f − oτ)] for f̂ = (τ, f)
+        for part in q.offsets
+            d = _supportRows(part.d, q.layout, support)
+            o = _supportRows(part.o, q.layout, support)
+            centred = B .- o .* transpose(t)
+            Ĝ.top .+= vec(sum(conj.(o) .* d .* centred; dims = 1))
+            Ĝ.body .-= d .* centred
+        end
+    elseif q.D !== nothing
+        Ĝ.body .-= _supportRows(q.D.diag, q.layout, support) .* B
+    end
+    q.couplings === nothing ||
+        _applyCouplings!(Ĝ.body, _couplingsOn(q, support), B, -1)
+    if includeLowRank && q.lowRank !== nothing
+        for group in q.lowRank
+            # C Ûᴴf̂ⱼ, then βᴴ C Ûᴴf̂ⱼ into the top row and U C Ûᴴf̂ⱼ into
+            # the body.
+            W = multiply(group.C,
+                         _measurements(q.layout, group, F̂, support))
+            Ĝ.top .-= conj.(multiply(W', group.β))
+            _addFactorProduct!(Ĝ.body, q.layout, group, W, -1, support)
+        end
+    end
+    if q.rules !== nothing             # on every block only (not traceInner's)
+        support == _allBlocks(q.layout) || throw(RuleUnsupportedError(
+            "hMul!", "a product restricted to some blocks"))
+        _applyRules!(Ĝ.body, q, B, -1)
+    end
+    return Ĝ
+end
+
+# F̂ᴴQ̂F̂ through the matrix–vector primitive (optionally without q's factored
+# part), for a lifted array over the rows of `support`.
+function _gram(q::Quadratic, F̂::Lifted, includeLowRank::Bool,
+               support = _allBlocks(q.layout))::AbstractMatrix
+    Ĝ = _hMul!(similar(F̂, promote_type(eltype(q), eltype(F̂))), q, F̂,
+               includeLowRank, support)
+    return conj.(F̂.top) .* transpose(Ĝ.top) .+ multiply(F̂.body', Ĝ.body)
+end
+
+# The norms of the factored part's pieces: ‖C‖₂ = max_g ‖C_g‖₂ (the core is
+# block diagonal) and ‖U‖₂², the largest eigenvalue of the Gram matrix of the
+# stacked U, from eigendecompositions on the host; zeros when the part is
+# absent. With one group these are the r × r eigendecompositions of C and
+# UᴴU.
+function _factorNorms(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
+    RealT = real(T)
+    (q.lowRank === nothing || _rank(q.lowRank) == 0) &&
+        return zero(RealT), zero(RealT)
+    normC = maximum(group -> RealT(maximum(abs,
+                                           hermitianEigen(Array(group.C))[1])),
+                    q.lowRank)
+    gramValues = hermitianEigen(_stackedGram(q.layout, q.lowRank))[1]
+    return normC, max(RealT(last(gramValues)), zero(RealT))
+end

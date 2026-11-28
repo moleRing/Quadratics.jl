@@ -1,0 +1,347 @@
+# Tests for the Lagrangian with rule parts (src/qcqp/ on src/rules/). The
+# instance has the shape of the photonic programs: families of local
+# constraints, one per pixel, on a port rule with the ports I and G₀
+# (q_i(x) = c₀ᵢ + 2 Re(conj(b₀ᵢ)xᵢ) − Σⱼₗ conj((Lⱼx)ᵢ) ϑ₀[i, j, l] (Lₗx)ᵢ, as
+# the local energy constraints are), sharing the rule with the objective,
+# beside a plain family on an auxiliary block coupled to the rule's.
+# References: the same program with the rule written as a dense factor group
+# (U = [I G₀ᴴ] with a core of per-pixel diagonal blocks), which the plain
+# direct methods solve and whose Hessian is the energy split; central
+# differences in Double64 and BigFloat; dense eigenvalues. Helpers (rnd,
+# solved!, binaryFamily, randomPortBlocks, denseRuleA, …) come from
+# test_lagrangian.jl and test_rules.jl.
+
+using Quadratics: hessianReport
+
+# -----------------------------------------------------------------------------
+# A family of local constraints on a port rule
+# -----------------------------------------------------------------------------
+
+# The representative for r is Σᵢ rᵢqᵢ: c = Σᵢ rᵢc₀ᵢ, b = r ∘ b₀, and, on the
+# rule, the parameter r ∘ ϑ₀ (pixel i's block scaled by rᵢ).
+struct LocalRuleUpdate{TC, TB, TP}
+    c₀::TC
+    b₀::TB
+    ϑ₀::TP
+end
+Adapt.@adapt_structure LocalRuleUpdate
+function (u::LocalRuleUpdate)(R::Quadratic, r::AbstractVector)
+    R.c = sum(r .* u.c₀)
+    R.b .= r .* u.b₀
+    only(R.rules).ϑ.blocks .= r .* u.ϑ₀
+    return R
+end
+
+struct LocalRuleCombine end
+function (::LocalRuleCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real,
+                              Q::Quadratic)
+    T.c = λ * R.c + ν * Q.c
+    T.b .= λ .* R.b .+ ν .* Q.b
+    combineParameters!(only(T.rules).ϑ, [λ, ν],
+                       [only(R.rules).ϑ, only(Q.rules).ϑ])
+    return T
+end
+
+# The same family with the rule as a factor group: the core holds the
+# blocks of r ∘ ϑ₀ on its per-pixel diagonals (on the host).
+struct LocalGroupUpdate{TC, TB, TP}
+    c₀::TC
+    b₀::TB
+    ϑ₀::TP
+end
+function (u::LocalGroupUpdate)(R::Quadratic, r::AbstractVector)
+    R.c = sum(r .* u.c₀)
+    R.b .= r .* u.b₀
+    only(R.lowRank).C .= portCore(r .* u.ϑ₀)
+    return R
+end
+
+struct LocalGroupCombine end
+function (::LocalGroupCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real,
+                               Q::Quadratic)
+    T.c = λ * R.c + ν * Q.c
+    T.b .= λ .* R.b .+ ν .* Q.b
+    only(T.lowRank).C .= λ .* only(R.lowRank).C .+ ν .* only(Q.lowRank).C
+    return T
+end
+
+# The point errors of either form, from the ports' values at x and at the
+# fields: E[i, 1] = q_i(x), E[i, 1 + k] = −Σⱼₗ conj((Lⱼyₖ)ᵢ) ϑ₀[i, j, l]
+# (Lₗyₖ)ᵢ.
+struct LocalErrors{TC, TB, TP, TL}
+    c₀::TC
+    b₀::TB
+    ϑ₀::TP
+    G₀::TL
+end
+Adapt.@adapt_structure LocalErrors
+function (e::LocalErrors)(E::AbstractMatrix, x::AbstractVector,
+                          Y::AbstractMatrix)
+    X = similar(Y, eltype(Y), size(Y, 1), 1 + size(Y, 2))
+    view(X, :, 1) .= x
+    view(X, :, 2:size(X, 2)) .= Y
+    ports = (X, multiply(e.G₀, X))
+    energies = fill!(similar(E, real(eltype(X)), size(X)...), 0)
+    for j in 1:2, l in 1:2
+        energies .+= real.(conj.(ports[j]) .* view(e.ϑ₀, :, j, l) .*
+                           ports[l])
+    end
+    view(E, :, 1) .= e.c₀ .+ 2 .* real.(conj.(e.b₀) .* x) .-
+                     view(energies, :, 1)
+    view(E, :, 2:size(E, 2)) .= .-view(energies, :, 2:size(X, 2))
+    return E
+end
+
+# The core of a factor group with the per-pixel blocks (m × r × r) on its
+# diagonals: U C Uᴴ = Σⱼₗ Lⱼᴴ Diagonal(ϑⱼₗ) Lₗ for U = [L₁ᴴ … L_rᴴ].
+function portCore(blocks::AbstractArray)
+    host = Array(blocks)
+    m, r = size(host, 1), size(host, 2)
+    C = zeros(eltype(host), r * m, r * m)
+    for j in 1:r, l in 1:r, i in 1:m
+        C[(j - 1) * m + i, (l - 1) * m + i] = host[i, j, l]
+    end
+    return C
+end
+
+# One port family: the rule's (`rule = true`) or the factor group's form,
+# with its data in T.
+function localFamily(rng, T, m, port, G₀; rule, weights)
+    RealT = real(T)
+    c₀, b₀ = RealT.(randn(rng, m)), rnd(rng, T, m)
+    ϑ₀ = randomPortBlocks(rng, T, m, 2)
+    r = RealT.(weights)
+    errors = LocalErrors(c₀, b₀, ϑ₀, G₀)
+    if rule
+        R = Quadratic{T}(m; c = sum(r .* c₀), b = r .* b₀,
+                         rules = RuleTerm(1, port, PortParameter(r .* ϑ₀)))
+        return ConstraintFamily(R, LocalRuleUpdate(c₀, b₀, ϑ₀),
+                                LocalRuleCombine(), errors; count = m,
+                                label = :equality, into = [1])
+    end
+    U = hcat(Matrix{T}(I, m, m), Matrix(G₀'))
+    R = Quadratic{T}(m; c = sum(r .* c₀), b = r .* b₀,
+                     lowRank = LowRank{T}(U, zeros(T, 2m),
+                                          portCore(r .* ϑ₀)))
+    return ConstraintFamily(R, LocalGroupUpdate(c₀, b₀, ϑ₀),
+                            LocalGroupCombine(), errors; count = m,
+                            label = :equality, into = [1],
+                            fixedColumns = :all)
+end
+
+# The program on blocks (m, n₂): the objective (a positive diagonal, a
+# linear part, the group −|sᴴx + β|² across both blocks, a coupling of
+# block 2 to the rule's block, and a port part ϑ_obj on the rule's block),
+# two port families on block 1 and a binary family on block 2. The same
+# random draws for both forms.
+function localProgram(seed, T; m = 6, n₂ = 4, rule = true,
+                      factorization = true, preconditioner = :spectral)
+    rng = Xoshiro(seed)
+    RealT = real(T)
+    n = m + n₂
+    G₀ = 0.5 .* rnd(rng, T, m, m) ./ sqrt(m)
+    port = DensePortRule(G₀; factorization, preconditioner)
+    ϑobj = randomPortBlocks(rng, T, m, 2; scale = 0.2)
+    k = min(m, n₂)
+    coupling = PointwiseCoupling(2, 1, 1:k, 1:k, 0.3 .* rnd(rng, T, k))
+    s, β = 0.3 .* rnd(rng, T, n), T(0.4)
+    common = (c = RealT(randn(rng)), b = rnd(rng, T, n),
+              D = RealT.(2 .+ rand(rng, n)), couplings = coupling,
+              blockSizes = [m, n₂])
+    objective = rule ?
+        Quadratic{T}(n; common..., lowRank = LowRank(s, β),
+                     rules = RuleTerm(1, port, PortParameter(ϑobj))) :
+        Quadratic{T}(n; common...,
+                     lowRank = [LowRank(s, β),
+                                LowRank{T}(hcat(Matrix{T}(I, m, m),
+                                                Matrix(G₀')),
+                                           zeros(T, 2m), portCore(ϑobj);
+                                           support = [1])])
+    families = [localFamily(rng, T, m, port, G₀; rule,
+                            weights = 0.5 .+ rand(rng, m)),
+                localFamily(rng, T, m, port, G₀; rule,
+                            weights = 0.5 .+ rand(rng, m)),
+                binaryFamily(T, n₂; weights = 0.5 .+ rand(rng, n₂),
+                             into = [2])]
+    return objective, families
+end
+
+# The forms (the rule's, the factor group's) at the same multipliers: the
+# first family folded once, two wall sources, assembled but not solved.
+function localLagrangians(seed, T, to = identity; forms = (true, false),
+                          kwargs...)
+    rng = Xoshiro(seed + 1)
+    n = 10
+    W = rnd(rng, T, n, 2)
+    return map(forms) do rule
+        objective, families = localProgram(seed, T; rule, kwargs...)
+        L = Lagrangian(to(objective), families;
+                       multipliers = [0.3, -0.2, 0.5], evalSlots = 2,
+                       wallCapacity = 2)
+        compress!(L; families = [1])
+        m = multipliers(L, 1)
+        m[1:4] .= [0.25, -0.15, 0.6, 0.1]
+        setMultipliers!(L, 1, m)
+        addWallSource!(L, to(W[:, 1]); μ = real(T)(0.2))
+        addWallSource!(L, to(W[:, 2]); μ = real(T)(0.1))
+        L
+    end
+end
+
+# =============================================================================
+# Against the factor group's form
+# =============================================================================
+
+@testset "rule Lagrangian: the same certificates, gradient and Hessian as \
+          the factor group's form ($T, factorization = $factorization)" for
+        T in (Float64, Double64, ComplexF64), factorization in (true, false)
+    ruled, grouped = localLagrangians(700, T; factorization)
+    c, cᵍ = solved!(ruled, 1), solved!(grouped, 1)
+    @test c.status === cᵍ.status === :converged
+    tolerance = 1e4 * eps(real(T))
+    for name in (:dual, :energy, :penalizedDual, :gap, :pointErrors)
+        a, b = getfield(c, name), getfield(cᵍ, name)
+        @test abs(a - b) <= tolerance * max(1, abs(b))
+    end
+    x, Ŷ = moments(ruled, 1)
+    xᵍ, Ŷᵍ = moments(grouped, 1)
+    @test norm(x - xᵍ) <= tolerance * norm(xᵍ)
+    @test norm(Ŷ - Ŷᵍ) <= tolerance * norm(Ŷᵍ)
+    for f in 1:3
+        count = f == 3 ? 4 : 6
+        E, Eᵍ = errors!(zeros(real(T), count, 3), ruled, 1, f),
+                errors!(zeros(real(T), count, 3), grouped, 1, f)
+        @test norm(E - Eᵍ) <= tolerance * max(1, norm(Eᵍ))
+    end
+    g, gᵍ = gradient!(zeros(real(T), 6), ruled, 1),
+            gradient!(zeros(real(T), 6), grouped, 1)
+    @test norm(g - gᵍ) <= tolerance * max(1, norm(gᵍ))
+    H, Hᵍ = hessian!(zeros(real(T), 6, 6), ruled, 1),
+            hessian!(zeros(real(T), 6, 6), grouped, 1)
+    @test hessianReport(ruled, 1).form === :solve
+    @test hessianReport(grouped, 1).form === :energy
+    @test norm(H - Hᵍ) <= tolerance * norm(Hᵍ)
+    @test H == H'
+    active = findall(activeMultipliers(ruled))
+    @test active == [1, 2, 3, 4]
+    @test eigmin(Symmetric(Float64.(H[active, active]))) >=
+          -1e-12 * norm(Float64.(H))
+    rng = Xoshiro(701)
+    for trial in 1:2
+        v = randn(rng, real(T), 6)
+        Hv = hessianTimes!(zeros(real(T), 6), ruled, 1, v)
+        expected = H * ifelse.(activeMultipliers(ruled), v, zero(real(T)))
+        @test norm(Hv - expected) <= tolerance * norm(H) * norm(v)
+    end
+    # The evaluation slot's quadratic is the dense sum of its terms.
+    A, Aᵍ = denseRuleA(quadratic(ruled, 1)), denseRuleA(quadratic(grouped, 1))
+    @test norm(A - Aᵍ) <= tolerance * norm(Aᵍ)
+    # The Hessian by conjugate gradients: no certified node with rule parts,
+    # so the columns stop on their residuals and the bounds are infinite.
+    Hcg = hessian!(zeros(real(T), 6, 6), ruled, 1;
+                   method = ConjugateGradient(T), tolerance = 1e-10)
+    report = hessianReport(ruled, 1)
+    @test report.form === :quadrature && report.status === :converged
+    @test norm(Hcg - H) <= 1e-6 * norm(H)
+end
+
+# =============================================================================
+# Derivatives against central differences
+# =============================================================================
+
+@testset "rule Lagrangian: the gradient and the Hessian against central \
+          differences ($T)" for T in (Double64, BigFloat)
+    L, = localLagrangians(710, T; forms = (true,))
+    @test solved!(L, 1).status === :converged
+    m = multipliers(L, 1)
+    g = gradient!(zeros(T, 6), L, 1)
+    H = hessian!(zeros(T, 6, 6), L, 1)
+    D̆(mm) = (setMultipliers!(L, 2, mm); solved!(L, 2).penalizedDual)
+    gradientAt(mm) = (setMultipliers!(L, 2, mm); solved!(L, 2);
+                      gradient!(zeros(T, 6), L, 2))
+    h, tolerance = T === BigFloat ? (T(1e-30), T(1e-40)) : (T(1e-12), T(1e-16))
+    for i in findall(activeMultipliers(L))
+        e = zeros(T, 6)
+        e[i] = h
+        @test abs(g[i] - (D̆(m + e) - D̆(m - e)) / 2h) <=
+              tolerance * max(1, abs(g[i]))
+        Hcolumn = (gradientAt(m + e) - gradientAt(m - e)) / 2h
+        @test maximum(abs, H[:, i] - Hcolumn) <=
+              tolerance * max(1, maximum(abs, H[:, i]))
+    end
+end
+
+# =============================================================================
+# Definite checks, on the device
+# =============================================================================
+
+@testset "rule Lagrangian: definite checks on both sides of the wall, on \
+          the device ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    L, = localLagrangians(720, T, B.to; forms = (true,))
+    methods = [DirectEigen(T), InertiaCount(T),
+               TwoPathDavidson(; tolerance = 1e-10), PreconditionedLanczos()]
+    for scale in (1, 12)
+        m = multipliers(L, 1)
+        m[1:4] .= scale .* real(T)[0.25, -0.15, 0.6, 0.1]
+        setMultipliers!(L, 1, m)
+        assemble!(L, 1)
+        λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+            adapt(Array, quadratic(L, 1))))))
+        expected = λmin > 0 ? :verified : :violated
+        # Far from the wall on either side: every method decides.
+        @test abs(λmin) > 1e-2
+        for method in methods
+            definiteCheck!(L, 1; method)
+            # From products a positive λ certifies nothing: the two-path
+            # method leaves a definite slot unverified.
+            @test definiteness(L, 1) === (method isa TwoPathDavidson &&
+                                          expected === :verified ?
+                                          :unverified : expected)
+        end
+        fresh = definiteCheck!(L, 1; method = DirectEigen(T))
+        c = solved!(L, 1)
+        @test c.status === :converged
+        expected === :violated && @test definiteness(L, 1) === :violated
+        # On the solved slot the direct check starts from the solve's kept
+        # setup, with the result of a fresh start, bit for bit.
+        kept = definiteCheck!(L, 1; method = DirectEigen(T))
+        @test kept.λ == fresh.λ && kept.bracket == fresh.bracket
+    end
+end
+
+@testset "rule Lagrangian: a family in another element type keeps its \
+          rule" begin
+    rng = Xoshiro(730)
+    _, families = localProgram(730, Float64)
+    objective = Quadratic{ComplexF64}(10; b = rnd(rng, ComplexF64, 10),
+                                      D = 2 .+ rand(rng, 10),
+                                      blockSizes = [6, 4])
+    L = Lagrangian(objective, [families[1]]; multipliers = [0.3])
+    R = L.representatives[1]
+    @test eltype(R) === ComplexF64 && R.rules !== nothing
+    @test only(R.rules).ϑ.blocks isa Array{ComplexF64}
+    assemble!(L, 1)
+    expected = denseRuleA(objective)
+    expected[1:6, 1:6] .+= 0.3 .* denseRuleA(families[1].representative)
+    @test denseRuleA(quadratic(L, 1)) ≈ expected rtol = 1e-13
+end
+
+@testset "rule Lagrangian: embedded in a larger layout" begin
+    # An auxiliary block placed first, with a decoupled family on it
+    # (−|x_aux|² at λ = 1): every certificate is the original's, and the
+    # rule terms go with the objective and the families to their new block.
+    L, = localLagrangians(740, Float64; forms = (true,))
+    aux = DiagonalFamily(zeros(3), zeros(3), ones(3); label = :equality,
+                         into = [1])
+    E = embed(L, [3, 6, 4], [2, 3]; families = [aux], multipliers = [1.0])
+    @test only(quadratic(E, 1).rules).block == 2
+    @test only(E.representatives[1].rules).rule ===
+          only(L.representatives[1].rules).rule
+    for k in 1:2
+        embedded, original = solved!(E, k), solved!(L, k)
+        for name in (:dual, :energy, :penalizedDual, :gap, :pointErrors)
+            @test isapprox(getfield(embedded, name), getfield(original, name);
+                           rtol = 1e-12, atol = 1e-12 * abs(original.dual))
+        end
+    end
+end

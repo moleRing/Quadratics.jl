@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 5 * * *'           # nightly: the extended tier and LAPACK
+  workflow_dispatch:                # the same on demand
+
+env:
+  # The extended test tier, nightly and on demand.
+  QUADRATICS_EXTENDED: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
+  JULIA_NUM_THREADS: '2'           # so that the threaded paths (chunks of the sparse engine) run
+
+jobs:
+  test:
+    name: Julia ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1.10', '1']   # the compat floor and the current release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v2
+      - uses: dtolnay/rust-toolchain@stable   # cargo, for the faer bridge in rust/
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: julia-actions/julia-buildpkg@v1  # runs deps/build.jl, which builds the bridge
+      - uses: julia-actions/julia-runtest@v1
+
+  # The LAPACK route (developer notes §8), nightly and on demand: the default
+  # tier with LAPACK selected for every machine-float call, so that the
+  # parallel backend does not rot while faer is the default.
+  lapack:
+    name: Julia 1, LAPACK backend
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      QUADRATICS_CPU_BACKEND: lapack
+      QUADRATICS_EXTENDED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+      - uses: dtolnay/rust-toolchain@stable   # faer is still built: the tests compare the pipelines
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1

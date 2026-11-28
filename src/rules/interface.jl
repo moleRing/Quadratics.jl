@@ -1,0 +1,622 @@
+# The interface of rule parts (developer notes §11): what a rule provides,
+# what is optional, and the protocol of its parameter. The types (RulePart,
+# OperatorRule, PortRule, RuleParameter, DiagonalParameter, PortParameter,
+# RuleTerm) are in src/types.jl.
+#
+# A rule is a family R(ϑ) of Hermitian operators on one block of x, linear in
+# its parameter ϑ. The package reaches a rule only through these functions:
+#
+#   every rule       applyRule!(Y, rule, ϑ, X)        Y = R(ϑ)X
+#   OperatorRule     applyOperator!(Y, rule, X)        Y = R₀X  (applyRule!
+#                                                      is then generic)
+#   PortRule         portCount(rule), applyPort!,      Y = LⱼX, Y = LⱼᴴX
+#                    applyPortAdjoint!                 (applyRule! generic)
+#   optional         rulePreconditioner(rule, ϑ, σ)   M ≻ 0 ≈ |R(ϑ) − σ|,
+#                                                      applied as ldiv!
+#                    hasRuleFactorization(rule),       F with ldiv!,
+#                    ruleFactorization(rule, ϑ, σ)    ruleInertia and
+#                                                      perturbedPivots
+#                    operatorNormBound, operatorDiagonal, portNormBound
+#                    ruleWitnesses(rule, ϑ, count)     candidates for the
+#                                                      bottom of R(ϑ)
+#
+# Everything generic (the elimination of the package side, the bordered
+# systems, the counts, the iterative methods, the conformance kit) is written
+# against these, never against a concrete rule.
+
+# =============================================================================
+# What a rule provides
+# =============================================================================
+
+"""
+    applyRule!(Y, rule, ϑ, X)
+
+`Y = R(ϑ)X` for the rule `rule` at its parameter `ϑ`, for a vector or a matrix
+`X` over the rule's block (column by column), overwriting `Y`, which does not
+alias `X`; on the device of `X`. Every rule provides it: an
+[`OperatorRule`](@ref) and a [`PortRule`](@ref) through their products (the
+generic methods), a rule with a parameter of its own directly.
+"""
+function applyRule! end
+
+"""
+    applyOperator!(Y, rule::OperatorRule, X)
+
+`Y = R₀X` for the fixed operator R₀ of an [`OperatorRule`](@ref), for a vector
+or a matrix `X` (column by column), overwriting `Y`. Required: it is all the
+package needs of an operator rule, R(ϑ) = w·R₀ + Diagonal(d) being formed
+from it.
+"""
+function applyOperator! end
+
+"""
+    portCount(rule)
+
+The number of ports r of a rule: port 1 is its block's own coordinates and
+ports 2, …, r the outputs Lⱼx of a [`PortRule`](@ref), to which pointwise
+couplings may attach. Required for a port rule; 1 for every other rule.
+"""
+portCount(::RulePart)::Int = 1
+
+"""
+    applyPort!(Y, rule::PortRule, j, X)
+    applyPortAdjoint!(Y, rule::PortRule, j, X)
+
+`Y = LⱼX` and `Y = LⱼᴴX` for port j ≥ 2 of a [`PortRule`](@ref), for a vector
+or a matrix `X` over the rule's block, overwriting `Y`. Required for a port
+rule (port 1 is the identity and never asked for).
+"""
+function applyPort! end
+
+@doc (@doc applyPort!) function applyPortAdjoint! end
+
+# The generic methods constrain only the rule, so that a rule's own method,
+# whatever its other arguments, is always the more specific (developer notes
+# §11); so do the defaults of the optional methods below and the generic
+# applyRule!. (A comment between a docstring and its function would detach
+# the docstring.)
+
+"""
+    rulePreconditioner(rule, ϑ, σ)
+
+A Hermitian positive definite M ≈ |R(ϑ) − σ|, returned as an object that
+applies its inverse by `LinearAlgebra.ldiv!(Y, M, X)` (`Y = M⁻¹X`, column by
+column). Optional. Where R(ϑ) − σ is indefinite it approximates the absolute
+value, as |D − σ| does for a diagonal; it must be positive definite, since the
+solves, congruences and certificates need M ≻ 0, and a fixed linear map
+wherever the solvers iterate on it (developer notes §11). The default is the
+identity, or Jacobi's, |diag R(ϑ) − σ| floored at √ε of its largest entry,
+when the rule gives its diagonal: [`operatorDiagonal`](@ref) for an
+[`OperatorRule`](@ref), [`portDiagonal`](@ref) (and
+[`portColumnNorms`](@ref)) for a [`PortRule`](@ref).
+"""
+function rulePreconditioner(rule::RulePart, ϑ, σ)::Any
+    return _IdentityPreconditioner()
+end
+
+function rulePreconditioner(rule::OperatorRule, ϑ, σ)::Any
+    diagonal = operatorDiagonal(rule)
+    (diagonal === nothing || !(ϑ isa DiagonalParameter)) &&
+        return _IdentityPreconditioner()
+    return _jacobiPreconditioner(ϑ.weight .* diagonal .+ ϑ.d .- σ)
+end
+
+# A port rule with portDiagonal for every port: Jacobi's preconditioner on
+# the diagonal of R(ϑ), ϑ₁₁ + Σⱼ 2 Re(ϑ₁ⱼ ∘ diag(Lⱼ)) + Σⱼ ϑⱼⱼ ∘ ‖Lⱼeᵢ‖²
+# (the last exact for a constant ϑⱼⱼ, and left out without
+# portColumnNorms; the cross terms between ports j, l ≥ 2 are left out).
+function rulePreconditioner(rule::PortRule, ϑ, σ)::Any
+    ϑ isa PortParameter || return _IdentityPreconditioner()
+    r = portCount(rule)
+    diagonals = [portDiagonal(rule, j) for j in 2:r]
+    any(isnothing, diagonals) && return _IdentityPreconditioner()
+    d = real.(view(ϑ.blocks, :, 1, 1)) .+ zero(real(eltype(ϑ.blocks)))
+    for (j, Lⱼⱼ) in zip(2:r, diagonals)
+        d .+= 2 .* real.(view(ϑ.blocks, :, 1, j) .* Lⱼⱼ)
+        norms = portColumnNorms(rule, j)
+        norms === nothing || (d .+= real.(view(ϑ.blocks, :, j, j)) .* norms)
+    end
+    return _jacobiPreconditioner(d .- σ)
+end
+
+"""
+    hasRuleFactorization(rule)
+
+Whether the rule provides [`ruleFactorization`](@ref): a trait, `false` by
+default. A rule that can factor its own form at any parameter of its family
+defines it `true`, and the direct methods (exact solves, counts at every
+shift, [`DirectEigen`](@ref) and [`InertiaCount`](@ref)) then apply to every
+quadratic it is part of.
+"""
+hasRuleFactorization(::RulePart)::Bool = false
+
+"""
+    ruleFactorization(rule, ϑ, σ)
+
+A factorization of R(ϑ) − σ, for a rule with
+[`hasRuleFactorization`](@ref)`(rule) == true`: an object `F` that solves with
+it for any number of columns, `LinearAlgebra.ldiv!(Y, F, X)`, reports its
+inertia `(i₊, i₋, i₀)` by [`ruleInertia`](@ref)`(F)` (read off its pivots by
+Sylvester's law), and the number of pivots it perturbed by
+[`perturbedPivots`](@ref)`(F)` (a count from perturbed pivots is that of a
+nearby matrix, and certifies nothing; developer notes §11). It may also
+report its backward error by [`backwardError`](@ref)`(F)`.
+"""
+function ruleFactorization(rule::RulePart, ϑ, σ)::Any
+    throw(RuleUnsupportedError(
+        "ruleFactorization",
+        "the rule $(nameof(typeof(rule))) provides no factorization " *
+        "(hasRuleFactorization is false)"))
+end
+
+"""
+    ruleInertia(F)
+
+The inertia `(i₊, i₋, i₀)` of the matrix a rule factorization `F` factored
+([`ruleFactorization`](@ref)).
+"""
+function ruleInertia end
+
+"""
+    perturbedPivots(F)
+
+How many pivots a rule factorization `F` replaced or perturbed
+([`ruleFactorization`](@ref)): 0 for a factorization with true inertia.
+"""
+function perturbedPivots end
+
+"""
+    backwardError(F)
+
+The backward error of a rule factorization `F`, ‖(R(ϑ) − σ) − F‖/‖R(ϑ) − σ‖,
+when it knows it; `nothing` by default, and the solvers then estimate the
+error of its solves from a product (developer notes §11).
+"""
+backwardError(F)::Union{Nothing, Real} = nothing
+
+"""
+    operatorNormBound(rule::OperatorRule)
+
+A bound on ‖R₀‖₂, or `nothing` (the default), in which case the norm is
+estimated from products where a scale is needed.
+"""
+operatorNormBound(::OperatorRule)::Union{Nothing, Real} = nothing
+
+"""
+    operatorDiagonal(rule::OperatorRule)
+
+The diagonal of R₀ as a real vector on the rule's device, or `nothing` (the
+default). With it the default preconditioner is Jacobi's.
+"""
+operatorDiagonal(::OperatorRule)::Union{Nothing, AbstractVector} = nothing
+
+"""
+    portNormBound(rule, j)
+
+A bound on ‖Lⱼ‖₂ for port j ≥ 2 of a rule with ports, or `nothing` (the
+default), in which case it is estimated from products where a scale is
+needed (a power iteration of about 60 products per call, so a rule used
+often should give one).
+"""
+portNormBound(::RulePart, j)::Union{Nothing, Real} = nothing
+
+"""
+    portDiagonal(rule, j)
+    portColumnNorms(rule, j)
+
+The diagonal of port Lⱼ (j ≥ 2) as a vector on the rule's device, and the
+squared norms of its columns, diag(LⱼᴴLⱼ), as a real vector; `nothing` by
+default. Optional: with `portDiagonal` for every port, the default
+[`rulePreconditioner`](@ref) of a [`PortRule`](@ref) is Jacobi's, on the
+diagonal of R(ϑ) (with `portColumnNorms`, including the ϑⱼⱼ terms, which
+the elimination of couplings on port j fills). For a translation-invariant
+Lⱼ both are constant away from the boundary, so one product with a unit
+vector at a central pixel gives them (developer notes §11).
+"""
+portDiagonal(::RulePart, j)::Union{Nothing, AbstractVector} = nothing
+
+@doc (@doc portDiagonal) portColumnNorms(::RulePart,
+                                          j)::Union{Nothing, AbstractVector} =
+    nothing
+
+"""
+    ruleWitnesses(rule, ϑ, count)
+
+Up to `count` candidate vectors for the bottom of the spectrum of R(ϑ), as
+the columns of an m × k matrix on the rule's device, or `nothing` (the
+default). Optional: [`TwoPathDavidson`](@ref) starts from them before random
+vectors, so a rule that knows where its low modes lie (plane waves at the
+extremes of the symbol of a translation-invariant operator, say) saves the
+iterations that find them, and a witness with a negative Rayleigh quotient
+on A shows a violation in the first step. They need not be accurate,
+orthonormal or eigenvectors.
+"""
+ruleWitnesses(::RulePart, ϑ, count)::Union{Nothing, AbstractMatrix} = nothing
+
+"""
+    ruleNormBound(rule, ϑ)
+
+A bound on ‖R(ϑ)‖₂ from the rule's bounds: |w|·‖R₀‖ + max|dᵢ| for an
+[`OperatorRule`](@ref), maxᵢ‖ϑᵢ‖₂ · Σⱼ‖Lⱼ‖² for a [`PortRule`](@ref), with
+the norms of R₀ and Lⱼ estimated by products where the rule gives no bound
+(an estimate then, not a bound). A rule with a parameter of its own may
+define it; otherwise the norm is estimated from products.
+"""
+function ruleNormBound(rule::RulePart, ϑ)::Real
+    return _powerEstimate(X -> _applied(applyRule!, similar(X), rule, ϑ, X),
+                          _parameterArray(ϑ), parameterSize(ϑ),
+                          _parameterReal(ϑ))
+end
+
+function ruleNormBound(rule::OperatorRule, ϑ)::Real
+    ϑ isa DiagonalParameter || return invoke(ruleNormBound,
+                                             Tuple{RulePart, Any}, rule, ϑ)
+    normR₀ = iszero(ϑ.weight) ? zero(ϑ.weight) : _operatorNorm(rule, ϑ)
+    return abs(ϑ.weight) * normR₀ + _maxAbs(ϑ.d)
+end
+
+function ruleNormBound(rule::PortRule, ϑ)::Real
+    ϑ isa PortParameter || return invoke(ruleNormBound,
+                                         Tuple{RulePart, Any}, rule, ϑ)
+    RealT = real(eltype(ϑ.blocks))
+    r = portCount(rule)
+    ports² = one(RealT) + sum(j -> _portNorm(rule, ϑ, j)^2, 2:r;
+                              init = zero(RealT))
+    return _largestBlockNorm(ϑ) * ports²
+end
+
+# =============================================================================
+# The built-in rules: R(ϑ) from the products
+# =============================================================================
+
+# w·R₀X + d .* X, without the product with R₀ when the weight is zero (a term
+# of a Lagrangian whose multiplier is inactive).
+function applyRule!(Y, rule::OperatorRule, ϑ, X)::AbstractVecOrMat
+    ϑ isa DiagonalParameter || throw(ArgumentError(
+        "an OperatorRule takes a DiagonalParameter; got a " *
+        "$(nameof(typeof(ϑ))) (define applyRule! for it)"))
+    if iszero(ϑ.weight)
+        Y .= ϑ.d .* X
+    else
+        applyOperator!(Y, rule, X)
+        Y .= ϑ.weight .* Y .+ ϑ.d .* X
+    end
+    return Y
+end
+
+# Σⱼₗ Lⱼᴴ (ϑⱼₗ ∘ LₗX): the ports' values Zₗ = LₗX (Z₁ = X), then per port j
+# the pointwise combination Wⱼ = Σₗ ϑⱼₗ Zₗ, and Y = W₁ + Σⱼ LⱼᴴWⱼ.
+function applyRule!(Y, rule::PortRule, ϑ, X)::AbstractVecOrMat
+    ϑ isa PortParameter || throw(ArgumentError(
+        "a PortRule takes a PortParameter; got a $(nameof(typeof(ϑ))) " *
+        "(define applyRule! for it)"))
+    r = portCount(rule)
+    T = promote_type(eltype(ϑ.blocks), eltype(X))
+    Z = Any[X]
+    for l in 2:r
+        push!(Z, _applied(applyPort!, similar(X, T), rule, l, X))
+    end
+    _portCombination!(Y, ϑ, Z, 1)
+    if r > 1
+        W = similar(Y, T)
+        product = similar(Y, T)
+        for j in 2:r
+            _portCombination!(W, ϑ, Z, j)
+            applyPortAdjoint!(product, rule, j, W)
+            Y .+= product
+        end
+    end
+    return Y
+end
+
+# =============================================================================
+# The parameter's protocol
+# =============================================================================
+
+"""
+    parameterSize(ϑ)
+
+The size m of the block a rule parameter acts on.
+"""
+parameterSize(ϑ::DiagonalParameter)::Int = length(ϑ.d)
+parameterSize(ϑ::PortParameter)::Int = size(ϑ.blocks, 1)
+
+"""
+    absorbsPorts(ϑ, ports)
+
+Whether the parameter `ϑ` absorbs per-pixel updates on the ports `ports` (a
+sorted tuple): the Schur updates that eliminating a component of the
+pointwise part touching those ports of one pixel produces (developer notes
+§11). A [`DiagonalParameter`](@ref) absorbs port 1 only; a
+[`PortParameter`](@ref) any of its ports.
+"""
+absorbsPorts(::DiagonalParameter, ports::Tuple)::Bool = ports == (1,)
+absorbsPorts(ϑ::PortParameter, ports::Tuple)::Bool =
+    all(j -> 1 <= j <= size(ϑ.blocks, 2), ports)
+
+"""
+    absorb!(ϑ, j, l, values)
+
+Add the per-pixel `values` (a vector over the rule's block) to entry (j, l)
+of the parameter, and their conjugates to (l, j), so that R(ϑ) gains
+Lⱼᴴ Diagonal(values) Lₗ (and its adjoint for j ≠ l); j ≤ l, and for j = l the
+values are real. Returns ϑ.
+"""
+function absorb!(ϑ::DiagonalParameter, j::Integer, l::Integer,
+                 values::AbstractVector)::DiagonalParameter
+    (j, l) == (1, 1) || throw(ArgumentError(
+        "a DiagonalParameter absorbs updates on port 1 only; got ($j, $l)"))
+    ϑ.d .+= real.(values)
+    return ϑ
+end
+
+function absorb!(ϑ::PortParameter, j::Integer, l::Integer,
+                 values::AbstractVector)::PortParameter
+    r = size(ϑ.blocks, 2)
+    (1 <= j <= l <= r) || throw(ArgumentError(
+        "a PortParameter with $r ports absorbs entries (j, l) with " *
+        "1 ≤ j ≤ l ≤ $r; got ($j, $l)"))
+    if j == l
+        view(ϑ.blocks, :, j, j) .+= real.(values)
+    else
+        view(ϑ.blocks, :, j, l) .+= values
+        view(ϑ.blocks, :, l, j) .+= conj.(values)
+    end
+    return ϑ
+end
+
+"""
+    combineParameters!(dest, α, sources)
+
+`dest = Σₜ αₜ sourcesₜ` for parameters of one kind and size and real weights
+`α`, as weighted sums of rule terms that share a rule need it (R is linear in
+ϑ). `dest` may be one of the sources. Returns dest.
+"""
+function combineParameters!(dest::DiagonalParameter, α::AbstractVector,
+                            sources::AbstractVector)::DiagonalParameter
+    weight = sum(α[t] * sources[t].weight for t in eachindex(sources))
+    # Into dest directly unless it is one of the sources.
+    aliased = any(source -> Base.mightalias(dest.d, source.d), sources)
+    d = aliased ? similar(dest.d) : dest.d
+    fill!(d, 0)
+    for (αₜ, source) in zip(α, sources)
+        d .+= αₜ .* source.d
+    end
+    aliased && copyto!(dest.d, d)
+    dest.weight = weight
+    return dest
+end
+
+function combineParameters!(dest::PortParameter, α::AbstractVector,
+                            sources::AbstractVector)::PortParameter
+    aliased = any(source -> Base.mightalias(dest.blocks, source.blocks),
+                  sources)
+    blocks = aliased ? similar(dest.blocks) : dest.blocks
+    fill!(blocks, 0)
+    for (αₜ, source) in zip(α, sources)
+        blocks .+= αₜ .* source.blocks
+    end
+    aliased && copyto!(dest.blocks, blocks)
+    return dest
+end
+
+# =============================================================================
+# Constructors, copies and devices
+# =============================================================================
+
+DiagonalParameter(d::AbstractVector) = DiagonalParameter(one(real(eltype(d))),
+                                                         d)
+
+function DiagonalParameter(weight::Real, d::AbstractVector)::DiagonalParameter
+    all(isreal, d) || throw(ArgumentError(
+        "the diagonal of a DiagonalParameter must be real (R is Hermitian)"))
+    RealT = float(promote_type(real(eltype(d)), typeof(weight)))
+    values = similar(d, RealT, length(d))
+    values .= real.(d)
+    return DiagonalParameter{RealT, typeof(values)}(RealT(weight), values)
+end
+
+function PortParameter(blocks::AbstractArray{<:Number, 3})::PortParameter
+    m, r, r₂ = size(blocks)
+    r == r₂ || throw(DimensionMismatch(
+        "a PortParameter's blocks are m × r × r; got $(size(blocks))"))
+    r >= 1 || throw(ArgumentError("a PortParameter needs at least one port"))
+    T = float(eltype(blocks))
+    values = similar(blocks, T, size(blocks))
+    values .= blocks
+    for j in 1:r, l in j:r
+        a, b = view(values, :, j, l), view(values, :, l, j)
+        (j == l ? all(iszero, imag.(a)) : a == conj.(b)) || throw(ArgumentError(
+            "a PortParameter's blocks must be Hermitian at every pixel " *
+            "(blocks[i, :, :]); entry ($j, $l) is not"))
+    end
+    return PortParameter{T, typeof(values)}(values)
+end
+
+Base.copy(ϑ::DiagonalParameter)::DiagonalParameter =
+    DiagonalParameter{typeof(ϑ.weight), typeof(ϑ.d)}(ϑ.weight, copy(ϑ.d))
+Base.copy(ϑ::PortParameter)::PortParameter =
+    PortParameter{eltype(ϑ.blocks), typeof(ϑ.blocks)}(copy(ϑ.blocks))
+
+Adapt.adapt_structure(to, ϑ::DiagonalParameter)::DiagonalParameter =
+    (d = adapt(to, ϑ.d);
+     DiagonalParameter{eltype(d), typeof(d)}(eltype(d)(ϑ.weight), d))
+Adapt.adapt_structure(to, ϑ::PortParameter)::PortParameter =
+    (blocks = adapt(to, ϑ.blocks);
+     PortParameter{eltype(blocks), typeof(blocks)}(blocks))
+Adapt.adapt_structure(to, term::RuleTerm)::RuleTerm =
+    RuleTerm(term.block, adapt(to, term.rule), adapt(to, term.ϑ))
+
+function Base.show(io::IO, ϑ::DiagonalParameter)::Nothing
+    print(io, "DiagonalParameter(weight = ", ϑ.weight, ", m = ", length(ϑ.d),
+          ")")
+end
+
+function Base.show(io::IO, ϑ::PortParameter)::Nothing
+    print(io, "PortParameter(m = ", size(ϑ.blocks, 1), ", ports = ",
+          size(ϑ.blocks, 2), ")")
+end
+
+function Base.show(io::IO, term::RuleTerm)::Nothing
+    print(io, "RuleTerm(block ", term.block, ", ", nameof(typeof(term.rule)),
+          ", ", term.ϑ, ")")
+end
+
+function Base.showerror(io::IO, err::RuleCouplingError)::Nothing
+    print(io, "RuleCouplingError: ", err.message)
+    return nothing
+end
+
+function Base.showerror(io::IO, err::RuleUnsupportedError)::Nothing
+    print(io, "RuleUnsupportedError (", err.method, "): ", err.message)
+    return nothing
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# The parameter converted to the quadratic's element type T (real(T) for a
+# diagonal, T for port blocks), as a copy on the device of `like` (that of
+# the parameter when nothing). A parameter of another kind is copied as it
+# is.
+function _parameterAs(::Type{T}, ϑ::DiagonalParameter,
+                      like)::DiagonalParameter where {T}
+    d = _copyAs(real(T), ϑ.d, like)
+    return DiagonalParameter{real(T), typeof(d)}(real(T)(ϑ.weight), d)
+end
+
+function _parameterAs(::Type{T}, ϑ::PortParameter,
+                      like)::PortParameter where {T}
+    T <: Real && eltype(ϑ.blocks) <: Complex && throw(ArgumentError(
+        "a real quadratic needs a real PortParameter; use a complex " *
+        "quadratic"))
+    blocks = _copyAs(T, ϑ.blocks, like)
+    return PortParameter{T, typeof(blocks)}(blocks)
+end
+
+(_parameterAs(::Type{T}, ϑ, like)::Any) where {T} = copy(ϑ)
+
+# Whether terms with the rules a and b on one block may combine in a sum:
+# the same object, or rules equal by `==` (the reference rules compare their
+# matrices, so that copies made by adapting terms one by one combine).
+_sameRule(a::RulePart, b::RulePart)::Bool = a === b || a == b
+
+# The element type a parameter brings to a quadratic's promotion, and one of
+# its arrays (which says where it lives).
+_parameterEltype(ϑ::DiagonalParameter)::Type = typeof(ϑ.weight)
+_parameterEltype(ϑ::PortParameter)::Type = eltype(ϑ.blocks)
+_parameterEltype(ϑ)::Type = Bool
+_parameterArray(ϑ::DiagonalParameter)::AbstractArray = ϑ.d
+_parameterArray(ϑ::PortParameter)::AbstractArray = ϑ.blocks
+function _parameterArray(ϑ)::Union{Nothing, AbstractArray}
+    arrays = _collectArrays!(AbstractArray[], ϑ)
+    return isempty(arrays) ? nothing : first(arrays)
+end
+# Whether the parameter is real (so that its rule maps real vectors to real
+# ones), for the random vectors of the estimates.
+_parameterReal(ϑ::DiagonalParameter)::Bool = true
+_parameterReal(ϑ::PortParameter)::Bool = eltype(ϑ.blocks) <: Real
+_parameterReal(ϑ)::Bool = false
+
+# The element type a rule brings to a quadratic's promotion: that of its
+# arrays for the references, neutral (Bool) for any other rule, whose
+# products take the quadratic's element type.
+_ruleEltype(rule::RulePart)::Type = Bool
+_ruleEltype(term::RuleTerm)::Type =
+    promote_type(_ruleEltype(term.rule), _parameterEltype(term.ϑ))
+
+# The arrays of a rule term (its parameter's) for the device checks.
+_collectArrays!(arrays::Vector{AbstractArray},
+                ϑ::DiagonalParameter)::Vector{AbstractArray} =
+    push!(arrays, ϑ.d)
+_collectArrays!(arrays::Vector{AbstractArray},
+                ϑ::PortParameter)::Vector{AbstractArray} =
+    push!(arrays, ϑ.blocks)
+_collectArrays!(arrays::Vector{AbstractArray},
+                term::RuleTerm)::Vector{AbstractArray} =
+    _collectArrays!(arrays, term.ϑ)
+
+# Wⱼ = Σₗ ϑⱼₗ ∘ Zₗ, the pointwise combination of the ports' values that port
+# j receives, into W.
+function _portCombination!(W::AbstractVecOrMat, ϑ::PortParameter, Z,
+                           j::Integer)::AbstractVecOrMat
+    W .= view(ϑ.blocks, :, j, 1) .* Z[1]
+    for l in 2:length(Z)
+        W .+= view(ϑ.blocks, :, j, l) .* Z[l]
+    end
+    return W
+end
+
+# maxᵢ ‖ϑᵢ‖₂ over the pixels, bounded by the Frobenius norm of each block:
+# Σⱼₗ |ϑᵢ,ⱼₗ|² per pixel, one reduction.
+function _largestBlockNorm(ϑ::PortParameter)::Real
+    squares = sum(abs2, ϑ.blocks; dims = (2, 3))
+    return sqrt(maximum(squares; init = zero(real(eltype(ϑ.blocks)))))
+end
+
+# ‖R₀‖₂ of an operator rule: its bound, or an estimate from products.
+function _operatorNorm(rule::OperatorRule, ϑ::DiagonalParameter)::Real
+    bound = operatorNormBound(rule)
+    bound === nothing || return bound
+    return _powerEstimate(X -> _applied(applyOperator!, similar(X), rule, X),
+                          ϑ.d, length(ϑ.d), true)
+end
+
+# ‖Lⱼ‖₂ of port j of any rule with ports (the port functions are all that
+# is asked, not the abstract type): its bound, or an estimate from products
+# with LⱼᴴLⱼ, on vectors like the parameter's.
+function _portNorm(rule::RulePart, ϑ, j::Integer)::Real
+    bound = portNormBound(rule, j)
+    bound === nothing || return bound
+    return sqrt(_powerEstimate(
+        X -> _applied(applyPortAdjoint!, similar(X), rule, j,
+                      _applied(applyPort!, similar(X), rule, j, X)),
+        _parameterArray(ϑ), parameterSize(ϑ), _parameterReal(ϑ)))
+end
+
+# An estimate of the largest |eigenvalue| of a Hermitian operator `apply` on
+# vectors of size m, by power iteration from a fixed random start (on the
+# device of `like`), with a safety factor: a scale, not a bound.
+function _powerEstimate(apply, like, m::Integer, isReal::Bool;
+                        iterations::Integer = 30)::Real
+    T = isReal ? real(float(eltype(like))) : complex(float(eltype(like)))
+    RealT = real(T)
+    m == 0 && return zero(RealT)
+    x = _randomBlock(Xoshiro(17), like, T, m, 1)
+    x ./= norm(x)
+    estimate = zero(RealT)
+    for _ in 1:iterations
+        y = apply(x)
+        ν = RealT(norm(y))
+        (isfinite(ν) && ν > 0) || return ν
+        estimate = ν
+        x = y ./ ν
+    end
+    return RealT(1.1) * estimate
+end
+
+# Y after the in-place `f!(Y, args…)`: the user's methods need not return
+# their output.
+(_applied(f!::F, Y, args::Vararg{Any, N})::Any) where {F, N} =
+    (f!(Y, args...); Y)
+
+# The Jacobi preconditioner of a real vector of diagonal entries, |v|
+# floored at √ε of its largest entry (of 1 for v = 0), so that it is
+# positive definite.
+function _jacobiPreconditioner(v::AbstractVector)::_DiagonalPreconditioner
+    RealT = real(eltype(v))
+    magnitudes = abs.(v)
+    scale = _maxAbs(magnitudes)
+    floor = sqrt(eps(RealT)) * (scale > 0 ? scale : one(RealT))
+    return _DiagonalPreconditioner(inv.(max.(magnitudes, floor)))
+end
+
+# The preconditioners as the inverses they apply, Y = M⁻¹X.
+function LinearAlgebra.ldiv!(Y::AbstractVecOrMat, M::_DiagonalPreconditioner,
+                             X::AbstractVecOrMat)::AbstractVecOrMat
+    Y .= M.inverse .* X
+    return Y
+end
+LinearAlgebra.ldiv!(Y::AbstractVecOrMat, ::_IdentityPreconditioner,
+                    X::AbstractVecOrMat)::AbstractVecOrMat = copyto!(Y, X)

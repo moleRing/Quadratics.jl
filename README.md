@@ -1,0 +1,155 @@
+# Quadratics
+
+Quadratics with diagonal, low-rank, pointwise and rule parts, their solves
+and definiteness checks with certificates, and the Lagrangians of
+quadratically constrained programs (QCQPs), assembled, solved and checked at
+several multiplier points at once: the building blocks of precise QCQP dual
+solvers.
+
+```julia
+import Quadratics as Quad
+q = Quad.Quadratic(3; b = [1.0, 2.0, 3.0], D = [1.0, 2.0, 4.0])
+Quad.solve(q)                              # the maximizer, with its certificates
+
+objective = Quad.Quadratic(3; lowRank = Quad.LowRank([3.0, 5.0, 7.0], -8.0))
+binary = Quad.DiagonalFamily(zeros(3), fill(0.5, 3), ones(3); label = :equality)
+L = Quad.Lagrangian(objective, binary; multipliers = [1.0])
+Quad.assemble!(L, 1); Quad.solve!(L, 1); Quad.definiteCheck!(L, 1)
+Quad.certificates(L, 1)                    # D(λ), R, the Shor value, λᵀe, ‖e‖∞, …
+```
+
+The manual (`docs/manual.md`) describes the interface, and the developer notes
+(`docs/developer-notes.md`) the design and the measurements behind it. The
+package grew out of the
+[subSetSum-playground](https://github.com/moleRing/subSetSum-playground)
+repository, where subset sum is the model problem and where the package's
+harnesses and experiments (bit-identity, benchmarks, the photonic toy) live,
+in `experiments/`, on this repository as a dependency; it holds nothing
+specific to subset sum.
+
+To use it from another project (adding it builds the faer bridge, which needs
+Rust: see Building):
+
+```julia
+using Pkg
+Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")
+```
+
+## Building
+
+The package calls [faer](https://github.com/sarah-quinones/faer-rs) through a
+small Rust library in `rust/` (the faer bridge). `Pkg.build()` compiles it, so
+you need Rust installed. Without the library, operations on CPU arrays of
+machine floats stop with an error saying so; BigFloat and GPU arrays do not
+need it, and neither does the LAPACK backend, which runs the same operations
+through Julia's own LinearAlgebra (`Quad.setCPUBackend!(Quad.LapackBackend())`,
+or `QUADRATICS_CPU_BACKEND=lapack` before loading the package; developer notes
+§8).
+
+**1. Install Rust.** Skip this if `cargo --version` already works. On macOS and
+Linux:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Accept the defaults, then open a new terminal so that `cargo` is on your PATH.
+On Windows, use the installer from https://rustup.rs, which also sets up the
+Visual Studio build tools it needs. On macOS, Rust needs Apple's linker; if the
+build complains about `cc` or a linker, run `xcode-select --install`. faer
+needs a recent compiler, so update an existing installation with:
+
+```bash
+rustup update
+```
+
+**2. Build.** From the repository's root:
+
+```bash
+julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.build()'
+```
+
+The first build downloads and compiles faer, which takes about a minute. It
+produces `rust/target/release/libfaer_bridge.so` (`.dylib` on macOS,
+`faer_bridge.dll` on Windows); later builds take seconds. A project that
+depends on Quadratics builds it with its own `Pkg.build()`.
+
+**3. Check it works.**
+
+```bash
+julia --project=. -e 'import Quadratics as Quad; println(Quad.linearAlgebraBackend(rand(3, 3))); println(Quad.multiply(rand(3, 3), rand(3)))'
+```
+
+The first line should print `Quadratics.FaerBackend()`.
+
+**Troubleshooting.**
+
+- *"cargo was not found"*: Julia cannot see your PATH, usually because Julia or
+  your editor was started before Rust was installed, or from an app that does
+  not read your shell profile. Restart the terminal or editor; in Julia,
+  `Sys.which("cargo")` shows whether it is found.
+- *"The faer library is not built"*: the build did not run or failed. Rerun
+  `Pkg.build()` and read `deps/build.log` for cargo's output.
+- *After pulling changes to `rust/`*: rerun `Pkg.build()`. Nothing rebuilds the
+  library automatically. A running Julia session does not need a restart; the
+  package looks for the library again on the next call that needs it.
+
+## Tests
+
+```bash
+julia --project=. -e 'using Pkg; Pkg.test()'
+```
+
+runs the default tier: every operation on plain arrays and on JLArrays (a
+CPU-hosted GPU array, with scalar indexing disabled), in Float64, ComplexF64
+and Double64, against dense, closed-form and high-precision references, and
+every example of the manual. It takes about 50 minutes with two
+threads, mostly compilation. `QUADRATICS_EXTENDED=true` adds the extended
+tier (every element type in every battery, and the full precision grids),
+which CI runs nightly. Where the Julia package server is unreachable,
+`JULIA_PKG_SERVER=""` makes Pkg use the git registry instead.
+
+## Layout
+
+- `src/`: the module `Quadratics` (`src/Quadratics.jl`), which exports nothing
+  and declares its interface `public`, so names are qualified or imported
+  explicitly (generic verbs such as `solve` clash with other packages):
+
+  ```julia
+  import Quadratics as Quad
+  Quad.solve(q)
+
+  using Quadratics: Quadratic, solve        # or bring in what you use
+  ```
+
+  `types.jl` holds every struct and abstract type. `quadratic.jl` holds the
+  quadratic type, its evaluations and the operator A; its variable splits into
+  blocks (`blocks.jl`), smaller quadratics are placed into larger ones by
+  weighted sums (`placement.jl`), and `pointwise.jl` factors the pointwise part
+  D + Ξ at the shifts the solvers need. `solve.jl` holds the solves and
+  definiteness checks, direct and iterative, `certificate.jl` the filtered
+  certificate from products alone, `workspace.jl` the storage they reuse, and
+  `linalg/` the linear algebra pipelines behind one interface: faer or LAPACK
+  for CPU arrays of machine floats, the vendor libraries for GPU arrays, and
+  plain Julia for everything else, in particular the high-precision tiers
+  Double64 and BigFloat (`arrays.jl` holds the array helpers they share).
+  `rules/` holds the rule parts: operators known only through their own code,
+  such as Green functions, with their interface, solvers and conformance kit.
+  `qcqp/` holds the Lagrangian: constraint families (`families.jl`), the type
+  and its shared state (`lagrangian.jl`), and the operations on an evaluation
+  slot (`evalSlots.jl`).
+- `test/`: the tests, one file per source file or theme.
+- `docs/`: the manual, the developer notes, `supportingMaterial.tex` (the
+  proofs that the definiteness checks rest on: Sylvester's law of inertia,
+  Haynsworth's inertia additivity), `checkManual.jl` (prints each value the
+  manual's comments quote, for checking them by eye) and `plans/` (work
+  planned and not built).
+- `rust/` and `deps/build.jl`: the faer bridge, a C-ABI library around faer,
+  and its build.
+
+## Threads
+
+The sparse factorization of the pointwise part and its maps run on Julia's
+threads (start Julia with `-t N`), with the same results for any number of
+threads. Several computations can run at once in Julia tasks, each with its
+own `Workspace`; set BLAS to one thread then (`BLAS.set_num_threads(1)`).

@@ -1,0 +1,999 @@
+# Tests for src/solve.jl: solve and definiteCheck, direct and iterative.
+#
+# References are exact for the stored data: the quadratic's components are
+# converted to BigFloat (256 bits) and the dense A and right-hand side formed
+# from them, so rounding in the reference is ~1e-77, far below anything tested.
+# Direct methods are checked against these references; iterative methods
+# against the direct ones. Everything runs on CPU arrays in every precision tier
+# and on JLArrays with scalar indexing disabled (runtests.jl).
+
+
+ε(T) = eps(real(T))
+
+# The quadratic with its components converted to BigFloat, on the CPU.
+function bigCopy(q)
+    qc = adapt(Array, q)
+    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
+    lowRank = qc.lowRank === nothing ? nothing :
+              [LowRank{T}(group.U, group.β, group.C; support = group.support)
+               for group in qc.lowRank]
+    couplings = qc.couplings === nothing ? nothing :
+                [PointwiseCoupling(x.k, x.l, x.rows, x.cols, T.(x.ξ))
+                 for x in qc.couplings]
+    return Quadratic{T}(qc.n; c = qc.c, b = qc.b, D = qc.D, lowRank,
+                        blockSizes = qc.layout.sizes, couplings)
+end
+
+# The exact A and b − UCβ, from the homogeneous matrix of the BigFloat copy.
+function exactSystem(q)
+    Q = homogeneousMatrix(bigCopy(q))
+    return -Q[2:end, 2:end], Q[2:end, 1]
+end
+
+exactEigen(q) = hermitianEigen(JuliaBackend(), exactSystem(q)[1])
+
+# The relative error, or the absolute one when the reference is zero.
+function relativeError(x, reference)
+    difference = norm(big.(Array(x)) - reference)
+    return Float64(iszero(norm(reference)) ? difference :
+                   difference / norm(reference))
+end
+
+# The negative-curvature direction (or any vector) as a Rayleigh quotient of the
+# exact A.
+rayleigh(q, p) = (A = exactSystem(q)[1]; pc = big.(Array(p));
+                  Float64(real(dot(pc, A * pc)) / real(dot(pc, pc))))
+
+# The Lagrangian of subset sum at λ: −(sᵀx − v)² + Σₖ λₖ(xₖ − xₖ²).
+subsetSumLagrangian(s, v, λ) = weightedSum([1, 1],
+                                           [Quadratic(length(s);
+                                                      lowRank = LowRank(s, -v)),
+                                            Quadratic(length(s); b = λ ./ 2,
+                                                      D = Diagonal(λ))])
+
+# A positive definite quadratic: positive diagonal and positive semidefinite
+# core.
+function definiteQuadratic(rng, T, n; rank = 2, shift = 1.0)
+    M = rnd(rng, T, rank, rank)
+    return Quadratic{T}(n; c = rnd(rng, real(T)), b = rnd(rng, T, n),
+                        D = Diagonal(real(T).(shift .+ rand(rng, n))),
+                        lowRank = LowRank(rnd(rng, T, n, rank),
+                                          rnd(rng, T, rank), Hermitian(M * M')))
+end
+
+# =============================================================================
+# The operator
+# =============================================================================
+
+@testset "applyA! and normBound: $(B.name), $T" for B in BACKENDS,
+                                                    T in B.eltypes
+    rng = Xoshiro(30)
+    n = 6
+    for s in STRUCTURES
+        qc = randomQuadratic(rng, T, n; s...)
+        q = B.to(qc)
+        A = -homogeneousMatrix(qc)[2:end, 2:end]
+        Vc = rnd(rng, T, n, 3)
+        V = B.to(Vc)
+        AV = applyA(q, V)
+        @test B.name == "CPU" || AV isa JLArray
+        @test Array(AV) ≈ A * Vc rtol = tolerance(T)
+        out = B.to(fill(T(NaN), n, 3))
+        # overwritten without being read
+        @test applyA!(out, q, V) === out
+        @test Array(out) ≈ A * Vc rtol = tolerance(T)
+        @test Array(applyA(q, B.to(Vc[:, 1]))) ≈
+              A * Vc[:, 1] rtol = tolerance(T)
+
+        # normBound bounds the spectral norm.
+        values = Float64.(exactEigen(q)[1])
+        @test normBound(q) >= maximum(abs, values) * (1 - 1e-12)
+    end
+    q = B.to(randomQuadratic(rng, T, n))
+    V = B.to(rnd(rng, T, n, 2))
+    @test_throws ArgumentError applyA!(V, q, V)
+    @test_throws DimensionMismatch applyA(q, B.to(rnd(rng, T, n + 1, 2)))
+    @test_throws DimensionMismatch applyA!(B.to(rnd(rng, T, n, 3)), q, V)
+    @test normBound(Quadratic(3; c = 1)) == 0
+end
+
+@testset "core compression is exact: $(B.name), $T" for B in BACKENDS,
+                                                        T in B.eltypes
+    # weightedSum keeps the columns of zero-weight terms, so the core is
+    # singular.
+    rng = Xoshiro(31)
+    n = 7
+    qs = [randomQuadratic(rng, T, n; rank = 2) for _ in 1:3]
+    q = B.to(weightedSum([1.0, 0.0, -0.5], qs))
+    compressed = Quadratics._compress(q, 100 * ε(T))
+    # the zero block is dropped
+    @test length(compressed.Λhost) == 4
+    x = rnd(rng, T, n)
+    lowRank = only(adapt(Array, q).lowRank)
+    original = real(dot(lowRank.U' * x + lowRank.β,
+                        lowRank.C * (lowRank.U' * x + lowRank.β)))
+    ζ = Array(only(compressed.groups).U)' * x + Array(only(compressed.groups).β)
+    @test real(dot(ζ, compressed.Λhost .* ζ)) ≈
+          original rtol = 10 * tolerance(T)
+
+    # A diagonal core needs no rotation: U is kept exactly.
+    s = B.to(rnd(rng, T, n))
+    # every part on one device
+    q1 = Quadratic{T}(n; D = B.to(ones(real(T), n)),
+                      lowRank = LowRank(s, T(2), 3))
+    @test Array(only(Quadratics._compress(q1, 100 * ε(T)).groups).U) ==
+          reshape(Array(s), :, 1)
+end
+
+# =============================================================================
+# Direct solve
+# =============================================================================
+
+@testset "direct solve against exact references: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(32)
+    n = 8
+    for s in STRUCTURES, trial in 1:2
+        # A = 0 is tested below
+        (s.diagonal || s.rank > 0) || continue
+        # rank-deficient A: singular
+        (!s.diagonal && s.rank < n) && continue
+        q = B.to(randomQuadratic(rng, T, n; s...))
+        A, rhs = exactSystem(q)
+        λexact = hermitianEigen(JuliaBackend(), A)[1]
+        condition = Float64(maximum(abs, λexact) / minimum(abs, λexact))
+
+        result = solve(q)
+        @test B.name == "CPU" || result.x isa JLArray
+        @test result.x isa AbstractVector && length(result.x) == n
+        @test relativeError(result.x, A \ rhs) <= 1e3 * condition * ε(T)
+        @test result.residual <= 100 * ε(T)
+        @test result.direction === nothing
+        @test result.iterations <= 1 && result.products >= 1
+
+        # Inertia: the exact count, and the status that follows from it.
+        separated = minimum(abs, λexact) > 1e6 * ε(T) * normBound(q)
+        if separated
+            @test result.negativeCount == count(<(0), λexact)
+            @test result.status ===
+                  (result.negativeCount > 0 ? :notConcave : :converged)
+        end
+
+        # Fields of wall sources, as a block and as a vector.
+        Wc = rnd(rng, T, n, 3)
+        fields = solve(q, B.to(Wc))
+        @test size(fields.x) == (n, 3)
+        @test relativeError(fields.x, A \ big.(Wc)) <= 1e3 * condition * ε(T)
+        @test fields.residual <= 100 * ε(T)
+        @test fields.negativeCount == result.negativeCount
+        single = solve(q, B.to(Wc[:, 2]))
+        @test single.x isa AbstractVector
+        @test relativeError(single.x, A \ big.(Wc[:, 2])) <=
+              1e3 * condition * ε(T)
+    end
+    q = B.to(randomQuadratic(rng, T, n))
+    @test_throws DimensionMismatch solve(q, B.to(rnd(rng, T, n + 1, 2)))
+end
+
+@testset "direct solve: λₖ → 0, the small set S: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # Diagonal entries from exact zero to 1e-6 next to entries of order one: the
+    # removable singularity of subsetSum.tex. A stays well conditioned because
+    # the factored part couples the small coordinates.
+    rng = Xoshiro(33)
+    n = 10
+    R = real(T)
+    for tiny in (0, 1e-300, 1e-12, 1e-9, 1e-6)
+        d = R.(1 .+ rand(rng, n))
+        d[[2, 7]] .= R(tiny)
+        M = rnd(rng, T, 3, 3)
+        qc = Quadratic{T}(n; b = rnd(rng, T, n), D = Diagonal(d),
+                          lowRank = LowRank(rnd(rng, T, n, 3), rnd(rng, T, 3),
+                                            Hermitian(M * M' + I)))
+        q = B.to(qc)
+        A, rhs = exactSystem(q)
+        λexact = hermitianEigen(JuliaBackend(), A)[1]
+        condition = Float64(λexact[end] / λexact[1])
+        compressed = Quadratics._compress(q, 100 * ε(T))
+        S = Quadratics._partition(compressed, 0,
+                                  DirectSolve(T).smallDiagonal *
+                                  compressed.dMax).S
+        @test length(S) == (tiny <= sqrt(ε(T)) * 2 ? 2 : 0)
+
+        result = solve(q)
+        @test result.status === :converged && result.negativeCount == 0
+        @test relativeError(result.x, A \ rhs) <= 100 * condition * ε(T)
+        Wc = rnd(rng, T, n, 2)
+        @test relativeError(solve(q, B.to(Wc)).x, A \ big.(Wc)) <=
+              100 * condition * ε(T)
+    end
+end
+
+@testset "direct solve: refinement and the small-diagonal threshold" begin
+    # Eliminating a coordinate through dᵢ = 1e-12 amplifies rounding by ~1e12:
+    # without the small set and without refinement the error shows, and the
+    # reported residual shows it too; refinement or the small set removes it.
+    n = 20
+    d = ones(n)
+    d[1] = 1e-12
+    q = Quadratic(n; D = Diagonal(d), lowRank = LowRank(ones(n)))
+    W = [ones(n) randn(Xoshiro(34), n)]
+    reference = exactSystem(q)[1] \ big.(W)
+    plain = solve(q, W;
+                  method = DirectSolve(smallDiagonal = 0, refinementSteps = 0))
+    @test relativeError(plain.x, reference) > 1e-9
+    @test plain.residual > 1e-9
+    refined = solve(q, W;
+                    method = DirectSolve(smallDiagonal = 0,
+                                         refinementSteps = 3))
+    @test relativeError(refined.x, reference) <= 1e-14
+    @test refined.iterations >= 1
+    @test relativeError(solve(q, W).x, reference) <= 1e-14
+    # smallDiagonal = Inf: every coordinate in the small system (dense bordered
+    # solve).
+    @test relativeError(solve(q, W;
+                              method = DirectSolve(smallDiagonal = Inf)).x,
+                        reference) <= 1e-14
+    # Where elimination fails outright (d₁ = 1e-300, no small set), the
+    # certificate says so rather than reporting a converged solve.
+    d[1] = 1e-300
+    q = Quadratic(n; D = Diagonal(d), lowRank = LowRank(ones(n)))
+    broken = solve(q, W; method = DirectSolve(smallDiagonal = 0))
+    @test broken.residual > 1e-3 || broken.status === :singular
+    @test solve(q, W).residual <= 1e-15
+end
+
+@testset "direct solve: subset sum, level zero ($(B.name))" for B in BACKENDS
+    # The closed form of subsetSum.tex: x⊛ = ½ + (v − h)/(1 + v_λ)·[λ]⁻¹s and
+    # D = a_λ/4 − (v − h)²/(1 + v_λ), evaluated in BigFloat.
+    rng = Xoshiro(35)
+    n = 40
+    for κ in (0.25, 1.0), trial in 1:3
+        s = Float64.(rand(rng, 1:2^round(Int, κ * n), n))
+        # off the partition, so D ≠ a_λ/4
+        v = floor(sum(s) / 2) + trial
+        λ = exp10.(rand(rng, -3:0.5:3)) .* (0.5 .+ rand(rng, n))
+        q = B.to(subsetSumLagrangian(s, v, λ))
+        result = solve(q)
+        @test result.status === :converged && result.negativeCount == 0
+        sb, λb, vb = big.(s), big.(λ), big(v)
+        h = sum(sb) / 2
+        vλ = sum(sb .^ 2 ./ λb)
+        xClosed = (vb - h) / (1 + vλ) .* sb ./ λb .+ big(1) / 2
+        x = Array(result.x)
+        @test maximum(abs.(big.(x) .- xClosed) ./ (abs.(xClosed) .+ 1)) <=
+              10 * eps()
+        # The dual value. Evaluating q at a point stored in Float64 costs
+        # (sᵀδx)² with |δxᵢ| ≲ ε|xᵢ|, which at κ = 1 is far above ε·D; the
+        # bound says so explicitly.
+        dual = sum(λb) / 4 - (vb - h)^2 / (1 + vλ)
+        δζ = 4 * eps() * (sum(abs.(s .* x)) + abs(v))
+        ζ = Float64((h - vb) / (1 + vλ))
+        @test abs(evaluate(q, result.x) - dual) <=
+              2 * abs(ζ) * δζ + δζ^2 + 1e-13 * (abs(dual) + sum(λ))
+    end
+
+    # The negative branch: s = (10, 1), v = 5, λ = (−80, 8) is positive definite
+    # with one negative multiplier and certifies D = −16 = P_Σ.
+    q = B.to(subsetSumLagrangian([10.0, 1.0], 5.0, [-80.0, 8.0]))
+    result = solve(q)
+    @test result.status === :converged && result.negativeCount == 0
+    @test Array(result.x) ≈ [0.0, 1.0] atol = 1e-15
+    @test evaluate(q, result.x) ≈ -16 rtol = 1e-15
+
+    # λₖ = 0 exactly with the others positive: inside the feasible domain, and
+    # x⊛ is the limit (½ + (v − h)/sₖ at k, ½ elsewhere).
+    s, v = [3.0, 5.0, 7.0, 11.0], 9.0
+    q = B.to(subsetSumLagrangian(s, v, [0.0, 2.0, 1.0, 4.0]))
+    result = solve(q)
+    @test result.status === :converged && result.negativeCount == 0
+    @test Array(result.x) ≈
+          [0.5 + (v - sum(s) / 2) / s[1], 0.5, 0.5, 0.5] rtol = 1e-15
+    @test evaluate(q, result.x) ≈ 7 / 4 rtol = 1e-15                # a_λ/4
+end
+
+@testset "direct solve: status and edge cases" begin
+    # A = 0: singular, and the solve reports it instead of throwing.
+    result = solve(Quadratic(3; b = [1.0, 2.0, 3.0]))
+    @test result.status === :singular &&
+          all(isnan, result.x) &&
+          result.residual == Inf
+    # A rank-deficient factored part without a diagonal is singular too.
+    @test solve(Quadratic(4; b = ones(4),
+                          lowRank = LowRank(randn(Xoshiro(36), 4, 2),
+                                            [1.0 0; 0 1]))).status === :singular
+    # n = 1, positive and negative.
+    @test solve(Quadratic(1; b = [2.0], D = [4.0])).x ≈ [0.5]
+    @test solve(Quadratic(1; b = [2.0], D = [-4.0])).status === :notConcave
+    # A diagonal-only quadratic needs no small system.
+    q = Quadratic(4; b = [1.0, 2, 3, 4], D = [1.0, 2, -4, 8])
+    result = solve(q)
+    @test result.x ≈ [1.0, 1, -0.75, 0.5] &&
+          result.negativeCount == 1 &&
+          result.status === :notConcave
+    # Singular to the tolerance: an eigenvalue within singularTolerance·max|dᵢ|
+    # of zero.
+    q = Quadratic(3; b = ones(3), D = [1.0, 1.0, 1e-17],
+                  lowRank = LowRank([1.0, 1.0, 0.0]))
+    @test solve(q).status === :singular
+    @test solve(q; method = DirectSolve(singularTolerance = 0)).status ===
+          :converged
+end
+
+# =============================================================================
+# Direct eigenvalue method
+# =============================================================================
+
+@testset "direct definiteCheck against exact references: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(40)
+    n = 8
+    for s in STRUCTURES, trial in 1:2
+        (s.diagonal || s.rank > 0) || continue
+        q = B.to(randomQuadratic(rng, T, n; s...))
+        values, vectors = exactEigen(q)
+        result = definiteCheck(q)
+        @test result.status === :converged
+        @test result.λ isa real(T)
+        @test B.name == "CPU" || result.w isa JLArray
+        @test abs(result.λ - values[1]) <= 1e3 * ε(T) * normBound(q)
+        @test norm(Array(result.w)) ≈ 1 rtol = 10 * ε(T)
+        @test result.residual <= 1e3 * ε(T)
+        if minimum(abs, values) > 1e6 * ε(T) * normBound(q)
+            @test result.negativeCount == count(<(0), values)
+        end
+        # The eigenvector, where the eigenvalue is well separated.
+        if values[2] - values[1] > 1e-3 * normBound(q)
+            @test abs(dot(big.(Array(result.w)), vectors[:, 1])) ≈ 1 rtol =
+                1e3 * ε(T) * normBound(q) / Float64(values[2] - values[1])
+        end
+    end
+end
+
+@testset "direct definiteCheck: structured families \
+          ($T)" for T in (Float64, ComplexF64)
+    # The dense families of test_linalg.jl as quadratics with U = I, so that
+    # A = D + C is the family matrix: an indefinite or singular full-rank core.
+    for family in FAMILIES, n in (1, 2, 12)
+        H = structuredMatrix(family, Xoshiro(41), T, n)
+        d = real.(diag(H))
+        q = Quadratic{T}(n; D = Diagonal(d),
+                         lowRank = LowRank(Matrix{T}(I, n, n),
+                                           Hermitian(H - Diagonal(d))))
+        values = eigvals(Hermitian(H))
+        result = definiteCheck(q)
+        @test abs(result.λ - values[1]) <= 100n * ε(T) * opnorm(H)
+        @test result.negativeCount ==
+              count(<(-100n * ε(T) * opnorm(H)), values) ||
+              any(v -> abs(v) <= 100n * ε(T) * opnorm(H), values)
+        @test result.residual <= 100n * ε(T)
+        rhs = randn(Xoshiro(42), T, n)
+        x = solve(q, rhs)
+        if values[1] / values[end] > 1e-8
+            @test x.x ≈ H \ rhs rtol = 100 * n * values[end] / values[1] * ε(T)
+        end
+    end
+end
+
+@testset "direct definiteCheck: trivial structures" begin
+    # No factored part: λ = min dᵢ with a coordinate vector.
+    result = definiteCheck(Quadratic(4; D = [3.0, -1.0, 2.0, 5.0]))
+    @test result.λ == -1 &&
+          result.w == [0, 1, 0, 0] &&
+          result.negativeCount == 1 &&
+          result.residual == 0
+    # No diagonal: A = UΛUᴴ of rank 2 < n has the eigenvalue 0 (positive core)
+    # ...
+    U = randn(Xoshiro(43), 6, 2)
+    result = definiteCheck(Quadratic(6; lowRank = LowRank(U, [2.0 0; 0 1])))
+    @test result.λ == 0 && result.negativeCount == 0 && result.residual <= 1e-15
+    # orthogonal to the range of U
+    @test norm(U' * result.w) <= 1e-14
+    # ... or a negative one (indefinite core).
+    q = Quadratic(6; lowRank = LowRank(U, [2.0 0; 0 -1]))
+    result = definiteCheck(q)
+    @test result.λ ≈ eigvals(Symmetric(U * [2.0 0; 0 -1] * U'))[1] rtol = 1e-14
+    @test result.negativeCount == 1 && result.residual <= 1e-15
+    # Full rank without a diagonal (r ≥ n).
+    M = randn(Xoshiro(44), 3, 3)
+    q = Quadratic(3; lowRank = LowRank(Matrix(1.0I, 3, 3), Hermitian(M + M')))
+    @test definiteCheck(q).λ ≈ eigvals(Hermitian(M + M'))[1] rtol = 1e-14
+    @test_throws ArgumentError definiteCheck(Quadratic(0; c = 1))
+end
+
+@testset "direct definiteCheck: graded problems keep relative accuracy" begin
+    # Subset sum at κ = 1: ‖ssᵀ‖ ≈ 2⁸⁴ against multipliers from 1e-6 to 1e6. A
+    # dense eigensolver resolves λ_min only to ε‖A‖ ≈ 1e9; the inertia counts
+    # resolve it to relative precision, and the eigenvector componentwise.
+    rng = Xoshiro(45)
+    n = 40
+    s = Float64.(rand(rng, 1:2^40, n))
+    v = floor(sum(s) / 2)
+    for scale in (1e6, 1.0, 1e-6)
+        λ = scale .* (0.5 .+ rand(rng, n))
+        q = subsetSumLagrangian(s, v, λ)
+        exact = hermitianEigen(JuliaBackend(),
+                               Matrix(Diagonal(big.(λ))) +
+                               big.(s) * big.(s)')[1][1]
+        result = definiteCheck(q)
+        @test abs(result.λ - exact) <= 10 * eps() * exact
+        @test result.iterations <= 60
+        # The exact eigenvector of D + ssᵀ for the eigenvalue σ is ∝ (D − σ)⁻¹s.
+        w = big.(result.w)
+        secular = big.(s) ./ (big.(λ) .- exact)
+        secular .*= sign(dot(secular, w)) / norm(secular)
+        @test maximum(abs.(w .- secular) ./ abs.(secular)) <= 100 * eps()
+    end
+end
+
+@testset "direct definiteCheck: the wall (1 + v_λ⁽ᵏ⁾)λₖ \
+          + sₖ² = 0 ($(B.name))" for B in BACKENDS
+    # On the negative branch the wall is at λ₁ = −s₁²/(1 + v_λ⁽¹⁾), with v_λ⁽¹⁾
+    # the sum Σⱼ sⱼ²/λⱼ without its first term (subsetSum.tex). The count
+    # changes exactly there, and λ_min changes sign.
+    s = [10.0, 1.0, 3.0, 7.0]
+    λ = [NaN, 8.0, 2.0, 5.0]
+    vλ⁽¹⁾ = sum(s[2:end] .^ 2 ./ λ[2:end])
+    wall = -s[1]^2 / (1 + vλ⁽¹⁾)
+    for δ in (1e-3, 1e-8, 1e-11, -1e-11, -1e-8, -1e-3)
+        # δ > 0 inside the domain
+        λ[1] = wall * (1 - δ)
+        q = B.to(subsetSumLagrangian(s, 5.0, λ))
+        exact = exactEigen(q)[1][1]
+        result = definiteCheck(q)
+        @test result.negativeCount == (δ > 0 ? 0 : 1)
+        @test sign(result.λ) == sign(δ)
+        @test abs(result.λ - exact) <=
+              10 * eps() * max(abs(exact), maximum(abs, λ))
+        @test solve(q).status === (δ > 0 ? :converged : :notConcave)
+    end
+    # at the wall, to rounding
+    λ[1] = wall * (1 - 1e-16)
+    @test solve(B.to(subsetSumLagrangian(s, 5.0, λ))).status === :singular
+end
+
+# =============================================================================
+# Conjugate gradients
+# =============================================================================
+
+@testset "conjugate gradients: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # CG in BigFloat: see the next testset
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    rng = Xoshiro(50)
+    n = 12
+    q = B.to(definiteQuadratic(rng, T, n))
+    direct = solve(q)
+    A, rhs = exactSystem(q)
+    values = hermitianEigen(JuliaBackend(), A)[1]
+    condition = Float64(values[end] / values[1])
+    for preconditioner in (:none, :diagonal)
+        method = ConjugateGradient(T; preconditioner)
+        result = solve(q; method)
+        @test result.status === :converged
+        @test result.negativeCount === nothing && result.direction === nothing
+        @test B.name == "CPU" || result.x isa JLArray
+        @test relativeError(result.x, A \ rhs) <=
+              10 * condition * method.tolerance
+        @test result.residual <= 10 * method.tolerance
+        # one column, plus the final residual
+        @test result.products == result.iterations + 1
+
+        Wc = rnd(rng, T, n, 3)
+        # a zero column is solved exactly
+        Wc[:, 2] .= 0
+        fields = solve(q, B.to(Wc); method)
+        @test fields.status === :converged
+        @test all(iszero, Array(fields.x)[:, 2])
+        @test relativeError(fields.x, A \ big.(Wc)) <=
+              10 * condition * method.tolerance
+        @test fields.products == 3 * (fields.iterations + 1)
+    end
+    # With |D| preconditioning, A = D + (rank r), D ≻ 0, converges in about r +
+    # 1 steps.
+    @test solve(q; method = ConjugateGradient(T; preconditioner = :diagonal)
+                ).iterations <= 2 + 2
+
+    # Indefinite: negative curvature, with a direction of negative Rayleigh
+    # quotient.
+    M = rnd(rng, T, 2, 2)
+    qi = B.to(Quadratic{T}(n; b = rnd(rng, T, n),
+                           D = Diagonal(real(T).(0.1 .+ rand(rng, n))),
+                           lowRank = LowRank(rnd(rng, T, n, 2),
+                                             Hermitian(-M * M' - I))))
+    result = solve(qi; method = ConjugateGradient(T; preconditioner = :none))
+    @test result.status === :negativeCurvature
+    @test norm(Array(result.direction)) ≈ 1 rtol = 10 * ε(T)
+    @test B.name == "CPU" || result.direction isa JLArray
+    @test rayleigh(qi, result.direction) <= 100 * ε(T) * normBound(qi)
+    # the direct method agrees
+    @test solve(qi).status === :notConcave
+
+    # Out of iterations: ambiguous.
+    result = solve(q;
+                   method = ConjugateGradient(T; preconditioner = :none,
+                                              maxIterations = 2))
+    @test result.status === :maxIterations && result.iterations == 2
+end
+
+@testset "conjugate gradients in BigFloat" begin
+    rng = Xoshiro(51)
+    q = definiteQuadratic(rng, BigFloat, 6)
+    method = ConjugateGradient(BigFloat; preconditioner = :none)
+    @test method.tolerance < 1e-40
+    result = solve(q; method)
+    @test result.status === :converged
+    @test solve(q).x ≈ result.x rtol = 1e-40
+end
+
+# =============================================================================
+# Iterative eigenvalue methods
+# =============================================================================
+
+# A quadratic with a moderate spectrum (bottom gaps not tiny against ‖A‖), on
+# which every iterative method converges in a modest number of products.
+function moderateQuadratic(rng, T, n)
+    M = rnd(rng, T, 2, 2)
+    d = real(T).(range(1, 3; length = n)) .+ real(T).(0.01 .* rand(rng, n))
+    return Quadratic{T}(n; D = Diagonal(d),
+                        lowRank = LowRank(rnd(rng, T, n, 2) ./ sqrt(n),
+                                          Hermitian(M + M')))
+end
+
+const ITERATIVE_METHODS = [
+    ("Lanczos, none", T -> PreconditionedLanczos(T; preconditioner = :none)),
+    ("Lanczos, diagonal", T -> PreconditionedLanczos(T)),
+    ("Lanczos, one column", T -> PreconditionedLanczos(T; blockSize = 1)),
+]
+
+@testset "iterative definiteCheck against direct: \
+          $(B.name), $T, $name" for B in BACKENDS,
+                                    T in B.eltypes,
+                                    (name, makeMethod) in ITERATIVE_METHODS
+    # see the Double64 testset
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    rng = Xoshiro(60)
+    n = 24
+    q = B.to(moderateQuadratic(rng, T, n))
+    direct = definiteCheck(q)
+    method = makeMethod(T)
+    result = definiteCheck(q; method)
+    @test result.status === :converged
+    @test result.negativeCount === nothing
+    @test B.name == "CPU" || result.w isa JLArray
+    # Ritz values lie above λ_min, by at most the residual.
+    @test -100 * ε(T) * normBound(q) <=
+          result.λ - direct.λ <=
+          10 * method.tolerance * normBound(q)
+    @test result.residual <= 10 * method.tolerance
+    @test norm(Array(result.w)) ≈ 1 rtol = 100 * ε(T)
+    @test result.products > result.iterations
+end
+
+@testset "iterative definiteCheck: clustered \
+          bottom spectrum and warm starts" begin
+    # A cluster of K + 1 = 3 eigenvalues within 1e-9 at the bottom, as near the
+    # optimum where the fields settle into the null space of A_λ.
+    rng = Xoshiro(61)
+    n = 60
+    d = vcat(1 .+ 1e-9 .* rand(rng, 3), 2 .+ rand(rng, n - 3))
+    U = randn(rng, n, 2) .* vcat(zeros(3), ones(n - 3)) ./ sqrt(n)
+    q = Quadratic(n; D = Diagonal(d), lowRank = LowRank(U, [1.0 0; 0 2.0]))
+    direct = definiteCheck(q)
+    @test direct.λ ≈ minimum(d) rtol = 1e-15
+    # a perturbed cluster basis
+    warm = vcat(Matrix(1.0I, 3, 3), 1e-3 .* randn(rng, n - 3, 3))
+    for method in (PreconditionedLanczos(),
+                   PreconditionedLanczos(; preconditioner = :none))
+        cold = definiteCheck(q; method)
+        hot = definiteCheck(q; method, warmStart = warm)
+        @test cold.status === :converged && hot.status === :converged
+        @test abs(hot.λ - direct.λ) <= 10 * method.tolerance * normBound(q)
+        # The warm start helps: fewer products, or (when both need the same
+        # number of outer iterations) a smaller residual.
+        @test hot.products < cold.products ||
+              (hot.products == cold.products && hot.residual < cold.residual)
+        # The eigenvector lies in the cluster.
+        @test norm(hot.w[4:end]) <=
+              10 * method.tolerance * normBound(q) / (2 - 1)
+    end
+    # A warm start with more columns than the block is reduced by Rayleigh–Ritz.
+    result = definiteCheck(q; method = PreconditionedLanczos(; blockSize = 2),
+                           warmStart = hcat(warm, randn(rng, n, 4)))
+    @test result.status === :converged && abs(result.λ - direct.λ) <= 1e-9
+    @test_throws DimensionMismatch definiteCheck(
+        q; method = PreconditionedLanczos(), warmStart = randn(n + 1, 2))
+end
+
+@testset "iterative definiteCheck: indefinite, \
+          small and high-precision problems" begin
+    rng = Xoshiro(62)
+    # An indefinite A: the minimum eigenvalue is negative.
+    M = randn(rng, 3, 3)
+    q = Quadratic(30; D = Diagonal(1 .+ rand(rng, 30)),
+                  lowRank = LowRank(randn(rng, 30, 3), Hermitian(M + M')))
+    direct = definiteCheck(q)
+    @test direct.negativeCount >= 1
+    for method in (PreconditionedLanczos(),
+                   PreconditionedLanczos(; preconditioner = :none))
+        @test definiteCheck(q; method).λ ≈ direct.λ rtol = 1e-9
+    end
+    # n smaller than the block.
+    q = Quadratic(2; D = [1.0, 3.0], lowRank = LowRank([1.0, 1.0]))
+    for method in
+        (PreconditionedLanczos(), PreconditionedLanczos(; blockSize = 1))
+        @test definiteCheck(q; method).λ ≈ (6 - sqrt(8)) / 2 rtol = 1e-12
+    end
+    # Double64: converges to its own (much smaller) default tolerance.
+    q = moderateQuadratic(rng, Double64, 16)
+    method = PreconditionedLanczos(Double64)
+    result = definiteCheck(q; method)
+    @test result.status === :converged && method.tolerance < 1e-20
+    @test abs(result.λ - definiteCheck(q).λ) <=
+          10 * method.tolerance * normBound(q)
+    # Out of iterations.
+    result = definiteCheck(
+        moderateQuadratic(rng, Float64, 40);
+        method = PreconditionedLanczos(;
+            maxIterations = 1, preconditioner = :none))
+    @test result.status === :maxIterations && result.iterations == 1
+end
+
+# Structured families of quadratics A = D + UCUᴴ, including the hard ones for
+# product-based methods: isolated outliers far above a finely spaced bottom, a
+# diagonal spanning eight orders, A_λ.
+function familyQuadratic(name, rng, n)
+    # D in [1, 2], rank 3 with ‖UCUᴴ‖ ≈ 2000
+    if name == :outliers
+        M = randn(rng, 3, 3)
+        return Quadratic(n; D = Diagonal(1 .+ rand(rng, n)),
+                         lowRank = LowRank(randn(rng, n, 3), M * M'))
+    elseif name == :psdWall
+        return Quadratic(n; D = Diagonal(exp10.(range(0, -8; length = n))),
+                         lowRank = LowRank(randn(rng, n, 2), [1.0 0; 0 1]))
+    elseif name == :repeated
+        return Quadratic(n; D = Diagonal([i <= n ÷ 2 ? 1.0 : 2.0 for i in 1:n]),
+                         lowRank = LowRank(randn(rng, n, 2), [1.0 0; 0 1]))
+    elseif name == :indefinite
+        M = randn(rng, 3, 3)
+        return Quadratic(n; D = Diagonal(randn(rng, n)),
+                         lowRank = LowRank(randn(rng, n, 3), M + M'))
+    elseif name == :lagrangian
+        return subsetSumLagrangian(Float64.(rand(rng, 1:(2^10), n)), 0.0,
+                                   0.1 .+ rand(rng, n))
+    end
+end
+
+@testset "preconditioned Lanczos: reliability" begin
+    method = PreconditionedLanczos()
+    agrees(q, result) = result.status === :converged &&
+                        abs(result.λ - definiteCheck(q).λ) <=
+                        10 * method.tolerance * normBound(q)
+    # Every family, several seeds and sizes: it finds λ_min itself, not just an
+    # eigenvalue.
+    for family in (:outliers, :psdWall, :repeated, :indefinite, :lagrangian),
+        n in (50, 200), seed in 1:3
+        q = familyQuadratic(family, Xoshiro(seed), n)
+        result = definiteCheck(q; method)
+        @test agrees(q, result)
+        @test result.products <= 150
+    end
+
+    # Subset sum: the preconditioned operator is sign(Λ − σ) + ttᵀ, so every
+    # Lanczos run ends within a few blocks, on both branches and at any κ.
+    for κ in (0.25, 0.5, 1.0), seed in 1:3
+        rng = Xoshiro(seed)
+        n = 40
+        s = Float64.(rand(rng, 1:2^round(Int, κ * n), n))
+        v = floor(sum(s) / 2)
+        for scale in (1e-3, 1.0, 1e3)
+            q = subsetSumLagrangian(s, v, scale .* (0.5 .+ rand(rng, n)))
+            result = definiteCheck(q; method)
+            @test agrees(q, result) && result.products <= 60
+        end
+        λ = 0.5 .+ rand(rng, n)
+        k = rand(rng, 1:n)
+        vλ⁽ᵏ⁾ = sum(s[j]^2 / λ[j] for j in 1:n if j != k)
+        # inside and outside the wall
+        for δ in (0.5, 1e-6, -1e-6, -0.5)
+            λ[k] = -s[k]^2 / (1 + vλ⁽ᵏ⁾) * (1 - δ)
+            q = subsetSumLagrangian(s, v, λ)
+            result = definiteCheck(q; method)
+            @test agrees(q, result)
+            # The sign is resolved wherever |λ_min| exceeds what products with
+            # A can resolve (tolerance·‖A‖; near the wall at κ ≥ 0.5 it does
+            # not, and only the direct method's inertia count decides).
+            if abs(definiteCheck(q).λ) > 10 * method.tolerance * normBound(q)
+                @test (result.λ < 0) == (δ < 0)
+            end
+        end
+    end
+
+    # No lock-in: started exactly on an eigenvector of a higher eigenvalue (the
+    # top of a decoupled cluster, or the second and the top eigenvector of a
+    # coupled problem), with one column per block, it still finds λ_min.
+    for seed in 1:3, width in (1e-9, 1e-3), preconditioner in (:diagonal, :none)
+        rng = Xoshiro(seed)
+        n = 80
+        d = vcat(1 .+ width .* sort(rand(rng, 6)), 2 .+ rand(rng, n - 6))
+        q = Quadratic(n; D = Diagonal(d),
+                      lowRank = LowRank(randn(rng, n, 2) .*
+                                        vcat(zeros(6), ones(n - 6)),
+                                        [1.0 0; 0 3.0]))
+        top = zeros(n)
+        top[6] = 1
+        oneColumn = PreconditionedLanczos(; blockSize = 1, preconditioner)
+        result = definiteCheck(q; method = oneColumn, warmStart = top)
+        @test result.status === :converged &&
+              abs(result.λ - minimum(d)) <=
+              10 * oneColumn.tolerance * normBound(q)
+    end
+    rng = Xoshiro(4)
+    M = randn(rng, 2, 2)
+    q = Quadratic(60; D = Diagonal(1 .+ rand(rng, 60)),
+                  lowRank = LowRank(randn(rng, 60, 2), Hermitian(M + M')))
+    vectors = eigen(Symmetric(-homogeneousMatrix(q)[2:end, 2:end])).vectors
+    for warm in (vectors[:, 2], vectors[:, end])
+        @test agrees(
+            q,
+            definiteCheck(
+                q;
+                method = PreconditionedLanczos(; blockSize = 1),
+                warmStart = warm))
+    end
+    # Started exactly on a higher eigenvector of a subset-sum Lagrangian, the
+    # confirming run found θ₁ ≈ −1, but through a congruence that mapped it to a
+    # decrease below the tolerance, and returned that eigenvalue as converged
+    # (9 of 540 such starts, eigenvectors 5 to 15). Run at σ − resolvable, the
+    # confirming run is an inertia test and finds the eigenvalues below.
+    for (seed, n, k, blockSize) in
+        ((1, 50, 9, 1), (1, 200, 10, 2), (2, 200, 15, 1), (3, 200, 7, 2),
+         (3, 200, 15, 1))
+        qk = familyQuadratic(:lagrangian, Xoshiro(seed), n)
+        warm = eigen(Symmetric(-homogeneousMatrix(qk)[2:end, 2:end])).vectors[:,
+                                                                              k]
+        result = definiteCheck(qk; method = PreconditionedLanczos(; blockSize),
+                               warmStart = warm)
+        @test agrees(qk, result)
+    end
+    # The same mechanism with a floor far below the gaps of a decoupled cluster
+    # (six eigenvalues within 1e-10, smallDiagonal = 1e-14): started on the top
+    # member, the old confirming run returned the fifth.
+    rngCluster = Xoshiro(3)
+    dc = vcat(1 .+ 1e-10 .* sort(rand(rngCluster, 6)),
+              2 .+ rand(rngCluster, 74))
+    qc = Quadratic(80; D = Diagonal(dc),
+                   lowRank = LowRank(randn(rngCluster, 80, 2) .*
+                                     vcat(zeros(6), ones(74)), [1.0 0; 0 3.0]))
+    top = zeros(80)
+    top[6] = 1
+    for blockSize in (1, 2)
+        tinyFloor = PreconditionedLanczos(; tolerance = 1e-14,
+                                          smallDiagonal = 1e-14, blockSize)
+        result = definiteCheck(qc; method = tinyFloor, warmStart = top)
+        @test result.status === :converged &&
+              abs(result.λ - minimum(dc)) <= 1000 * eps() * normBound(qc)
+    end
+    # An exactly repeated minimum, zero diagonal entries, and no diagonal at
+    # all.
+    d = vcat(fill(0.5, 3), 1 .+ rand(rng, 57))
+    q = Quadratic(60; D = Diagonal(d),
+                  lowRank = LowRank(randn(rng, 60, 3) .*
+                                    vcat(zeros(3), ones(57)),
+                                    Matrix(1.0I, 3, 3)))
+    @test definiteCheck(q; method = PreconditionedLanczos(; blockSize = 1)).λ ≈
+          0.5 rtol = 1e-9
+    d[1:5] .= 0
+    q = Quadratic(60; D = Diagonal(d),
+                  lowRank = LowRank(randn(rng, 60, 2), [1.0 0; 0 1]))
+    @test agrees(q, definiteCheck(q; method))
+    q = Quadratic(
+        60;
+        lowRank = LowRank(
+            randn(rng, 60, 4), Hermitian(M[[1, 2, 1, 2], [1, 2, 2, 1]] + I)))
+    @test agrees(q, definiteCheck(q; method))
+
+    # A tolerance below rounding: the runs stop decreasing the shift, or move
+    # it by rounding noise, and without the no-decrease rule the loop restarts
+    # until maxIterations (it did: 200 iterations). It must stop early instead,
+    # at λ_min to rounding, and say the tolerance was out of reach.
+    rng = Xoshiro(1)
+    s = Float64.(rand(rng, 1:2^20, 40))
+    graded = subsetSumLagrangian(s, floor(sum(s) / 2), 0.5 .+ rand(rng, 40))
+    M = randn(rng, 3, 3)
+    outliers = Quadratic(60; D = Diagonal(1 .+ rand(rng, 60)),
+                         lowRank = LowRank(randn(rng, 60, 3), M * M'))
+    for q in (graded, outliers)
+        unreachable = PreconditionedLanczos(; tolerance = 1e-18)
+        result = definiteCheck(q; method = unreachable)
+        @test result.status === :stagnated && result.iterations <= 30
+        @test result.residual > unreachable.tolerance
+        @test abs(result.λ - definiteCheck(q).λ) <= 100 * eps() * normBound(q)
+    end
+    # The rule must not fire early on a graded problem, whose shift moves by
+    # less than ε‖A‖ per run while the vector still improves: 1e-16 is
+    # reachable.
+    result = definiteCheck(graded;
+                           method = PreconditionedLanczos(; tolerance = 1e-16))
+    @test result.status === :converged && result.residual <= 1e-16
+
+    # λ is the Rayleigh quotient of w, to the rounding of one product with A.
+    # Uᴴw is computed to about ε|U|ᴴ|w|, and that error enters the quotient
+    # once against Uᴴw and once against itself, so the scale is
+    # |w|ᴴ|D||w| + ‖C‖‖|U|ᴴ|w|‖(‖Uᴴw‖ + ε‖|U|ᴴ|w|‖); near the wall of a graded
+    # problem Uᴴw is small, and the scale is far below ε‖A‖. The last shift,
+    # reported before, is computed through the Krylov basis and was off the
+    # quotient of its own vector by up to 4e-4 here.
+    Mc = randn(rng, ComplexF64, 3, 3)
+    complexOutliers = Quadratic{ComplexF64}(60;
+                                            D = Diagonal(1 .+ rand(rng, 60)),
+                                            lowRank = LowRank(randn(rng,
+                                                                    ComplexF64,
+                                                                    60, 3),
+                                                              Hermitian(Mc *
+                                                                        Mc')))
+    rngWide = Xoshiro(4)                       # weights up to 2⁴⁰ (κ = 1)
+    s = Float64.(rand(rngWide, 1:2^40, 40))
+    rand(rngWide, 40)
+    wide = subsetSumLagrangian(s, floor(sum(s) / 2), 0.5 .+ rand(rngWide, 40))
+    for q in (graded, wide, outliers, complexOutliers),
+        tolerance in (1e-18, 1e-16, 1e-12, ε(eltype(q))^(2 / 3))
+        result = definiteCheck(q;
+                               method = PreconditionedLanczos(eltype(q);
+                                                              tolerance))
+        w = result.w
+        group = only(q.lowRank)
+        absUw = abs.(group.U)' * abs.(w)
+        scale = sum(abs.(q.D.diag) .* abs2.(w)) +
+                opnorm(Array(group.C)) *
+                norm(absUw) *
+                (norm(group.U' * w) + ε(eltype(q)) * norm(absUw))
+        @test abs(result.λ - rayleigh(q, w)) <= 10 * ε(eltype(q)) * scale
+        # The status agrees with the residual it reports: a confirmed fixed
+        # point is :stagnated only if its final residual misses the tolerance
+        # (`wide` at 1e-18 used to report :stagnated with a residual of
+        # 1.7e-26).
+        @test result.status in (:converged, :stagnated)
+        @test (result.status === :converged) == (result.residual <= tolerance)
+        @test abs(result.λ - definiteCheck(q).λ) <=
+              max(10 * tolerance, 100 * ε(eltype(q))) * normBound(q)
+    end
+
+    # A = 0 stored with a zero diagonal: the floor of M_σ falls back to 1
+    # (it was 0, which made M_σ^(−1/2) infinite and the run empty).
+    for q in (Quadratic(3; D = Diagonal(zeros(3))),
+              Quadratic(4; D = Diagonal(zeros(4)),
+                        lowRank = LowRank(randn(rng, 4, 1), zeros(1, 1))))
+        result = definiteCheck(q; method)
+        @test result.status === :converged &&
+              result.λ == 0 &&
+              result.residual == 0
+    end
+end
+
+@testset "preconditioned Lanczos on the device: \
+          $T" for T in (Float64, ComplexF64)
+    rng = Xoshiro(63)
+    M = rnd(rng, T, 3, 3)
+    qc = Quadratic{T}(60; D = Diagonal(1 .+ rand(rng, 60)),
+                      lowRank = LowRank(rnd(rng, T, 60, 3), Hermitian(M * M')))
+    q = adapt(JLArray, qc)
+    result = definiteCheck(q; method = PreconditionedLanczos(T))
+    @test result.w isa JLArray && result.status === :converged
+    @test abs(result.λ - definiteCheck(qc).λ) <=
+          10 * PreconditionedLanczos(T).tolerance * normBound(qc)
+end
+
+# =============================================================================
+# Methods, results and certificates
+# =============================================================================
+
+@testset "method objects" begin
+    # Defaults follow the precision, and every tolerance is a visible field.
+    @test DirectSolve(BigFloat).smallDiagonal <
+          DirectSolve(Double64).smallDiagonal <
+          DirectSolve().smallDiagonal
+    @test DirectEigen(Double64).tolerance ≈ 4 * eps(Double64)
+    @test ConjugateGradient().tolerance ≈ eps()^(2 / 3)
+    @test DirectSolve(; smallDiagonal = 0.5).smallDiagonal == 0.5
+    @test_throws ArgumentError DirectSolve(; smallDiagonal = -1)
+    @test_throws ArgumentError DirectEigen(; inverseIterations = -1)
+    @test_throws ArgumentError ConjugateGradient(; preconditioner = :ilu)
+    @test PreconditionedLanczos(Double64).tolerance <
+          PreconditionedLanczos().tolerance
+    @test PreconditionedLanczos().preconditioner === :diagonal &&
+          PreconditionedLanczos().blockSize == 2
+    @test_throws ArgumentError PreconditionedLanczos(; blockSize = 0)
+    @test_throws ArgumentError PreconditionedLanczos(; blockSize = 4,
+                                                     krylovDimension = 6)
+    @test_throws ArgumentError PreconditionedLanczos(; preconditioner = :ilu)
+    @test_throws ArgumentError PreconditionedLanczos(; innerTolerance = -1)
+end
+
+@testset "certificates are consistent" begin
+    rng = Xoshiro(80)
+    q = definiteQuadratic(rng, Float64, 10)
+    A, rhs = exactSystem(q)
+    # The reported residual is the normwise backward error, recomputed exactly.
+    for method in (DirectSolve(), ConjugateGradient(; preconditioner = :none))
+        result = solve(q; method)
+        xb = big.(result.x)
+        backward = Float64(norm(A * xb - rhs) /
+                           (normBound(q) * norm(xb) + norm(rhs)))
+        @test result.residual ≈ backward rtol = 0.5 atol = 10 * eps()
+    end
+    # ‖Aw − λw‖/‖A‖ for the eigenpair, recomputed exactly.
+    for method in (DirectEigen(), PreconditionedLanczos(),
+                   PreconditionedLanczos(; preconditioner = :none))
+        result = definiteCheck(q; method)
+        wb = big.(result.w)
+        @test result.residual ≈
+              Float64(norm(A * wb - result.λ * wb) /
+                      normBound(q)) rtol = 0.5 atol = 10 * eps()
+    end
+    @test occursin("status = :converged", sprint(show, solve(q)))
+    @test occursin("negativeCount = 0", sprint(show, definiteCheck(q)))
+    @test occursin(
+        "direction found",
+        sprint(
+            show,
+            solve(-q; method = ConjugateGradient(; preconditioner = :none))))
+end
+
+@testset "high-precision tiers: every operation once \
+          ($T)" for T in (EXTENDED ? () : (BigFloat, Complex{BigFloat}))
+    # The default tier runs the batteries above in Float64, ComplexF64 and
+    # Double64; this covers BigFloat once per operation (Complex{Double64} meets
+    # the new code in test_pointwise.jl; the extended tier runs the batteries in
+    # all of them).
+    rng = Xoshiro(90)
+    n = 6
+    q = randomQuadratic(rng, T, n)
+    Q = homogeneousMatrix(q)
+    x, Y = rnd(rng, T, n), rnd(rng, T, n, 2)
+    x̂, F = dense(lift(x)), dense(lift(x, Y))
+    @test agree(evaluate(q, x), real(dot(x̂, Q * x̂)), norm(Q) * norm(x̂)^2, T)
+    @test agree(pair(q, x, Y), real(tr(Q * F * F')), norm(Q) * norm(F)^2, T)
+    @test dense(hMul(q, lift(x, Y))) ≈ Q * F rtol = tolerance(T)
+    @test applyA(q, Y) ≈ -Q[2:end, 2:end] * Y rtol = tolerance(T)
+    p = randomQuadratic(rng, T, n)
+    @test agree(traceInner(q, p), real(tr(Q * homogeneousMatrix(p))),
+                norm(Q) * norm(homogeneousMatrix(p)), T)
+    @test homogeneousMatrix(weightedSum([0.5, -2], [q, p])) ≈
+          0.5 * Q - 2 * homogeneousMatrix(p) rtol = tolerance(T)
+    definite = definiteQuadratic(rng, T, n)
+    A, rhs = exactSystem(definite)
+    @test relativeError(solve(definite).x, A \ rhs) <= 1e5 * ε(T)
+    @test abs(definiteCheck(definite).λ - exactEigen(definite)[1][1]) <=
+          1e3 * ε(T) * normBound(definite)
+end
+
+@testset "non-finite data: the direct methods refuse it" begin
+    # A NaN in D made DirectEigen's bracket widening loop forever.
+    for bad in (NaN, Inf)
+        q = Quadratic(3; b = ones(3), D = [1.0, bad, 2.0],
+                      lowRank = LowRank(ones(3)))
+        @test_throws ArgumentError definiteCheck(q)
+        @test_throws ArgumentError definiteCheck(q; method = InertiaCount())
+        @test_throws ArgumentError solve(q)
+        coupled = Quadratic(4; D = [1.0, bad, 2.0, 1.0], blockSizes = [2, 2],
+                            couplings = PointwiseCoupling(1, 2, [0.1, 0.1]))
+        @test_throws ArgumentError definiteCheck(coupled)
+    end
+end
+
+@testset "PreconditionedLanczos keeps a Float32 problem in Float32" begin
+    # Its tolerance (a Float64 field) had promoted the confirming runs, and
+    # in some instances the returned λ, w and bracket, to Float64.
+    rng = Xoshiro(612)
+    for _ in 1:40
+        n = 30
+        q = Quadratic{Float32}(n; D = 0.1f0 .+ rand(rng, Float32, n),
+                               lowRank = LowRank(randn(rng, Float32, n, 2),
+                                                 zeros(Float32, 2),
+                                                 Matrix{Float32}(I, 2, 2)))
+        result = definiteCheck(q; method = PreconditionedLanczos(Float32))
+        @test result.λ isa Float32 && result.w isa Vector{Float32} &&
+              result.bracket isa Tuple{Float32, Float32}
+        @test result.status === :converged
+    end
+end

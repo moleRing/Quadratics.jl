@@ -1,0 +1,177 @@
+//! C-ABI wrappers around faer, called from `src/linalg/faer.jl`.
+//!
+//! Every matrix is passed as a pointer plus its shape and its row and column
+//! strides in elements, which describes any strided Julia array (column-major
+//! arrays and their views). Transposition is done by the caller by swapping
+//! shape and strides; conjugation is a flag. Each function returns a status
+//! code, and a Rust panic is caught and reported instead of unwinding into
+//! Julia.
+//!
+//! Names follow the repository's camelCase convention rather than Rust's.
+#![allow(non_snake_case)]
+
+use faer::linalg::matmul::matmul;
+use faer::linalg::solvers::Solve;
+use faer::{c32, c64, Accum, MatMut, MatRef, Par, Side};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+/// Status codes, mirrored in `src/linalg/faer.jl`.
+const OK: i32 = 0;
+const NOT_POSITIVE_DEFINITE: i32 = 1;
+const NO_CONVERGENCE: i32 = 2;
+const PANICKED: i32 = -1;
+
+fn guard(f: impl FnOnce() -> i32) -> i32 {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(PANICKED)
+}
+
+macro_rules! bridge {
+    ($T:ty, $R:ty, $fromReal:expr, $realPart:expr,
+     $matmulName:ident, $luName:ident, $llt:ident, $eigName:ident, $lbltName:ident) => {
+        /// dst = alpha * op(lhs) * op(rhs), or dst += … when `accumulate`;
+        /// op conjugates when the matching flag is set. lhs is m × k, rhs is
+        /// k × n and dst is m × n.
+        #[no_mangle]
+        pub unsafe extern "C" fn $matmulName(
+            dst: *mut $T, m: usize, n: usize, dstRowStride: isize, dstColStride: isize,
+            lhs: *const $T, k: usize, lhsRowStride: isize, lhsColStride: isize, conjLhs: bool,
+            rhs: *const $T, rhsRowStride: isize, rhsColStride: isize, conjRhs: bool,
+            alpha: $R, accumulate: bool,
+        ) -> i32 {
+            guard(|| {
+                let dst = MatMut::<$T>::from_raw_parts_mut(dst, m, n, dstRowStride, dstColStride);
+                let lhs = MatRef::<$T>::from_raw_parts(lhs, m, k, lhsRowStride, lhsColStride);
+                let rhs = MatRef::<$T>::from_raw_parts(rhs, k, n, rhsRowStride, rhsColStride);
+                let beta = if accumulate { Accum::Add } else { Accum::Replace };
+                let alpha: $T = ($fromReal)(alpha);
+                match (conjLhs, conjRhs) {
+                    (false, false) => matmul(dst, beta, lhs, rhs, alpha, Par::Seq),
+                    (true, false) => matmul(dst, beta, lhs.conjugate(), rhs, alpha, Par::Seq),
+                    (false, true) => matmul(dst, beta, lhs, rhs.conjugate(), alpha, Par::Seq),
+                    (true, true) => matmul(dst, beta, lhs.conjugate(), rhs.conjugate(), alpha, Par::Seq),
+                }
+                OK
+            })
+        }
+
+        /// rhs = a⁻¹ rhs by LU with partial pivoting; a (n × n) is not modified.
+        #[no_mangle]
+        pub unsafe extern "C" fn $luName(
+            a: *const $T, n: usize, aRowStride: isize, aColStride: isize,
+            rhs: *mut $T, nrhs: usize, rhsRowStride: isize, rhsColStride: isize,
+        ) -> i32 {
+            guard(|| {
+                let a = MatRef::<$T>::from_raw_parts(a, n, n, aRowStride, aColStride);
+                let rhs = MatMut::<$T>::from_raw_parts_mut(rhs, n, nrhs, rhsRowStride, rhsColStride);
+                a.partial_piv_lu().solve_in_place(rhs);
+                OK
+            })
+        }
+
+        /// rhs = a⁻¹ rhs by Cholesky, reading the lower triangle of a.
+        #[no_mangle]
+        pub unsafe extern "C" fn $llt(
+            a: *const $T, n: usize, aRowStride: isize, aColStride: isize,
+            rhs: *mut $T, nrhs: usize, rhsRowStride: isize, rhsColStride: isize,
+        ) -> i32 {
+            guard(|| {
+                let a = MatRef::<$T>::from_raw_parts(a, n, n, aRowStride, aColStride);
+                let rhs = MatMut::<$T>::from_raw_parts_mut(rhs, n, nrhs, rhsRowStride, rhsColStride);
+                match a.llt(Side::Lower) {
+                    Ok(factor) => {
+                        factor.solve_in_place(rhs);
+                        OK
+                    }
+                    Err(_) => NOT_POSITIVE_DEFINITE,
+                }
+            })
+        }
+
+        /// Eigendecomposition of a self-adjoint a (lower triangle read):
+        /// eigenvalues in nondecreasing order into `values` (length n),
+        /// eigenvectors as the columns of `vectors` (n × n).
+        #[no_mangle]
+        pub unsafe extern "C" fn $eigName(
+            a: *const $T, n: usize, aRowStride: isize, aColStride: isize,
+            values: *mut $R,
+            vectors: *mut $T, vectorsRowStride: isize, vectorsColStride: isize,
+        ) -> i32 {
+            guard(|| {
+                let a = MatRef::<$T>::from_raw_parts(a, n, n, aRowStride, aColStride);
+                match a.self_adjoint_eigen(Side::Lower) {
+                    Ok(evd) => {
+                        let s = evd.S().column_vector();
+                        for i in 0..n {
+                            *values.add(i) = ($realPart)(s[i]);
+                        }
+                        let mut v = MatMut::<$T>::from_raw_parts_mut(
+                            vectors, n, n, vectorsRowStride, vectorsColStride);
+                        v.copy_from(evd.U());
+                        OK
+                    }
+                    Err(_) => NO_CONVERGENCE,
+                }
+            })
+        }
+
+        /// Bunch–Kaufman factorization P a Pᵀ = L B Lᴴ of a self-adjoint a
+        /// (lower triangle read), returning only the block diagonal B, which
+        /// is all its inertia needs: its (real) diagonal into `diag` and its
+        /// subdiagonal into `subdiag` (both length n), where a nonzero
+        /// subdiag[i] marks the 2 × 2 block at (i, i + 1).
+        #[no_mangle]
+        pub unsafe extern "C" fn $lbltName(
+            a: *const $T, n: usize, aRowStride: isize, aColStride: isize,
+            diag: *mut $R, subdiag: *mut $T,
+        ) -> i32 {
+            guard(|| {
+                let a = MatRef::<$T>::from_raw_parts(a, n, n, aRowStride, aColStride);
+                let factor = a.lblt(Side::Lower);
+                let d = factor.B_diag().column_vector();
+                let s = factor.B_subdiag().column_vector();
+                for i in 0..n {
+                    *diag.add(i) = ($realPart)(d[i]);
+                    *subdiag.add(i) = s[i];
+                }
+                OK
+            })
+        }
+    };
+}
+
+bridge!(f32, f32, |a: f32| a, |x: f32| x,
+        faerMatmulF32, faerLuSolveF32, faerCholeskySolveF32, faerHermitianEigenF32, faerLbltF32);
+bridge!(f64, f64, |a: f64| a, |x: f64| x,
+        faerMatmulF64, faerLuSolveF64, faerCholeskySolveF64, faerHermitianEigenF64, faerLbltF64);
+bridge!(c32, f32, |a: f32| c32::new(a, 0.0), |x: c32| x.re,
+        faerMatmulC32, faerLuSolveC32, faerCholeskySolveC32, faerHermitianEigenC32, faerLbltC32);
+bridge!(c64, f64, |a: f64| c64::new(a, 0.0), |x: c64| x.re,
+        faerMatmulC64, faerLuSolveC64, faerCholeskySolveC64, faerHermitianEigenC64, faerLbltC64);
+
+/// Approximate minimum degree ordering for the pattern of A + Aᵀ, where A is
+/// n × n in compressed sparse column form: 0-based column pointers (n + 1) and
+/// row indices, sorted within each column. Writes the elimination order to
+/// `perm` (perm[k] is the variable eliminated k-th) and its inverse to
+/// `permInv`. Only the pattern is read, so it serves every element type.
+#[no_mangle]
+pub unsafe extern "C" fn faerAmdOrder(
+    n: usize, colPtr: *const usize, rowIdx: *const usize,
+    perm: *mut usize, permInv: *mut usize,
+) -> i32 {
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::sparse::linalg::amd;
+    use faer::sparse::SymbolicSparseColMatRef;
+    guard(|| {
+        let colPtr = std::slice::from_raw_parts(colPtr, n + 1);
+        let nnz = colPtr[n];
+        let rowIdx = std::slice::from_raw_parts(rowIdx, nnz);
+        let pattern = SymbolicSparseColMatRef::new_checked(n, n, colPtr, None, rowIdx);
+        let perm = std::slice::from_raw_parts_mut(perm, n);
+        let permInv = std::slice::from_raw_parts_mut(permInv, n);
+        let mut memory = MemBuffer::new(amd::order_scratch::<usize>(n, nnz));
+        match amd::order(perm, permInv, pattern, amd::Control::default(), MemStack::new(&mut memory)) {
+            Ok(_) => OK,
+            Err(_) => NO_CONVERGENCE,
+        }
+    })
+}
