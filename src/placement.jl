@@ -272,6 +272,8 @@ end
 
 scale(α::Real, q::Quadratic)::Quadratic = scale!(α, copy(q))
 
+@doc (@doc scale!) scale
+
 # One layout only: quadratics on different layouts combine through place and
 # weightedSum, which say where each block goes.
 Base.:+(q1::Quadratic, q2::Quadratic)::Quadratic =
@@ -313,6 +315,7 @@ _termQuadratic(term::PlacedQuadratic)::Quadratic = term.q
 # The plan of a sum, without merged columns; α, when given, only for the
 # check that there is one weight per term.
 function _sumPlan(α, terms, blockSizes, operation::String)::SumPlan
+    terms = collect(terms)        # a tuple or a generator of terms, too
     isempty(terms) && throw(ArgumentError("need at least one quadratic"))
     α === nothing || length(α) == length(terms) || throw(DimensionMismatch(
         "$(length(α)) weights for $(length(terms)) quadratics"))

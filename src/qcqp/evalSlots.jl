@@ -250,10 +250,10 @@ function gradient!(g::AbstractVector, L::Lagrangian, evalSlot::Integer;
                    workspace::Integer = 1)::AbstractVector
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    _needStage(L, evalSlot, :solved, "gradient!")
     length(g) == 2 * length(L.families) || throw(DimensionMismatch(
         "g has length $(length(g)); the layout has 2F = " *
         "$(2 * length(L.families))"))
+    _needStage(L, evalSlot, :solved, "gradient!")
     return _gradient!(g, L, s, _scaledFields(L, s, ws), ws)
 end
 
@@ -273,11 +273,11 @@ function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer,
                  f::Integer; workspace::Integer = 1)::AbstractMatrix
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    _needStage(L, evalSlot, :solved, "errors!")
     family = _family(L, f)
     size(E) == (family.count, 1 + length(L.μ)) || throw(DimensionMismatch(
         "E has size $(size(E)); family $f's point errors are " *
         "$(family.count) × $(1 + length(L.μ))"))
+    _needStage(L, evalSlot, :solved, "errors!")
     x, Y = _familyRows(L, f, s.x, _scaledFields(L, s, ws), ws)
     _sameDevice(E, s.x) && return family.errors!(E, x, Y)
     _warnDeviceCopy(
@@ -344,11 +344,11 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                   )::AbstractMatrix where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    _needStage(L, evalSlot, :solved, "hessian!")
     F, K, n = length(L.families), length(L.μ), L.objective.n
     size(H) == (2F, 2F) || throw(DimensionMismatch(
         "H has size $(size(H)); the Hessian is $(2F) × $(2F)"))
     tolerance === nothing || _checkNonnegative(; tolerance)
+    _needStage(L, evalSlot, :solved, "hessian!")
     terms = _activeTerms(L)
     m = length(terms)
     indices = [index for (_, _, index) in terms]
@@ -392,11 +392,11 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
                        )::AbstractVector where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    _needStage(L, evalSlot, :solved, "hessianTimes!")
     F, K, n = length(L.families), length(L.μ), L.objective.n
     length(v) == length(Hv) == 2F || throw(DimensionMismatch(
         "v and Hv have lengths $(length(v)) and $(length(Hv)); the layout " *
         "has 2F = $(2F)"))
+    _needStage(L, evalSlot, :solved, "hessianTimes!")
     # Q(v) in the workspace's copy of the evaluation slots' structure.
     scratch = _workspaceScratch(L, workspace)
     α = zeros(RealT, 1 + F)
@@ -474,15 +474,15 @@ end
 
 # The label from a definite check (see definiteCheck!(L, evalSlot)). The
 # two-path Davidson method is one-sided by design (its bracket is
-# (−Inf, λ)): a positive λ certifies nothing, and leaves the slot unverified
-# rather than at the wall.
+# (−Inf, λ)): a positive λ certifies nothing, converged or not, and leaves
+# the slot unverified rather than at the wall (a certified lower end, from a
+# handover to Lanczos, still verifies).
 _definitenessLabel(result::EigenResult, method::EigenMethod)::Symbol =
     _definitenessLabel(result)
 function _definitenessLabel(result::EigenResult,
                             ::TwoPathDavidson)::Symbol
     lower, upper = result.bracket
-    result.status === :converged && !(lower > 0) && upper > 0 &&
-        return :unverified
+    !(lower > 0) && upper > 0 && return :unverified
     return _definitenessLabel(result)
 end
 

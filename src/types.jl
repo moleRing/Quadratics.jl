@@ -606,8 +606,13 @@ const ComplexQuadratic{RealT} = Quadratic{Complex{RealT}, RealT}
 # 6. Placement (src/placement.jl)
 # =============================================================================
 
-# A quadratic placed into a container with more (or reordered) blocks: block k
-# of `q` becomes block `into[k]`. Made by `place` (src/placement.jl).
+"""
+    PlacedQuadratic
+
+A quadratic placed into a container with more (or reordered) blocks: block k
+of `q` becomes block `into[k]`. Made by [`place`](@ref), and turned into a
+quadratic of the container by [`weightedSum`](@ref) or [`embed`](@ref).
+"""
 struct PlacedQuadratic{Q<:Quadratic}
     q::Q
     into::Vector{Int}
@@ -827,7 +832,6 @@ end
 # reused for every σ of a call), the sparse part's factorization at σ (on the
 # host), and the backward error.
 struct _PointwiseFactor{TV, TP, TS}
-    σ::Float64
     d::TV
     pairs::TP
     sparse::TS
@@ -1167,18 +1171,16 @@ end
 # on the device; the couplings to the rules as vectors over the flat x, one
 # column per (rule, port) that receives couplings, gⱼ = Σᵢ Ξ[(j, i), :]ᴴ
 # (columns of `couplingColumns`, their (rule, port) in `columnOf`); the
-# rule blocks' rows of D (nothing without D); the package side's
+# rule blocks' rows of D (nothing without D); and the package side's
 # factorization and compression when they hold at every shift (no couplings
-# among package blocks, or pairs only: (factor or nothing, compressed)); and
-# the scale of the rules, maxᵣ ruleNormBound.
-struct _RuleBase{TM, TG, TD, TF, RealT}
+# among package blocks, or pairs only: (factor or nothing, compressed)).
+struct _RuleBase{TM, TG, TD, TF}
     rows::Vector{UnitRange{Int}}
     mask::TM
     couplingColumns::TG
     columnOf::Vector{Tuple{Int, Int}}
     diagonals::TD
     fixedPackage::TF
-    ruleScale::RealT
 end
 
 # Internal: one rule block in a coupled bordered system at a shift: the rule

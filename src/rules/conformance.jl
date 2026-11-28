@@ -357,8 +357,6 @@ end
 # the identity on the device of `like`, on the host.
 _denseOperator(apply, like, ::Type{T}, m::Integer) where {T} =
     Matrix{T}(Array(apply(_identityOn(like, T, m))))
-_hostDenseOperator(apply, like, ::Type{T}, m::Integer) where {T} =
-    _denseOperator(apply, like, T, m)
 
 # Random data in T on the host (drawn in Float64, as the tests draw it).
 _hostRandom(rng, ::Type{T}, dims...) where {T} =

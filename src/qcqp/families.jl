@@ -88,6 +88,8 @@ xᵢ(1 − xᵢ) = 0 and the box (xᵢ − l)(u − xᵢ) ≥ 0, for example, ar
     DiagonalFamily(fill(-l * u, n), fill((l + u) / 2, n), ones(n);
                    label = :inequality)
 """
+DiagonalFamily
+
 function (::Type{DiagonalFamily{T}})(c₀::AbstractVector, b₀::AbstractVector,
                                      d₀::AbstractVector; label::Symbol,
                                      into = nothing, weights = nothing
@@ -141,6 +143,8 @@ example, are (s, t, a, α) = (1, 0, 1, −l), (1, 0, −1, u), (−1, 1, 1, −l
 (1 − xᵢ)(u − 1ᵀx) ≥ 0. The element type T and `{T}` work as for
 [`DiagonalFamily`](@ref).
 """
+ProductFamily
+
 function (::Type{ProductFamily{T}})(s::AbstractVector, t::AbstractVector,
                                     a::AbstractVector, α::Number;
                                     label::Symbol, into = nothing,
@@ -186,6 +190,8 @@ family without a combine function. The interval constraint
     ScalarConstraint(Quadratic(n; lowRank = LowRank(
         [((ones(n), -l), (-ones(n), u))]; weights = [-1])); label = :inequality)
 """
+ScalarConstraint
+
 function (::Type{ScalarConstraint{T}})(q::Quadratic; label::Symbol,
                                        into = nothing
                                        )::ConstraintFamily where {T}

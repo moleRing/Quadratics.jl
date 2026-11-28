@@ -1795,3 +1795,45 @@ end
         @test device.label === host.label
     end
 end
+
+@testset "evaluation slots: argument errors first, nothing stale kept" begin
+    rng = Xoshiro(318)
+    n = 5
+    s = Float64.(rand(rng, 1:30, n))
+    objective = subsetSumObjective(Float64, s, floor(sum(s) / 2) + 1)
+    L = Lagrangian(objective, binaryFamily(Float64, n); multipliers = [8.0],
+                   wallCapacity = 1)
+    # A wrong call is reported as one whatever the slot's stage (notes §10).
+    @test_throws DimensionMismatch gradient!(zeros(5), L, 1)
+    @test_throws BoundsError errors!(zeros(n, 1), L, 1, 9)
+    @test_throws DimensionMismatch errors!(zeros(n, 3), L, 1, 1)
+    @test_throws DimensionMismatch hessian!(zeros(3, 3), L, 1)
+    @test_throws ArgumentError hessian!(zeros(2, 2), L, 1; tolerance = -1)
+    @test_throws DimensionMismatch hessianTimes!(zeros(2), L, 1, zeros(3))
+    # New multipliers drop the slot's last check and Hessian report, which
+    # belong to the old quadratic.
+    solved!(L, 1)
+    definiteCheck!(L, 1)
+    hessian!(zeros(2, 2), L, 1)
+    @test certificates(L, 1).definiteCheck !== nothing &&
+          hessianReport(L, 1) !== nothing
+    setMultipliers!(L, 1, [9.0, 0.0])
+    @test hessianReport(L, 1) === nothing
+    @test solved!(L, 1).definiteCheck === nothing
+    # Without wall sources a slot reports no fields' solve.
+    addWallSource!(L, randn(rng, n); μ = 0.1)
+    @test solved!(L, 1).fields !== nothing
+    removeWallSource!(L, 1)
+    @test certificates(L, 1).fields === nothing
+    # TwoPathDavidson certifies from above only: a positive λ leaves a slot
+    # unverified, converged or not, while a certified lower end verifies.
+    w = ones(n) / sqrt(n)
+    davidson(status, bracket) = Quadratics._definitenessLabel(
+        EigenResult(1.0, w, NaN, status, 1, 1, nothing, 0.0, nothing,
+                    bracket), Quadratics.TwoPathDavidson())
+    @test davidson(:converged, (-Inf, 1.0)) === :unverified
+    @test davidson(:maxIterations, (-Inf, 1.0)) === :unverified
+    @test davidson(:stagnated, (-Inf, 1.0)) === :unverified
+    @test davidson(:converged, (0.5, 1.0)) === :verified
+    @test davidson(:converged, (-Inf, -1.0)) === :violated
+end

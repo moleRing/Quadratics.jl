@@ -18,6 +18,21 @@ using Quadratics: filteredCertificate, CertificateReport
           cosh((report.degree - 1) * acosh(atZero))
     @test report.certified && report.products ==
           2 * report.degree * report.steps + 1
+    # Near the wall upper/lower is large and 1 + δ rounds in the working
+    # precision; the degree, computed in BigFloat, still reaches the growth
+    # (it had come out too small, or thrown an InexactError).
+    for (lower, upper) in ((1.0, 1e4), (1.0, 1e8), (1.0, 1e12),
+                           (1e-6, 1e6), (3.0, 1e13))
+        d = Quadratics._filterDegree(lower, upper, 2)
+        x₀ = (big(lower) + big(upper)) / (big(upper) - big(lower))
+        @test cosh(d * acosh(x₀)) >= 2 > cosh((d - 1) * acosh(x₀))
+    end
+    # A lower end below what products resolve (100ε·upper) is refused:
+    # rounding could move an eigenvalue at zero into [lower, upper].
+    @test_throws ArgumentError filteredCertificate(q; lower = 1e-13,
+                                                   upper = 101.0)
+    @test_throws ArgumentError filteredCertificate(
+        Quadratic{Float32}(3; D = [1, 2, 100]); lower = 1e-4, upper = 101)
     @test_throws ArgumentError filteredCertificate(q; lower = 2.0, upper = 1.0)
     @test_throws ArgumentError filteredCertificate(q; lower = 0.5,
                                                    failureProbability = 0)

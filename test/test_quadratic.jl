@@ -53,6 +53,15 @@ agree(a, b, scale, T) = abs(a - b) <= tolerance(T) * scale
 dense(F̂::Lifted) = vcat(transpose(Array(F̂.top)), Array(F̂.body))
 
 @testset "construction and validation" begin
+    # Diagonal parts: a support beyond the blocks is refused, and no parts
+    # are no diagonal, as for factor groups and couplings.
+    @test_throws ArgumentError Quadratic(4; blockSizes = [2, 2],
+        D = OffsetDiagonal(ones(4), ones(4); support = [1, 3]))
+    @test Quadratic(3; D = OffsetDiagonal[]).D === nothing
+    # A tuple of terms that hold no arrays sums as a vector of them does.
+    constants = (Quadratic(2; c = 1.0), Quadratic(2; c = 2.0))
+    @test weightedSum([1.0, 2.0], constants).c == 5.0
+    @test weightedSum([1.0, 2.0], sumPlan(constants)).c == 5.0
     q = Quadratic(3; c = 1, b = [1, 2, 3], D = Diagonal([1, 1, 1]),
                   lowRank = LowRank([1, 0, 0], -2))
     @test q isa Quadratic{Float64, Float64}

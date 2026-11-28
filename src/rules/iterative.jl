@@ -47,7 +47,7 @@ function _minres!(X::AbstractMatrix, apply!, M, B::AbstractMatrix;
     RealT = real(T)
     k = size(B, 2)
     fill!(X, 0)
-    V, Vprevious = copy(B), fill!(similar(B, T), 0)
+    V, Vprevious = copyto!(similar(B, T), B), fill!(similar(B, T), 0)
     Z = similar(B, T)
     ldiv!(Z, M, V)
     W, Wprevious = fill!(similar(B, T), 0), fill!(similar(B, T), 0)
@@ -97,9 +97,11 @@ function _minres!(X::AbstractMatrix, apply!, M, B::AbstractMatrix;
                   γ[j] > 0 for j in 1:k]
     end
     # Met the tolerance (a breakdown at an invariant Krylov space leaves
-    # η = 0; one by rounding does not).
-    converged = all(j -> !(isfinite(initial[j]) && initial[j] > 0) ||
-                         abs(η[j]) <= tolerance * initial[j], 1:k)
+    # η = 0; one by rounding does not). A zero right-hand side is solved
+    # exactly; a non-finite one never is.
+    converged = all(j -> initial[j] == 0 ||
+                         (isfinite(initial[j]) &&
+                          abs(η[j]) <= tolerance * initial[j]), 1:k)
     return iterations, converged
 end
 

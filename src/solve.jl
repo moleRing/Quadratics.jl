@@ -218,12 +218,14 @@ system.
   count of negative eigenvalues, and once more at ∓singularTolerance·d_max
   for the status; the errors, the residual and the refinement use the raw q
   in x, so they cover any error in T.
-- `statusCounts = true`: decide the status by the counts at
-  ±singularTolerance·d_max. With `false` the solve keeps only its count at
-  zero, `negativeCount`, which comes from the systems it solves, and skips
-  the counts that classify the status (two more bordered systems, or one more
-  factorization of the pointwise part where it has components larger than
-  pairs). The status is then `:converged`, or `:singular` for a breakdown,
+- `statusCounts = true`: decide the status by one more count, at
+  −singularTolerance·d_max when the count at zero finds a negative
+  eigenvalue and at +singularTolerance·d_max otherwise. With `false` the
+  solve keeps only its count at zero, `negativeCount`, which comes from the
+  systems it solves, and skips the count that classifies the status (one
+  more bordered system, or one more factorization of the pointwise part where
+  it has components larger than pairs). The status is then `:converged`, or
+  `:singular` for a breakdown,
   and, as for conjugate gradients, certifies nothing about definiteness. x is
   bit for bit the same either way. This is the solve of a dual loop that
   checks definiteness only when it asks for it ([`InertiaCount`](@ref) gives
@@ -541,27 +543,26 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
     part = _partition(compressed, zero(RealT), threshold)
     system = _borderedSystem(compressed, zero(RealT), part, workspace)
 
-    # Definiteness from inertia counts: below −window, below 0 and below
-    # +window. The partition at 0 serves ±window too while window < threshold
-    # (then |dᵢ ∓ window| > 0 on S̄), and so does the compression when it
-    # holds at every shift. Otherwise each count needs its own factorization,
-    # and one suffices besides the one at 0: below −window when A has a
-    # negative eigenvalue (:notConcave if it is below −window, :singular if
-    # not), below +window when it has none (:singular or :converged).
+    # Definiteness from inertia counts, which grow with the shift: besides
+    # the count at 0, one count decides the status, below −window when A has
+    # a negative eigenvalue (:notConcave if one lies below −window,
+    # :singular if not) and below +window when it has none (:singular or
+    # :converged). The partition at 0 serves ±window too while window <
+    # threshold (then |dᵢ ∓ window| > 0 on S̄), and so does the compression
+    # when it holds at every shift; otherwise the count factors P − σ anew.
     negativeCount = _inertiaCount(compressed, system)
-    window = method.singularTolerance * compressed.dMax
+    window = RealT(method.singularTolerance) * compressed.dMax
     if !method.statusCounts              # the count at 0 only: no status
         status = :converged
-    elseif systems.fixed !== nothing
-        countBelow = σ -> _inertiaCount(compressed,
-            _borderedSystem(compressed, σ,
-                            window < threshold ? part :
-                                _partition(compressed, σ, threshold),
-                            workspace; forSolving = false))
-        status = countBelow(-window) > 0 ? :notConcave :
-                 countBelow(window) > 0 ? :singular : :converged
     else
-        count = _countBelow(systems, negativeCount > 0 ? -window : window)
+        σ = negativeCount > 0 ? -window : window
+        count = systems.fixed === nothing ? _countBelow(systems, σ) :
+                _inertiaCount(compressed,
+                              _borderedSystem(compressed, σ,
+                                              window < threshold ? part :
+                                              _partition(compressed, σ,
+                                                         threshold),
+                                              workspace; forSolving = false))
         status = negativeCount > 0 ? (count > 0 ? :notConcave : :singular) :
                                      (count > 0 ? :singular : :converged)
     end
@@ -1303,7 +1304,9 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
                         workspace::Workspace)::EigenResult where {T}
     RealT = real(T)
     normA = normBound(q)
-    target = method.tolerance * normA
+    # In the problem's precision: a Float64 target would promote the
+    # confirming runs, and the returned vector, of a Float32 problem.
+    target = RealT(method.tolerance) * normA
     # Decreases of the shift below this may be rounding: 100ε‖A‖ bounds the
     # error of a Rayleigh quotient computed from products with A.
     resolvable = max(target, _dependenceThreshold(RealT) * normA)
@@ -1429,12 +1432,9 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
     # problems at tolerances below ε: 1e-26 against a tolerance of 1e-18).
     status === :stagnated && residual <= method.tolerance &&
         (status = :converged)
-    # The bracket in a common precision: promotion only widens, so the lower
-    # end stays a lower bound (a Float32 problem confirms, and here returns
-    # its quotient, in Float64).
     return EigenResult(λ, vec(best), residual, status, iterations,
                        products + 1, nothing, factorizationError, nothing,
-                       promote(lowerBound, λ))
+                       (lowerBound, λ))
 end
 
 # =============================================================================
@@ -2321,13 +2321,9 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
     return X
 end
 
-# The maps of the factor basis of P − σ = T D_T Tᴴ: right-hand sides go in by
-# T⁻¹, solutions come back by T⁻ᴴ (x = T⁻ᴴz); T and Tᴴ serve the Lanczos
-# congruence. Each is the identity without couplings (no factorization).
-_applyTInverse(::Nothing, q, X)::AbstractVecOrMat = X
-_applyTInverse(factor::_PointwiseFactor, q, X)::AbstractVecOrMat =
-    _transform(factor, q.pointwise, X, :inverse)
-_applyTInverseAdjoint(::Nothing, q, Z)::AbstractVecOrMat = Z
+# T⁻ᴴX, TX and TᴴX of the factor basis of P − σ = T D_T Tᴴ, into new
+# arrays, for the Lanczos congruence and `_diagonalEigen` (the solves map
+# through `_transform!` into workspace storage).
 _applyTInverseAdjoint(factor::_PointwiseFactor, q, Z)::AbstractVecOrMat =
     _transform(factor, q.pointwise, Z, :inverseAdjoint)
 _applyT(factor::_PointwiseFactor, q, Z)::AbstractVecOrMat =
@@ -2372,9 +2368,11 @@ function _ShiftedSystems(q::Quadratic{T}, method,
                          workspace::Workspace)::_ShiftedSystems where {T}
     RealT = real(T)
     # With rule parts: the coupled systems (src/rules/coupled.jl).
-    q.rules === nothing || return _ruleShiftedSystems(q, method, workspace)
+    q.rules === nothing ||
+        return _checkFinite(_ruleShiftedSystems(q, method, workspace))
     if q.pointwise === nothing
         compressed = _compress(q, method.coreTolerance)
+        _checkFinite(compressed.normA)
         return _ShiftedSystems(q, method, workspace, nothing, nothing,
                                (nothing, compressed), compressed.normA,
                                zero(RealT), compressed.dMax, Ref(0.0),
@@ -2383,6 +2381,7 @@ function _ShiftedSystems(q::Quadratic{T}, method,
     pairs = _pairEigen(q, workspace)
     onPairs = _groupsOnPairs(q, pairs, workspace)
     normA, scale = normBound(q), _pointwiseNorm(q)
+    _checkFinite(normA)
     factorizationError = Ref(0.0)
     fixed = nothing
     coreRank = Ref(-1)                     # known at the first compression
@@ -2610,14 +2609,31 @@ function _otherIterate(workspace::Workspace, role, current,
            _scratch(workspace, (role, 2), current, T, size(current)...) : first
 end
 
-# Move x by step, doubling the step, while `wrong(x)` holds.
+# Move x by step, doubling the step, while `wrong(x)` holds. For a finite A
+# the counts change before x overflows, so a non-finite x means non-finite
+# data (which `_ShiftedSystems` refuses) or counts that cannot be trusted.
 function _widen(x, step, wrong)::Real
     while wrong(x)
+        isfinite(x) || throw(ArgumentError(
+            "the eigenvalue bracket could not be widened (the shift reached " *
+            "$x): are the quadratic's parts finite?"))
         x += step
         step *= 2
     end
     return x
 end
+
+# The direct methods' scale ‖A‖ (or the systems holding it), checked: a
+# non-finite part of A would make the counts meaningless and the bisection
+# endless.
+function _checkFinite(normA::Real)::Real
+    isfinite(normA) || throw(ArgumentError(
+        "A has a non-finite part (normBound(q) = $normA): the direct " *
+        "methods need finite D, couplings, cores and directions"))
+    return normA
+end
+_checkFinite(systems::_ShiftedSystems)::_ShiftedSystems =
+    (_checkFinite(systems.normA); systems)
 
 # The next point to test in the bracket [lo, hi]: zero first when the bracket
 # contains it (the sign of λ_min is what matters most), geometric midpoints

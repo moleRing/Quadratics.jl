@@ -86,7 +86,7 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         "or PreconditionedLanczos"))
     _checkComposable(q, "TwoPathDavidson")
     normA = normBound(q)
-    target = method.tolerance * normA
+    target = RealT(method.tolerance) * normA      # in the problem's precision
     systems = _ShiftedSystems(q, method, workspace)
     side = _ruleSide(q, systems.rules)
     Qy = side.ny > 0 ? _packageQuadratic(q) : nothing
@@ -107,6 +107,9 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     # The package's bottom eigenpair (q₁, λ_Q), deflated once the root sits
     # at the package's pole (the bottom eigenvector of A the package's own).
     deflation = nothing
+    # The largest backward error of the package's own direct checks (its
+    # lower bound and its bottom eigenpair), for the certificate.
+    packageError = Ref(0.0)
     status = :maxIterations
     iterations = 0
     while iterations < method.maxIterations
@@ -118,7 +121,8 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         σ₀ = upper
         if Qsystems !== nothing && _countBelow(Qsystems, σ₀) > 0
             belowQ === nothing &&
-                (belowQ = _packageLowerBound(Qy, method, scale, workspace))
+                (belowQ = _packageLowerBound(Qy, method, scale, workspace,
+                                             packageError))
             σ₀ = min(σ₀, belowQ)
         end
         root = deflation === nothing ?
@@ -127,7 +131,8 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                _deflatedRoot(H, CV, deflation, Qsystems, Qy, upper, method,
                              scale, workspace)
         if root === nothing && deflation === nothing && Qy !== nothing
-            deflation = _packageBottom(Qy, method, scale, workspace)
+            deflation = _packageBottom(Qy, method, scale, workspace,
+                                       packageError)
             root = _deflatedRoot(H, CV, deflation, Qsystems, Qy, upper,
                                  method, scale, workspace)
         end
@@ -147,7 +152,8 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                                iterations + fallback.iterations,
                                products + fallback.products, nothing,
                                max(fallback.factorizationError,
-                                   _davidsonError(systems, Qsystems)),
+                                   _davidsonError(systems, Qsystems,
+                                                  deflation, packageError)),
                                nothing, fallback.bracket)
         end
         θ, c, y, CVr, Zr = root
@@ -188,7 +194,8 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         (status = :converged)
     return EigenResult(λ, vec(best), residual, status, iterations,
                        products + 1, nothing,
-                       _davidsonError(systems, Qsystems), nothing,
+                       _davidsonError(systems, Qsystems, deflation,
+                                      packageError), nothing,
                        (RealT(-Inf), λ))
 end
 
@@ -427,11 +434,13 @@ end
 # direct method, with the deflated package Q̃ = Q + τ q₁q₁ᴴ (τ = the scale,
 # as a factor group across the package's blocks) and its shifted systems.
 function _packageBottom(Qy::Quadratic{T}, method::TwoPathDavidson,
-                        scale::Real, workspace::Workspace)::Tuple where {T}
+                        scale::Real, workspace::Workspace,
+                        packageError::Base.RefValue{Float64})::Tuple where {T}
     check = definiteCheck(Qy; method = DirectEigen(
         T; smallDiagonal = method.smallDiagonal,
         coreTolerance = method.coreTolerance, pointwise = method.pointwise),
         workspace = _subWorkspace(workspace, :davidsonPackageBottom))
+    packageError[] = max(packageError[], check.factorizationError)
     q₁ = reshape(check.w, :, 1)
     q₁ = q₁ ./ norm(q₁)
     τ = max(real(T)(scale), one(real(T)))
@@ -452,14 +461,16 @@ end
 # precision and the solves with it are noise. Not a certificate of anything
 # reported.
 function _packageLowerBound(Qy::Quadratic{T}, method::TwoPathDavidson,
-                            scale::Real,
-                            workspace::Workspace)::real(T) where {T}
+                            scale::Real, workspace::Workspace,
+                            packageError::Base.RefValue{Float64}
+                            )::real(T) where {T}
     RealT = real(T)
     check = definiteCheck(Qy; method = DirectEigen(
         T; tolerance = max(1e-8, 4 * eps(RealT)),
         smallDiagonal = method.smallDiagonal,
         coreTolerance = method.coreTolerance, pointwise = method.pointwise),
         workspace = _subWorkspace(workspace, :davidsonPackageBound))
+    packageError[] = max(packageError[], check.factorizationError)
     lo, hi = RealT.(check.bracket)
     return lo - max(hi - lo, RealT(1e-6) * max(abs(lo), RealT(scale)))
 end
@@ -576,6 +587,9 @@ end
 
 # The largest backward error of the factorizations the method used: the
 # package's (its pointwise part's, in the solves at the Newton shifts).
-_davidsonError(systems, Qsystems)::Float64 =
+_davidsonError(systems, Qsystems, deflation,
+               packageError::Base.RefValue{Float64})::Float64 =
     max(systems.factorizationError[],
-        Qsystems === nothing ? 0.0 : Qsystems.factorizationError[])
+        Qsystems === nothing ? 0.0 : Qsystems.factorizationError[],
+        deflation === nothing ? 0.0 : deflation[4].factorizationError[],
+        packageError[])

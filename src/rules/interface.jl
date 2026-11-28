@@ -70,6 +70,12 @@ function applyPort! end
 
 @doc (@doc applyPort!) function applyPortAdjoint! end
 
+# The generic methods constrain only the rule, so that a rule's own method,
+# whatever its other arguments, is always the more specific (developer notes
+# §11); so do the defaults of the optional methods below and the generic
+# applyRule!. (A comment between a docstring and its function would detach
+# the docstring.)
+
 """
     rulePreconditioner(rule, ϑ, σ)
 
@@ -79,14 +85,11 @@ column). Optional. Where R(ϑ) − σ is indefinite it approximates the absolute
 value, as |D − σ| does for a diagonal; it must be positive definite, since the
 solves, congruences and certificates need M ≻ 0, and a fixed linear map
 wherever the solvers iterate on it (developer notes §11). The default is the
-identity, or for an [`OperatorRule`](@ref) with [`operatorDiagonal`](@ref)
-the Jacobi preconditioner |w·diag(R₀) + d − σ|.
+identity, or Jacobi's, |diag R(ϑ) − σ| floored at √ε of its largest entry,
+when the rule gives its diagonal: [`operatorDiagonal`](@ref) for an
+[`OperatorRule`](@ref), [`portDiagonal`](@ref) (and
+[`portColumnNorms`](@ref)) for a [`PortRule`](@ref).
 """
-# The generic methods constrain only the rule, so that a rule's own method
-# (on its type, with any parameter and shift) is always the more specific:
-# so do the defaults of every optional method below (portNormBound,
-# portDiagonal, portColumnNorms, ruleWitnesses) and the generic applyRule!,
-# whose typed arguments made a rule's untyped methods ambiguous.
 function rulePreconditioner(rule::RulePart, ϑ, σ)::Any
     return _IdentityPreconditioner()
 end

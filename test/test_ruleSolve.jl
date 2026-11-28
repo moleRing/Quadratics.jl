@@ -310,6 +310,22 @@ end
     Quadratics._minres!(X, apply!, Quadratics._IdentityPreconditioner(),
                         B.to(Bz); tolerance = 1e-12, maxIterations = 100)
     @test all(iszero, Array(X)[:, 2])
+    # A real right-hand side for a complex operator (the buffers take the
+    # promoted type; it had thrown an InexactError), and a non-finite column,
+    # which is not converged.
+    if T <: Complex
+        Br = real.(Bm)
+        Xr = B.to(zeros(T, m, 3))
+        Quadratics._minres!(Xr, apply!, Quadratics._IdentityPreconditioner(),
+                            B.to(Br); tolerance = 1e-10, maxIterations = 200)
+        @test Array(Xr) ≈ A \ Br rtol = 1e-6
+    end
+    X = B.to(zeros(T, m, 2))
+    _, converged = Quadratics._minres!(
+        X, apply!, Quadratics._IdentityPreconditioner(),
+        B.to(hcat(Bm[:, 1], fill(T(NaN), m))); tolerance = 1e-10,
+        maxIterations = 200)
+    @test !converged
 end
 
 @testset "elimination solve without a factorization: $(B.name), $T" for

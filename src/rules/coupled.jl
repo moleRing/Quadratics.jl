@@ -63,7 +63,7 @@ function _ruleShiftedSystems(q::Quadratic{T}, method,
     factorizationError = Ref(0.0)
     coreRank = Ref(-1)
     base = _ruleBase(q, method, workspace, pairs, onPairs, normA, scale,
-                     ruleScale, factorizationError, coreRank)
+                     factorizationError, coreRank)
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, nothing,
                            normA, scale, dMax, factorizationError, coreRank,
                            base)
@@ -73,7 +73,7 @@ end
 # coupling vectors, the rule blocks' rows of D, and the package's
 # compression when it holds at every shift.
 function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
-                   onPairs, normA, scale, ruleScale, factorizationError,
+                   onPairs, normA, scale, factorizationError,
                    coreRank)::_RuleBase where {T}
     RealT = real(T)
     structure = q.ruleStructure
@@ -105,8 +105,7 @@ function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
         coreRank[] = length(compressed.Λhost)
         fixedPackage = (factor, compressed)
     end
-    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage,
-                     RealT(ruleScale))
+    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage)
 end
 
 # The compression of q's factor groups beside the package's diagonal (in the

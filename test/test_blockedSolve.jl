@@ -165,7 +165,8 @@ end
             factor = Quadratics._factorPointwise(q, σ, PointwiseFactorization())
             s = inv.(sqrt.(abs.(factor.d)))
             F(X) = Quadratics._applyTInverseAdjoint(factor, q, s .* X)
-            Fᴴ(Y) = s .* Quadratics._applyTInverse(factor, q, Y)
+            Fᴴ(Y) = s .* Quadratics._transform(factor, q.pointwise, Y,
+                                               :inverse)
             applyN(X̃) = (X = F(X̃); Fᴴ(applyA(q, X) .- σ .* X))
             N = applyN(Matrix{T}(I, q.n, q.n))
             values = sort(eigvals(Hermitian((N + N') / 2)))

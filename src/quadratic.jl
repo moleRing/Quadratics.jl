@@ -526,6 +526,8 @@ end
 (linearTerm(q::Quadratic{T})::AbstractVector) where {T} =
     _stationaryRightHandSide!(similar(_prototype(q), T, q.n), q)
 
+@doc (@doc constantTerm) linearTerm
+
 """
     hPair(q, F̂::Lifted)
 
@@ -606,6 +608,8 @@ function hMul(q::Quadratic, F̂::Lifted)::Lifted
     return hMul!(similar(F̂, promote_type(eltype(q), eltype(F̂))), q, F̂)
 end
 
+@doc (@doc hMul!) hMul
+
 # -----------------------------------------------------------------------------
 # The operator A (the primitive of the iterative methods)
 # -----------------------------------------------------------------------------
@@ -662,6 +666,8 @@ function applyA(q::Quadratic, V::AbstractVecOrMat)::AbstractVecOrMat
     V = _matchDevice(_deviceArray(q), V, "applyA", "V")
     return applyA!(similar(V, promote_type(eltype(q), eltype(V))), q, V)
 end
+
+@doc (@doc applyA!) applyA
 
 """
     normBound(q)
@@ -855,6 +861,8 @@ function _quadraticParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes,
         b = _copyAs(T, b, like)
     end
     offsets = nothing
+    # No parts, as no factor groups or couplings, is no diagonal.
+    D isa AbstractVector{<:OffsetDiagonal} && isempty(D) && (D = nothing)
     if D isa OffsetDiagonal || D isa AbstractVector{<:OffsetDiagonal}
         D, offsets = _diagonalParts(T, layout,
                                     D isa OffsetDiagonal ? [D] : collect(D),
@@ -912,6 +920,10 @@ function _diagonalParts(::Type{T}, layout::BlockLayout, given::AbstractVector,
             "real"))
         d, o = _copyAs(RealT, real.(part.d), like), _copyAs(T, part.o, like)
         support = part.support
+        support === nothing || isempty(support) ||
+            last(support) <= blockCount(layout) || throw(ArgumentError(
+                "an OffsetDiagonal has the support $support, but there are " *
+                "only $(blockCount(layout)) blocks"))
         if support !== nothing                    # zero outside the support
             outside = setdiff(_allBlocks(layout), support)
             foreach(k -> (fill!(view(d, blockRange(layout, k)), 0);

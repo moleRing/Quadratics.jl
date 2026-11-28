@@ -19,7 +19,7 @@ random start runs k steps on h(A), which is positive semidefinite, and by
 Kuczyński and Woźniakowski its estimate of λ_max(h(A)) falls below half of
 λ_max with probability at most 1.648√n·exp(−√(1/2)(2k − 1)) (the real
 case's bound; a complex start only does better): with k set by that bound,
-an estimate at most `growth`²/2 certifies that h(A) has no eigenvalue as
+an estimate below `growth`²/2 certifies that h(A) has no eigenvalue as
 large as `growth`², so that A has none at or below zero.
 
 `lower` is a tentative lower bound on λ_min, such as a fraction of the
@@ -30,6 +30,11 @@ certify falsely. Each Lanczos step costs 2d products, k·2d in all
 (developer notes §11). The report also gives the Rayleigh quotient of A at
 the top Ritz vector of h(A): a negative one certifies a negative eigenvalue
 outright, and its vector is a wall direction.
+
+`lower` must exceed what products with A resolve, 100ε·`upper` in the
+element type's ε (an `ArgumentError` otherwise): below it, the rounding of
+the products can move an eigenvalue at zero into [`lower`, `upper`], where
+the filter is small.
 """
 function filteredCertificate(q::Quadratic{T}; lower::Real,
                              upper::Real = normBound(q),
@@ -45,9 +50,12 @@ function filteredCertificate(q::Quadratic{T}; lower::Real,
         "failureProbability must lie in (0, 1)"))
     growth > 1 || throw(ArgumentError("growth must exceed 1"))
     _checkRules(q, "filteredCertificate")
+    lower > _dependenceThreshold(RealT) * upper || throw(ArgumentError(
+        "lower = $lower is below what products with A resolve, " *
+        "$(_dependenceThreshold(RealT)) · upper = " *
+        "$(_dependenceThreshold(RealT) * upper)"))
     center, halfWidth = RealT(lower + upper) / 2, RealT(upper - lower) / 2
-    atZero = center / halfWidth                     # |x(0)| > 1
-    degree = max(1, ceil(Int, acosh(RealT(growth)) / acosh(atZero)))
+    degree = _filterDegree(lower, upper, growth)
     steps = _certificateSteps(q.n, failureProbability)
     threshold = RealT(growth)^2 / 2
     filter(V) = _chebyshevTimes(q, _chebyshevTimes(q, V, degree, center,
@@ -75,7 +83,7 @@ function filteredCertificate(q::Quadratic{T}; lower::Real,
     top = multiply(basis, _onDeviceOf(basis, reshape(vectors[:, end], :, 1)))
     quotient = _rayleighQuotient(top ./ norm(top), applyA(q, top ./ norm(top)))
     products = 2 * degree * length(α) + 1
-    return CertificateReport(estimate <= threshold, Float64(estimate),
+    return CertificateReport(estimate < threshold, Float64(estimate),
                              Float64(threshold), Float64(lower),
                              Float64(upper), degree, length(α), products,
                              Float64(failureProbability), Float64(quotient),
@@ -108,6 +116,17 @@ function _chebyshevTimes(q::Quadratic, V::AbstractMatrix, degree::Integer,
         previous, current = current, next
     end
     return current
+end
+
+# The least degree d with T_d(|x(0)|) ≥ growth, x the affine map of
+# [lower, upper] onto [−1, 1]: |x(0)| = 1 + δ with δ = 2·lower/(upper −
+# lower), and acosh(1 + δ) = log1p(δ + √(δ(2 + δ))), in BigFloat, since in
+# the working precision 1 + δ rounds and the degree comes out too small
+# where upper/lower is large, near the wall.
+function _filterDegree(lower::Real, upper::Real, growth::Real)::Int
+    δ = 2 * big(lower) / (big(upper) - big(lower))
+    return max(1, ceil(Int, acosh(big(growth)) /
+                            log1p(δ + sqrt(δ * (2 + δ)))))
 end
 
 # The Lanczos steps k for which Kuczyński and Woźniakowski's bound,

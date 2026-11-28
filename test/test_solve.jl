@@ -966,3 +966,34 @@ end
     @test abs(definiteCheck(definite).λ - exactEigen(definite)[1][1]) <=
           1e3 * ε(T) * normBound(definite)
 end
+
+@testset "non-finite data: the direct methods refuse it" begin
+    # A NaN in D made DirectEigen's bracket widening loop forever.
+    for bad in (NaN, Inf)
+        q = Quadratic(3; b = ones(3), D = [1.0, bad, 2.0],
+                      lowRank = LowRank(ones(3)))
+        @test_throws ArgumentError definiteCheck(q)
+        @test_throws ArgumentError definiteCheck(q; method = InertiaCount())
+        @test_throws ArgumentError solve(q)
+        coupled = Quadratic(4; D = [1.0, bad, 2.0, 1.0], blockSizes = [2, 2],
+                            couplings = PointwiseCoupling(1, 2, [0.1, 0.1]))
+        @test_throws ArgumentError definiteCheck(coupled)
+    end
+end
+
+@testset "PreconditionedLanczos keeps a Float32 problem in Float32" begin
+    # Its tolerance (a Float64 field) had promoted the confirming runs, and
+    # in some instances the returned λ, w and bracket, to Float64.
+    rng = Xoshiro(612)
+    for _ in 1:40
+        n = 30
+        q = Quadratic{Float32}(n; D = 0.1f0 .+ rand(rng, Float32, n),
+                               lowRank = LowRank(randn(rng, Float32, n, 2),
+                                                 zeros(Float32, 2),
+                                                 Matrix{Float32}(I, 2, 2)))
+        result = definiteCheck(q; method = PreconditionedLanczos(Float32))
+        @test result.λ isa Float32 && result.w isa Vector{Float32} &&
+              result.bracket isa Tuple{Float32, Float32}
+        @test result.status === :converged
+    end
+end

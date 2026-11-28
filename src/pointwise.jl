@@ -178,7 +178,7 @@ function _factorPointwise(q::Quadratic{T}, σ::Real,
         backward = max(backward, _sparseBackwardError(s, sparse, dHost, ξHost,
                                                       σ, T, workspace))
     end
-    return _PointwiseFactor(Float64(σ), d, pairs, sparse, backward)
+    return _PointwiseFactor(d, pairs, sparse, backward)
 end
 
 # Whether the factorization holds for every shift (D_T − σ): no sparse part,

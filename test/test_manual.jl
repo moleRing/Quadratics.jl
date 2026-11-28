@@ -20,3 +20,16 @@
         @test ran
     end
 end
+
+@testset "every public name has a docstring" begin
+    # (Julia 1.10 has no `public`, so the list is unavailable there.)
+    if VERSION >= v"1.11"
+        for name in names(Quadratics; all = true)
+            (name === :Quadratics || !Base.ispublic(Quadratics, name)) &&
+                continue
+            documented = Base.Docs.hasdoc(Quadratics, name)
+            documented || @error "no docstring for Quadratics.$name"
+            @test documented
+        end
+    end
+end

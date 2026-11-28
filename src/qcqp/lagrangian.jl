@@ -399,6 +399,8 @@ function removeWallSource!(L::Lagrangian, k::Integer)::Lagrangian
         fill!(view(M, :, K), 0)
     end
     deleteat!(L.μ, k)
+    # Without wall sources a slot has no fields' solve to report.
+    K == 1 && foreach(s -> s.fields = nothing, L.evalSlots)
     return L
 end
 
@@ -561,8 +563,12 @@ end
 function _invalidate!(s::_EvalSlot)::_EvalSlot
     s.stage = :multipliers
     s.definiteness = :unverified
+    # The wall direction, the last check, the Hessian's report and the setup
+    # belong to the quadratic that is about to change.
     s.hasWall = false
-    s.setup = nothing                # its quadratic is about to change
+    s.check = nothing
+    s.hessian = nothing
+    s.setup = nothing
     return s
 end
 
