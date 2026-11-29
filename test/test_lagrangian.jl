@@ -1677,7 +1677,8 @@ end
     setWallMagnitudes!(L, [0.05, 0.4, 0.2])
     fresh = solved!(build([0.05, 0.4, 0.2], sources), 1)
     after = certificates(L, 1)
-    for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors)
         @test getfield(after, name) ≈ getfield(fresh, name) rtol =
             1e3 * eps(real(T)) atol = 1e3 * eps(real(T))
     end
@@ -1765,7 +1766,8 @@ end
     removeWallSource!(L, 2)
     for (j, k) in enumerate([3, 2, 2])
         embedded, original = solved!(E, j), solved!(L, k)
-        for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+        for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                     :pointErrors)
             @test isapprox(getfield(embedded, name), getfield(original, name);
                            rtol = tolerance(T),
                            atol = tolerance(T) *
@@ -1852,7 +1854,8 @@ end
                 abs(host.c.shor) +
                 abs(host.c.gap) +
                 host.c.energy
-        for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+        for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                     :pointErrors)
             @test getfield(device.c, name) ≈
                   getfield(host.c, name) rtol = 1e-12 atol = 1e-12 * scale
         end

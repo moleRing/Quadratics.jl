@@ -199,7 +199,7 @@ end
     c, cᵍ = solved!(ruled, 1), solved!(grouped, 1)
     @test c.status === cᵍ.status === :converged
     tolerance = 1e4 * eps(real(T))
-    for name in (:dual, :energy, :penalizedDual, :gap, :pointErrors)
+    for name in (:rawDual, :energy, :penalizedDual, :gap, :pointErrors)
         a, b = getfield(c, name), getfield(cᵍ, name)
         @test abs(a - b) <= tolerance * max(1, abs(b))
     end
@@ -339,7 +339,7 @@ end
           only(L.representatives[1].rules).rule
     for k in 1:2
         embedded, original = solved!(E, k), solved!(L, k)
-        for name in (:dual, :energy, :penalizedDual, :gap, :pointErrors)
+        for name in (:rawDual, :energy, :penalizedDual, :gap, :pointErrors)
             @test isapprox(getfield(embedded, name), getfield(original, name);
                            rtol = 1e-12, atol = 1e-12 * abs(original.rawDual))
         end
