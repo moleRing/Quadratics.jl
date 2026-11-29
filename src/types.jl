@@ -1652,7 +1652,8 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   (`gradient!`) from the displacements: for a constraint q (a representative
   or a fold) on the family's rows, 2(‖b_q‖ + ‖A_q‖‖x̃‖)δ + ‖A_q‖δ² +
   Σₖ (2‖A_q‖‖ỹₖ‖δₖ + ‖A_q‖δₖ²), δ and δₖ the displacements, ‖A_q‖ its
-  `normBound` and b_q its `linearTerm`; first order in the residuals.
+  `normBound` and ‖b_q‖ its `linearTerm`'s norm (bounded part by part);
+  first order in the residuals. `Inf` without finite displacements.
 - `energyError`: a bound on |R − `energy`|, Σₖ μₖ²‖rₖ‖/λ_lower; refined,
   with rₖ in twice the working precision and ‖rₖ‖²/λ_lower for the sources
   in the second-order form.

@@ -17,7 +17,8 @@
 Set the evaluation slot's multipliers (λ, ν) to `m`, 2F entries in the layout
 of [`multipliers`](@ref); an inactive compressed multiplier must be zero. The
 stage becomes `:multipliers`, the label `:unverified`, and the wall direction
-is dropped.
+is dropped as the current point's (it stays the Davidson methods' default
+start, [`definiteCheck!`](@ref)).
 """
 function setMultipliers!(L::Lagrangian, evalSlot::Integer,
                          m::AbstractVector{<:Real})::Lagrangian
@@ -831,7 +832,11 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     energyError = sum(k -> L.μ[k]^2 * over(errorNorms[1 + k]), 1:K;
                       init = zero(RealT))
     gradientError = zero(RealT)
-    for f in 1:F
+    # Without a finite displacement the bound is Inf: no norms needed (the
+    # common case of a trial point that no check has bounded).
+    finite = isfinite(displacement) && all(isfinite, fieldDisplacements)
+    finite || (gradientError = RealT(Inf))
+    for f in (finite ? (1:F) : (1:0))
         x, Yf = _familyRows(L, f, s.x, Y, workspace)
         fieldNorms = K == 0 ? RealT[] : RealT.(_columnNorms(Yf))
         bound(q) = _pairErrorBound(q, RealT(norm(x)), displacement,
@@ -917,14 +922,16 @@ _extendedType(::Type{<:AbstractFloat})::Type = BigFloat
 
 # A bound on |pair(q, x⊛, Y⊛) − pair(q, x̃, Ỹ)| from ‖x̃‖, the columns' norms
 # ‖ỹₖ‖ and the displacements δ ≥ ‖x⊛ − x̃‖ and δₖ ≥ ‖yₖ − ỹₖ‖:
-# 2(‖b_q‖ + ‖A_q‖‖x̃‖)δ + ‖A_q‖δ² + Σₖ (2‖A_q‖‖ỹₖ‖δₖ + ‖A_q‖δₖ²), with b_q the
-# linear term and ‖A_q‖ the norm bound. A zero factor keeps its term zero.
+# 2(‖b_q‖ + ‖A_q‖‖x̃‖)δ + ‖A_q‖δ² + Σₖ (2‖A_q‖‖ỹₖ‖δₖ + ‖A_q‖δₖ²), with ‖b_q‖
+# the linear term's norm, bounded part by part (`_linearTermBound`, which
+# forms no vector), and ‖A_q‖ the norm bound. A zero factor keeps its term
+# zero.
 function _pairErrorBound(q::Quadratic, xNorm::Real, δ::Real,
                          fieldNorms::AbstractVector,
                          fieldDisplacements::AbstractVector)::Real
     normA = normBound(q)
     times(a, b) = iszero(a) || iszero(b) ? zero(a * b) : a * b
-    linear = norm(linearTerm(q)) + normA * xNorm
+    linear = _linearTermBound(q) + normA * xNorm
     bound = 2 * times(linear, δ) + times(normA, δ^2)
     for (y, δₖ) in zip(fieldNorms, fieldDisplacements)
         bound += 2 * times(normA * y, δₖ) + times(normA, δₖ^2)

@@ -835,6 +835,40 @@ _liftedEnergy(d::Real, b::Number, o::Number, t::Number)::Real =
     d * abs2(b - o * t)
 _couplingTerm(a::Number, ξ::Number, b::Number)::Number = conj(a) * ξ * b
 
+# |U|ᴴ|x| for a factor group, on the host: column by column over the rows the
+# group shares with x, by lazy sums that form neither |U| nor |x| (the scale
+# of the rounding of the measurement Uᴴx, for `_evaluationScale`).
+function _absMeasure(layout::BlockLayout, group,
+                     x::AbstractVector)::Vector{<:Real}
+    U = group.U
+    RealT = real(promote_type(eltype(U), eltype(x)))
+    z = zeros(RealT, size(U, 2))
+    for (rowsU, rowsX) in _sharedRuns(layout, group.support,
+                                      _allBlocks(layout)), j in axes(U, 2)
+        z[j] += RealT(_sumOf(_absTerm, view(U, rowsU, j),
+                             _rowView(x, rowsX)))
+    end
+    return z
+end
+
+# An upper bound on ‖linearTerm(q)‖ = ‖b + Σ_t D_t o_t − Σ_g U_gC_gβ_g‖ that
+# forms no vector of length n, by the triangle inequality: ‖b‖ +
+# Σ_t ‖d_t ∘ o_t‖ + Σ_g ‖U_g‖_F‖C_gβ_g‖ (for the gradient's error bound in
+# the certificates, src/qcqp/evalSlots.jl).
+function _linearTermBound(q::Quadratic)::Real
+    RealT = real(eltype(q))
+    bound = q.b === nothing ? zero(RealT) : RealT(norm(q.b))
+    q.offsets === nothing ||
+        (bound += sum(part -> sqrt(RealT(_sumOf(_productSquare, part.d,
+                                                part.o))), q.offsets))
+    q.lowRank === nothing ||
+        (bound += sum(group -> RealT(norm(group.U)) *
+                               RealT(norm(multiply(group.C, group.β))),
+                      q.lowRank))
+    return bound
+end
+_productSquare(d::Real, o::Number)::Real = abs2(d * o)
+
 # Their magnitudes, the summands of `_evaluationScale`.
 _absDiagonalEnergy(d::Real, x::Number)::Real = abs(d) * abs2(x)
 _absCentredEnergy(d::Real, x::Number, o::Number)::Real = abs(d) * abs2(x - o)
@@ -866,13 +900,11 @@ function _evaluationScale(q::Quadratic{T},
         end
     end
     if q.lowRank !== nothing
-        magnitudes = abs.(x)
         for group in q.lowRank
             ζ = _measure(q.layout, group, x) .+ group.β
-            # |U|ᴴ|x| by the same measure, of a group with |U| for U.
-            z = _measure(q.layout, (U = abs.(group.U), support = group.support),
-                         magnitudes) .+ abs.(group.β)
-            scale += 2 * RealT(_sumOf(_absTerm, z, multiply(group.C, ζ))) +
+            # On the host: r numbers each.
+            z = _absMeasure(q.layout, group, x) .+ abs.(Array(group.β))
+            scale += 2 * RealT(sum(z .* abs.(Array(multiply(group.C, ζ))))) +
                      RealT(_sumOf(_absTerm, ζ,
                                   multiply(abs.(group.C), abs.(ζ))))
         end
