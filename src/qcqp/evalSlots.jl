@@ -190,28 +190,36 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
 end
 
 """
-    certificates(L, evalSlot; workspace = 1)
+    certificates(L, evalSlot; workspace = 1, roundingUnits = 32)
 
-The [`DualCertificates`](@ref) of a solved evaluation slot: the dual value
-D(λ), the wall-source energy R and the penalized dual D̆ = D + R, the Shor
-value P̆, the gap term λᵀe, the point errors ‖e‖∞, the defect of the identity
-D̆ − P̆ = λᵀe + 2R (developer notes §1), the label and whether the
-multipliers are in the cone, and the solve's and the last definite check's
-certificates. D(λ) is a certified bound only when the label is `:verified`
-and the multipliers are in the cone (`certified`), for representatives and
-folds that are valid constraints, which nothing checks. The value of the
-evaluation slot's quadratic at any other point is
+The [`DualCertificates`](@ref) of a solved evaluation slot: the bound D(λ)
+certifies, the raw dual q_λ(x̃) and the correction for the solve's residual
+between them, the scale of the dual's terms, the wall-source energy R and the
+penalized dual D̆ = q_λ(x̃) + R, the Shor value P̆, the gap term λᵀe, the point
+errors ‖e‖∞, the defect of the identity D̆ − P̆ = λᵀe + 2R (developer notes
+§1), bounds on the distance of x̃ and of the fields from the exact ones and on
+the errors of the gradient and of R, the label and whether the multipliers
+are in the cone, and the solve's and the last definite check's certificates.
+The correction and the bounds divide by the lower end of the last definite
+check's bracket of λ_min, so they are finite only after a check whose bracket
+has a positive lower end (`definiteCheck!`). D(λ) is a certified bound only when the
+label is `:verified` and the multipliers are in the cone (`certified`), for
+representatives and folds that are valid constraints, which nothing checks.
+`roundingUnits` sets the allowance for rounding that `dual` includes,
+`roundingUnits`·ε·`dualScale` (32 by default: eight times the rms rounding of
+the package's pairwise sums at their worst measured length, developer notes
+§9). The value of the evaluation slot's quadratic at any other point is
 `evaluate(quadratic(L, evalSlot), x)`.
 """
 function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
-                      workspace::Integer = 1
+                      workspace::Integer = 1, roundingUnits::Real = 32
                       )::DualCertificates where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :solved, "certificates")
     F, K = length(L.families), length(L.μ)
     Y = _scaledFields(L, s, ws)
-    dual = RealT(evaluate(s.quadratic, s.x))
+    rawDual = RealT(evaluate(s.quadratic, s.x))
     energy = _energy(L, s)
     shor = RealT(pair(L.objective, s.x, K == 0 ? nothing : Y))
     g = _gradient!(zeros(RealT, 2F), L, s, Y, ws)
@@ -219,7 +227,7 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
     gap = sum(s.multipliers .* g)
     pointErrors = maximum(f -> _pointErrorNorm(L, s, f, Y, ws), 1:F;
                           init = zero(RealT))
-    penalized = dual + energy
+    penalized = rawDual + energy
     defect = abs(penalized - shor - gap - 2 * energy)
     active, labelled = activeMultipliers(L), labels(L)
     inCone = all(i -> !active[i] || labelled[i] === :equality ||
@@ -232,8 +240,16 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
     factorizationError =
         max(stationary.factorizationError,
             fields === nothing ? 0.0 : fields.factorizationError)
-    return DualCertificates(dual, energy, penalized, shor, gap, pointErrors,
-                            defect, s.definiteness, inCone,
+    bounds = _residualBounds(L, s, Y, ws)
+    dualScale = _dualScale(L, s, ws)
+    dualRounding = RealT(roundingUnits) * eps(RealT) * dualScale
+    return DualCertificates(rawDual + bounds.dualCorrection + dualRounding,
+                            rawDual, bounds.dualCorrection, dualRounding,
+                            dualScale, energy,
+                            penalized, shor, gap, pointErrors, defect,
+                            bounds.displacement, bounds.fieldDisplacement,
+                            bounds.gradientError, bounds.energyError,
+                            s.definiteness, inCone,
                             s.definiteness === :verified && inCone, status,
                             residual, factorizationError, stationary.coreRank,
                             stationary, fields, s.check)
@@ -701,6 +717,82 @@ function _pointErrorNorm(L::Lagrangian{T, RealT}, s::_EvalSlot, f::Integer,
     e = multiply!(workspaceArray(workspace, (:lagrangian, :pointErrors, f),
                                  s.x, RealT, family.count), E, ones)
     return RealT(maximum(abs, e))
+end
+
+# What the residuals of the slot's solves leave uncertain (developer notes §1,
+# "Rounding and residuals"), with λ_lower the lower end of the last definite
+# check's bracket: the residuals r = b − Ax̃ and rₖ = ŵₖ − Aŷₖ computed in the
+# factored form, the displacements ‖r‖/λ_lower ≥ ‖x⊛ − x̃‖ and
+# μₖ‖rₖ‖/λ_lower ≥ ‖yₖ − ỹₖ‖, the correction ‖r‖²/λ_lower ≥ rᴴA⁻¹r of the
+# dual, and the first-order bounds on the gradient and on R that follow.
+# Each is Inf without a positive λ_lower, and 0 for a zero residual.
+function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
+                         Y::AbstractMatrix,
+                         workspace::Workspace)::NamedTuple where {T, RealT}
+    F, K = length(L.families), length(L.μ)
+    lower = s.check === nothing ? RealT(NaN) : RealT(s.check.bracket[1])
+    # e/λ_lower, an exact zero staying zero (no 0·Inf below).
+    over(e) = iszero(e) ? zero(RealT) : lower > 0 ? e / lower : RealT(Inf)
+    E = workspaceArray(workspace, (:lagrangian, :certificateErrors), s.x, T,
+                       L.objective.n, 1 + K)
+    _solveErrors!(view(E, :, 1:1), s.quadratic, reshape(s.x, :, 1), nothing)
+    K > 0 && _solveErrors!(view(E, :, 2:1+K), s.quadratic,
+                           view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
+    errorNorms = RealT.(_columnNorms(E))
+    displacement = over(errorNorms[1])
+    fieldDisplacements = [L.μ[k] * over(errorNorms[1 + k]) for k in 1:K]
+    energyError = sum(k -> L.μ[k]^2 * over(errorNorms[1 + k]), 1:K;
+                      init = zero(RealT))
+    gradientError = zero(RealT)
+    for f in 1:F
+        x, Yf = _familyRows(L, f, s.x, Y, workspace)
+        fieldNorms = K == 0 ? RealT[] : RealT.(_columnNorms(Yf))
+        bound(q) = _pairErrorBound(q, RealT(norm(x)), displacement,
+                                   fieldNorms, fieldDisplacements)
+        gradientError = max(gradientError, bound(L.representatives[f]))
+        L.folded[f] && (gradientError = max(gradientError,
+                                            bound(L.compressed[f])))
+    end
+    return (; dualCorrection = errorNorms[1] * displacement, displacement,
+            fieldDisplacement = maximum(fieldDisplacements;
+                                        init = zero(RealT)),
+            gradientError, energyError)
+end
+
+# A bound on |pair(q, x⊛, Y⊛) − pair(q, x̃, Ỹ)| from ‖x̃‖, the columns' norms
+# ‖ỹₖ‖ and the displacements δ ≥ ‖x⊛ − x̃‖ and δₖ ≥ ‖yₖ − ỹₖ‖:
+# 2(‖b_q‖ + ‖A_q‖‖x̃‖)δ + ‖A_q‖δ² + Σₖ (2‖A_q‖‖ỹₖ‖δₖ + ‖A_q‖δₖ²), with b_q the
+# linear term and ‖A_q‖ the norm bound. A zero factor keeps its term zero.
+function _pairErrorBound(q::Quadratic, xNorm::Real, δ::Real,
+                         fieldNorms::AbstractVector,
+                         fieldDisplacements::AbstractVector)::Real
+    normA = normBound(q)
+    times(a, b) = iszero(a) || iszero(b) ? zero(a * b) : a * b
+    linear = norm(linearTerm(q)) + normA * xNorm
+    bound = 2 * times(linear, δ) + times(normA, δ^2)
+    for (y, δₖ) in zip(fieldNorms, fieldDisplacements)
+        bound += 2 * times(normA * y, δₖ) + times(normA, δₖ^2)
+    end
+    return bound
+end
+
+# The scale of the dual's terms, from the Lagrangian's own parts:
+# scale(q₀) + Σ_f (|λ_f| scale(R_f) + |ν_f| scale(Q_f)) at x̃, each part's
+# `_evaluationScale` on its rows. It bounds the rounding of evaluating
+# q_λ(x̃) and of assembling q_λ from the parts, cancellation between them
+# included, which the assembled quadratic's own scale would hide.
+function _dualScale(L::Lagrangian{T, RealT}, s::_EvalSlot,
+                    workspace::Workspace)::RealT where {T, RealT}
+    F = length(L.families)
+    scale = _evaluationScale(L.objective, s.x)
+    for f in 1:F
+        x = _familyRows(L, f, s.x, workspace, :familyX)
+        scale += abs(s.multipliers[f]) *
+                 _evaluationScale(L.representatives[f], x)
+        L.folded[f] && (scale += abs(s.multipliers[F + f]) *
+                                 _evaluationScale(L.compressed[f], x))
+    end
+    return RealT(scale)
 end
 
 function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot,

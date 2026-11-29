@@ -1593,38 +1593,76 @@ end
     DualCertificates
 
 The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
-([`certificates`](@ref)), in the notation of the developer notes, §1:
+([`certificates`](@ref)), in the notation of the developer notes, §1, where
+"Rounding and residuals" derives the bounds:
 
-- `dual`: the dual value D(λ) = q_λ(x⊛), the Lagrangian's stationary value.
+- `dual`: the bound on D(λ) = max q_λ that the slot certifies, `rawDual +
+  dualCorrection + dualRounding`: D(λ) = q_λ(x̃) + rᴴA_λ⁻¹r exactly for the
+  computed x̃ and its error r = b − A_λx̃, and rᴴA_λ⁻¹r ≤ ‖r‖²/λ_lower, with
+  λ_lower the lower end of the slot's last definite check's bracket. `Inf`
+  without a positive λ_lower (no definite check, or one that bounds λ_min
+  only above), unless r = 0.
+- `rawDual`: q_λ(x̃), the stationary value: a lower bound on D(λ), off by
+  rᴴA_λ⁻¹r, second order in r; the value a dual program minimizes.
+- `dualCorrection`: ‖r‖²/λ_lower, with r computed in the factored form.
+- `dualRounding`: `roundingUnits`·ε·`dualScale`, the allowance for the
+  rounding of q_λ(x̃) and of the parts it is assembled from.
+- `dualScale`: the sum of the magnitudes of the terms of q₀(x̃) and of each
+  |λ_f|R_f(x̃) and |ν_f|Q_f(x̃), so that the rounding of the dual's
+  evaluation and assembly is a small multiple of ε·`dualScale`;
+  `dualScale/|rawDual|` is the cancellation in the dual.
 - `energy`: the wall-source energy R = Σₖ μₖ² Re(ŵₖᴴŷₖ).
-- `penalizedDual`: D̆ = D + R.
-- `shor`: the Shor value P̆ = pair(q₀, x⊛, Y), with Y = Ŷ diag(μ).
+- `penalizedDual`: D̆ = q_λ(x̃) + R, from the raw dual.
+- `shor`: the Shor value P̆ = pair(q₀, x̃, Y), with Y = Ŷ diag(μ).
 - `gap`: the gap term λᵀe = Σ_f (λ_f g_f + ν_f g_{F+f}), g the gradient.
 - `pointErrors`: ‖e‖∞, the largest point error of the underlying constraints
   of every family.
 - `defect`: |D̆ − P̆ − λᵀe − 2R|, the defect of the identity
   D̆ − P̆ = λᵀe + 2R, zero to the accuracy of the solve: a check for free.
+- `displacement`: ‖r‖/λ_lower ≥ ‖x⊛ − x̃‖, how far the computed point can be
+  from the stationary point (`Inf` as for `dual`).
+- `fieldDisplacement`: maxₖ μₖ‖rₖ‖/λ_lower ≥ maxₖ ‖yₖ − ỹₖ‖, the same for
+  the fields Y = Ŷ diag(μ), with rₖ = ŵₖ − A_λŷₖ (0 without wall sources).
+- `gradientError`: a bound on the error of every entry of the gradient
+  (`gradient!`) from the displacements: for a constraint q (a representative
+  or a fold) on the family's rows, 2(‖b_q‖ + ‖A_q‖‖x̃‖)δ + ‖A_q‖δ² +
+  Σₖ (2‖A_q‖‖ỹₖ‖δₖ + ‖A_q‖δₖ²), δ and δₖ the displacements, ‖A_q‖ its
+  `normBound` and b_q its `linearTerm`; first order in the residuals.
+- `energyError`: Σₖ μₖ²‖rₖ‖/λ_lower ≥ |R − R̃|, first order.
 - `definiteness`: the slot's label, `:unverified`, `:violated`, `:verified`
   or `:singular`.
 - `inCone`: every active inequality multiplier is nonnegative.
 - `certified`: the label is `:verified` and the multipliers are in the cone,
-  so D(λ) is a certified bound (for valid representatives and folds, which
-  nothing checks); otherwise it is the stationary value only.
+  so `dual` bounds the primal (for valid representatives and folds, which
+  nothing checks); otherwise no bound is certified.
 - `status`, `residual`, `factorizationError`, `coreRank`: the solve's: the
   first status that is not `:converged` (the stationary point's first), the
   larger residual and factorization error.
 - `stationary`, `fields`: the two `SolveResult`s (`fields` is `nothing`
   without wall sources); `definiteCheck`: the slot's last `EigenResult`, or
   `nothing`.
+
+The bounds are certified to rounding (CLAUDE.md): λ_lower is the check's
+and the residuals are computed in working precision, so near the wall the
+floor of `dualCorrection`, the displacements and the error bounds is set by
+the residuals' own rounding, not by the solve (developer notes §1).
 """
 struct DualCertificates{R<:Real}
     dual::R
+    rawDual::R
+    dualCorrection::R
+    dualRounding::R
+    dualScale::R
     energy::R
     penalizedDual::R
     shor::R
     gap::R
     pointErrors::R
     defect::R
+    displacement::R
+    fieldDisplacement::R
+    gradientError::R
+    energyError::R
     definiteness::Symbol
     inCone::Bool
     certified::Bool

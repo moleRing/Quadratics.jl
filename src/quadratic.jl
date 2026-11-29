@@ -835,6 +835,56 @@ _liftedEnergy(d::Real, b::Number, o::Number, t::Number)::Real =
     d * abs2(b - o * t)
 _couplingTerm(a::Number, ξ::Number, b::Number)::Number = conj(a) * ξ * b
 
+# Their magnitudes, the summands of `_evaluationScale`.
+_absDiagonalEnergy(d::Real, x::Number)::Real = abs(d) * abs2(x)
+_absCentredEnergy(d::Real, x::Number, o::Number)::Real = abs(d) * abs2(x - o)
+_absCouplingTerm(a::Number, ξ::Number, b::Number)::Real =
+    abs(a) * abs(ξ) * abs(b)
+
+# The scale of evaluate(q, x): the sum of the magnitudes of the terms it
+# adds, |c| + 2Σ|bᵢ||xᵢ| + Σ|dᵢ||xᵢ − oᵢ|² + 2Σ|ξ||x_r||x_c| over the
+# couplings, for each factor group 2zᵀ|Cζ| + |ζ|ᵀ|C||ζ| with ζ = Uᴴx + β and
+# z = |U|ᴴ|x| + |β| (the scale of ζ's rounding), and ‖R‖Σ‖x_b‖² for the rule
+# parts, with ‖R‖ their norm bound. To first order evaluate's rounding is a
+# small multiple of ε times it, and so is the effect on q(x) of rounding the
+# parts themselves (developer notes §1, "Rounding and residuals").
+function _evaluationScale(q::Quadratic{T},
+                          x::AbstractVector)::real(T) where {T}
+    RealT = real(T)
+    scale = RealT(abs(q.c))
+    q.b === nothing || (scale += 2 * RealT(_sumOf(_absTerm, q.b, x)))
+    if q.offsets !== nothing
+        scale += sum(part -> RealT(_sumOf(_absCentredEnergy, part.d, x,
+                                          part.o)), q.offsets)
+    elseif q.D !== nothing
+        scale += RealT(_sumOf(_absDiagonalEnergy, q.D.diag, x))
+    end
+    if q.couplings !== nothing
+        for (ξ, rows, cols) in _couplingsOn(q)
+            scale += 2 * RealT(_sumOf(_absCouplingTerm, _rowView(x, rows), ξ,
+                                      _rowView(x, cols)))
+        end
+    end
+    if q.lowRank !== nothing
+        magnitudes = abs.(x)
+        for group in q.lowRank
+            ζ = _measure(q.layout, group, x) .+ group.β
+            # |U|ᴴ|x| by the same measure, of a group with |U| for U.
+            z = _measure(q.layout, (U = abs.(group.U), support = group.support),
+                         magnitudes) .+ abs.(group.β)
+            scale += 2 * RealT(_sumOf(_absTerm, z, multiply(group.C, ζ))) +
+                     RealT(_sumOf(_absTerm, ζ,
+                                  multiply(abs.(group.C), abs.(ζ))))
+        end
+    end
+    if q.rules !== nothing
+        squares = sum(term -> RealT(sum(abs2, _ruleRows(x, blockRange(
+                          q.layout, term.block)))), q.rules)
+        scale += _rulesNormBound(q) * squares
+    end
+    return scale
+end
+
 # -----------------------------------------------------------------------------
 # Construction: parts, element types, factor groups and couplings
 # -----------------------------------------------------------------------------

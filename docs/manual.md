@@ -98,11 +98,11 @@ for (k, λ) in ((1, 20.0), (2, 10.0))          # two trial points, one per slot
     Quad.assemble!(L, k)                      # L at the slot's multipliers
     Quad.solve!(L, k)                         # x⊛, and the fields of the walls
 end
-best = argmin(k -> Quad.certificates(L, k).dual, 1:2)   # a policy's choice: 2
+best = argmin(k -> Quad.certificates(L, k).rawDual, 1:2)   # a policy's choice: 2
 Quad.accept!(L, best)
 Quad.definiteCheck!(L, best).λ > 0            # true: A_λ ≻ 0, labelled :verified
 c = Quad.certificates(L, best)
-c.dual, c.certified                           # (6.82795698924731, true): a bound
+c.rawDual, c.dual, c.certified                # (6.82795698924731, 6.827956989247608, true)
 Quad.gradient!(zeros(2), L, best)             # ∂D̆/∂(λ, ν), for the next step
 ```
 
@@ -624,7 +624,7 @@ An operation on a slot that has not reached the stage it needs throws `StaleEval
 `definiteCheck!(L, k)` is the only operation that labels a slot `:verified` or `:singular`.
 A solved slot gives:
 
-- `certificates(L, k)`, a `DualCertificates`: the dual value `dual` $= \mathtt{D}(\boldsymbol{\lambda})$, the wall-source energy `energy` $= \mathbf{R}$, the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
+- `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$, the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
 - `gradient!(g, L, k)`: the gradient of the penalized dual in the $2F$ multipliers;
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$;
 - `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
@@ -643,7 +643,7 @@ Quad.certificates(L, 1).certified     # false: nothing verified yet
 Quad.definiteCheck!(L, 1).λ > 0       # true
 Quad.definiteness(L, 1)               # :verified
 c = Quad.certificates(L, 1)
-c.dual, c.certified                   # (15.555339805825245, true)
+c.rawDual, c.dual, c.certified        # (15.555339805825245, 15.555339805825875, true)
 g = Quad.gradient!(zeros(6), L, 1)    # zero for the inactive ν
 E = Quad.errors!(zeros(n, 1), L, 1, 1)        # xᵢ(1 − xᵢ) at x⊛
 H = Quad.hessian!(zeros(6, 6), L, 1)
@@ -655,6 +655,7 @@ r = Quad.hessianReport(L, 1)
 r.form, r.status, r.errorBound <= 1e-10   # (:quadrature, :converged, true)
 ```
 
+- **!** The bound is `dual`, not `rawDual`. For any computed point $\tilde{\mathbf{x}}$, $\mathtt{D}(\boldsymbol{\lambda}) = q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}}) + \mathbf{r}^{\dagger}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{r}$ with $\mathbf{r} = \mathbf{b}_{\boldsymbol{\lambda}} - \mathbf{A}_{\boldsymbol{\lambda}}\tilde{\mathbf{x}}$, so the raw dual lies *below* the dual function, by an amount second order in the solve's residual but divided by $\lambda_{\min}$: near the wall an iterative solve with a normwise residual near $\varepsilon$ can leave it far below (developer notes §1, "Rounding and residuals"). `dual` adds $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$, with $\lambda_{\text{lower}}$ the lower end of the last definite check's bracket, and is `Inf` until a check bounds $\lambda_{\min}$ below. A dual program minimizes `rawDual` (or `penalizedDual`, built from it) and reports `dual`.
 - **!** $\mathtt{D}(\boldsymbol{\lambda})$ is a bound on the primal only where $\mathbf{A}_{\boldsymbol{\lambda}}\succ 0$ and the inequality multipliers are nonnegative; read `certified`, which also needs valid representatives and folds (nothing checks those).
 - **!** `setMultipliers!` takes all $2F$ multipliers, and an inactive $\nu_{f}$ (before its family's first fold) must be zero.
 - **!** The gradient and Hessian are those of the *penalized* dual $\breve{\mathtt{D}} = \mathtt{D} + \mathbf{R}$, with zero rows for inactive multipliers; at $K = 0$ wall sources they are $\mathtt{D}$'s.
@@ -676,11 +677,11 @@ The wall sources change only right-hand sides, never $\mathbf{A}_{\boldsymbol{\l
 - `embed(L, blockSizes, into; objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables.
 
 ```julia
-before = Quad.certificates(L, 1).dual
+before = Quad.certificates(L, 1).rawDual
 Quad.compress!(L)                              # fold every family
 Quad.multipliers(L, 1)                         # [0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
 Quad.assemble!(L, 1); Quad.solve!(L, 1)
-Quad.certificates(L, 1).dual ≈ before          # true: folding moves nothing
+Quad.certificates(L, 1).rawDual ≈ before       # true: folding moves nothing
 Quad.updateRepresentative!(L, 1, [1.0, 2.0, 3.0])   # a new vector r
 Quad.addWallSource!(L, [1.0, -1.0, 0.0]; μ = 0.1)
 Ŵ, μ = Quad.wallSources(L)

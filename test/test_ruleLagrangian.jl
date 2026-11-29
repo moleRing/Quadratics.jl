@@ -341,7 +341,7 @@ end
         embedded, original = solved!(E, k), solved!(L, k)
         for name in (:dual, :energy, :penalizedDual, :gap, :pointErrors)
             @test isapprox(getfield(embedded, name), getfield(original, name);
-                           rtol = 1e-12, atol = 1e-12 * abs(original.dual))
+                           rtol = 1e-12, atol = 1e-12 * abs(original.rawDual))
         end
     end
 end

@@ -152,7 +152,9 @@ function Base.show(io::IO, L::Lagrangian{T})::Nothing where {T}
 end
 
 function Base.show(io::IO, c::DualCertificates)::Nothing
-    print(io, "DualCertificates(D = ", c.dual, ", R = ", c.energy, ", D̆ = ",
+    print(io, "DualCertificates(D ≤ ", c.dual, " (raw ", c.rawDual,
+          " + correction ", c.dualCorrection, " + rounding ", c.dualRounding,
+          "), R = ", c.energy, ", D̆ = ",
           c.penalizedDual, ", P̆ = ", c.shor, ", λᵀe = ", c.gap, ", ‖e‖∞ = ",
           c.pointErrors, ", defect = ", c.defect, ", :", c.definiteness,
           c.inCone ? ", in the cone" : ", outside the cone",
