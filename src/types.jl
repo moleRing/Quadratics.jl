@@ -444,6 +444,13 @@ struct RuleReport
     passed::Bool
 end
 
+# A rule with its factorization withheld, by which checkRule tests the
+# MINRES route (src/rules/conformance.jl): the same products, ports,
+# preconditioner and bounds, no factorization.
+struct _WithoutFactorization{R<:RulePart} <: RulePart
+    rule::R
+end
+
 """
     CertificateReport
 

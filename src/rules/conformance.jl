@@ -355,11 +355,8 @@ function _checkCoupled!(record, guarded, rule::RulePart, ϑ, ::Type{T}, dense,
     return nothing
 end
 
-# A rule with its factorization withheld: the same products, ports,
-# preconditioner and bounds, no factorization (the MINRES route).
-struct _WithoutFactorization{R<:RulePart} <: RulePart
-    rule::R
-end
+# A rule with its factorization withheld forwards everything else to its
+# rule.
 applyRule!(Y, wrapper::_WithoutFactorization, ϑ, X)::AbstractVecOrMat =
     applyRule!(Y, wrapper.rule, ϑ, X)
 portCount(wrapper::_WithoutFactorization)::Int = portCount(wrapper.rule)
