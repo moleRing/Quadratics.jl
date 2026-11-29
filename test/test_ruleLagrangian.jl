@@ -301,6 +301,9 @@ end
         fresh = definiteCheck!(L, 1; method = DirectEigen(T))
         c = solved!(L, 1)
         @test c.status === :converged
+        # The refinement's residuals in twice the working precision need
+        # products a rule need not take: refused, whatever the check.
+        @test_throws ArgumentError certificates(L, 1; refine = true)
         expected === :violated && @test definiteness(L, 1) === :violated
         # On the solved slot the direct check starts from the solve's kept
         # setup, with the result of a fresh start, bit for bit.
@@ -309,43 +312,68 @@ end
     end
 end
 
-@testset "rule Lagrangian: the Davidson methods started from a nearby \
-          point's eigenvector ($(B.name), $T)" for B in BACKENDS,
-                                                    T in B.eltypes
-    # definiteCheck!'s warmStart: the eigenvector of one multiplier point,
-    # kept before setMultipliers! drops the wall direction, starts the check
-    # at the next point, with the same λ within the method's tolerance and no
-    # more products (this instance converges in a few from any start; the
-    # saving is measured on the photonic toy, developer notes §11); started
-    # from the new point's own eigenvector the method takes fewer. Without a
-    # start, the result is bit for bit that of before (the same call as
-    # warmStart = nothing).
-    L, = localLagrangians(721, T, B.to; forms = (true,))
-    m = multipliers(L, 1)
-    m[1:4] .= real(T)[0.25, -0.15, 0.6, 0.1]
+@testset "rule Lagrangian: the Davidson methods start from the slot's last \
+          wall direction ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # definiteCheck!'s default start (warmStart = :auto) is the eigenvector
+    # the slot found at its last multipliers, which setMultipliers! keeps for
+    # this, exactly as when passed by hand; a fresh slot has none and starts
+    # as the quadratic alone does; warmStart = nothing starts the method from
+    # its own start. The same λ within the method's tolerance and no more
+    # products (this instance converges in a few from any start; the saving
+    # is measured on the photonic toy, developer notes §11), and from the new
+    # point's own eigenvector fewer.
     for method in (TwoPathDavidson(T; tolerance = 1e-10),
                    ShiftInvertDavidson(T; tolerance = 1e-10))
+        L, = localLagrangians(721, T, B.to; forms = (true,))
+        m = copy(multipliers(L, 1))
         setMultipliers!(L, 1, m)
         assemble!(L, 1)
-        definiteCheck!(L, 1; method)
-        previous = copy(wallDirection(L, 1))
+        fresh = definiteCheck!(L, 1; method)
+        alone = definiteCheck(quadratic(L, 1); method)
+        @test fresh.λ == alone.λ && fresh.products == alone.products
+        previous = copy(fresh.w)
         setMultipliers!(L, 1, m .* real(T)(1.001))       # nearby
         assemble!(L, 1)
-        cold = definiteCheck!(L, 1; method)
-        again = definiteCheck!(L, 1; method, warmStart = nothing)
-        @test again.λ == cold.λ && again.products == cold.products
-        warm = definiteCheck!(L, 1; method, warmStart = previous)
+        @test wallDirection(L, 1) === nothing      # no wall at the new point
+        auto = definiteCheck!(L, 1; method)
+        byHand = definiteCheck!(L, 1; method, warmStart = previous)
+        @test byHand.λ == auto.λ && byHand.products == auto.products
+        cold = definiteCheck!(L, 1; method, warmStart = nothing)
         λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
             adapt(Array, quadratic(L, 1))))))
-        @test warm.status === :converged
-        @test abs(warm.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
-        @test warm.products <= cold.products
-        # The slot's wall direction is the new eigenvector, not the start.
-        @test Array(wallDirection(L, 1)) ≈ Array(warm.w)
+        @test auto.status === :converged
+        @test abs(auto.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
+        @test auto.products <= cold.products
+        # The slot's wall direction is the latest check's eigenvector.
+        @test Array(wallDirection(L, 1)) ≈ Array(cold.w)
         exact = copy(definiteCheck!(L, 1; method = DirectEigen(T)).w)
         started = definiteCheck!(L, 1; method, warmStart = exact)
         @test started.products < cold.products
     end
+    # A starting block of one vector: the last wall direction plus
+    # startPerturbation of its norm along a random unit vector; a block of
+    # two keeps it as it is (the second vector is the method's own).
+    L, = localLagrangians(721, T, B.to; forms = (true,))
+    m = copy(multipliers(L, 1))
+    single = TwoPathDavidson(T; tolerance = 1e-10, blockSize = 1)
+    setMultipliers!(L, 1, m)
+    assemble!(L, 1)
+    w = Array(copy(definiteCheck!(L, 1; method = single).w))
+    setMultipliers!(L, 1, m .* real(T)(1.001))
+    assemble!(L, 1)
+    s, ws = L.evalSlots[1], Workspace()
+    start(method, ρ) = Array(copy(Quadratics._automaticStart(
+        L, s, method, ws, Xoshiro(0), ρ)))
+    @test norm(start(single, 0.05) - w) ≈ 0.05 * norm(w)
+    @test norm(start(ShiftInvertDavidson(T; startMethod = single), 0.1) -
+               w) ≈ 0.1 * norm(w)
+    @test start(TwoPathDavidson(T), 0.05) == reshape(w, :, 1)
+    @test start(single, 0) == reshape(w, :, 1)
+    λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+        adapt(Array, quadratic(L, 1))))))
+    perturbed = definiteCheck!(L, 1; method = single)
+    @test perturbed.status === :converged &&
+          abs(perturbed.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
 end
 
 @testset "rule Lagrangian: a family in another element type keeps its \

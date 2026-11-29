@@ -1542,6 +1542,10 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     const Ŷ::M
     const wall::V
     hasWall::Bool
+    # The wall direction holds the last one found by a check or a solve of
+    # this slot, at any multipliers: the Davidson methods' default start
+    # (definiteCheck!, src/qcqp/evalSlots.jl). New multipliers keep it.
+    hasLastWall::Bool
     stationary::Union{Nothing, SolveResult}
     fields::Union{Nothing, SolveResult}
     check::Union{Nothing, EigenResult}
@@ -1626,7 +1630,13 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   |λ_f|R_f(x̃) and |ν_f|Q_f(x̃), so that the rounding of the dual's
   evaluation and assembly is a small multiple of ε·`dualScale`;
   `dualScale/|rawDual|` is the cancellation in the dual.
-- `energy`: the wall-source energy R = Σₖ μₖ² Re(ŵₖᴴŷₖ).
+- `refined`: whether `dualCorrection`, `displacement`, `energy` and
+  `energyError` come from the refinement (`certificates(…; refine =
+  true)`): the residuals in twice the working precision and one more solve.
+- `energy`: the wall-source energy R = Σₖ μₖ² ŵₖᴴA⁻¹ŵₖ, as Σₖ μₖ²
+  Re(ŵₖᴴŷₖ), first order in the fields' errors rₖ = ŵₖ − Aŷₖ; refined, each
+  source in the form whose bound is the smaller, that one or the
+  second-order 2Re(ŵₖᴴŷₖ) − ŷₖᴴAŷₖ, below ŵₖᴴA⁻¹ŵₖ by rₖᴴA⁻¹rₖ.
 - `penalizedDual`: D̆ = q_λ(x̃) + R, from the raw dual.
 - `shor`: the Shor value P̆ = pair(q₀, x̃, Y), with Y = Ŷ diag(μ).
 - `gap`: the gap term λᵀe = Σ_f (λ_f g_f + ν_f g_{F+f}), g the gradient.
@@ -1643,7 +1653,9 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   or a fold) on the family's rows, 2(‖b_q‖ + ‖A_q‖‖x̃‖)δ + ‖A_q‖δ² +
   Σₖ (2‖A_q‖‖ỹₖ‖δₖ + ‖A_q‖δₖ²), δ and δₖ the displacements, ‖A_q‖ its
   `normBound` and b_q its `linearTerm`; first order in the residuals.
-- `energyError`: Σₖ μₖ²‖rₖ‖/λ_lower ≥ |R − R̃|, first order.
+- `energyError`: a bound on |R − `energy`|, Σₖ μₖ²‖rₖ‖/λ_lower; refined,
+  with rₖ in twice the working precision and ‖rₖ‖²/λ_lower for the sources
+  in the second-order form.
 - `definiteness`: the slot's label, `:unverified`, `:violated`, `:verified`
   or `:singular`.
 - `inCone`: every active inequality multiplier is nonnegative.
@@ -1668,6 +1680,7 @@ struct DualCertificates{R<:Real}
     dualCorrection::R
     dualRounding::R
     dualScale::R
+    refined::Bool
     energy::R
     penalizedDual::R
     shor::R

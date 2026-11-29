@@ -622,11 +622,10 @@ Quad.definiteness(L, 1)               # :unverified
 A slot moves through three stages: `setMultipliers!(L, k, m)` (stage `:multipliers`), `assemble!(L, k)` (stage `:assembled`: the slot's quadratic at its multipliers, by its sum plan) and `solve!(L, k)` (stage `:solved`: $\mathbf{x}$ and the fields of the wall sources, from one setup).
 An operation on a slot that has not reached the stage it needs throws `StaleEvalSlotError`, and every change to the multipliers, a representative or a compressed constraint sends the slot back to `:multipliers` (a new wall source sends a solved slot back to `:assembled`).
 `definiteCheck!(L, k; method, warmStart)` is the only operation that labels a slot `:verified` or `:singular`.
-Its `warmStart`, a vector or a block with $n$ rows on the quadratic's device, starts the iterative methods as in `definiteCheck` (§3.3), and the direct ones ignore it; without one, `PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot.
-In a dual loop, keep the previous point's eigenvector, `copy(wallDirection(L, k))` before `setMultipliers!` drops it (or the previous check's `w`), and pass it as `warmStart` at the next point: the Davidson methods of §7 start near the new eigenvector instead of from random vectors (§7.5).
+Its `warmStart` starts the iterative methods (the direct ones take none). By default (`:auto`) the Davidson methods of §7 start from the slot's last wall direction, the eigenvector it found at its earlier multipliers, which `setMultipliers!` keeps for this: in a dual loop the bottom of the spectrum moves little from one point to the next (developer notes §11, "A start from the previous point"). When the method starts from that one vector (`blockSize = 1`) the start gains `startPerturbation` (0.05) of its norm along a random direction, so that it reaches every eigenvector. `PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot, as before; `warmStart = nothing` starts any method from its own start, and a vector or a block with $n$ rows on the quadratic's device starts it there, as in `definiteCheck` (§3.3).
 A solved slot gives:
 
-- `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$, the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
+- `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$ (within `energyError`), the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
 - `gradient!(g, L, k)`: the gradient of the penalized dual in the $2F$ multipliers;
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$;
 - `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
@@ -672,7 +671,24 @@ near.λ ≈ Quad.definiteCheck(Quad.quadratic(L, 2)).λ   # true
 try Quad.setMultipliers!(L, 1, ones(6)) catch err; err isa ArgumentError end   # true
 ```
 
-### 6.4 Operations on shared state
+### 6.4 Before reporting a dual value
+
+`certificates(L, k).dual` is certified to the working precision: its correction $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$ uses the residual $\mathbf{r}$ as computed, whose own rounding near the wall can make the bound loose by up to $\kappa(\mathbf{A}_{\boldsymbol{\lambda}})$ (40-bit subset sum: a correction of $6\times 10^{-3}$ of the dual where the dual itself was right to $10^{-16}$).
+Before you report a dual value, take three steps:
+
+1. Run a definite check that bounds $\lambda_{\min}$ below as tightly as you can afford: `DirectEigen` (its bracket), not `InertiaCount` (its window only) nor a Davidson method from products (no lower bound, so `dual` stays `Inf`).
+2. Call `certificates(L, k; refine = true)`. It computes the residual again in twice the working precision (Double64 for Float64), solves once more for $\mathbf{A}^{-1}\mathbf{r}$ with `refineMethod` (by default the Lagrangian's solve method), and bounds $\mathbf{r}^{\dagger}\mathbf{A}^{-1}\mathbf{r}$ from that solve's own residual; `dualCorrection` and `displacement` become the smaller of that bound and the plain one, and the energy takes, for each source, the first- or second-order form whose bound is the smaller (`refined` says so). It certifies to about $\varepsilon\sqrt{\kappa}$ of the correction where $\varepsilon\kappa < 1$, and costs one solve and two products in the extended precision, on the host.
+3. Report `dual` with `certified`, and `dualScale/abs(rawDual)` beside it: the cancellation that limits any evaluation of the dual in this precision.
+
+```julia
+c = Quad.certificates(L, 1; refine = true)
+c.refined, c.dual >= c.rawDual, c.certified    # (true, true, true)
+```
+
+- **!** The refinement is off by default: it costs a solve per call, and a dual program needs it only for the values it reports, not at every trial point.
+- **!** It needs products in the extended precision, so it refuses quadratics with rule parts (an `ArgumentError`): their correction stays the plain one. Where $\varepsilon\kappa(\mathbf{A}_{\boldsymbol{\lambda}})\gtrsim 1$ it cannot help either, since its second solve is in working precision; there no double-precision evaluation certifies the dual beyond what the structure gives (developer notes §1).
+
+### 6.5 Operations on shared state
 
 These run serially (no operation on a slot may run meanwhile).
 `updateRepresentative!` and `compress!` change the Lagrangian's quadratics: they copy the current slot's multipliers into the others and send every slot back to `:multipliers` and `:unverified`.
@@ -787,7 +803,7 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
   With a factorization of every rule (or without rule parts, the exact shift-and-invert of `DirectEigen`'s systems) each shift counts, and a closing count at $\lambda - \delta$ certifies the bracket $(\lambda - \delta, \lambda)$: on the photonic toy in two factorizations where `DirectEigen` took 4 to 25 (developer notes §11).
   Without one it certifies nothing below, as `TwoPathDavidson`, and costs about 1.2 times its sparse solves on the photonic toy (cold, 1.5 to 2 times, and a cold start can converge to a higher eigenvalue).
   `details` holds its shifts, factorizations, counts and MINRES iterations; `products` counts the rule products inside MINRES too.
-- Both Davidson methods start from `warmStart` when given (`ShiftInvertDavidson` through its `startMethod`, or itself with `startMethod = nothing`): from the eigenvector of a nearby quadratic they start near the answer, which is how a dual loop should call them (§7.5; the saving is measured in the developer notes, §11).
+- Both Davidson methods start from `warmStart` when given (`ShiftInvertDavidson` through its `startMethod`, or itself with `startMethod = nothing`): from the eigenvector of a nearby quadratic they start near the answer. On a Lagrangian's slot `definiteCheck!` gives them its last wall direction by default (§6.3); on the photonic toy that took 0.55 to 0.94 of the cold start's solves (developer notes §11).
 - **!** `ShiftInvertDavidson` extracts by Rayleigh–Ritz on products, which round at $\varepsilon\lVert\mathbf{A}\rVert$: on graded subset-sum Lagrangians, whose $\lVert\mathbf{A}\rVert$ dwarfs the gaps at the bottom, it cannot resolve $\lambda_{\min}$ however exact its solves, and ends at `maxIterations` with only its counted bracket; `DirectEigen` is the method there (developer notes §11).
 - `filteredCertificate(q; lower, upper = normBound(q), failureProbability = 1e-10)` certifies definiteness from products, with a probability: that $\mathbf{A}$ has no eigenvalue at or below zero, except with probability `failureProbability` over its random start, by Lanczos on a Chebyshev filter that is small on $[\mathtt{lower}, \mathtt{upper}]$ and large on $(-\infty, 0]$ (a `CertificateReport`; developer notes §11).
   `lower` and `upper` are tentative, a fraction of the $\lambda$ above and the norm bound: a wrong one makes the check inconclusive, never false.
@@ -940,16 +956,15 @@ Quad.hessian!(zeros(2, 2), Lr, 1)[1, 1] > 0   # true
 Quad.hessianReport(Lr, 1).form                # :solve
 ```
 
-In a dual loop, start each point's check from the previous point's eigenvector: keep a copy of the wall direction before `setMultipliers!` drops it (or the previous check's `w`) and pass it as `warmStart`.
+In a dual loop the slot starts each point's check from the last point's eigenvector by itself (`warmStart = :auto`, §6.3); `warmStart = nothing` starts the method cold, and a vector of your own starts it there.
 
 ```julia
 davidson = Quad.TwoPathDavidson()
 Quad.definiteCheck!(Lr, 1; method = davidson)
-previous = copy(Quad.wallDirection(Lr, 1))    # before setMultipliers! drops it
 Quad.setMultipliers!(Lr, 1, [0.21, 0.0])      # the next point, nearby
 Quad.assemble!(Lr, 1)
-warm = Quad.definiteCheck!(Lr, 1; method = davidson, warmStart = previous)
-cold = Quad.definiteCheck!(Lr, 1; method = davidson)
+warm = Quad.definiteCheck!(Lr, 1; method = davidson)   # from the last one
+cold = Quad.definiteCheck!(Lr, 1; method = davidson, warmStart = nothing)
 warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 ```
 
@@ -995,7 +1010,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `ScalarConstraint` | §6.1 |
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `hessian!`, `hessianTimes!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
-| `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `accept!` | §6.4 |
+| `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `accept!` | §6.5 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
 | `TwoPathDavidson`, `ShiftInvertDavidson`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |

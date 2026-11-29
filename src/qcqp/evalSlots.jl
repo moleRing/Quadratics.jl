@@ -122,7 +122,7 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
         (result === nothing || result.direction === nothing) && continue
         # A unit vector, kept as the candidate source.
         copyto!(s.wall, result.direction)
-        s.hasWall = true
+        s.hasWall = s.hasLastWall = true
         quotient = real(sum(conj.(s.wall) .* applyA(q, s.wall)))
         quotient < 0 && (s.definiteness = :violated)
         break
@@ -132,7 +132,7 @@ end
 
 """
     definiteCheck!(L, evalSlot; workspace = 1, method = L.eigenMethod,
-                   warmStart = nothing)
+                   warmStart = :auto, startPerturbation = 0.05)
 
 The definite check of the evaluation slot's assembled quadratic, the only
 operation that sets the labels `:verified` and `:singular`. Returns the
@@ -142,15 +142,20 @@ eigenvector goes into the evaluation slot's wall direction; with
 `InertiaCount` there is none, and the wall direction is marked absent. It
 needs the evaluation slot assembled.
 
-`warmStart`, a vector or a block of vectors with n rows on the quadratic's
-device (one elsewhere is copied there, with a warning), starts the method as
-in [`definiteCheck`](@ref): the iterative methods start from it and the
-direct ones ignore it. In a dual loop, the eigenvector of a nearby
-multiplier point starts the Davidson methods near the new one: a copy of
-[`wallDirection`](@ref) taken before [`setMultipliers!`](@ref) drops it, or
-the previous check's `w`, which is the slot's wall direction and is read
-before the check overwrites it. Without one, Lanczos starts from [x Ŷ] when
-the evaluation slot is solved, and the other methods from their own starts.
+`warmStart` starts the iterative methods (the direct ones take no start). By
+default (`:auto`) the Davidson methods start from the slot's last wall
+direction, the eigenvector of its last check or a solve's direction of
+negative curvature, found at the slot's earlier multipliers: in a dual loop
+the bottom of the spectrum moves little from one point to the next. Where
+the method's starting block is that one vector (`blockSize = 1`, or a
+`ShiftInvertDavidson` started by such a method) the start gains
+`startPerturbation` times its norm along a random unit vector, so that it has
+a component along every eigenvector, the new bottom one included. A slot
+that has found no wall direction yet gives no start, and Lanczos starts from
+[x Ŷ] when the evaluation slot is solved. `warmStart = nothing` starts every
+method from its own start; a vector or a block of vectors with n rows on the
+quadratic's device (one elsewhere is copied there, with a warning) starts it
+there, as in [`definiteCheck`](@ref).
 
 The label follows from the result:
 
@@ -181,32 +186,28 @@ a fresh start, bit for bit.
 function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                         workspace::Integer = 1,
                         method::EigenMethod = L.eigenMethod,
-                        warmStart = nothing)::EigenResult
+                        warmStart = :auto,
+                        startPerturbation::Real = 0.05)::EigenResult
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :assembled, "definiteCheck!")
-    # Without the caller's start, [x Ŷ] for the method that uses one, by
-    # broadcasts (hcat is not GPU safe). The caller's start is checked and
-    # read before the eigenvector is written into the wall direction, which
-    # it may be.
-    if warmStart === nothing && s.stage === :solved &&
-       method isa PreconditionedLanczos
-        K = length(L.μ)
-        warmStart = workspaceArray(ws, (:lagrangian, :warmStart), s.x,
-                                   eltype(s.x), length(s.x), 1 + K)
-        view(warmStart, :, 1) .= s.x
-        K > 0 && (view(warmStart, :, 2:1+K) .= view(s.Ŷ, :, 1:K))
-    end
-    result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart,
-                                 Xoshiro(0), ws, _keptSystems(s, method, ws))
+    rng = Xoshiro(0)
+    # The caller's start is checked and read before the eigenvector is
+    # written into the wall direction, which it may be.
+    warmStart === :auto && (warmStart = _automaticStart(
+        L, s, method, ws, rng, startPerturbation))
+    result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart, rng,
+                                 ws, _keptSystems(s, method, ws))
     s.hasWall = result.w !== nothing
+    s.hasLastWall |= s.hasWall
     s.check = result
     s.definiteness = _definitenessLabel(result, method)
     return result
 end
 
 """
-    certificates(L, evalSlot; workspace = 1, roundingUnits = 32)
+    certificates(L, evalSlot; workspace = 1, roundingUnits = 32,
+                 refine = false, refineMethod = L.solveMethod)
 
 The [`DualCertificates`](@ref) of a solved evaluation slot: the bound D(λ)
 certifies, the raw dual q_λ(x̃) and the correction for the solve's residual
@@ -225,19 +226,38 @@ which nothing checks.
 `roundingUnits` sets the allowance for rounding that `dual` includes,
 `roundingUnits`·ε·`dualScale` (32 by default: eight times the rms rounding of
 the package's pairwise sums at their worst measured length, developer notes
-§9). The value of the evaluation slot's quadratic at any other point is
+§9). With `refine = true` the dual's correction and the point's
+displacement are certified again from the residual in twice the working
+precision (Double64 for Float64) and one more solve with `refineMethod`,
+each the smaller of the two bounds, and the energy takes, source by source,
+the first- or second-order form whose bound from the fields' residuals in
+that precision is the smaller (`refined`): the step to take
+before reporting a dual value, since in working precision the residual's own
+rounding sets the floor of the correction (developer notes §1, "Before
+reporting a dual value"). It runs on the host, for quadratics without rule
+parts. The value of the evaluation slot's quadratic at any other point is
 `evaluate(quadratic(L, evalSlot), x)`.
 """
 function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
-                      workspace::Integer = 1, roundingUnits::Real = 32
+                      workspace::Integer = 1, roundingUnits::Real = 32,
+                      refine::Bool = false,
+                      refineMethod::SolveMethod = L.solveMethod
                       )::DualCertificates where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :solved, "certificates")
     F, K = length(L.families), length(L.μ)
     Y = _scaledFields(L, s, ws)
+    refine && s.quadratic.rules !== nothing && throw(ArgumentError(
+        "certificates(…; refine = true): the refinement computes residuals " *
+        "in twice the working precision, which a rule's products need not " *
+        "take; it is for quadratics without rule parts (developer notes §1)"))
     rawDual = RealT(evaluate(s.quadratic, s.x))
-    energy = _energy(L, s)
+    bounds = _residualBounds(L, s, Y, ws, refine ? refineMethod : nothing)
+    energy, energyError = refine && K > 0 && s.check !== nothing &&
+                          s.check.bracket[1] > 0 ?
+                          _refinedEnergy(L, s, s.check.bracket[1]) :
+                          (_energy(L, s), bounds.energyError)
     shor = RealT(pair(L.objective, s.x, K == 0 ? nothing : Y))
     g = _gradient!(zeros(RealT, 2F), L, s, Y, ws)
     # Inactive ν are zero, and so is their g.
@@ -257,15 +277,14 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
     factorizationError =
         max(stationary.factorizationError,
             fields === nothing ? 0.0 : fields.factorizationError)
-    bounds = _residualBounds(L, s, Y, ws)
     dualScale = _dualScale(L, s, ws)
     dualRounding = RealT(roundingUnits) * eps(RealT) * dualScale
     return DualCertificates(rawDual + bounds.dualCorrection + dualRounding,
                             rawDual, bounds.dualCorrection, dualRounding,
-                            dualScale, energy,
+                            dualScale, bounds.refined, energy,
                             penalized, shor, gap, pointErrors, defect,
                             bounds.displacement, bounds.fieldDisplacement,
-                            bounds.gradientError, bounds.energyError,
+                            bounds.gradientError, energyError,
                             s.definiteness, inCone,
                             s.definiteness === :verified && inCone, status,
                             residual, factorizationError, stationary.coreRank,
@@ -710,7 +729,10 @@ function _blockRuns(layout,
 end
 
 # The wall-source energy R = Σₖ μₖ² Re(ŵₖᴴŷₖ), source by source: inner
-# products of columns read Ŵ and Ŷ once and form no n × K temporary.
+# products of columns read Ŵ and Ŷ once and form no n × K temporary. First
+# order in the fields' errors; its second-order form, from residuals in
+# twice the working precision, is `_refinedEnergy` (developer notes §1,
+# "Rounding and residuals").
 function _energy(L::Lagrangian{T, RealT},
                  s::_EvalSlot)::RealT where {T, RealT}
     energy(k) = L.μ[k]^2 * RealT(real(innerProduct(view(L.Ŵ, :, k),
@@ -736,6 +758,46 @@ function _pointErrorNorm(L::Lagrangian{T, RealT}, s::_EvalSlot, f::Integer,
     return RealT(maximum(abs, e))
 end
 
+# The start of definiteCheck!(L, k) without the caller's (`warmStart =
+# :auto`): for the Davidson methods the slot's last wall direction, found at
+# earlier multipliers, and for a starting block of that one vector plus
+# `perturbation` of its norm along a random unit vector, so that the start
+# has a component along every eigenvector (developer notes §11, "A start
+# from the previous point"); for Lanczos on a solved slot [x Ŷ], by
+# broadcasts (hcat is not GPU safe); otherwise none.
+function _automaticStart(L::Lagrangian{T}, s::_EvalSlot, method::EigenMethod,
+                         workspace::Workspace, rng::AbstractRNG,
+                         perturbation::Real)::Union{Nothing,
+                                                    AbstractMatrix} where {T}
+    n = length(s.x)
+    if method isa Union{TwoPathDavidson, ShiftInvertDavidson}
+        s.hasLastWall || return nothing
+        start = workspaceArray(workspace, (:lagrangian, :lastWall), s.x, T,
+                               n, 1)
+        start .= s.wall
+        if _startBlockSize(method) == 1 && perturbation > 0
+            g = _randomBlock(rng, s.x, T, n, 1)
+            start .+= (perturbation * norm(start) / norm(g)) .* g
+        end
+        return start
+    end
+    (method isa PreconditionedLanczos && s.stage === :solved) || return nothing
+    K = length(L.μ)
+    start = workspaceArray(workspace, (:lagrangian, :warmStart), s.x, T, n,
+                           1 + K)
+    view(start, :, 1) .= s.x
+    K > 0 && (view(start, :, 2:1+K) .= view(s.Ŷ, :, 1:K))
+    return start
+end
+
+# The number of vectors a method starts from: a Davidson method's block, or
+# for ShiftInvertDavidson that of the method that starts it.
+_startBlockSize(method::EigenMethod)::Int =
+    hasproperty(method, :blockSize) ? method.blockSize : 1
+_startBlockSize(method::ShiftInvertDavidson)::Int =
+    method.startMethod === nothing ? method.blockSize :
+                                     _startBlockSize(method.startMethod)
+
 # What the residuals of the slot's solves leave uncertain (developer notes §1,
 # "Rounding and residuals"), with λ_lower the lower end of the last definite
 # check's bracket: the residuals r = b − Ax̃ and rₖ = ŵₖ − Aŷₖ computed in the
@@ -744,8 +806,8 @@ end
 # dual, and the first-order bounds on the gradient and on R that follow.
 # Each is Inf without a positive λ_lower, and 0 for a zero residual.
 function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
-                         Y::AbstractMatrix,
-                         workspace::Workspace)::NamedTuple where {T, RealT}
+                         Y::AbstractMatrix, workspace::Workspace,
+                         refineMethod)::NamedTuple where {T, RealT}
     F, K = length(L.families), length(L.μ)
     lower = s.check === nothing ? RealT(NaN) : RealT(s.check.bracket[1])
     # e/λ_lower, an exact zero staying zero (no 0·Inf below).
@@ -757,6 +819,14 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                            view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
     errorNorms = RealT.(_columnNorms(E))
     displacement = over(errorNorms[1])
+    dualCorrection = errorNorms[1] * displacement
+    refined = refineMethod !== nothing && lower > 0
+    if refined && !iszero(errorNorms[1])
+        correction, distance = _refinedBounds(s.quadratic, s.x, lower,
+                                              refineMethod)
+        dualCorrection = min(dualCorrection, RealT(correction))
+        displacement = min(displacement, RealT(distance))
+    end
     fieldDisplacements = [L.μ[k] * over(errorNorms[1 + k]) for k in 1:K]
     energyError = sum(k -> L.μ[k]^2 * over(errorNorms[1 + k]), 1:K;
                       init = zero(RealT))
@@ -770,11 +840,80 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
         L.folded[f] && (gradientError = max(gradientError,
                                             bound(L.compressed[f])))
     end
-    return (; dualCorrection = errorNorms[1] * displacement, displacement,
+    return (; dualCorrection, displacement, refined,
             fieldDisplacement = maximum(fieldDisplacements;
                                         init = zero(RealT)),
             gradientError, energyError)
 end
+
+# The dual's correction and the point's displacement certified with the
+# residual in twice the working precision and one more solve (developer notes
+# §1, "Before reporting a dual value"): r = b − Ax̃ in the extended type,
+# z̃ ≈ A⁻¹r by a solve in working precision with `method`, and r₂ = r − Az̃ in
+# the extended type. Then a = ‖r‖_{A⁻¹} satisfies a² ≤ Re(rᴴz̃) + aβ with
+# β = ‖r₂‖/√λ_lower, so a ≤ (β + √(β² + 4γ))/2, γ = max(Re(rᴴz̃), 0), and
+# ‖x⊛ − x̃‖ = ‖A⁻¹r‖ ≤ ‖z̃‖ + ‖r₂‖/λ_lower. Returns (a², that displacement),
+# each no larger than the plain bound from the extended residual,
+# ‖r‖²/λ_lower and ‖r‖/λ_lower. On the host, for a quadratic without rule
+# parts, whose products the extended type reaches exactly.
+function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
+                        method::SolveMethod)::Tuple where {T}
+    host = adapt(Array, q)
+    TE = _extendedType(T)
+    RE = real(TE)
+    r = _solveErrors!(zeros(TE, q.n, 1), host,
+                      reshape(TE.(Array(x)), :, 1), nothing)
+    z = TE.(Array(solve(host, T.(r); method).x))
+    r₂ = _solveErrors!(zeros(TE, q.n, 1), host, reshape(z, :, 1), r)
+    λ = RE(lower)
+    β = norm(r₂) / sqrt(λ)
+    γ = max(real(dot(r, z)), zero(RE))
+    a = (β + sqrt(β^2 + 4γ)) / 2
+    ρ = norm(r)
+    return min(ρ^2 / λ, a^2), min(ρ / λ, norm(z) + norm(r₂) / λ)
+end
+
+# The energy in its second-order form, refined: R̂ = Σₖ μₖ² (2Re(ŵₖᴴŷₖ) −
+# ŷₖᴴAŷₖ) = Σₖ μₖ² (Re(ŵₖᴴŷₖ) + Re(ŷₖᴴrₖ)), with the fields' residuals
+# rₖ = ŵₖ − Aŷₖ and the sums in twice the working precision. Each term is
+# the value at ŷₖ of the concave quadratic whose maximum is ŵₖᴴA⁻¹ŵₖ, so
+# R − R̂ = Σₖ μₖ² rₖᴴA⁻¹rₖ ∈ [0, Σₖ μₖ²‖rₖ‖²/λ_lower], the bound returned
+# with it. In working precision the form rounds where A is stiff, through
+# the measurement of ŷₖ along the stiff directions, far beyond the first
+# order form's error after a direct solve (developer notes §1, "Rounding and
+# residuals"); from extended residuals it does not. On the host.
+function _refinedEnergy(L::Lagrangian{T, RealT}, s::_EvalSlot,
+                        lower::Real)::Tuple where {T, RealT}
+    K = length(L.μ)
+    host = adapt(Array, s.quadratic)
+    TE = _extendedType(T)
+    Ŷ, Ŵ = TE.(Array(view(s.Ŷ, :, 1:K))), TE.(Array(view(L.Ŵ, :, 1:K)))
+    R = _solveErrors!(zeros(TE, length(s.x), K), host, Ŷ, Ŵ)
+    λ = real(TE)(lower)
+    energy, bound = zero(real(TE)), zero(real(TE))
+    for k in 1:K
+        μ², ρ = real(TE)(L.μ[k])^2, norm(view(R, :, k))
+        first = real(dot(view(Ŵ, :, k), view(Ŷ, :, k)))
+        # The form whose bound is smaller: ‖rₖ‖²/λ_lower for the second
+        # order, ‖ŵₖ‖‖rₖ‖/λ_lower = ‖rₖ‖/λ_lower for the first.
+        if ρ < 1
+            energy += μ² * (first + real(dot(view(Ŷ, :, k), view(R, :, k))))
+            bound += μ² * ρ^2 / λ
+        else
+            energy += μ² * first
+            bound += μ² * ρ / λ
+        end
+    end
+    return RealT(energy), RealT(bound)
+end
+
+# Twice the working precision, where the package has it: Float64 for Float16
+# and Float32, Double64 for Float64, BigFloat beyond (at its precision).
+_extendedType(::Type{<:Union{Float16, Float32}})::Type = Float64
+_extendedType(::Type{Float64})::Type = Double64
+_extendedType(::Type{<:AbstractFloat})::Type = BigFloat
+(_extendedType(::Type{Complex{T}})::Type) where {T} =
+    Complex{_extendedType(T)}
 
 # A bound on |pair(q, x⊛, Y⊛) − pair(q, x̃, Ỹ)| from ‖x̃‖, the columns' norms
 # ‖ỹₖ‖ and the displacements δ ≥ ‖x⊛ − x̃‖ and δₖ ≥ ‖yₖ − ỹₖ‖:

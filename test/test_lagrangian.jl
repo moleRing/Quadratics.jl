@@ -566,6 +566,18 @@ end
         # by much more than rounding, within a factor of 4.
         gap = D - exactAtX
         gap > 1e-6 * abs(D) && @test c.dualCorrection <= 4 * gap
+        # Refined (the residual in twice the working precision and one more
+        # solve): never looser, and still a bound.
+        r = certificates(L, 1; refine = true)
+        @test r.refined && !c.refined
+        @test r.dualCorrection <= c.dualCorrection &&
+              r.displacement <= c.displacement
+        @test D <= r.dual && norm(big.(Array(x)) - xExact) <= r.displacement
+        @test r.rawDual == c.rawDual
+        # The energy refined: each source in the form with the smaller bound,
+        # within it.
+        @test abs(r.energy - RExact) <=
+              r.energyError + 1e3 * eps(RealT) * RExact
     end
 end
 

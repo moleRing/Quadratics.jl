@@ -585,7 +585,8 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
     zerosLike(dims...) = fill!(similar(like, T, dims...), 0)
     return _EvalSlot(multipliers, copies, quadratic, plan, zerosLike(q₀.n),
                      zerosLike(q₀.n, wallCapacity), zerosLike(q₀.n), false,
-                     nothing, nothing, nothing, :unverified, :multipliers,
+                     false, nothing, nothing, nothing, :unverified,
+                     :multipliers,
                      Workspace(), nothing, nothing)
 end
 
