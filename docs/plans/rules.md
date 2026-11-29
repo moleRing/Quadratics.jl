@@ -39,9 +39,9 @@ The plan's four routes, in its order:
 
 Built 2026-11-28 from the group's plan of that day (`ShiftInvertDavidson`, developer notes §11, "Shift-and-invert Davidson", with the measurements and the plan's decision); left:
 
-- **The group's decisions** on the plan's criteria, from the toy's measurements in the notes: whether it replaces `TwoPathDavidson`'s special machinery (it does not without a start, which itself runs that machinery), and whether it becomes the recommended certified check for rules with factorizations, the photonic augmented system of §12 (two factorizations against `DirectEigen`'s 4 to 13 on the toy).
+- **The group's decisions** on the plan's criteria, from the toy's measurements in the notes: whether it replaces `TwoPathDavidson`'s special machinery (it does not without a start, which itself runs that machinery), and whether it becomes the recommended certified check for rules with factorizations, the photonic augmented system of §12 (two factorizations against `DirectEigen`'s 4 to 25 on the toy).
 - **Across a dual loop.** The previous wall direction as the start, and the shift's factorization (or border) kept while the multipliers move by less than a fraction of the gap: §12's lazy refactorization, which the counts here guard; to measure with the dual policies.
-- **The start's tolerance** is relative to $\lVert\mathbf{A}\rVert$, loose for graded spectra (at $10^{-4}$ two graded instances took 3 and 5 factorizations, at $10^{-6}$ two); a tolerance relative to the bottom of the spectrum, or a start that stops once the lowest pair is resolved, would follow the spectrum rather than the norm.
+- **The start's tolerance** is relative to $\lVert\mathbf{A}\rVert$, loose for graded spectra (at $10^{-4}$ graded instances took up to 21 factorizations, at $10^{-6}$ every instance two); a tolerance relative to the bottom of the spectrum, or a start that stops once the lowest pair is resolved, would follow the spectrum rather than the norm.
 - **On a GPU**: MINRES makes seven transfers per iteration (the review), and the inner effort pays them; fused reductions of its column dots would cut them (`gpuCounts.jl`, developer notes §9).
 - **Clusters at the bottom of A** (not of the package): one direction per step, the cluster's members resolved by Rayleigh–Ritz; a block expansion if a cluster is slow.
 

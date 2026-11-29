@@ -26,77 +26,71 @@
                         smallDiagonal, coreTolerance, pointwise, startMethod)
 
 The minimum eigenvalue of A and its eigenvector by shift-and-invert
-Davidson (developer notes §11): Davidson on full vectors, with Rayleigh–Ritz
-on A, whose new direction at each step solves (A − σ)t = r for the residual
-r = Au − θu of the lowest Ritz pair (θ, u) at a shift σ below θ. The solve
-is the elimination of the direct methods: the other blocks are eliminated
-exactly into each rule's reduced parameter ϑ_eff(σ), once per shift with the
-border of the coupled system, and the rule block is solved with the rule's
-factorization when it has one, and otherwise by `innerIterations` of MINRES
-preconditioned with [`rulePreconditioner`](@ref) at (ϑ_eff, σ), the
-preconditioner of [`TwoPathDavidson`](@ref)'s path `:reduced`. A quadratic
-without rule parts is solved exactly at each shift, by the bordered systems
-of [`DirectEigen`](@ref).
+Davidson (developer notes §11, "Shift-and-invert Davidson"): Davidson on
+full vectors, with Rayleigh–Ritz on A, whose new direction at each step
+solves (A − σ)t = r for the residual r = Au − θu of the lowest Ritz pair
+(θ, u) at a shift σ below θ. The solve is the elimination of the direct
+methods: the other blocks are eliminated exactly into each rule's reduced
+parameter ϑ_eff(σ), once per shift with the border of the coupled system,
+and the rule block is solved with the rule's factorization when it has one,
+and otherwise by `innerIterations` of MINRES preconditioned with
+[`rulePreconditioner`](@ref) at (ϑ_eff, σ), the preconditioner of
+[`TwoPathDavidson`](@ref)'s path `:reduced`. A quadratic without rule parts
+is solved exactly at each shift, by the bordered systems of
+[`DirectEigen`](@ref).
 
-The shift is σ = θ₁ − margin, θ₁ ≤ θ₂ the lowest Ritz values. Once the
-lowest Ritz pair is resolved, ‖r‖ ≤ resolution·(θ₂ − θ₁), the margin is
-gapFraction·(θ₂ − θ₁), a fraction of the gap below the estimate; before, it
-is ‖r‖ (some eigenvalue lies within ‖r‖ of θ₁), since a shift a fraction of
-the local gap below an unresolved θ₁ in the interior of the spectrum finds
-the eigenvalues next to it, one after another, as Rayleigh quotient
-iteration does. Either is floored at minimumMargin·max(|θ₁|, d_max). A shift
-is kept while the contraction it promises, |θ₁ − σ|/(θ₂ − σ), is at most
-`reshift`, since each new one costs the border's solves (or a
-factorization).
+`startMethod` finds the neighbourhood of λ_min first: its vector alone
+starts the basis, and the shifts and solves then lock in. By default it is
+`TwoPathDavidson(T; tolerance = max(1e-6, tolerance), paths = :reduced)`
+with the package options below, which a quadratic without rule parts skips;
+with `nothing` the method starts from the warm start, the rules' witnesses
+and random vectors (`blockSize` of them), and from a cold start it can
+converge to a higher eigenvalue, which only counts would catch.
+
+The shift is σ = θ₁ − margin, θ₁ ≤ θ₂ the lowest Ritz values: the margin is
+gapFraction·(θ₂ − θ₁) once the lowest pair is resolved,
+‖r‖ ≤ resolution·(θ₂ − θ₁), and ‖r‖ before, floored at
+minimumMargin·max(|θ₁|, d_max); a shift is kept while the contraction it
+promises, |θ₁ − σ|/(θ₂ − σ), is at most `reshift`.
 
 λ is the Rayleigh quotient of the returned vector, from a product with A,
 and the residual is measured against it. Without a factorization of every
 rule, products certify nothing below: `bracket` is (−Inf, λ), as for
-`TwoPathDavidson`. With one (or without rule parts) every shift's
-factorization counts the eigenvalues below it, and once the residual meets
-the tolerance a closing count at λ − δ, δ from Kato and Temple's bound
-‖r‖²/(θ₂ − λ) (or ‖r‖ if that count finds an eigenvalue), certifies the
-bracket (λ − δ, λ); a count that still finds one below λ − ‖r‖ means the
-iteration missed the minimum, and it carries on below it.
+`TwoPathDavidson`. With one (or without rule parts) every shift counts the
+eigenvalues below it, and once the residual meets the tolerance a closing
+count at λ − δ, δ from Kato and Temple's bound 4‖r‖²/(θ₂ − λ) (or ‖r‖ if
+that count finds an eigenvalue; only margins within the resolution
+tolerance·max(|λ|, d_max) are tried), certifies the bracket (λ − δ, λ); a
+count that finds an eigenvalue below λ − δ for every margin means the
+iteration missed the minimum, and it carries on below it, bisecting the
+counted bracket. There λ is the Rayleigh quotient σ + Re(yᴴu)/‖y‖² of one
+more exact solve (A − σ)y = u, which a product would round at ε‖A‖, and the
+iteration closes only once θ₁ has settled to the resolution. Converged or
+not, the bracket is the counts': below, the highest shift with no eigenvalue
+below it; above, the smaller of λ and the lowest shift with one.
+`negativeCount` is 0 when the lower end is above zero, otherwise `nothing`.
 
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on ‖Aw − λw‖/‖A‖),
-`maxIterations = 200` (outer iterations), `blockSize = 2` (the start: the
-warm start, the rules' witnesses and random vectors), `basisSize = 30` and
-`restartSize = 4` (restarts keep the lowest Ritz vectors),
+`maxIterations = 200` (outer iterations), `blockSize = 2`, `basisSize = 30`
+and `restartSize = 4` (restarts keep the lowest Ritz vectors),
 `innerIterations = 2` and `innerTolerance = √ε` (MINRES on a rule block per
-expansion: `innerIterations` iterations, or fewer once its residual falls by
-`innerTolerance`, as with a spectral preconditioner, which converges in
-two), `borderIterations = innerIterations` and
-`borderTolerance = innerTolerance` (the border's MINRES at each shift: the
-expansions' solves are inexact anyway, and a border converged to √ε cost
-more than a whole run of `TwoPathDavidson` with Jacobi's preconditioner on
-the photonic toy), `gapFraction = 0.1`, `resolution = 0.5`, `reshift = 0.5`,
+expansion: at most `innerIterations`, stopping once its residual falls by
+`innerTolerance`), `borderIterations = innerIterations` and
+`borderTolerance = innerTolerance` (the border's MINRES at each shift),
+`gapFraction = 0.1`, `resolution = 0.5`, `reshift = 0.5`,
 `minimumMargin = 1e-6`, and the options of the package's direct solves,
 `smallDiagonal = √ε`, `coreTolerance = 100ε` and
 `pointwise = PointwiseFactorization()`.
 
-`startMethod`, another eigenvalue method, finds the neighbourhood of λ_min
-first: its vector alone starts the basis, the first margin is its residual,
-and the shifts and solves then lock in (developer notes §11,
-"Shift-and-invert Davidson"). By default it is
-`TwoPathDavidson(T; tolerance = max(1e-6, tolerance), paths = :reduced)`
-with the package options above, which a quadratic without rule parts skips;
-`nothing` starts from the warm start, the rules' witnesses and random
-vectors. From a cold start the iteration has to find the bottom of the
-spectrum itself, and on the photonic toy it took 2 to 12 shifts there (a
-factorization each with one) where the started one took one or two, and
-once converged to the second eigenvalue. The start's products are in
-`products` and in `details` (`startIterations`, `startProducts`).
-
-`products` counts the products with A and the products with a rule block
-inside MINRES and the error checks of the rule's solves (one per column);
-`details` has the shifts, the factorizations (a rule's, one per shift and
-per closing count), the counts, the MINRES iterations of the expansions
-(`innerIterations`) and of the borders (`borderIterations`), the rule
-products among `products` and the elimination's port products.
-`factorizationError` is that of the factorizations (the package's pointwise
-part, the rules'); a rule block's MINRES solves are inexact by design and
-are not in it.
+`products` counts the products with A, the start's, and the products with a
+rule block inside MINRES and in the error checks of the rule's solves (one
+per column); `details` has the shifts, the factorizations (a rule's, at
+each shift and closing count), the counts, the MINRES iterations of the
+expansions (`innerIterations`) and of the borders (`borderIterations`), the
+rule products among `products`, the elimination's port products, and the
+start's iterations and products. `factorizationError` is that of the
+factorizations (the package's pointwise part, the rules', the start's); a
+rule block's MINRES solves are inexact by design and are not in it.
 """
 ShiftInvertDavidson(T::Type{<:Number} = Float64;
                     tolerance = eps(real(T))^(2 / 3), maxIterations = 200,
@@ -152,8 +146,15 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
     lower, upper = RealT(-Inf), RealT(Inf)   # certified by counts
     marginFactor = one(RealT)           # doubled where a shift failed
     # After a closing count found an eigenvalue below the iteration's, the
-    # next direction solves from a random right-hand side below it.
+    # next direction solves from a random right-hand side below it, and the
+    # shifts bisect the counted bracket from DirectEigen's lower bound.
     explore = false
+    floorGuess = nothing
+    # With counts the bracket decides, at DirectEigen's kind of resolution,
+    # relative to max(|λ|, d_max) rather than to ‖A‖: the Ritz value must
+    # have settled to it before the closing count.
+    resolve(λ) = RealT(method.tolerance) * max(abs(λ), scale)
+    previous = RealT(Inf)
     u = Au = nothing
     λ = RealT(NaN)
     fresh = false                       # Au from a product with u itself
@@ -169,9 +170,12 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
         λ = _rayleighQuotient(u, Au)
         r = Au .- λ .* u
         rnorm = RealT(norm(r))
+        counted = shift === nothing ? _countable(systems) : shift.counted
+        settled = !counted || abs(θ[1] - previous) <= resolve(θ[1])
+        previous = θ[1]
         # Converged only below what a count has bracketed: θ₁ ≥ upper means
         # an eigenvalue lies below the iteration's.
-        if rnorm <= target && θ[1] < upper
+        if rnorm <= target && θ[1] < upper && settled
             # Confirmed with a fresh product, which the reported λ uses.
             Au = applyA(q, u)
             cost.products += 1
@@ -180,35 +184,35 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
             r = Au .- λ .* u
             rnorm = RealT(norm(r))
             if rnorm <= target
-                counted = shift === nothing ? _countable(systems) :
-                          shift.counted
                 if !counted
                     status = :converged
                     break
                 end
-                # The closing count: Kato–Temple's margin, then Weyl's.
-                θ₂ = length(θ) >= 2 ? θ[2] : RealT(Inf)
-                closed = false
-                for δ in (min(4 * rnorm^2 / max(θ₂ - λ, floatmin(RealT)),
-                              rnorm) + rounding(λ),
-                          rnorm + rounding(λ))
-                    λ - δ <= lower && (closed = true; break)
-                    cost.counts += 1
-                    cost.factorizations += _factorsPerShift(systems)
-                    if _countBelow(systems, λ - δ) == 0
-                        lower = λ - δ
-                        closed = true
-                        break
-                    end
-                    upper = min(upper, λ - δ)
+                # Counted: the vector and its Rayleigh quotient from one
+                # more exact solve at the shift, σ + Re(yᴴu)/‖y‖² for
+                # (A − σ)y = u, which a product would round at ε‖A‖ (§6),
+                # then the closing count.
+                shift === nothing &&
+                    (shift = _shiftSystems(systems, method, _shiftTarget(
+                        method, θ, rnorm, scale, marginFactor), cost))
+                closing = _structuredQuotient(shift, q, u, systems.workspace,
+                                              cost)
+                if closing !== nothing
+                    u, λ = closing
+                    Au = applyA(q, u)
+                    cost.products += 1
+                    rnorm = RealT(norm(Au .- λ .* u))
                 end
+                θ₂ = length(θ) >= 2 ? θ[2] : RealT(Inf)
+                closed, lower, upper = _closingCount(
+                    systems, λ, rnorm, θ₂, lower, upper, resolve(λ),
+                    rounding(λ), cost)
                 if closed
                     status = :converged
                     break
                 end
                 # A missed eigenvalue below λ − ‖r‖ (upper is now below
-                # θ₁): carry on below it, the next direction from a random
-                # right-hand side, in case the basis lacks its eigenvector.
+                # θ₁): carry on below it.
                 shift, explore = nothing, true
             end
         end
@@ -223,7 +227,14 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
         missed = θ[1] >= upper
         if shift === nothing || missed || !_keepShift(method, shift.σ, θ)
             if missed
-                σ = (max(lower, -normA) + upper) / 2
+                floorGuess === nothing &&
+                    (floorGuess = RealT(_bracketFloor(systems)))
+                if !isfinite(lower) && upper - floorGuess <= resolve(upper)
+                    floorGuess -= max(abs(floorGuess), scale)  # not below
+                end
+                σ = RealT(_bisectionPoint(isfinite(lower) ? lower :
+                                                            floorGuess,
+                                          upper))
                 explore = true
             else
                 σ = _shiftTarget(method, θ, rnorm, scale, marginFactor)
@@ -265,13 +276,14 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
     residual = normA > 0 ? Float64(norm(Au .- λ .* u) / normA) : 0.0
     status === :stagnated && residual <= method.tolerance &&
         (status = :converged)
-    status === :converged || (lower = RealT(-Inf))
+    # The counts certify their bracket converged or not; λ bounds λ_min
+    # above as a Rayleigh quotient, and so does a count above zero.
     negativeCount = lower >= 0 ? 0 : nothing
     coreRank = systems.coreRank[] >= 0 ? systems.coreRank[] : nothing
     return EigenResult(λ, vec(u), residual, status, iterations,
                        cost.products, negativeCount,
                        systems.factorizationError[], coreRank,
-                       (lower, RealT(λ)), _details(cost))
+                       (lower, min(RealT(λ), upper)), _details(cost))
 end
 
 # =============================================================================
@@ -311,6 +323,59 @@ function _shiftInvertStart(q::Quadratic{T}, blockSize, warmStart,
     return X
 end
 
+# The closing count of the counted regime: the bracket (λ − δ, λ) for the
+# first δ whose count finds no eigenvalue below λ − δ, of the resolution
+# asked for (resolve), Kato and Temple's 4‖r‖²/(θ₂ − λ) and Weyl's ‖r‖, those
+# within the resolution (each with the rounding of a count added, in
+# increasing order, a count each).
+# Returns whether it closed and the bracket of the counts, the failed
+# shifts' lowering its upper end.
+function _closingCount(systems::_ShiftedSystems, λ::RealT, rnorm::RealT,
+                       θ₂::RealT, lower::RealT, upper::RealT, resolve::RealT,
+                       rounding::RealT,
+                       cost::_ShiftInvertCost)::Tuple where {RealT}
+    temple = min(4 * rnorm^2 / max(θ₂ - λ, floatmin(RealT)), rnorm)
+    # Only brackets as narrow as asked: a margin beyond the resolution (Weyl's
+    # ‖r‖ where products resolve only ε‖A‖ ≫ λ, on graded problems) would
+    # certify an interval too wide to tell anything.
+    margins = filter(<=(resolve), unique(sort([min(resolve, temple), temple,
+                                               rnorm]))) .+ rounding
+    for δ in margins
+        λ - δ <= lower && return true, lower, upper
+        cost.counts += 1
+        cost.factorizations += _factorsPerShift(systems)
+        _countBelow(systems, λ - δ) == 0 && return true, λ - δ, upper
+        upper = min(upper, λ - δ)
+    end
+    return false, lower, upper
+end
+
+# The unit vector y/‖y‖ and its Rayleigh quotient σ + Re(yᴴu)/‖y‖² for
+# (A − σ)y = u, solved exactly at the shift (the counted regime), without a
+# product with A; nothing where the solve fails.
+function _structuredQuotient(shift::NamedTuple, q::Quadratic, u::AbstractMatrix,
+                             workspace::Workspace,
+                             cost::_ShiftInvertCost)::Union{Nothing, Tuple}
+    y = _shiftInvertSolve(shift, q, u, workspace, cost)
+    y === nothing && return nothing
+    RealT = real(eltype(u))
+    ν = RealT(norm(y))
+    (isfinite(ν) && ν > 0) || return nothing
+    y ./= ν
+    quotient = RealT(shift.σ) + real(only(_columnDots(y, u))) / ν
+    return _copyAs(eltype(u), y), quotient
+end
+
+# DirectEigen's lower bound on λ_min (Weyl's, −‖A‖ with rule parts), and
+# λ_min itself where A is its diagonal (with pairs, in their factor basis),
+# for which the bound is not formed.
+function _bracketFloor(systems::_ShiftedSystems)::Real
+    fixed = systems.fixed
+    (fixed !== nothing && isempty(last(fixed).Λhost)) &&
+        return minimum(last(fixed).d)
+    return first(_bracket(systems))
+end
+
 # Whether the solves at a shift count: no rule parts, or every rule factored
 # (whether its factorization perturbed pivots is known only once built).
 _countable(systems::_ShiftedSystems)::Bool =
@@ -331,7 +396,12 @@ function _margin(method::ShiftInvertDavidson, θ::Vector{RealT}, rnorm::Real,
     floor = RealT(method.minimumMargin) * max(abs(θ[1]), RealT(scale))
     _resolved(method, θ, rnorm) ||
         return max(RealT(rnorm), floor)
-    return max(RealT(method.gapFraction) * (θ[2] - θ[1]), floor)
+    # A fraction of the gap, but no more than |θ₁| or ‖r‖: a stiff factored
+    # direction in the basis can make θ₂ an outlier (10¹² on L0, whose
+    # λ_min is about one), and a tenth of that "gap" a shift no better than
+    # none.
+    gap = RealT(method.gapFraction) * (θ[2] - θ[1])
+    return max(min(gap, max(abs(θ[1]), RealT(rnorm))), floor)
 end
 
 # Whether the lowest Ritz pair is resolved: its residual at most

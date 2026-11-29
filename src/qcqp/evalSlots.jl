@@ -490,12 +490,14 @@ function _definitenessLabel(result::EigenResult,
 end
 # Shift-and-invert Davidson certifies its lower end by a count when every rule
 # has a factorization and leaves it at −Inf otherwise, where a positive λ
-# leaves the slot unverified, as for the two-path method; a counted bracket
-# around zero is the wall, resolved to the bracket's width.
+# leaves the slot unverified, as for the two-path method; a converged counted
+# bracket around zero is the wall, resolved to the bracket's width, and an
+# unconverged one leaves the slot unverified too.
 function _definitenessLabel(result::EigenResult,
                             ::ShiftInvertDavidson)::Symbol
     lower, upper = result.bracket
-    lower == -Inf && upper > 0 && return :unverified
+    (lower == -Inf || result.status !== :converged) && !(lower > 0) &&
+        upper > 0 && return :unverified
     return _definitenessLabel(result)
 end
 

@@ -593,7 +593,7 @@ end
         @test lower <= λmin + 1e3 * eps(real(T)) * scale
         @test upper >= λmin - 1e3 * eps(real(T)) * scale
         @test upper - lower <= 10 * tolerance * opnorm(A)
-        @test upper == check.λ
+        @test upper <= check.λ           # a count above zero can lower it
         lower > 0 && @test check.negativeCount == 0
         # At least the closing count (a start that met the tolerance leaves
         # no shift to take), each with its factorization.
@@ -721,6 +721,14 @@ end
                           nothing, (0.9, 1.0), (shifts = 1,))
     @test Quadratics._definitenessLabel(counted, ShiftInvertDavidson()) ===
           :verified
+    unconverged = EigenResult(1.0, zeros(2), 0.0, :maxIterations, 200, 10,
+                              nothing, 0.0, nothing, (-0.5, 1.0))
+    @test Quadratics._definitenessLabel(unconverged,
+                                        ShiftInvertDavidson()) === :unverified
+    wall = EigenResult(1e-12, zeros(2), 0.0, :converged, 3, 10, nothing, 0.0,
+                       nothing, (-1e-12, 1e-12))
+    @test Quadratics._definitenessLabel(wall, ShiftInvertDavidson()) ===
+          :singular
     negative = EigenResult(-1.0, zeros(2), 0.0, :converged, 3, 10, nothing,
                            0.0, nothing, (-Inf, -1.0))
     @test Quadratics._definitenessLabel(negative, ShiftInvertDavidson()) ===
