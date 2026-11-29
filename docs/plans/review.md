@@ -12,13 +12,6 @@ moves (§9).
 
 ## Correctness and interface
 
-- **`TwoPathDavidson`'s restart in deflated mode** keeps the eigenvectors of
-  the projected T without its border [(CV)ᴴq₁; λ_Q − σ], so it can drop the
-  Ritz vector; Newton then starts left of the root and the method hands over
-  to Lanczos. Fix: restart from the eigenvectors of the bordered T̃(θ), of
-  order k + 1, keeping their first k rows, reorthogonalized (a replay of the
-  review converged at its 27th iteration, without the handover). Test: force
-  a restart in deflated mode with a small `basisSize` and `restartSize`.
 - **An empty right-hand side**: faer's `solveLU` returns before it factors
   (no `SingularException` for a singular A), where LAPACK and the reference
   throw. One generic CPU solve for faer and LAPACK, with the shared checks
@@ -37,12 +30,6 @@ moves (§9).
 - **`embed` of a Lagrangian with a Float32 objective** leaves the compressed
   constraints in Float64, and the wall directions are copied across devices
   without conversion (found by the review, not yet reproduced in a test).
-- **Hard-coded constants in the rules**: the Newton caps (200 and 100
-  steps), 1e-8 and 1e-6 in `davidson.jl`, and the conformance kit's
-  `TwoPathDavidson` tolerance 1e-9 against its threshold 1e-7, with which,
-  the review found, a Float32 `DenseRule` fails `checkRule`. Each becomes a
-  parameter or a documented precision constant (with §9's list of constants
-  in `src/`).
 - `show(::HessianReport)` prints NaN fields for the form `:solve`.
 
 ## Performance

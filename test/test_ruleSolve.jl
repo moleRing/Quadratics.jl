@@ -468,6 +468,75 @@ end
                                              method = TwoPathDavidson())
 end
 
+# The deflated instance with a stronger coupling (0.1), so that the deflated
+# iteration takes several steps, of a rule block of 30 pixels.
+function deflatedInstance(rng, T)
+    qc = ruleQuadratic(rng, T; kind = :operator, m = 30,
+                       factorization = false, preconditioner = :diagonal,
+                       shift = 5.0, couplingScale = 0.1, groups = false)
+    qc.D.diag[qc.n] = -50.0
+    return qc
+end
+
+@testset "two-path Davidson: the deflated restart keeps the Ritz vector" begin
+    # One step by hand: the deflated root over a basis of 8, then a restart
+    # to 2 from the bordered T̃(θ), whose basis holds the Ritz vector's rule
+    # part V c; the eigenvectors of T(θ) without the border need not.
+    rng = Xoshiro(522)
+    q = deflatedInstance(rng, Float64)
+    method = TwoPathDavidson()
+    workspace = Workspace()
+    systems = Quadratics._ShiftedSystems(q, method, workspace)
+    side = Quadratics._ruleSide(q, systems.rules)
+    Qy = Quadratics._packageQuadratic(q)
+    Qsystems = Quadratics._ShiftedSystems(Qy, method, Workspace())
+    rows, package = Array(side.rules), Array(side.package)
+    V = Matrix(qr(randn(rng, side.nx, 8)).Q)
+    AV = Quadratics._embeddedProducts(q, side, V)
+    H = V' * AV[rows, :]
+    H = (H + H') / 2
+    CV = AV[package, :]
+    deflation = Quadratics._packageBottom(Qy, method, systems.dMax,
+                                          workspace, Ref(0.0))
+    θ, c, _, PCV, Z = Quadratics._deflatedRoot(
+        H, CV, deflation, Qsystems, Qy, eigmin(Hermitian(H)), method,
+        systems.dMax, workspace)
+    u = V * c
+    border = (CV' * deflation[1], deflation[2])
+    Vb, AVb = Quadratics._davidsonRestart(V, AV, H, PCV, Z, θ, 2; border)
+    @test size(Vb, 2) == 2 && Vb' * Vb ≈ I
+    @test norm(u - Vb * (Vb' * u)) <= 1e-12 * norm(u)
+    @test AVb ≈ AV * (V' * Vb)
+    Vt, _ = Quadratics._davidsonRestart(V, AV, H, PCV, Z, θ, 2)
+    @test norm(u - Vt * (Vt' * u)) > 1e-3 * norm(u)
+end
+
+@testset "two-path Davidson: restarts in deflated mode: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    # A basis of 6 restarted to 2 restarts in deflated mode. Restarted from
+    # T(θ) without its border, the method had dropped the Ritz vector and
+    # handed over to Lanczos (84 products, and Lanczos's bracket); from the
+    # bordered T̃(θ) it converges in 8 or 9.
+    rng = Xoshiro(523)
+    tolerance = real(T) <: Union{Float32, Float64} ? 1e-10 : 1e-14
+    for trial in 1:2
+        qc = deflatedInstance(rng, T)
+        A = denseRuleA(qc)
+        values = real(T) <: Union{Float32, Float64} ?
+                 real.(eigvals(Hermitian(A))) :
+                 hermitianEigen(JuliaBackend(), A)[1]
+        λmin = minimum(values)
+        check = definiteCheck(onBackend(B, qc); method = TwoPathDavidson(
+            T; tolerance, basisSize = 6, restartSize = 2))
+        @test check.status === :converged
+        @test abs(check.λ - λmin) <= 1e2 * tolerance * opnorm(A)
+        @test check.residual <= tolerance
+        # Davidson's own result, no handover.
+        @test check.bracket == (-Inf, check.λ)
+        @test check.products < 30
+    end
+end
+
 # A rule that knows its low modes: R₀ the periodic second difference, whose
 # eigenvectors are plane waves. With a negative weight the bottom of R(ϑ),
 # for a constant d, is the alternating mode (k = π), which it offers as its

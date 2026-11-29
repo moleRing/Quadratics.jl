@@ -621,7 +621,9 @@ Quad.definiteness(L, 1)               # :unverified
 
 A slot moves through three stages: `setMultipliers!(L, k, m)` (stage `:multipliers`), `assemble!(L, k)` (stage `:assembled`: the slot's quadratic at its multipliers, by its sum plan) and `solve!(L, k)` (stage `:solved`: $\mathbf{x}$ and the fields of the wall sources, from one setup).
 An operation on a slot that has not reached the stage it needs throws `StaleEvalSlotError`, and every change to the multipliers, a representative or a compressed constraint sends the slot back to `:multipliers` (a new wall source sends a solved slot back to `:assembled`).
-`definiteCheck!(L, k)` is the only operation that labels a slot `:verified` or `:singular`.
+`definiteCheck!(L, k; method, warmStart)` is the only operation that labels a slot `:verified` or `:singular`.
+Its `warmStart`, a vector or a block with $n$ rows on the quadratic's device, starts the iterative methods as in `definiteCheck` (§3.3), and the direct ones ignore it; without one, `PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot.
+In a dual loop, keep the previous point's eigenvector, `copy(wallDirection(L, k))` before `setMultipliers!` drops it (or the previous check's `w`), and pass it as `warmStart` at the next point: the Davidson methods of §7 start near the new eigenvector instead of from random vectors (§7.5).
 A solved slot gives:
 
 - `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$, the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
@@ -653,6 +655,12 @@ Hcg = Quad.hessian!(zeros(6, 6), L, 1; method = Quad.ConjugateGradient(),
                     tolerance = 1e-10)
 r = Quad.hessianReport(L, 1)
 r.form, r.status, r.errorBound <= 1e-10   # (:quadrature, :converged, true)
+w₀ = copy(Quad.wallDirection(L, 1))   # slot 1's eigenvector, kept
+Quad.setMultipliers!(L, 2, [21.0, 1.0, 1.0, 0.0, 0.0, 0.0])   # a nearby point
+Quad.assemble!(L, 2)
+near = Quad.definiteCheck!(L, 2; method = Quad.PreconditionedLanczos(),
+                           warmStart = w₀)
+near.λ ≈ Quad.definiteCheck(Quad.quadratic(L, 2)).λ   # true
 ```
 
 - **!** The bound is `dual`, not `rawDual`. For any computed point $\tilde{\mathbf{x}}$, $\mathtt{D}(\boldsymbol{\lambda}) = q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}}) + \mathbf{r}^{\dagger}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{r}$ with $\mathbf{r} = \mathbf{b}_{\boldsymbol{\lambda}} - \mathbf{A}_{\boldsymbol{\lambda}}\tilde{\mathbf{x}}$, so the raw dual lies *below* the dual function, by an amount second order in the solve's residual but divided by $\lambda_{\min}$: near the wall an iterative solve with a normwise residual near $\varepsilon$ can leave it far below (developer notes §1, "Rounding and residuals"). `dual` adds $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$, with $\lambda_{\text{lower}}$ the lower end of the last definite check's bracket, and is `Inf` until a check bounds $\lambda_{\min}$ below. A dual program minimizes `rawDual` (or `penalizedDual`, built from it) and reports `dual`.
@@ -771,13 +779,15 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
 - `solve(q)` with `DirectSolve` eliminates the other blocks exactly into the rule's parameter and solves the rule block with its factorization when it has one: exact solves, and exact eigenvalue counts for the status and `negativeCount`.
   A rule without a factorization is solved instead by MINRES preconditioned with its `rulePreconditioner`, to `ruleTolerance` ($\sqrt{\varepsilon}$) within `ruleIterations` (1000), inside up to `ruleRefinementSteps` (10) steps of refinement on the true residual; such a solve has no counts (`negativeCount === nothing`).
 - `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations (a `RuleUnsupportedError` names the route that works otherwise).
-  `TwoPathDavidson(T; tolerance, maxIterations, blockSize, basisSize, restartSize, paths, couplingCorrection, newtonTolerance, smallDiagonal, coreTolerance, pointwise)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`), at its own (`:blockwise`) or both (`:both`, the default).
+  `TwoPathDavidson(T; tolerance, maxIterations, blockSize, basisSize, restartSize, paths, couplingCorrection, newtonTolerance, newtonSteps, deflatedNewtonSteps, packageTolerance, poleMargin, smallDiagonal, coreTolerance, pointwise)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`), at its own (`:blockwise`) or both (`:both`, the default).
   Its bracket is $(-\infty, \lambda)$: from products it certifies a negative eigenvalue, never definiteness.
+  The options after `couplingCorrection` steer the search for the Rayleigh functional's root near the other blocks' spectrum (developer notes §11): `newtonSteps` (200) and `deflatedNewtonSteps` (100) cap its steps, and `packageTolerance` ($10^{-8}$) and `poleMargin` ($10^{-6}$) set the lower bound on the other blocks' $\lambda_{\min}$ that Newton starts from.
 - `ShiftInvertDavidson(T; tolerance, innerIterations, startMethod, …)` is Davidson on full vectors whose new direction solves $(\mathbf{A} - \sigma)\mathbf{t} = \mathbf{r}$ for the Ritz residual at a shift below the estimate, through `DirectSolve`'s elimination: the other blocks eliminated exactly into the rule's reduced parameter, and the rule block solved by `innerIterations` (2) of MINRES with `rulePreconditioner` there (the preconditioner of `TwoPathDavidson`'s `:reduced` path), or exactly by the rule's factorization.
   By default `TwoPathDavidson` at $10^{-6}$ finds the neighbourhood first (`startMethod`; `nothing` starts cold), and one or two shifts lock in.
   With a factorization of every rule (or without rule parts, the exact shift-and-invert of `DirectEigen`'s systems) each shift counts, and a closing count at $\lambda - \delta$ certifies the bracket $(\lambda - \delta, \lambda)$: on the photonic toy in two factorizations where `DirectEigen` took 4 to 25 (developer notes §11).
   Without one it certifies nothing below, as `TwoPathDavidson`, and costs about 1.2 times its sparse solves on the photonic toy (cold, 1.5 to 2 times, and a cold start can converge to a higher eigenvalue).
   `details` holds its shifts, factorizations, counts and MINRES iterations; `products` counts the rule products inside MINRES too.
+- Both Davidson methods start from `warmStart` when given (`ShiftInvertDavidson` through its `startMethod`, or itself with `startMethod = nothing`): from the eigenvector of a nearby quadratic they start near the answer, which is how a dual loop should call them (§7.5; the saving is measured in the developer notes, §11).
 - **!** `ShiftInvertDavidson` extracts by Rayleigh–Ritz on products, which round at $\varepsilon\lVert\mathbf{A}\rVert$: on graded subset-sum Lagrangians, whose $\lVert\mathbf{A}\rVert$ dwarfs the gaps at the bottom, it cannot resolve $\lambda_{\min}$ however exact its solves, and ends at `maxIterations` with only its counted bracket; `DirectEigen` is the method there (developer notes §11).
 - `filteredCertificate(q; lower, upper = normBound(q), failureProbability = 1e-10)` certifies definiteness from products, with a probability: that $\mathbf{A}$ has no eigenvalue at or below zero, except with probability `failureProbability` over its random start, by Lanczos on a Chebyshev filter that is small on $[\mathtt{lower}, \mathtt{upper}]$ and large on $(-\infty, 0]$ (a `CertificateReport`; developer notes §11).
   `lower` and `upper` are tentative, a fraction of the $\lambda$ above and the norm bound: a wrong one makes the check inconclusive, never false.
@@ -928,6 +938,19 @@ Quad.definiteCheck!(Lr, 1); Quad.definiteness(Lr, 1)    # :verified
 Quad.certificates(Lr, 1).certified            # true
 Quad.hessian!(zeros(2, 2), Lr, 1)[1, 1] > 0   # true
 Quad.hessianReport(Lr, 1).form                # :solve
+```
+
+In a dual loop, start each point's check from the previous point's eigenvector: keep a copy of the wall direction before `setMultipliers!` drops it (or the previous check's `w`) and pass it as `warmStart`.
+
+```julia
+davidson = Quad.TwoPathDavidson()
+Quad.definiteCheck!(Lr, 1; method = davidson)
+previous = copy(Quad.wallDirection(Lr, 1))    # before setMultipliers! drops it
+Quad.setMultipliers!(Lr, 1, [0.21, 0.0])      # the next point, nearby
+Quad.assemble!(Lr, 1)
+warm = Quad.definiteCheck!(Lr, 1; method = davidson, warmStart = previous)
+cold = Quad.definiteCheck!(Lr, 1; method = davidson)
+warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 ```
 
 - **!** A family's three functions see the family's own blocks: `update!(R, r)` writes the representative from the vector `r`, `combine!(T, λ, R, ν, Q)` writes $\lambda R + \nu Q$ into `T` within the structure, and `errors!(E, x, Y)` writes the point errors of the underlying constraints at `x` and the fields `Y` (column $k + 1$ for field $k$), the entrywise version of `pair`.

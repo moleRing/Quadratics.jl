@@ -309,6 +309,45 @@ end
     end
 end
 
+@testset "rule Lagrangian: the Davidson methods started from a nearby \
+          point's eigenvector ($(B.name), $T)" for B in BACKENDS,
+                                                    T in B.eltypes
+    # definiteCheck!'s warmStart: the eigenvector of one multiplier point,
+    # kept before setMultipliers! drops the wall direction, starts the check
+    # at the next point, with the same λ within the method's tolerance and no
+    # more products (this instance converges in a few from any start; the
+    # saving is measured on the photonic toy, developer notes §11); started
+    # from the new point's own eigenvector the method takes fewer. Without a
+    # start, the result is bit for bit that of before (the same call as
+    # warmStart = nothing).
+    L, = localLagrangians(721, T, B.to; forms = (true,))
+    m = multipliers(L, 1)
+    m[1:4] .= real(T)[0.25, -0.15, 0.6, 0.1]
+    for method in (TwoPathDavidson(T; tolerance = 1e-10),
+                   ShiftInvertDavidson(T; tolerance = 1e-10))
+        setMultipliers!(L, 1, m)
+        assemble!(L, 1)
+        definiteCheck!(L, 1; method)
+        previous = copy(wallDirection(L, 1))
+        setMultipliers!(L, 1, m .* real(T)(1.001))       # nearby
+        assemble!(L, 1)
+        cold = definiteCheck!(L, 1; method)
+        again = definiteCheck!(L, 1; method, warmStart = nothing)
+        @test again.λ == cold.λ && again.products == cold.products
+        warm = definiteCheck!(L, 1; method, warmStart = previous)
+        λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+            adapt(Array, quadratic(L, 1))))))
+        @test warm.status === :converged
+        @test abs(warm.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
+        @test warm.products <= cold.products
+        # The slot's wall direction is the new eigenvector, not the start.
+        @test Array(wallDirection(L, 1)) ≈ Array(warm.w)
+        exact = copy(definiteCheck!(L, 1; method = DirectEigen(T)).w)
+        started = definiteCheck!(L, 1; method, warmStart = exact)
+        @test started.products < cold.products
+    end
+end
+
 @testset "rule Lagrangian: a family in another element type keeps its \
           rule" begin
     rng = Xoshiro(730)

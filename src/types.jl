@@ -1022,7 +1022,15 @@ struct TwoPathDavidson <: EigenMethod
     restartSize::Int
     paths::Symbol
     couplingCorrection::Bool
+    # The root of the Rayleigh functional: Newton's resolution, its steps (with
+    # the bisection's) and its steps with the package's bottom eigenvector
+    # deflated; near the pole, the package's bisection tolerance for the
+    # lower bound on λ_min(Q) Newton starts from, and its margin below it.
     newtonTolerance::Float64
+    newtonSteps::Int
+    deflatedNewtonSteps::Int
+    packageTolerance::Float64
+    poleMargin::Float64
     smallDiagonal::Float64
     coreTolerance::Float64
     pointwise::PointwiseFactorization
@@ -1030,12 +1038,15 @@ struct TwoPathDavidson <: EigenMethod
                              blockSize::Integer, basisSize::Integer,
                              restartSize::Integer, paths::Symbol,
                              couplingCorrection::Bool,
-                             newtonTolerance::Real, smallDiagonal::Real,
-                             coreTolerance::Real,
+                             newtonTolerance::Real, newtonSteps::Integer,
+                             deflatedNewtonSteps::Integer,
+                             packageTolerance::Real, poleMargin::Real,
+                             smallDiagonal::Real, coreTolerance::Real,
                              pointwise::PointwiseFactorization
                              )::TwoPathDavidson
         _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
-                          smallDiagonal, coreTolerance)
+                          newtonSteps, deflatedNewtonSteps, packageTolerance,
+                          poleMargin, smallDiagonal, coreTolerance)
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         1 <= restartSize < basisSize || throw(ArgumentError(
             "need 1 ≤ restartSize < basisSize; got $restartSize and " *
@@ -1046,7 +1057,8 @@ struct TwoPathDavidson <: EigenMethod
             "paths must be :both, :reduced or :blockwise; got :$paths"))
         return new(tolerance, maxIterations, blockSize, basisSize,
                    restartSize, paths, couplingCorrection, newtonTolerance,
-                   smallDiagonal, coreTolerance, pointwise)
+                   newtonSteps, deflatedNewtonSteps, packageTolerance,
+                   poleMargin, smallDiagonal, coreTolerance, pointwise)
     end
 end
 

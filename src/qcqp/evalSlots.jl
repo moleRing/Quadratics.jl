@@ -131,16 +131,28 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
 end
 
 """
-    definiteCheck!(L, evalSlot; workspace = 1, method = L.eigenMethod)
+    definiteCheck!(L, evalSlot; workspace = 1, method = L.eigenMethod,
+                   warmStart = nothing)
 
 The definite check of the evaluation slot's assembled quadratic, the only
 operation that sets the labels `:verified` and `:singular`. Returns the
 `EigenResult` and keeps it. With an eigenpair method (`DirectEigen`,
-`PreconditionedLanczos`) the eigenvector goes into the evaluation slot's wall
-direction, Lanczos warm-started from [x Ŷ] when the evaluation slot is
-solved; with `InertiaCount` there is none, and the wall direction is marked
-absent. It needs the evaluation slot assembled. The label follows from the
-result:
+`PreconditionedLanczos`, `TwoPathDavidson`, `ShiftInvertDavidson`) the
+eigenvector goes into the evaluation slot's wall direction; with
+`InertiaCount` there is none, and the wall direction is marked absent. It
+needs the evaluation slot assembled.
+
+`warmStart`, a vector or a block of vectors with n rows on the quadratic's
+device (one elsewhere is copied there, with a warning), starts the method as
+in [`definiteCheck`](@ref): the iterative methods start from it and the
+direct ones ignore it. In a dual loop, the eigenvector of a nearby
+multiplier point starts the Davidson methods near the new one: a copy of
+[`wallDirection`](@ref) taken before [`setMultipliers!`](@ref) drops it, or
+the previous check's `w`, which is the slot's wall direction and is read
+before the check overwrites it. Without one, Lanczos starts from [x Ŷ] when
+the evaluation slot is solved, and the other methods from their own starts.
+
+The label follows from the result:
 
 - `:verified` if A_λ ≻ 0 is certified: the lower end of the result's bracket
   of λ_min above zero, or the status `:definite`;
@@ -158,23 +170,27 @@ developer notes §11) bounds λ_min only above: a negative λ labels the slot
 `:violated`, and a positive one leaves it `:unverified`;
 `ShiftInvertDavidson` does the same, unless every rule has a factorization
 (or there are no rule parts), when a closing count bounds λ_min below and the
-slot is labelled as by `DirectEigen`'s bracket. On a solved
-evaluation slot the direct methods start from the setup its direct solve
-kept (the compression, the
-pairs' eigendecompositions, and where they hold at every shift the
-factorization of the pointwise part), when they compress with the same
-`coreTolerance`; their results are those of a fresh start, bit for bit.
+slot is labelled as by `DirectEigen`'s bracket.
+
+On a solved evaluation slot the direct methods start from the setup its
+direct solve kept (the compression, the pairs' eigendecompositions, and
+where they hold at every shift the factorization of the pointwise part),
+when they compress with the same `coreTolerance`; their results are those of
+a fresh start, bit for bit.
 """
 function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                         workspace::Integer = 1,
-                        method::EigenMethod = L.eigenMethod)::EigenResult
+                        method::EigenMethod = L.eigenMethod,
+                        warmStart = nothing)::EigenResult
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :assembled, "definiteCheck!")
-    warmStart = nothing
-    # [x Ŷ] for the method that uses one, by broadcasts (hcat is not GPU
-    # safe).
-    if s.stage === :solved && method isa PreconditionedLanczos
+    # Without the caller's start, [x Ŷ] for the method that uses one, by
+    # broadcasts (hcat is not GPU safe). The caller's start is checked and
+    # read before the eigenvector is written into the wall direction, which
+    # it may be.
+    if warmStart === nothing && s.stage === :solved &&
+       method isa PreconditionedLanczos
         K = length(L.μ)
         warmStart = workspaceArray(ws, (:lagrangian, :warmStart), s.x,
                                    eltype(s.x), length(s.x), 1 + K)
@@ -202,9 +218,10 @@ the errors of the gradient and of R, the label and whether the multipliers
 are in the cone, and the solve's and the last definite check's certificates.
 The correction and the bounds divide by the lower end of the last definite
 check's bracket of λ_min, so they are finite only after a check whose bracket
-has a positive lower end (`definiteCheck!`). D(λ) is a certified bound only when the
-label is `:verified` and the multipliers are in the cone (`certified`), for
-representatives and folds that are valid constraints, which nothing checks.
+has a positive lower end (`definiteCheck!`). D(λ) is a certified bound only
+when the label is `:verified` and the multipliers are in the cone
+(`certified`), for representatives and folds that are valid constraints,
+which nothing checks.
 `roundingUnits` sets the allowance for rounding that `dual` includes,
 `roundingUnits`·ε·`dualScale` (32 by default: eight times the rms rounding of
 the package's pairwise sums at their worst measured length, developer notes

@@ -326,19 +326,20 @@ function _checkCoupled!(record, guarded, rule::RulePart, ϑ, ::Type{T}, dense,
                "shifts with a count other than the dense one, of " *
                "$(length(shifts))")
     end)
-    guarded(:coupledEigen, 1e-7, () -> begin
+    eigen = _eigenCheckTolerances(RealT)
+    guarded(:coupledEigen, eigen.threshold, () -> begin
         check = definiteCheck(withheld; method = TwoPathDavidson(
-            T; tolerance = 1e-9))
+            T; tolerance = eigen.tolerance))
         record(:coupledEigen, abs(check.λ - values[1]) /
-                              max(abs(values[1]), scale), 1e-7,
+                              max(abs(values[1]), scale), eigen.threshold,
                "TwoPathDavidson against the dense λ_min")
     end)
     # Shift-and-invert Davidson: the elimination with MINRES on the rule
     # block at its reduced parameter (the rule's preconditioner there, the
     # border and the coupled solve at shifts below λ_min), and with a
     # factorization exact, its bracket certified by counts.
-    guarded(:shiftInvertEigen, 1e-7, () -> begin
-        method = ShiftInvertDavidson(T; tolerance = 1e-9)
+    guarded(:shiftInvertEigen, eigen.threshold, () -> begin
+        method = ShiftInvertDavidson(T; tolerance = eigen.tolerance)
         worst = zero(RealT)
         detail = "ShiftInvertDavidson against the dense λ_min"
         for route in (hasRuleFactorization(rule) ? (withheld, q) :
@@ -356,11 +357,22 @@ function _checkCoupled!(record, guarded, rule::RulePart, ϑ, ::Type{T}, dense,
                 (worst = RealT(Inf);
                  detail *= "; the counted bracket misses it")
         end
-        record(:shiftInvertEigen, worst, 1e-7,
+        record(:shiftInvertEigen, worst, eigen.threshold,
                detail * (hasRuleFactorization(rule) ?
                          " (by MINRES and factored)" : " (by MINRES)"))
     end)
     return nothing
+end
+
+# The eigenvalue checks' precision constants: the methods' tolerance (on
+# ‖Aw − λw‖/‖A‖) and the threshold on |λ − λ_min|/max(|λ_min|, ‖R‖), 10⁻⁹
+# and 10⁻⁷ where the working type resolves them, and otherwise (Float32) the
+# methods' default tolerance ε^(2/3) and a hundred times it: a method cannot
+# converge below its type's resolution.
+function _eigenCheckTolerances(::Type{RealT})::NamedTuple where {RealT}
+    resolvable = Float64(eps(RealT))^(2 / 3)
+    return (tolerance = max(1e-9, resolvable),
+            threshold = max(1e-7, 100 * resolvable))
 end
 
 # A rule with its factorization withheld forwards everything else to its

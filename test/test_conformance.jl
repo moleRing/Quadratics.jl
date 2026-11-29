@@ -32,6 +32,39 @@ failed(report) = Set(check.name for check in report.checks if !check.passed)
     end
 end
 
+@testset "conformance kit: Float32 rules pass: $(B.name), $T" for
+        B in BACKENDS, T in (Float32, ComplexF32)
+    # The eigenvalue checks take the tolerance their type resolves (at 10⁻⁹,
+    # below Float32's resolution, a Float32 DenseRule failed them).
+    rng = Xoshiro(602)
+    m = 7
+    resolvable = Float64(eps(Float32))^(2 / 3)
+    for factorization in (true, false), preconditioner in (:spectral, :diagonal)
+        rule = B.to(DenseRule(randomHermitian(rng, T, m); factorization,
+                              preconditioner))
+        report = checkRule(rule, B.to(DiagonalParameter(
+            1.3f0, randn(rng, Float32, m))); σ = 0.4, rng)
+        @test report.passed
+        report.passed || @info "DenseRule" factorization preconditioner report
+        thresholds = [check.threshold for check in report.checks
+                      if check.name in (:coupledEigen, :shiftInvertEigen)]
+        @test length(thresholds) == 2 &&
+              all(≈(100 * resolvable), thresholds)
+        prule = B.to(DensePortRule(rnd(rng, T, m, m), rnd(rng, T, m, m);
+                                   factorization, preconditioner))
+        report = checkRule(prule, B.to(PortParameter(randomPortBlocks(
+            rng, T, m, 3))); σ = -0.3, rng)
+        @test report.passed
+        report.passed ||
+            @info "DensePortRule" factorization preconditioner report
+    end
+    # In Float64 and above the eigenvalue checks keep 10⁻⁹ and 10⁻⁷.
+    @test Quadratics._eigenCheckTolerances(Float64) ==
+          (tolerance = 1e-9, threshold = 1e-7)
+    @test Quadratics._eigenCheckTolerances(Double64) ==
+          (tolerance = 1e-9, threshold = 1e-7)
+end
+
 # Broken rules, each with one defect.
 
 # Not Hermitian: R₀ with an antisymmetric part.
