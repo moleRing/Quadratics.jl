@@ -27,15 +27,15 @@ Julia 1.10 or later.
 ### 1.2 Conventions
 
 **Maximization throughout.**
-A quadratic is $q(\mathbf{x}) = c + 2\operatorname{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}$: it is concave (it has a maximum) exactly when $\mathbf{A}\succeq 0$, a constraint reads $q(\mathbf{x})\geq 0$ or $q(\mathbf{x}) = 0$, and a dual is minimized.
+A quadratic is $q(\mathbf{x}) = c + 2\mathrm{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}$: it is concave (it has a maximum) exactly when $\mathbf{A}\succeq 0$, a constraint reads $q(\mathbf{x})\geq 0$ or $q(\mathbf{x}) = 0$, and a dual is minimized.
 Every part you give enters with the sign of this form, so $\mathbf{A}$ is minus half the Hessian of $q$:
 
 | keyword | $q(\mathbf{x})$ gains | $\mathbf{A}$ gains |
 |---|---|---|
 | `c` | $c$ | |
-| `b` | $2\operatorname{Re}(\mathbf{b}^{\dagger}\mathbf{x})$, twice $\mathbf{b}$ | |
-| `D = d` | $-\sum_{i}d_{i}\lvert x_{i}\rvert^{2}$ | $\operatorname{diag}(\mathbf{d})$ |
-| `D = OffsetDiagonal(d, o)` | $-\sum_{i}d_{i}\lvert x_{i} - o_{i}\rvert^{2}$ | $\operatorname{diag}(\mathbf{d})$ |
+| `b` | $2\mathrm{Re}(\mathbf{b}^{\dagger}\mathbf{x})$, twice $\mathbf{b}$ | |
+| `D = d` | $-\sum_{i}d_{i}\lvert x_{i}\rvert^{2}$ | $\mathrm{diag}(\mathbf{d})$ |
+| `D = OffsetDiagonal(d, o)` | $-\sum_{i}d_{i}\lvert x_{i} - o_{i}\rvert^{2}$ | $\mathrm{diag}(\mathbf{d})$ |
 | `lowRank = LowRank(u, β, α)` | $-\alpha\lvert\mathbf{u}^{\dagger}\mathbf{x} + \beta\rvert^{2}$ | $\alpha\mathbf{u}\mathbf{u}^{\dagger}$ |
 | `lowRank = LowRank(U, β, C)` | $-(\mathbf{U}^{\dagger}\mathbf{x} + \boldsymbol{\beta})^{\dagger}\mathbf{C}(\mathbf{U}^{\dagger}\mathbf{x} + \boldsymbol{\beta})$ | $\mathbf{U}\mathbf{C}\mathbf{U}^{\dagger}$ |
 | `couplings = PointwiseCoupling(…)` | $-\mathbf{x}^{\dagger}\boldsymbol{\Xi}\mathbf{x}$ | entries $\xi$ between blocks (§4.2) |
@@ -125,7 +125,7 @@ Quad.gradient!(zeros(2), L, best)             # ∂D̆/∂(λ, ν), for the next
 `Quadratic{T}(n; c, b, D, lowRank, couplings, blockSizes, labels, rules, completeSquares = true)` builds
 
 ```math
-  q(\mathbf{x}) = c + 2\operatorname{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \sum_{t}(\mathbf{x} - \mathbf{o}_{t})^{\dagger}\mathbf{D}_{t}(\mathbf{x} - \mathbf{o}_{t}) - \sum_{g}\boldsymbol{\zeta}_{g}^{\dagger}\mathbf{C}_{g}\boldsymbol{\zeta}_{g} - \mathbf{x}^{\dagger}\boldsymbol{\Xi}\mathbf{x} - \sum_{b}\mathbf{x}_{b}^{\dagger}\mathbf{R}_{b}(\boldsymbol{\vartheta}_{b})\mathbf{x}_{b}, \qquad \boldsymbol{\zeta}_{g} = \mathbf{U}_{g}^{\dagger}\mathbf{x} + \boldsymbol{\beta}_{g},
+  q(\mathbf{x}) = c + 2\mathrm{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \sum_{t}(\mathbf{x} - \mathbf{o}_{t})^{\dagger}\mathbf{D}_{t}(\mathbf{x} - \mathbf{o}_{t}) - \sum_{g}\boldsymbol{\zeta}_{g}^{\dagger}\mathbf{C}_{g}\boldsymbol{\zeta}_{g} - \mathbf{x}^{\dagger}\boldsymbol{\Xi}\mathbf{x} - \sum_{b}\mathbf{x}_{b}^{\dagger}\mathbf{R}_{b}(\boldsymbol{\vartheta}_{b})\mathbf{x}_{b}, \qquad \boldsymbol{\zeta}_{g} = \mathbf{U}_{g}^{\dagger}\mathbf{x} + \boldsymbol{\beta}_{g},
 ```
 
 so that the quadratic part is $-\mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}$ with $\mathbf{A} = \mathbf{D} + \boldsymbol{\Xi} + \sum_{g}\mathbf{U}_{g}\mathbf{C}_{g}\mathbf{U}_{g}^{\dagger} + \sum_{b}\mathbf{R}_{b}$ and $\mathbf{D} = \sum_{t}\mathbf{D}_{t}$.
@@ -161,7 +161,7 @@ Quad.evaluate(objective, [0.0, 1.0, 0.0])     # −(5 − 10)² = -25.0
 
 which never forms $v^{2}$: in Float64 an expanded $-v^{2}$ is already rounded when it is stored once $v$ exceeds $2^{26.5}$ (developer notes §2).
 
-`LowRank(pairs; weights, blockSizes)` builds a factor group from products of linear or affine forms, $\sum_{k}\alpha_{k}\operatorname{Re}[\overline{(\mathbf{u}_{k}^{\dagger}\mathbf{x} + \beta_{u})}(\mathbf{v}_{k}^{\dagger}\mathbf{x} + \beta_{v})]$ entering $\mathbf{A}$ (so $q$ gains $-\alpha_{k}$ times each product), each side a vector or a pair `(vector, offset)`; sides that are the same array share a column.
+`LowRank(pairs; weights, blockSizes)` builds a factor group from products of linear or affine forms, $\sum_{k}\alpha_{k}\mathrm{Re}[\overline{(\mathbf{u}_{k}^{\dagger}\mathbf{x} + \beta_{u})}(\mathbf{v}_{k}^{\dagger}\mathbf{x} + \beta_{v})]$ entering $\mathbf{A}$ (so $q$ gains $-\alpha_{k}$ times each product), each side a vector or a pair `(vector, offset)`; sides that are the same array share a column.
 The interval constraint $(\mathbf{1}^{\intercal}\mathbf{x} - l)(u - \mathbf{1}^{\intercal}\mathbf{x})\geq 0$, whose product enters with the weight $-1$ for the sign:
 
 ```julia
@@ -171,7 +171,7 @@ interval = Quad.Quadratic(3; lowRank = Quad.LowRank(
 Quad.evaluate(interval, [1.0, 0.5, 0.0])      # (1.5 − 1)(2 − 1.5) = 0.25
 ```
 
-`OffsetDiagonal(d, o; support)` is a diagonal part centred at $\mathbf{o}$, $-(\mathbf{x} - \mathbf{o})^{\dagger}\operatorname{diag}(\mathbf{d})(\mathbf{x} - \mathbf{o})$, for pointwise terms that are squares about a centre, such as the box $(x_{i} - l)(u - x_{i}) = \left(\tfrac{u - l}{2}\right)^{2} - \left(x_{i} - \tfrac{l + u}{2}\right)^{2}$:
+`OffsetDiagonal(d, o; support)` is a diagonal part centred at $\mathbf{o}$, $-(\mathbf{x} - \mathbf{o})^{\dagger}\mathrm{diag}(\mathbf{d})(\mathbf{x} - \mathbf{o})$, for pointwise terms that are squares about a centre, such as the box $(x_{i} - l)(u - x_{i}) = \left(\tfrac{u - l}{2}\right)^{2} - \left(x_{i} - \tfrac{l + u}{2}\right)^{2}$:
 
 ```julia
 box = Quad.Quadratic(3; c = 3 * 0.25,
@@ -189,7 +189,7 @@ Quad.evaluate(cq, [1.0 + 1.0im, 0.5im])       # 2·1.0 − (2 + 0.75) = -0.75
 ### 2.2 Completed squares: `constantTerm`, `linearTerm`
 
 The keyword constructor moves a constant and linear part that complete a factor group's square into the group's offsets, so a square expanded by hand is stored as a square again; `completeSquares = false` keeps the parts as given.
-`q.c` and `q.b` are then the stored parts, and `constantTerm(q)` and `linearTerm(q)` the quadratic's own constant and linear coefficient, $q(\mathbf{x}) = $ `constantTerm(q)` $+ 2\operatorname{Re}($`linearTerm(q)`$^{\dagger}\mathbf{x}) - \mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}$, whatever the storage:
+`q.c` and `q.b` are then the stored parts, and `constantTerm(q)` and `linearTerm(q)` the quadratic's own constant and linear coefficient, $q(\mathbf{x}) = \mathtt{constantTerm}(q) + 2\mathrm{Re}(\mathtt{linearTerm}(q)^{\dagger}\mathbf{x}) - \mathbf{x}^{\dagger}\mathbf{A}\mathbf{x}$, whatever the storage:
 
 ```julia
 expanded = Quad.Quadratic(3; c = -v^2, b = v .* s,
@@ -207,7 +207,7 @@ Quad.linearTerm(objective)                    # v·s = [30.0, 50.0, 70.0]
 `pair(q, x, Y)` pairs $q$ with the moment matrix of a point and its fields, $\mathbf{X} = \mathbf{x}\mathbf{x}^{\dagger} + \sum_{k}\mathbf{y}_{k}\mathbf{y}_{k}^{\dagger}$ ($\mathbf{y}_{k}$ the columns of `Y`):
 
 ```math
-  \operatorname{pair}(q, \mathbf{x}, \mathbf{Y}) = c + 2\operatorname{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \operatorname{Tr}(\mathbf{A}\mathbf{X}).
+  \mathrm{pair}(q, \mathbf{x}, \mathbf{Y}) = c + 2\mathrm{Re}(\mathbf{b}^{\dagger}\mathbf{x}) - \mathrm{Tr}(\mathbf{A}\mathbf{X}).
 ```
 
 For a constraint this is the point error $e_{j}(\mathbf{X})$, the derivative of the penalized dual; for the objective, the Shor value (developer notes §1).
@@ -225,10 +225,10 @@ With $\hat{\mathbf{x}} = (1, \mathbf{x})$, $q(\mathbf{x}) = \hat{\mathbf{x}}^{\d
 These lower-level names work with it without forming it:
 
 - `Lifted(top, body)`, `lift(x)`, `lift(x, Y)`: lifted arrays, a homogeneous row and a body; `lift(x, Y)` is $[\hat{\mathbf{x}}\ \hat{\mathbf{y}}_{1} \dots]$ with $\hat{\mathbf{y}}_{k} = (0, \mathbf{y}_{k})$.
-- `hPair(q, F̂)` is $\operatorname{Tr}(\hat{\mathbf{F}}^{\dagger}\hat{\mathbf{Q}}\hat{\mathbf{F}})$, so `hPair(q, lift(x, Y)) ≈ pair(q, x, Y)`.
+- `hPair(q, F̂)` is $\mathrm{Tr}(\hat{\mathbf{F}}^{\dagger}\hat{\mathbf{Q}}\hat{\mathbf{F}})$, so `hPair(q, lift(x, Y)) ≈ pair(q, x, Y)`.
 - `hMul(q, F̂)` and `hMul!(Ĝ, q, F̂)` are $\hat{\mathbf{Q}}\hat{\mathbf{F}}$; at `lift(x)` the body is half the gradient of $q$. The Lagrangian builds its gradient directions and Hessian columns with it (the iterative methods use `applyA!`, §2.5).
 - `liftedFactor(group)` is the lifted direction block $\hat{\mathbf{U}} = [\boldsymbol{\beta}^{\dagger};\ \mathbf{U}]$ of a factor group.
-- `traceInner(q1, q2)` is $\operatorname{Tr}(\hat{\mathbf{Q}}_{1}\hat{\mathbf{Q}}_{2})$.
+- `traceInner(q1, q2)` is $\mathrm{Tr}(\hat{\mathbf{Q}}_{1}\hat{\mathbf{Q}}_{2})$.
 - `homogeneousMatrix(q)` forms $\hat{\mathbf{Q}}$ densely, for tests and small examples.
 
 ```julia
@@ -264,7 +264,7 @@ Quad.applyA!(out, q, [1.0 0.0; 0.0 1.0; 0.0 0.0])   # D's first two columns
 `weightedSum!(dest, α, qs)` overwrites a destination of the sum's structure, for reassembling at new weights.
 `scale(α, q)` and `scale!(α, q)` are the one-term case; `+`, `-` and `*` by a real number work too, on quadratics of one layout.
 
-The Lagrangian of subset sum at level zero, $-\lvert\mathbf{s}^{\intercal}\mathbf{x} - v\rvert^{2} + \sum_{i}\lambda_{i}x_{i}(1 - x_{i})$, with $\mathbf{b} = \boldsymbol{\lambda}/2$ and $\mathbf{D} = \operatorname{diag}(\boldsymbol{\lambda})$:
+The Lagrangian of subset sum at level zero, $-\lvert\mathbf{s}^{\intercal}\mathbf{x} - v\rvert^{2} + \sum_{i}\lambda_{i}x_{i}(1 - x_{i})$, with $\mathbf{b} = \boldsymbol{\lambda}/2$ and $\mathbf{D} = \mathrm{diag}(\boldsymbol{\lambda})$:
 
 ```julia
 λ = [20.0, 20.0, 20.0]
@@ -334,7 +334,7 @@ The status says what `x` is; read it before using `x`:
 |---|---|---|
 | `:converged` | both | `x` solves the system to `residual`; for conjugate gradients this certifies nothing about definiteness |
 | `:notConcave` | direct | $\mathbf{A}$ has a negative eigenvalue below the window: `x` is a stationary point, a saddle, not a maximizer |
-| `:singular` | direct | an eigenvalue within `singularTolerance`$\cdot d_{\max}$ of zero, or a breakdown (`x` is then NaN) |
+| `:singular` | direct | an eigenvalue within $\mathtt{singularTolerance}\cdot d_{\max}$ of zero, or a breakdown (`x` is then NaN) |
 | `:negativeCurvature` | conjugate gradients | a direction $\mathbf{p}$ with $\mathbf{p}^{\dagger}\mathbf{A}\mathbf{p}\leq 0$ was met, returned in `direction` (a free candidate wall source); `x` is the iterate reached |
 | `:maxIterations` | conjugate gradients | the iterations ran out; `x` is the iterate reached |
 
@@ -374,7 +374,7 @@ counts = Quad.definiteCheck(indefinite; method = Quad.InertiaCount())
 counts.status, counts.λ                       # (:notConcave, nothing)
 ```
 
-- **Gotcha.** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies only the lower end of its confirming run (−Inf without one), and its `λ` is a Rayleigh quotient, accurate to `tolerance`$\cdot\lVert\mathbf{A}\rVert$ and no better (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
+- **Gotcha.** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies only the lower end of its confirming run (−Inf without one), and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
 
 ### 3.4 Choosing a method
 
@@ -448,7 +448,7 @@ Quad.evaluate(qb, xb)                         # −Σxᵢ² − (4 + 10)² = -25
 
 ### 4.2 Pointwise couplings
 
-`PointwiseCoupling(k, l, rows, cols, ξ)` couples blocks $k\neq l$ entry by entry, $\mathbf{A}_{kl}[r_{i}, c_{i}] = \xi_{i}$ and the mirror $\overline{\xi_{i}}$, so $q$ gains $-2\operatorname{Re}\sum_{i}\overline{x_{k}[r_{i}]}\thinspace\xi_{i}\thinspace x_{l}[c_{i}]$; `PointwiseCoupling(k, l, ξ)` is the identity map, as when an auxiliary copy $\mathbf{y}$ of $\mathbf{x}$ is coupled to it.
+`PointwiseCoupling(k, l, rows, cols, ξ)` couples blocks $k\neq l$ entry by entry, $\mathbf{A}_{kl}[r_{i}, c_{i}] = \xi_{i}$ and the mirror $\overline{\xi_{i}}$, so $q$ gains $-2\mathop{\mathrm{Re}}\sum_{i}\overline{x_{k}[r_{i}]}\thinspace\xi_{i}\thinspace x_{l}[c_{i}]$; `PointwiseCoupling(k, l, ξ)` is the identity map, as when an auxiliary copy $\mathbf{y}$ of $\mathbf{x}$ is coupled to it.
 Couplings form components with the diagonal, and the solvers factor the pointwise part $\mathbf{P} = \mathbf{D} + \boldsymbol{\Xi}$ as $\mathbf{P} - \sigma = \mathbf{T}\mathbf{D}_{T}\mathbf{T}^{\dagger}$ (pairs in closed form, larger components by a sparse factorization; developer notes §5), with its backward error reported as `factorizationError`.
 `PointwiseStructure` is the structure of the components, built with the quadratic (`q.pointwise`), and `PointwiseFactorization(; pivotThreshold)` the option of every method that sets the factorization's pivoting.
 With rule parts a coupling may attach to a rule's outputs, `PointwiseCoupling(…; ports)` (§7.2).
@@ -578,8 +578,8 @@ The multipliers are laid out $\lambda_{1}, \dots, \lambda_{F}, \nu_{1}, \dots, \
 
 ### 6.1 Constraint families
 
-- `DiagonalFamily(c₀, b₀, d₀; label, into, weights)`: $n$ pointwise constraints $q_{i}(\mathbf{x}) = c_{0i} + 2\operatorname{Re}(\overline{b_{0i}}x_{i}) - d_{0i}\lvert x_{i}\rvert^{2}$ on one block; the representative for a real vector $\mathbf{r}$ is $\sum_{i}r_{i}q_{i}$ (`weights` sets the first $\mathbf{r}$, ones by default).
-- `ProductFamily(s, t, a, α; label, into, weights)`: $q_{i}(\mathbf{x}) = \operatorname{Re}[\overline{(s_{i}x_{i} + t_{i})}(\mathbf{a}^{\dagger}\mathbf{x} + \alpha)]$, each coordinate's affine form times one fixed affine form; the representative is a rank-2 outer product.
+- `DiagonalFamily(c₀, b₀, d₀; label, into, weights)`: $n$ pointwise constraints $q_{i}(\mathbf{x}) = c_{0i} + 2\mathrm{Re}(\overline{b_{0i}}x_{i}) - d_{0i}\lvert x_{i}\rvert^{2}$ on one block; the representative for a real vector $\mathbf{r}$ is $\sum_{i}r_{i}q_{i}$ (`weights` sets the first $\mathbf{r}$, ones by default).
+- `ProductFamily(s, t, a, α; label, into, weights)`: $q_{i}(\mathbf{x}) = \mathrm{Re}[\overline{(s_{i}x_{i} + t_{i})}(\mathbf{a}^{\dagger}\mathbf{x} + \alpha)]$, each coordinate's affine form times one fixed affine form; the representative is a rank-2 outer product.
 - `ScalarConstraint(q; label, into)`: one constraint as a family of one, with no compressed constraint.
 - `ConstraintFamily(representative, update!, combine!, errors!; count, label, into, fixedColumns)`: any other structure, from its three functions (§7.5 has an example).
 
@@ -629,8 +629,8 @@ A solved slot gives:
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$;
 - `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
   A direct method forms the Hessian by the energy split of its bordered system.
-  Conjugate gradients (`method = ConjugateGradient()`) solve for its columns only as far as it needs and bracket it by Gauss quadrature to the relative `tolerance` (by default the method's own), $\lvert H_{ij} - H^{\star}_{ij}\rvert\leq$ `tolerance`$\cdot\sqrt{H_{ii}H_{jj}}$ for the exact $\mathbf{H}^{\star}$; the bounds rest on a lower bound on the smallest eigenvalue of the preconditioned $\mathbf{A}_{\boldsymbol{\lambda}}$, which an inertia count with the options of a direct `eigenMethod` (by default the Lagrangian's) certifies.
-  `hessianReport(L, k)` says how the last `hessian!` formed it: a `HessianReport` with its `form` (`:energy`, `:quadrature`, or `:solve` with rule parts, §7.5), its `status` and its `cancellation` factor (the entries' rounding errors are about `cancellation`$\cdot\varepsilon$ on the scale of the diagonal), and for the quadrature the `errorBound` reached, the `bounds` per multiplier, the certified `eigenvalueBound` and the `iterations` (developer notes §10).
+  Conjugate gradients (`method = ConjugateGradient()`) solve for its columns only as far as it needs and bracket it by Gauss quadrature to the relative `tolerance` (by default the method's own), $\lvert H_{ij} - H^{\star}_{ij}\rvert\leq\mathtt{tolerance}\cdot\sqrt{H_{ii}H_{jj}}$ for the exact $\mathbf{H}^{\star}$; the bounds rest on a lower bound on the smallest eigenvalue of the preconditioned $\mathbf{A}_{\boldsymbol{\lambda}}$, which an inertia count with the options of a direct `eigenMethod` (by default the Lagrangian's) certifies.
+  `hessianReport(L, k)` says how the last `hessian!` formed it: a `HessianReport` with its `form` (`:energy`, `:quadrature`, or `:solve` with rule parts, §7.5), its `status` and its `cancellation` factor (the entries' rounding errors are about $\mathtt{cancellation}\cdot\varepsilon$ on the scale of the diagonal), and for the quadrature the `errorBound` reached, the `bounds` per multiplier, the certified `eigenvalueBound` and the `iterations` (developer notes §10).
 
 Every operation takes `workspace = k`; operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
 A direct solve keeps its setup with the slot while it is solved, so that the Hessian and the direct definite checks build none of it again; the slot owns that storage, one setup's worth per slot.
@@ -707,12 +707,12 @@ The rule holds what does not change (an operator, its plans and buffers); the pa
 
 A rule is one of three kinds, each with what it must implement:
 
-- `OperatorRule`: $\mathbf{R}(\boldsymbol{\vartheta}) = w\mathbf{R}_{0} + \operatorname{Diagonal}(\mathbf{d})$ with $\boldsymbol{\vartheta}$ = `DiagonalParameter(w, d)` (`DiagonalParameter(d)` for $w = 1$); implement `applyOperator!(Y, rule, X)`, $\mathbf{Y} = \mathbf{R}_{0}\mathbf{X}$.
-- `PortRule`: $\mathbf{R}(\boldsymbol{\vartheta}) = \sum_{jl}\mathbf{L}_{j}^{\dagger}\operatorname{Diagonal}(\boldsymbol{\vartheta}_{jl})\mathbf{L}_{l}$ over $r$ ports, $\mathbf{L}_{1} = \mathbf{I}$, with $\boldsymbol{\vartheta}$ = `PortParameter(blocks)`, `blocks[i, :, :]` the Hermitian $r\times r$ block of pixel $i$; implement `portCount(rule)`, `applyPort!(Y, rule, j, X)` and `applyPortAdjoint!(Y, rule, j, X)` for $j\geq 2$. This is the photonic form, $\mathbf{L}_{2} = \mathbf{G}_{0}$ with every material and multiplier dependence in $\boldsymbol{\vartheta}$.
+- `OperatorRule`: $\mathbf{R}(\boldsymbol{\vartheta}) = w\mathbf{R}_{0} + \mathrm{Diagonal}(\mathbf{d})$ with $\boldsymbol{\vartheta}$ = `DiagonalParameter(w, d)` (`DiagonalParameter(d)` for $w = 1$); implement `applyOperator!(Y, rule, X)`, $\mathbf{Y} = \mathbf{R}_{0}\mathbf{X}$.
+- `PortRule`: $\mathbf{R}(\boldsymbol{\vartheta}) = \sum_{jl}\mathbf{L}_{j}^{\dagger}\mathrm{Diagonal}(\boldsymbol{\vartheta}_{jl})\mathbf{L}_{l}$ over $r$ ports, $\mathbf{L}_{1} = \mathbf{I}$, with $\boldsymbol{\vartheta}$ = `PortParameter(blocks)`, `blocks[i, :, :]` the Hermitian $r\times r$ block of pixel $i$; implement `portCount(rule)`, `applyPort!(Y, rule, j, X)` and `applyPortAdjoint!(Y, rule, j, X)` for $j\geq 2$. This is the photonic form, $\mathbf{L}_{2} = \mathbf{G}_{0}$ with every material and multiplier dependence in $\boldsymbol{\vartheta}$.
 - Any other `RulePart`: implement `applyRule!(Y, rule, ϑ, X)` and the parameter's protocol, `parameterSize`, `absorbsPorts`, `absorb!` and `combineParameters!` (a `RuleParameter`, with `copy` and `Adapt.adapt_structure`).
   **Gotcha.** This third kind does not run end to end yet: `normBound` needs a `ruleNormBound` of the rule's own, `solve` fails in the coupled system, and `checkRule` refuses the parameter, since they take their device from a built-in parameter's arrays (developer notes §11). Write the rule as an `OperatorRule` or a `PortRule` until then.
 
-`applyRule!(Y, rule, ϑ, X)` applies any rule, $\mathbf{Y} = \mathbf{R}(\boldsymbol{\vartheta})\mathbf{X}$; `ruleNormBound(rule, ϑ)` bounds $\lVert\mathbf{R}(\boldsymbol{\vartheta})\rVert_{2}$ from the rule's bounds (`operatorNormBound`, `portNormBound`; estimated from products where it gives none); `absorb!(ϑ, j, l, v)` adds $\mathbf{L}_{j}^{\dagger}\operatorname{Diagonal}(\mathbf{v})\mathbf{L}_{l}$ and its adjoint, `combineParameters!(dest, α, sources)` forms $\sum_{t}\alpha_{t}\boldsymbol{\vartheta}_{t}$, `parameterSize(ϑ)` is the number of pixels and `absorbsPorts(ϑ, j, l)` whether the parameter can take an update on ports $(j, l)$.
+`applyRule!(Y, rule, ϑ, X)` applies any rule, $\mathbf{Y} = \mathbf{R}(\boldsymbol{\vartheta})\mathbf{X}$; `ruleNormBound(rule, ϑ)` bounds $\lVert\mathbf{R}(\boldsymbol{\vartheta})\rVert_{2}$ from the rule's bounds (`operatorNormBound`, `portNormBound`; estimated from products where it gives none); `absorb!(ϑ, j, l, v)` adds $\mathbf{L}_{j}^{\dagger}\mathrm{Diagonal}(\mathbf{v})\mathbf{L}_{l}$ and its adjoint, `combineParameters!(dest, α, sources)` forms $\sum_{t}\alpha_{t}\boldsymbol{\vartheta}_{t}$, `parameterSize(ϑ)` is the number of pixels and `absorbsPorts(ϑ, j, l)` whether the parameter can take an update on ports $(j, l)$.
 Optional methods unlock more routes, each behind a trait that is false by default:
 
 - `rulePreconditioner(rule, ϑ, σ)`, a positive definite $\mathbf{M}\approx\lvert\mathbf{R}(\boldsymbol{\vartheta}) - \sigma\rvert$ given as any object with `ldiv!`; by default Jacobi's when the rule gives its diagonals (`operatorDiagonal` for an operator rule; `portDiagonal(rule, j)` and `portColumnNorms(rule, j)` for a port rule, which for a Green function one probe at a central pixel gives), and the identity otherwise;
@@ -776,7 +776,7 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
   Without one it certifies nothing below, as `TwoPathDavidson`, and costs about 1.2 times its sparse solves on the photonic toy (cold, 1.5 to 2 times, and a cold start can converge to a higher eigenvalue).
   `details` holds its shifts, factorizations, counts and MINRES iterations; `products` counts the rule products inside MINRES too.
 - **Gotcha.** `ShiftInvertDavidson` extracts by Rayleigh–Ritz on products, which round at $\varepsilon\lVert\mathbf{A}\rVert$: on graded subset-sum Lagrangians, whose $\lVert\mathbf{A}\rVert$ dwarfs the gaps at the bottom, it cannot resolve $\lambda_{\min}$ however exact its solves, and ends at `maxIterations` with only its counted bracket; `DirectEigen` is the method there (developer notes §11).
-- `filteredCertificate(q; lower, upper = normBound(q), failureProbability = 1e-10)` certifies definiteness from products, with a probability: that $\mathbf{A}$ has no eigenvalue at or below zero, except with probability `failureProbability` over its random start, by Lanczos on a Chebyshev filter that is small on $[$`lower`, `upper`$]$ and large on $(-\infty, 0]$ (a `CertificateReport`; developer notes §11).
+- `filteredCertificate(q; lower, upper = normBound(q), failureProbability = 1e-10)` certifies definiteness from products, with a probability: that $\mathbf{A}$ has no eigenvalue at or below zero, except with probability `failureProbability` over its random start, by Lanczos on a Chebyshev filter that is small on $[\mathtt{lower}, \mathtt{upper}]$ and large on $(-\infty, 0]$ (a `CertificateReport`; developer notes §11).
   `lower` and `upper` are tentative, a fraction of the $\lambda$ above and the norm bound: a wrong one makes the check inconclusive, never false.
   It costs about $1.3\sqrt{u/\ell}$ products per Lanczos step, about twenty steps, and labels nothing.
 - `ConjugateGradient` and `PreconditionedLanczos` work as without rules, their preconditioners taking each rule's on its rows.
