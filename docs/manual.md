@@ -673,7 +673,7 @@ try Quad.setMultipliers!(L, 1, ones(6)) catch err; err isa ArgumentError end   #
 
 ### 6.4 Before reporting a dual value
 
-`certificates(L, k).dual` is certified to the working precision: its correction $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$ uses the residual $\mathbf{r}$ as computed, whose own rounding near the wall can make the bound loose by up to $\kappa(\mathbf{A}_{\boldsymbol{\lambda}})$ (40-bit subset sum: a correction of $6\times 10^{-3}$ of the dual where the dual itself was right to $10^{-16}$).
+`certificates(L, k).dual` is certified to the working precision: its correction $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$ uses the residual $\mathbf{r}$ as computed, whose own rounding can make the bound, and the displacement and gradient bounds built on it, loose by up to $\kappa(\mathbf{A}_{\boldsymbol{\lambda}})$ (on subset sum's negative branch after conjugate gradients a correction of $4.9\times 10^{-7}$ of the dual where the refined one was $1.3\times 10^{-16}$; after the direct solve a displacement bound of $2.1\times 10^{-8}$ for an actual $2.5\times 10^{-16}$).
 Before you report a dual value, take three steps:
 
 1. Run a definite check that bounds $\lambda_{\min}$ below as tightly as you can afford: `DirectEigen` (its bracket), not `InertiaCount` (its window only) nor a Davidson method from products (no lower bound, so `dual` stays `Inf`).
