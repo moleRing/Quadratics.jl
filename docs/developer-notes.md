@@ -1338,6 +1338,9 @@ The first version of this regime closed as the products-only one does, on $\lVer
 2. *Behind by more than 2 times everywhere without a factorization*: not that either; the plan left the middle undecided. On its reasoning the two-path method stays the products-only method (the best variant of the new one runs it first and costs a fifth more), and the new one is kept for the factored regime, where it wins.
 3. *Half or fewer of `DirectEigen`'s factorizations for a certified bracket in the factored regime*: met on every instance, two against 4 to 25 (exactly half on the four instances where `DirectEigen` took four). On this evidence it is the candidate certified check for rules with factorizations, the photonic augmented system of §12: the group's decision, with the open items of `docs/plans/rules.md`.
 
+**The group's call** (2026-11-29): `TwoPathDavidson` stays the method for the minimal eigenpair from products; `ShiftInvertDavidson` is kept until it meets real problems, and is a candidate for pruning.
+What a real problem should test first is the factored regime, the one where it won and where the two-path method certifies nothing: its two factorizations against `DirectEigen`'s bisection, with the augmented system's sparse factorization of §12 in place of the toy's dense one.
+
 ### Certifying from products: the filtered certificate
 
 `filteredCertificate(q; lower, upper)` certifies that $\mathbf{A}$ has no eigenvalue at or below zero, except with probability $\delta$ over a random start, from products alone (2026-11-26, the plan's first route to certificates without a factorization; `src/certificate.jl`).
