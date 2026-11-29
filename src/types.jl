@@ -241,7 +241,10 @@ R(ϑ). The built-in ones are [`DiagonalParameter`](@ref) and
 [`PortParameter`](@ref). A parameter of another kind (a new closure pattern)
 implements [`parameterSize`](@ref), [`absorbsPorts`](@ref),
 [`absorb!`](@ref) and [`combineParameters!`](@ref), with `copy` and
-`Adapt.adapt_structure`, and its rule implements [`applyRule!`](@ref).
+`Adapt.adapt_structure`, and optionally [`parameterArrays`](@ref), which say
+where it lives; its rule implements [`applyRule!`](@ref). A quadratic copies
+it in its own element type, and the operations take the device and element
+type of their estimates and buffers from the quadratic.
 """
 abstract type RuleParameter end
 

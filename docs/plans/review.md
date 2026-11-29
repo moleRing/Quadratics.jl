@@ -12,18 +12,6 @@ moves (§9).
 
 ## Correctness and interface
 
-- **A rule with a parameter of its own** (the third way of §11, documented
-  and broken). The norm estimate, the coupled system's buffers and
-  `checkRule` take their device and element type from a built-in parameter's
-  array (`_parameterArray`), which such a parameter lacks: `normBound` fails
-  in the power estimate (`float(Any)`), and with a `ruleNormBound` of the
-  rule's own `solve` fails in `_coupledSystem` (`_scratch` with `nothing`);
-  `checkRule` refuses it, while `TwoPathDavidson` runs. Fix: the device and
-  element type from the quadratic (an array of it) wherever a rule's
-  parameter supplied them, a `like` argument for the norm estimate, and an
-  optional protocol for a parameter's arrays (empty by default); a test with
-  a rule whose parameter is a struct of its own (the review's `MyParam`:
-  R(ϑ) = s·R₀ + Diagonal(d)).
 - **`TwoPathDavidson`'s restart in deflated mode** keeps the eigenvectors of
   the projected T without its border [(CV)ᴴq₁; λ_Q − σ], so it can drop the
   Ritz vector; Newton then starts left of the root and the method hands over

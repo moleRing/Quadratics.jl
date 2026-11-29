@@ -1383,13 +1383,17 @@ _checkLifted(q::Quadratic, F̂::Lifted)::Bool = size(F̂.body, 1) == q.n ||
         "$(size(F̂.body, 1))"))
 
 # An array of the quadratic's, which says where it lives, or nothing when it
-# holds none (it then works with arrays on any device).
+# holds none (it then works with arrays on any device): a rule parameter's
+# only when it declares its arrays (parameterArrays).
 function _deviceArray(q::Quadratic)::Union{Nothing, AbstractArray}
     q.b !== nothing && return q.b
     q.D !== nothing && return q.D.diag
     q.lowRank !== nothing && return first(q.lowRank).U
     q.couplings !== nothing && return first(q.couplings).ξ
-    q.rules !== nothing && return _parameterArray(first(q.rules).ϑ)
+    for term in something(q.rules, ())
+        array = _parameterArray(term.ϑ)
+        array === nothing || return array
+    end
     return nothing
 end
 
@@ -1474,6 +1478,12 @@ function _prototype(q::Quadratic{T})::AbstractArray where {T}
     array = _deviceArray(q)
     return array === nothing ? Vector{T}() : array
 end
+
+# An empty array on the quadratic's device in its element type T (that of
+# `_prototype` can be real(T)): where the operations estimate the norm of a
+# rule at a parameter of its own, which need not say where it lives.
+(_typedPrototype(q::Quadratic{T})::AbstractVector{T}) where {T} =
+    similar(_prototype(q), T, 0)
 
 # -----------------------------------------------------------------------------
 # Factor groups: products by block

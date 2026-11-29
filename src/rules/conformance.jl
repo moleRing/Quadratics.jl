@@ -4,7 +4,7 @@
 
 """
     checkRule(rule, ϑ; σ = 0, T = nothing, rng = Xoshiro(0), tolerance,
-              denseLimit = 300, ϑ₂ = nothing) -> RuleReport
+              denseLimit = 300, ϑ₂ = nothing, like = nothing) -> RuleReport
 
 Check a rule at the parameter `ϑ` (and the shift σ where a method takes
 one) against references built from its own products, and return a
@@ -50,27 +50,34 @@ bit-identity harness (developer notes §11). The checks:
   (and with a factorization, exact solves and a bracket that must hold the
   dense λ_min).
 
-`T` is the element type of the coupled quadratic (by default promoted from
-the rule's and the parameter's); give it for a complex rule with a real
-parameter. The kit converts the built-in parameters to T, as a quadratic
-converts its rule terms' (a Float64 parameter of a Double64 rule is checked
-in Double64); a parameter of another kind is checked as it is, so one that
-rounds to a coarser type than T fails `:linear` and `:absorb`, as it would
-lose those digits in the solves.
+The checks run on the device of `like`, an array there, by default that of
+the parameter's arrays ([`parameterArrays`](@ref)), and on the host for a
+parameter that declares none. `T` is the element type of the checks and the
+coupled quadratic (by default promoted from the rule's, the parameter's and
+`like`'s); give it for a complex rule with a real parameter. The kit converts
+the built-in parameters to T, as a quadratic converts its rule terms' (a
+Float64 parameter of a Double64 rule is checked in Double64); a parameter of
+another kind is checked as it is, so one that rounds to a coarser type than
+T fails `:linear` and `:absorb`, as it would lose those digits in the
+solves.
 """
 function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
                    rng::AbstractRNG = Xoshiro(0), tolerance = nothing,
-                   denseLimit::Integer = 300, ϑ₂ = nothing)::RuleReport
-    like = _parameterArray(ϑ)
-    like === nothing && throw(ArgumentError(
-        "checkRule needs a parameter with arrays (on the rule's device)"))
+                   denseLimit::Integer = 300, ϑ₂ = nothing,
+                   like = nothing)::RuleReport
+    # The device: `like`'s, or the parameter's, or the host.
+    like = something(like, _parameterArray(ϑ), Some(nothing))
     T = something(T, float(promote_type(_ruleEltype(rule),
                                         _parameterEltype(ϑ),
-                                        eltype(like))))
+                                        like === nothing ? Bool :
+                                                           eltype(like))))
+    like = something(like, Vector{T}())
     RealT = real(T)
     tolerance = something(tolerance, 1e4 * eps(RealT))
     ϑ = _parameterAs(T, ϑ, like)
     ϑ₂ === nothing || (ϑ₂ = _parameterAs(T, ϑ₂, like))
+    # The norm estimates of a parameter of one's own take the device and T.
+    probe = similar(like, T, 0)
     m = parameterSize(ϑ)
     checks = NamedTuple{(:name, :value, :threshold, :passed, :detail),
                         Tuple{Symbol, Float64, Float64, Bool, String}}[]
@@ -81,7 +88,7 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
                        detail = detail))
     apply(parameter, X) = _applied(applyRule!, similar(X), rule, parameter, X)
     random(k) = _randomBlock(rng, like, T, m, k)
-    bound = RealT(ruleNormBound(rule, ϑ))
+    bound = RealT(_ruleNormBound(rule, ϑ, probe))
     dense = m <= denseLimit ? _denseOperator(X -> apply(ϑ, X), like, T, m) :
                               nothing
     normR = dense === nothing ? bound : RealT(opnorm(Hermitian(
@@ -102,7 +109,7 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
         combined = combineParameters!(copy(ϑ), [α, β], [ϑ, ϑ₂])
         expected = α .* apply(ϑ, X) .+ β .* apply(ϑ₂, X)
         record(:linear, norm(apply(combined, X) .- expected) /
-                        (max(normR, RealT(ruleNormBound(rule, ϑ₂))) *
+                        (max(normR, RealT(_ruleNormBound(rule, ϑ₂, probe))) *
                          norm(X) * (abs(α) + abs(β))), tolerance)
     end
     r = portCount(rule)
@@ -129,7 +136,7 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
         for j in 2:r
             LX = _portProduct(rule, j, X, false)
             LᴴY = _portProduct(rule, j, Y, true)
-            normL = RealT(_portNorm(rule, ϑ, j))
+            normL = RealT(_portNorm(rule, ϑ, j, probe))
             worst = max(worst, abs(sum(conj.(LX) .* Y) -
                                    sum(conj.(X) .* LᴴY)) /
                                (max(normL, floatmin(RealT)) * norm(X) *
@@ -164,7 +171,8 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
         estimated = rule isa OperatorRule ?
                     operatorNormBound(rule) === nothing :
                     rule isa PortRule ? any(j -> portNormBound(rule, j) ===
-                                                 nothing, 2:r) : true
+                                                 nothing, 2:r) :
+                    _genericNormBound(rule, ϑ)
         record(:normBound, normR > bound * (1 + 10 * eps(RealT)) ?
                            (normR - bound) / normR : zero(RealT),
                estimated ? RealT(Inf) : tolerance,
@@ -369,6 +377,8 @@ rulePreconditioner(wrapper::_WithoutFactorization, ϑ, σ)::Any =
     rulePreconditioner(wrapper.rule, ϑ, σ)
 ruleNormBound(wrapper::_WithoutFactorization, ϑ)::Real =
     ruleNormBound(wrapper.rule, ϑ)
+_ruleNormBound(wrapper::_WithoutFactorization, ϑ, like)::Real =
+    _ruleNormBound(wrapper.rule, ϑ, like)
 portNormBound(wrapper::_WithoutFactorization,
               j::Integer)::Union{Nothing, Real} =
     portNormBound(wrapper.rule, j)

@@ -710,10 +710,10 @@ A rule is one of three kinds, each with what it must implement:
 
 - `OperatorRule`: $\mathbf{R}(\boldsymbol{\vartheta}) = w\mathbf{R}_{0} + \mathrm{Diagonal}(\mathbf{d})$ with $\boldsymbol{\vartheta}$ = `DiagonalParameter(w, d)` (`DiagonalParameter(d)` for $w = 1$); implement `applyOperator!(Y, rule, X)`, $\mathbf{Y} = \mathbf{R}_{0}\mathbf{X}$.
 - `PortRule`: $\mathbf{R}(\boldsymbol{\vartheta}) = \sum_{jl}\mathbf{L}_{j}^{\dagger}\mathrm{Diagonal}(\boldsymbol{\vartheta}_{jl})\mathbf{L}_{l}$ over $r$ ports, $\mathbf{L}_{1} = \mathbf{I}$, with $\boldsymbol{\vartheta}$ = `PortParameter(blocks)`, `blocks[i, :, :]` the Hermitian $r\times r$ block of pixel $i$; implement `portCount(rule)`, `applyPort!(Y, rule, j, X)` and `applyPortAdjoint!(Y, rule, j, X)` for $j\geq 2$. This is the photonic form, $\mathbf{L}_{2} = \mathbf{G}_{0}$ with every material and multiplier dependence in $\boldsymbol{\vartheta}$.
-- Any other `RulePart`: implement `applyRule!(Y, rule, ϑ, X)` and the parameter's protocol, `parameterSize`, `absorbsPorts`, `absorb!` and `combineParameters!` (a `RuleParameter`, with `copy` and `Adapt.adapt_structure`).
-  **!** This third kind does not run end to end yet: `normBound` needs a `ruleNormBound` of the rule's own, `solve` fails in the coupled system, and `checkRule` refuses the parameter, since they take their device from a built-in parameter's arrays (developer notes §11). Write the rule as an `OperatorRule` or a `PortRule` until then.
+- Any other `RulePart`: implement `applyRule!(Y, rule, ϑ, X)` and the parameter's protocol, `parameterSize`, `absorbsPorts`, `absorb!` and `combineParameters!` (a `RuleParameter`, with `copy` and `Adapt.adapt_structure`), and optionally `parameterArrays`; §7.4 has an example.
+  Such a rule runs wherever the other two do: a quadratic copies its parameter as it is, and the norm estimates and the solvers' buffers take the quadratic's device and element type.
 
-`applyRule!(Y, rule, ϑ, X)` applies any rule, $\mathbf{Y} = \mathbf{R}(\boldsymbol{\vartheta})\mathbf{X}$; `ruleNormBound(rule, ϑ)` bounds $\lVert\mathbf{R}(\boldsymbol{\vartheta})\rVert_{2}$ from the rule's bounds (`operatorNormBound`, `portNormBound`; estimated from products where it gives none); `absorb!(ϑ, j, l, v)` adds $\mathbf{L}_{j}^{\dagger}\mathrm{Diagonal}(\mathbf{v})\mathbf{L}_{l}$ and its adjoint, `combineParameters!(dest, α, sources)` forms $\sum_{t}\alpha_{t}\boldsymbol{\vartheta}_{t}$, `parameterSize(ϑ)` is the number of pixels and `absorbsPorts(ϑ, j, l)` whether the parameter can take an update on ports $(j, l)$.
+`applyRule!(Y, rule, ϑ, X)` applies any rule, $\mathbf{Y} = \mathbf{R}(\boldsymbol{\vartheta})\mathbf{X}$; `ruleNormBound(rule, ϑ)` bounds $\lVert\mathbf{R}(\boldsymbol{\vartheta})\rVert_{2}$ from the rule's bounds (`operatorNormBound`, `portNormBound`; estimated from products where it gives none, and for a parameter of your own unless the rule defines `ruleNormBound`: by a quadratic's operations on its device and in its element type, and called alone on the device of the parameter's arrays); `absorb!(ϑ, j, l, v)` adds $\mathbf{L}_{j}^{\dagger}\mathrm{Diagonal}(\mathbf{v})\mathbf{L}_{l}$ and its adjoint, `combineParameters!(dest, α, sources)` forms $\sum_{t}\alpha_{t}\boldsymbol{\vartheta}_{t}$, `parameterSize(ϑ)` is the number of pixels, `absorbsPorts(ϑ, j, l)` whether the parameter can take an update on ports $(j, l)$, and `parameterArrays(ϑ)` its arrays, which say where it lives and what it brings to a quadratic's element type (empty by default for a parameter of your own).
 Optional methods unlock more routes, each behind a trait that is false by default:
 
 - `rulePreconditioner(rule, ϑ, σ)`, a positive definite $\mathbf{M}\approx\lvert\mathbf{R}(\boldsymbol{\vartheta}) - \sigma\rvert$ given as any object with `ldiv!`; by default Jacobi's when the rule gives its diagonals (`operatorDiagonal` for an operator rule; `portDiagonal(rule, j)` and `portColumnNorms(rule, j)` for a port rule, which for a Green function one probe at a central pixel gives), and the identity otherwise;
@@ -741,6 +741,8 @@ Quad.parameterSize(ϑp), Quad.portCount(port)  # (3, 2)
 
 - **!** The generic methods type only the rule, so a rule's own method, `rulePreconditioner(::MyRule, ϑ, σ)` with the other arguments untyped, is always the more specific one; typing the others can make a call ambiguous.
 - **!** A `PortParameter`'s blocks are Hermitian per pixel: `blocks[i, j, l]` and `conj(blocks[i, l, j])` both hold the cross term, as in the example.
+- **!** A parameter of your own keeps its element type, since the package cannot convert it: build it in the quadratic's (one in `Float64` rounds every update of a `Double64` quadratic to `Float64`).
+- **!** Declare a parameter's arrays (`Quad.parameterArrays(ϑ::MyParameter) = (ϑ.d,)`) when it may be all a quadratic holds, as in a family's representative of a constant and a rule term: such a quadratic otherwise says nothing of where it lives, and is not moved to a Lagrangian's device with the other families. Elsewhere the quadratic's other arrays say it.
 
 ### 7.2 Rule terms in a quadratic
 
@@ -842,6 +844,56 @@ Quad.definiteCheck(lap; method = Quad.TwoPathDavidson()).λ   # 0.61484164508406
 - **!** A rule's products must be written for matrices `X` of any number of columns (the methods multiply blocks), and with broadcasts and products only if the rule is to run on a GPU.
 - **!** Without `operatorNormBound` (or `portNormBound`) the norm is a power-iteration estimate: a scale for tolerances, not a bound, so the certificates that need a trusted norm are not available.
 
+A rule whose parameter fits neither built-in kind brings a parameter of its own (§7.1), such as $\mathbf{R}(\boldsymbol{\vartheta}) = \sum_{k}\theta_{k}\mathbf{R}_{k} + \mathrm{Diagonal}(\mathbf{d})$ for fixed Hermitian $\mathbf{R}_{1}, \dots, \mathbf{R}_{K}$, whose parameter $(\boldsymbol{\theta}, \mathbf{d})$ absorbs the eliminations' updates on port 1 into $\mathbf{d}$.
+It runs through every operation and method above; `ruleNormBound` of its own, as for an operator rule's `operatorNormBound`, makes its norm a bound rather than an estimate.
+
+```julia
+# R(ϑ) = Σₖ θₖRₖ + Diagonal(d): a parameter of its own, ϑ = (θ, d).
+import Adapt
+struct MixRule{TM} <: Quad.RulePart
+    operators::Vector{TM}
+end
+struct MixParameter{TD} <: Quad.RuleParameter
+    θ::Vector{Float64}                        # one weight per operator
+    d::TD                                     # on the rule's device
+end
+function Quad.applyRule!(Y, rule::MixRule, ϑ, X)
+    Y .= ϑ.d .* X
+    for (θₖ, Rₖ) in zip(ϑ.θ, rule.operators)
+        Quad.multiply!(Y, Rₖ, X, θₖ, true)    # Y += θₖRₖX
+    end
+    return Y
+end
+Quad.parameterSize(ϑ::MixParameter) = length(ϑ.d)
+Quad.absorbsPorts(ϑ::MixParameter, ports) = ports == (1,)
+Quad.absorb!(ϑ::MixParameter, j, l, v) = (ϑ.d .+= real.(v); ϑ)
+function Quad.combineParameters!(dest::MixParameter, α, sources)
+    θ = sum(α[t] .* sources[t].θ for t in eachindex(sources))
+    d = sum(α[t] .* sources[t].d for t in eachindex(sources))
+    dest.θ .= θ                               # dest may be a source: the
+    dest.d .= d                               # sums are read before
+    return dest
+end
+Base.copy(ϑ::MixParameter) = MixParameter(copy(ϑ.θ), copy(ϑ.d))
+Adapt.adapt_structure(to, ϑ::MixParameter) =
+    MixParameter(ϑ.θ, Adapt.adapt(to, ϑ.d))
+Quad.parameterArrays(ϑ::MixParameter) = (ϑ.d,)   # optional: where it lives
+laplacian = Matrix(SymTridiagonal(fill(2.0, 8), fill(-1.0, 7)))
+mix = MixRule([laplacian, fill(1 / 8, 8, 8)])
+ϑx = MixParameter([1.0, -0.5], fill(0.5, 8))  # R = L − P/2 + I/2, P = 11ᵀ/8
+Quad.checkRule(mix, ϑx; ϑ₂ = MixParameter([0.3, 2.0], ones(8))).passed  # true
+qx = Quad.Quadratic(10; b = ones(10), D = [zeros(8); 1.0; 1.0],
+                    blockSizes = [8, 2], rules = Quad.RuleTerm(1, mix, ϑx),
+                    couplings = Quad.PointwiseCoupling(2, 1, [1, 2], [1, 8],
+                                                       [0.2, 0.2]))
+Ax = Matrix(Quad.applyA(qx, Matrix(1.0I, 10, 10)))
+Quad.solve(qx).x ≈ Ax \ ones(10)              # true (by MINRES)
+Quad.definiteCheck(qx; method = Quad.TwoPathDavidson()).λ ≈
+    eigmin(Symmetric(Ax))                     # true
+```
+
+- **!** `checkRule` checks linearity in $\boldsymbol{\vartheta}$ only with a second parameter `ϑ₂` of the same kind (it draws one for the built-in kinds), and runs on the device of the parameter's arrays, or of `like` (an array there), or on the host.
+
 ### 7.5 Rules in a Lagrangian
 
 A family whose representative carries a rule term needs nothing new: its `update!` writes the parameter, its `combine!` combines parameters with `combineParameters!` (which reads its sources before writing, so `T === Q` is safe), and every term on one block, the objective's included, shares the block's rule.
@@ -921,7 +973,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `hessian!`, `hessianTimes!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `accept!` | §6.4 |
-| `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `DenseRule`, `DensePortRule` | §7.1 |
+| `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
 | `TwoPathDavidson`, `ShiftInvertDavidson`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
 | `checkRule`, `RuleReport` | §7.4 |

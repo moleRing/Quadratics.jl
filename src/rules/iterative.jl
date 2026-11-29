@@ -149,8 +149,8 @@ end
 # on it (developer notes §11).
 function _scaleRuleRows!(scaling::AbstractVector, q::Quadratic)::AbstractVector
     q.rules === nothing && return scaling
-    scale = maximum(term -> real(eltype(scaling))(ruleNormBound(term.rule,
-                                                                term.ϑ)),
+    RealT, like = real(eltype(scaling)), _typedPrototype(q)
+    scale = maximum(term -> RealT(_ruleNormBound(term.rule, term.ϑ, like)),
                     q.rules)
     value = scale > 0 ? inv(sqrt(scale)) : one(real(eltype(scaling)))
     foreach(term -> fill!(view(scaling, blockRange(q.layout, term.block)),

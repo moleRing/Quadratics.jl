@@ -46,15 +46,17 @@ end
 
 # A bound on ‖R_q‖₂: each term's (ruleNormBound) and each port coupling's,
 # max|a|·‖Lⱼ‖ (its block [0 B; Bᴴ 0] has the norm of B, a selection of rows
-# of Lⱼ scaled by a). With a rule that gives no bounds, an estimate.
+# of Lⱼ scaled by a). With a rule that gives no bounds, an estimate (on the
+# quadratic's device and in its element type for a parameter of one's own).
 function _rulesNormBound(q::Quadratic{T})::real(T) where {T}
     RealT = real(T)
     q.rules === nothing && return zero(RealT)
-    bound = sum(term -> RealT(ruleNormBound(term.rule, term.ϑ)), q.rules;
-                init = zero(RealT))
+    like = _typedPrototype(q)
+    bound = sum(term -> RealT(_ruleNormBound(term.rule, term.ϑ, like)),
+                q.rules; init = zero(RealT))
     for (_, (r, j, couplings)) in _portCouplingGroups(q)
         term = q.rules[r]
-        normL = RealT(_portNorm(term.rule, term.ϑ, j))
+        normL = RealT(_portNorm(term.rule, term.ϑ, j, like))
         for c in couplings
             coupling = q.couplings[q.ruleStructure.ruleCouplings[c][1]]
             bound += _maxAbs(coupling.ξ) * normL

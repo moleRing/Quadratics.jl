@@ -87,8 +87,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 # portCount, applyPort! and applyPortAdjoint! for a PortRule; optional, by
 # traits: rulePreconditioner, ruleFactorization with ruleInertia and
 # perturbedPivots, the norm bounds), the parameter's protocol (parameterSize,
-# absorbsPorts, absorb!, combineParameters!), the reference rules, and the
-# structured errors.
+# absorbsPorts, absorb!, combineParameters!; optional: parameterArrays), the
+# reference rules, and the structured errors.
 #   the interface                                         src/rules/interface.jl
 #   DenseRule, DensePortRule                              src/rules/reference.jl
 @compat public RulePart, OperatorRule, PortRule, RuleParameter
@@ -97,7 +97,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
                ruleFactorization, ruleInertia, perturbedPivots, backwardError,
                operatorNormBound, operatorDiagonal, portNormBound,
                ruleNormBound, ruleWitnesses, portDiagonal, portColumnNorms
-@compat public parameterSize, absorbsPorts, absorb!, combineParameters!
+@compat public parameterSize, absorbsPorts, absorb!, combineParameters!,
+               parameterArrays
 @compat public DenseRule, DensePortRule, RuleCouplingError,
                RuleUnsupportedError
 #   checkRule, RuleReport (the conformance kit)         src/rules/conformance.jl
