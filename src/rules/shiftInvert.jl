@@ -165,7 +165,7 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
         θ, C = _rayleighRitz(V, AV)
         θ = RealT.(θ)
         coefficients = _onDeviceOf(V, C[:, 1:1])
-        u, Au = multiply(V, coefficients), multiply(AV, coefficients)
+        u, Au = _unitRitzVector(V, AV, coefficients)
         fresh = false
         λ = _rayleighQuotient(u, Au)
         r = Au .- λ .* u
@@ -551,7 +551,33 @@ function _appendDirections(q::Quadratic, V::AbstractMatrix, AV::AbstractMatrix,
                            t::AbstractMatrix,
                            cost::_ShiftInvertCost)::Tuple
     new = _orthonormalize(_projectOut(_copyAs(eltype(V), t), V))
-    size(new, 2) == 0 && return V, AV
+    # A direction nearly in span(V) leaves a remainder of rounding, which the
+    # normalization scales up, with the overlap rounding left in it: projected
+    # again while its overlap with V is above the type's resolution, and
+    # dropped if it stays there (the step has stagnated). Without this the
+    # basis drifts from orthonormal over many steps, and a Ritz value from
+    # VᴴAV is then no Rayleigh quotient (developer notes §11).
+    threshold = _dependenceThreshold(real(eltype(V)))
+    for pass in 1:2
+        (size(new, 2) == 0 || _overlap(V, new) <= threshold) && break
+        new = _orthonormalize(_projectOut(new, V))
+    end
+    (size(new, 2) == 0 || _overlap(V, new) > threshold) && return V, AV
     cost.products += size(new, 2)
     return hcat(V, new), hcat(AV, applyA(q, new))
 end
+
+# The Ritz vector u = Vc and its product Au = (AV)c, scaled to a unit u: a
+# Rayleigh quotient uᴴAu of it is one of A, and so at least λ_min, whatever
+# rounding has done to V's orthonormality.
+function _unitRitzVector(V::AbstractMatrix, AV::AbstractMatrix,
+                         c::AbstractMatrix)::Tuple
+    u, Au = multiply(V, c), multiply(AV, c)
+    ν = norm(u)
+    return u ./ ν, Au ./ ν
+end
+
+# The largest |entry| of VᴴX for unit columns: how far X is from
+# orthogonal to V.
+_overlap(V::AbstractMatrix, X::AbstractMatrix)::Real =
+    maximum(abs, Array(multiply(V', X)); init = zero(real(eltype(V))))

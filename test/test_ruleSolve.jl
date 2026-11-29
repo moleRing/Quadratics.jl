@@ -604,6 +604,32 @@ end
     end
 end
 
+@testset "shift-and-invert Davidson below its type's resolution: \
+          $(B.name), $T" for B in BACKENDS, T in (Float32, ComplexF32)
+    # Asked for 10⁻⁹ in Float32 the method cannot converge. Its directions
+    # then lie in the basis's span to rounding, and appended after
+    # normalization they let the basis drift from orthonormal: over its
+    # shifts it reported uᴴAu of a Ritz vector no longer unit, λ = −209 to
+    # −702 against λ_min ≈ −4, below λ_min and outside its own counted
+    # bracket (developer notes §11). Now it stagnates at λ_min, its λ a
+    # Rayleigh quotient and its bracket holding λ_min.
+    rng = Xoshiro(524)
+    for shape in RULE_SHAPES
+        qc = ruleQuadratic(rng, T; shape..., m = 7, shift = 0.0)
+        A = denseRuleA(qc)
+        λmin = Float64(minimum(real.(eigvals(Hermitian(ComplexF64.(A))))))
+        check = definiteCheck(onBackend(B, qc);
+                              method = ShiftInvertDavidson(T; tolerance = 1e-9))
+        slack = 1e3 * eps(Float32) * opnorm(ComplexF64.(A))
+        @test check.status in (:stagnated, :maxIterations, :converged)
+        @test check.λ >= λmin - slack
+        @test abs(check.λ - λmin) <= 1e-3 * opnorm(ComplexF64.(A))
+        lower, upper = check.bracket
+        @test lower <= λmin + slack && upper >= λmin - slack
+        @test lower <= upper
+    end
+end
+
 @testset "shift-and-invert Davidson without rule parts: $(B.name), $T" for
         B in BACKENDS, T in B.eltypes
     # Exact shift-and-invert through the bordered systems of DirectEigen,
