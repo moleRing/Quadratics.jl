@@ -38,6 +38,7 @@ JLArrays.allowscalar(false)
     include("test_blockedSolve.jl")
     include("test_lagrangianNeeds.jl") # in-place solves, sum plans, counts
     include("test_lagrangian.jl")      # families and the Lagrangian
+    include("test_barrierModel.jl")    # the wall sources' barrier model
     include("test_rules.jl")           # rule parts (defines their helpers)
     include("test_ruleSolve.jl")       # the solvers with rule parts
     include("test_conformance.jl")     # the conformance kit for rules

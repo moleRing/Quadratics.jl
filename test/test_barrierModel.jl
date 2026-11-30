@@ -1,0 +1,1052 @@
+# Tests for the wall sources' recombination, Grams, Ritz pairs and cross
+# pairings (src/qcqp/walls.jl) and the barrier model (src/qcqp/barrierModel.jl).
+# References: dense Rayleigh–Ritz, the dense moment Z = YYᴴ, fresh solves with
+# the recombined sources, the underlying constraints' quadratic parts formed
+# one by one, and a dual program's default loop whose certified bracket must
+# contain an SDP optimum computed independently by a dense log barrier.
+# Helpers (rnd, BACKENDS, levelOne, binaryFamily, solved!, …) come from the
+# files included before this one; internal names are reached as
+# Quadratics._name.
+
+using Quadratics: BarrierModel, BarrierReport, recombineWallSources!,
+    wallGrams, wallRitz, wallRitzVectors, slotCrossGram, crossPairings!,
+    recentreWalls!, shrinkWalls!, barrierBudget, deflationReport,
+    truncateWalls!, packingReport, packWalls!, observeWall!, observeStep!,
+    consolidateWalls!, consolidateMemory!, barrierReport
+
+# -----------------------------------------------------------------------------
+# Instances and references
+# -----------------------------------------------------------------------------
+
+# Level one of subset sum with K random sources, two slots, slot 1 solved and
+# checked.
+function wallInstance(rng, T, to; n = 7, K = 3, capacity = 4)
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0,
+                                   u = 5.0)
+    L = Lagrangian(to(objective), families;
+                   multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001],
+                   evalSlots = 2, wallCapacity = capacity)
+    for _ in 1:K
+        addWallSource!(L, to(rnd(rng, T, n)); μ = 0.1 + 0.3 * rand(rng))
+    end
+    solved!(L, 1)
+    definiteCheck!(L, 1)
+    return L, objective, families
+end
+
+# The dense A_λ of an assembled slot.
+denseA(L, k) = (q = adapt(Array, quadratic(L, k));
+                Matrix(applyA(q, Matrix{eltype(q)}(I, q.n, q.n))))
+
+# The scaled fields Y = Ŷ diag(μ) on the host.
+scaledFields(L, k) = Array(moments(L, k)[2]) .* transpose(wallSources(L)[2])
+
+# max xᵀWx subject to xᵢ² = 1 (the Shor relaxation of Max-Cut's form): the
+# objective q₀ = xᵀWx, A₀ = −W, as a factor group, and one diagonal family
+# per coordinate, qᵢ = 1 − xᵢ². With b = 0 the moment is all fields: the
+# wall sources build every rank of the optimum.
+function maxCutInstance(rng, n)
+    W = randn(rng, n, n)
+    W = (W + W') / 2
+    W -= Diagonal(diag(W))
+    λ, V = eigen(Symmetric(W))
+    objective = Quadratic(n; lowRank = LowRank(V, Matrix(Diagonal(-λ))))
+    families = [DiagonalFamily(ones(n), zeros(n), ones(n); label = :equality,
+                               weights = Float64.(1:n .== i)) for i in 1:n]
+    return objective, families, W
+end
+
+# The SDP min Σλ subject to diag(λ) − W ⪰ 0 by a dense log barrier and
+# Newton's method: an independent reference for the Max-Cut instances.
+function denseSDPDual(W; t = 1.0, tEnd = 1e-13)
+    n = size(W, 1)
+    λ = (opnorm(W) + 1) .* ones(n)
+    function f(λ, t)
+        C = cholesky(Symmetric(Diagonal(λ) - W); check = false)
+        return issuccess(C) ? sum(λ) - t * logdet(C) : Inf
+    end
+    while t > tEnd
+        for _ in 1:100
+            Ai = inv(Symmetric(Diagonal(λ) - W))
+            g = ones(n) .- t .* diag(Ai)
+            step = -((t .* Ai .^ 2) \ g)
+            decrement = -dot(g, step)
+            decrement < 1e-15 && break
+            α = 1.0
+            while f(λ .+ α .* step, t) > f(λ, t) - α * decrement / 4 &&
+                  α > 1e-30
+                α /= 2
+            end
+            λ .+= α .* step
+        end
+        t /= 5
+    end
+    return sum(λ), λ
+end
+
+# A dual program's inner minimization: damped Newton on the penalized dual
+# with frozen sources and magnitudes, trial points past the wall refused (the
+# solve's count at zero). A trial whose wall direction lies mostly outside the
+# sources' span (a wall the barrier does not see) ends it as a crash, with
+# that direction. Returns (slot, direction or nothing).
+function newtonInner!(L, bm, k; iterations = 60, tolerance = 1e-10)
+    m2 = length(multipliers(L, k))
+    other = 3 - k
+    for _ in 1:iterations
+        c = certificates(L, k)
+        active = activeMultipliers(L)
+        g = gradient!(zeros(m2), L, k)[active]
+        norm(g) <= tolerance * max(1, abs(c.rawDual)) && return k, nothing
+        H = Symmetric(hessian!(zeros(m2, m2), L, k)[active, active])
+        step = -((H + 1e-14 * max(opnorm(H), 1) * I) \ g)
+        dot(step, g) < 0 || (step = -g)
+        α, wall, accepted = 1.0, nothing, false
+        for _ in 1:60
+            m = multipliers(L, k)
+            m[active] .+= α .* step
+            setMultipliers!(L, other, m)
+            assemble!(L, other)
+            solve!(L, other)
+            if definiteness(L, other) === :violated
+                if wall === nothing
+                    definiteCheck!(L, other)
+                    v = Array(wallDirection(L, other))
+                    Ŵ = Array(wallSources(L)[1])
+                    outside = isempty(Ŵ) ? 1.0 :
+                              norm(v - Ŵ * (Ŵ \ v)) / norm(v)
+                    outside > 0.5 && (wall = v)
+                end
+                α /= 2
+                continue
+            end
+            if certificates(L, other).penalizedDual <=
+               c.penalizedDual + 1e-4 * α * dot(g, step)
+                accepted = true
+                break
+            end
+            α /= 2
+        end
+        if accepted
+            observeStep!(bm, L, k, other)
+            accept!(L, other)
+            k, other = other, k
+        end
+        wall === nothing || return k, wall
+        accepted || return k, nothing
+    end
+    return k, nothing
+end
+
+# =============================================================================
+# The Lagrangian's primitives
+# =============================================================================
+
+@testset "recombination: a unitary T keeps the certificates, the gradient \
+          and the Hessian; a general T is a fresh solve \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(501)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    L, objective, families = wallInstance(rng, T, B.to)
+    setMultipliers!(L, 2, multipliers(L, 1) .* 1.01)
+    assemble!(L, 2)                               # slot 2 left unsolved
+    before = certificates(L, 1)
+    g = gradient!(zeros(RealT, 12), L, 1)
+    H = hessian!(zeros(RealT, 12, 12), L, 1)
+    changes = L.wallChanges
+    Q = Matrix(qr(rnd(rng, T, 3, 3)).Q)
+    recombineWallSources!(L, Q)
+    after = certificates(L, 1)
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors)
+        @test getfield(after, name) ≈ getfield(before, name) rtol = tol atol =
+            tol * (abs(before.rawDual) + abs(before.shor) + before.energy)
+    end
+    @test gradient!(zeros(RealT, 12), L, 1) ≈ g rtol = 1e2 * tol atol =
+        1e2 * tol * norm(g)
+    @test hessian!(zeros(RealT, 12, 12), L, 1) ≈ H rtol = 1e3 * tol
+    # The slots keep their stages, labels and kept setups; the fields' record
+    # is marked and its residual computed afresh.
+    s = L.evalSlots[1]
+    @test s.stage === :solved && definiteness(L, 1) === :verified &&
+          s.setup !== nothing
+    @test L.evalSlots[2].stage === :assembled
+    @test after.fields.status === :recombined &&
+          after.fields.residual < 1e2 * tol && after.status === :recombined
+    @test L.wallChanges == changes + 1
+    Ŵ = Array(wallSources(L)[1])
+    @test all(k -> norm(Ŵ[:, k]) ≈ 1, 1:3)
+    # A general T: the sources WT, against a Lagrangian built with them.
+    W = Ŵ .* transpose(wallSources(L)[2])
+    Tg = rnd(rng, T, 3, 2)
+    recombineWallSources!(L, Tg)
+    fresh = Lagrangian(B.to(objective), families;
+                       multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001],
+                       evalSlots = 1, wallCapacity = 4)
+    WT = W * Tg
+    foreach(k -> addWallSource!(fresh, B.to(WT[:, k])), 1:2)
+    reference = solved!(fresh, 1)
+    recombined = certificates(L, 1)
+    scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors)
+        @test getfield(recombined, name) ≈ getfield(reference, name) rtol =
+            1e2 * tol atol = 1e2 * tol * scale
+    end
+    @test Array(moments(L, 1)[2]) ≈ Array(moments(fresh, 1)[2]) rtol = 1e2 * tol
+    @test wallSources(L)[2] ≈ wallSources(fresh)[2] rtol = tol
+    # Checks: rows, capacity, a complex T for a real Lagrangian, and a column
+    # that is rounding (two equal sources subtracted).
+    @test_throws DimensionMismatch recombineWallSources!(L, ones(T, 3, 1))
+    @test_throws ArgumentError recombineWallSources!(L, ones(T, 2, 5))
+    T <: Real &&
+        @test_throws ArgumentError recombineWallSources!(L, ones(ComplexF64,
+                                                              2, 2))
+    w = rnd(rng, T, 7)
+    twins = Lagrangian(B.to(objective), families;
+                       multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001],
+                       evalSlots = 1, wallCapacity = 2)
+    addWallSource!(twins, B.to(w); μ = 0.5)
+    addWallSource!(twins, B.to(w); μ = 0.5)
+    @test_throws ArgumentError recombineWallSources!(twins, reshape(
+                                                         T[1, -1], 2, 1))
+    # To no sources at all: the fields' record goes.
+    solved!(twins, 1)
+    recombineWallSources!(twins, zeros(T, 2, 0))
+    @test isempty(wallSources(twins)[2]) && certificates(twins, 1).fields ===
+                                            nothing
+end
+
+@testset "wallGrams, wallRitz and slotCrossGram against dense Rayleigh–Ritz \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(502)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    L, _, _ = wallInstance(rng, T, B.to)
+    A = denseA(L, 1)
+    Ŵ, Ŷ = Array(wallSources(L)[1]), Array(moments(L, 1)[2])
+    G, M, N = wallGrams(L, 1)
+    @test G ≈ Ŷ' * A * Ŷ rtol = 1e2 * tol
+    @test M ≈ Ŷ' * Ŷ rtol = tol
+    @test N ≈ Ŵ' * Ŵ rtol = tol
+    @test G == G' && M == M' && N == N'
+    ritz = wallRitz(L, 1)
+    basis = Matrix(qr(Ŷ).Q)[:, 1:3]
+    @test ritz.θ ≈ eigvals(Hermitian(basis' * A * basis)) rtol = 1e2 * tol
+    @test ritz.C' * M * ritz.C ≈ I atol = 1e2 * tol
+    @test ritz.dependent == 0 && issorted(ritz.θ)
+    Q = Array(wallRitzVectors(L, 1))
+    @test Q' * Q ≈ I atol = 1e2 * tol
+    @test ritz.residuals ≈ [norm(Ŵ * ritz.C[:, i] - ritz.θ[i] * Q[:, i])
+                            for i in 1:3] rtol = 1e-6 atol = 1e2 * tol
+    # The true residuals ‖A q − θq‖, to the fields' accuracy.
+    @test maximum(i -> norm(A * Q[:, i] - ritz.θ[i] * Q[:, i]) -
+                       ritz.residuals[i], 1:3) < 1e4 * tol * opnorm(A)
+    # A subset of the sources.
+    sub = wallRitz(L, 1; sources = [3, 1])
+    basis = Matrix(qr(Ŷ[:, [3, 1]]).Q)[:, 1:2]
+    @test sub.θ ≈ eigvals(Hermitian(basis' * A * basis)) rtol = 1e2 * tol
+    @test size(sub.C) == (2, 2)
+    @test_throws ArgumentError wallRitz(L, 1; sources = [1, 1])
+    @test_throws ArgumentError wallRitz(L, 1; sources = [4])
+    # A repeated source is dependent: dropped and reported.
+    addWallSource!(L, B.to(Ŵ[:, 2]); μ = 0.2)
+    solved!(L, 1)
+    twin = wallRitz(L, 1)
+    @test twin.dependent == 1 && length(twin.θ) == 3
+    @test twin.θ ≈ ritz.θ rtol = 1e-6
+    # The cross Gram of two solved slots, and stale ones.
+    setMultipliers!(L, 2, multipliers(L, 1) .* 1.02)
+    solved!(L, 2)
+    @test slotCrossGram(L, 1, 2) ≈
+          Array(moments(L, 1)[2])' * Array(moments(L, 2)[2]) rtol = tol
+    setMultipliers!(L, 2, multipliers(L, 1))
+    @test_throws StaleEvalSlotError slotCrossGram(L, 1, 2)
+    @test_throws StaleEvalSlotError wallGrams(L, 2)
+end
+
+@testset "wallRitz where the fields' norms are graded" begin
+    # Sources along eigenvectors of eigenvalues 10⁻⁹ to 1: the fields' norms
+    # span nine orders, and none is dependent.
+    n = 6
+    d = [1e-9, 1e-6, 1e-3, 1.0, 2.0, 3.0]
+    objective = Quadratic(n; D = d)
+    family = DiagonalFamily(zeros(n), zeros(n), ones(n); label = :equality)
+    L = Lagrangian(objective, family; multipliers = [0.0], evalSlots = 1,
+                   wallCapacity = 4)
+    for k in 1:4
+        addWallSource!(L, Float64.(1:n .== k) .+ 1e-3 .* (1:n) ./ n)
+    end
+    solved!(L, 1)
+    ritz = wallRitz(L, 1)
+    A = denseA(L, 1)
+    Ŷ = Array(moments(L, 1)[2])
+    basis = Matrix(qr(Ŷ).Q)[:, 1:4]
+    reference = eigvals(Hermitian(basis' * A * basis))
+    @test ritz.dependent == 0
+    @test ritz.θ ≈ reference rtol = 1e-8
+end
+
+@testset "crossPairings!: the closed forms against the polarization and the \
+          constraints one by one ($(B.name), $T)" for B in BACKENDS,
+                                                       T in B.eltypes
+    rng = Xoshiro(503)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    n = 7
+    L, _, families = wallInstance(rng, T, B.to; n)
+    Y = scaledFields(L, 1)
+    x = Array(moments(L, 1)[1])
+    # Each family's underlying constraints' quadratic parts A_{f,i}, densely.
+    ones_ = ones(T, n)
+    function parts(f)
+        family = L.families[f]
+        errors = family.errors!
+        if family isa DiagonalFamily
+            return [Matrix(Diagonal(RealT.(Array(errors.d₀) .* (1:n .== i))))
+                    for i in 1:n]
+        elseif family isa ProductFamily
+            s, a = Array(errors.s), Array(errors.a)
+            return [(Bᵢ = conj(s[i]) * (1:n .== i) * a'; -(Bᵢ + Bᵢ') / 2)
+                    for i in 1:n]
+        else
+            return [denseA(L, 1) * 0 + Matrix(applyA(adapt(Array, errors.q),
+                                                     Matrix{T}(I, n, n)))]
+        end
+    end
+    for f in eachindex(families)
+        P = crossPairings!(zeros(RealT, 3, 3), L, 1, f)
+        dense = [maximum(Ai -> abs(real(Y[:, k]' * Ai * Y[:, l])), parts(f))
+                 for k in 1:3, l in 1:3]
+        @test P ≈ dense rtol = 1e2 * tol atol = 1e2 * tol * maximum(dense)
+        # The polarization of the point errors gives the same.
+        family = L.families[f]
+        xf, Yf = Quadratics._familyRows(L, f, moments(L, 1)[1],
+                                        B.to(Matrix{T}(Y)), L.workspaces[1])
+        polarized = invoke(Quadratics._crossPairings!,
+                           Tuple{AbstractMatrix, Any, Any, AbstractVector,
+                                 AbstractMatrix, Quadratics.Workspace},
+                           zeros(RealT, 3, 3), family.errors!, family, xf, Yf,
+                           L.workspaces[1])
+        @test polarized ≈ dense rtol = 1e-8 atol = 1e-8 * maximum(dense)
+    end
+    # Given fields, K′ of them.
+    fields = rnd(rng, T, n, 2)
+    P = crossPairings!(zeros(RealT, 2, 2), L, 1, 1; fields = B.to(fields))
+    dense = [maximum(Ai -> abs(real(fields[:, k]' * Ai * fields[:, l])),
+                     parts(1)) for k in 1:2, l in 1:2]
+    @test P ≈ dense rtol = 1e2 * tol
+    @test_throws DimensionMismatch crossPairings!(zeros(RealT, 2, 2), L, 1, 1)
+    @test_throws DimensionMismatch crossPairings!(zeros(RealT, 2, 2), L, 1, 1;
+                                                  fields = zeros(T, 3, 2))
+    # errors! with given fields: the slot's own fields give its errors, and a
+    # unitary recombination keeps their sum (the moment is unchanged).
+    E = Array(errors!(B.to(zeros(RealT, n, 4)), L, 1, 2))
+    @test Array(errors!(B.to(zeros(RealT, n, 4)), L, 1, 2;
+                        fields = B.to(Matrix{T}(Y)))) == E
+    Qr = Matrix(qr(rnd(rng, T, 3, 3)).Q)
+    rotated = Array(errors!(B.to(zeros(RealT, n, 4)), L, 1, 2;
+                            fields = B.to(Matrix{T}(Y * Qr))))
+    @test vec(sum(rotated[:, 2:4]; dims = 2)) ≈
+          vec(sum(E[:, 2:4]; dims = 2)) rtol = 1e2 * tol atol =
+        1e2 * tol * maximum(abs, E)
+    @test_throws DimensionMismatch errors!(zeros(RealT, n, 4), L, 1, 2;
+                                           fields = B.to(Matrix{T}(Y[:, 1:2])))
+end
+
+@testset "a family's own crossPairings! is the one called" begin
+    n = 5
+    calls = Ref(0)
+    own(P, x, Y) = (calls[] += 1; fill!(P, 7.0))
+    base = binaryFamily(Float64, n)
+    family = ConstraintFamily(base.representative, base.update!, base.combine!,
+                              base.errors!; count = n, label = :equality,
+                              crossPairings = own)
+    @test family.crossPairings! === own
+    s = Float64.(1:n)
+    L = Lagrangian(subsetSumObjective(Float64, s, 7.0), family;
+                   multipliers = [5.0], wallCapacity = 2)
+    addWallSource!(L, ones(n))
+    addWallSource!(L, Float64.(1:n))
+    solved!(L, 1)
+    @test crossPairings!(zeros(2, 2), L, 1, 1) == fill(7.0, 2, 2) &&
+          calls[] == 1
+    # It moves with the family (adapt) and survives embedding.
+    @test Quadratics.adapt(Array, family).crossPairings! === own
+    @test embed(L, [n, 2], [1]).families[1].crossPairings! === own
+end
+
+# =============================================================================
+# The barrier model
+# =============================================================================
+
+@testset "re-centring: equal shares, the fields Ritz vectors, the shrink \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(504)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    L, _, _ = wallInstance(rng, T, B.to)
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 6, slack = true)
+    @test barrierBudget(bm) == RealT(1e-2) && bm.columns == 3
+    recentreWalls!(bm, L, 1)
+    G, M, _ = wallGrams(L, 1)
+    μ = wallSources(L)[2]
+    @test μ .^ 2 .* real.(diag(G)) ≈ fill(RealT(1e-2) / 3, 3) rtol = tol
+    @test norm(M - Diagonal(diag(M))) <= 1e2 * tol * norm(M)
+    c = certificates(L, 1)
+    @test c.energy ≈ 1e-2 rtol = tol
+    @test c.status === :recombined && definiteness(L, 1) === :verified
+    # The sources are A_λqᵢ for the Ritz vectors qᵢ: the fields' span is
+    # unchanged, and the slack r Σ(θε − 1) on the sources' span (dense).
+    A = denseA(L, 1)
+    Ŵ = Array(wallSources(L)[1])
+    basis = Matrix(qr(Ŵ).Q)[:, 1:3]
+    θ, U = eigen(Hermitian(basis' * A * basis))
+    ε = [real(u' * basis' * (A \ (basis * u))) for u in eachcol(U)]
+    @test bm.slack ≈ 1e-2 / 3 * sum(θ .* ε .- 1) rtol = 1e-6 atol = 1e2 * tol
+    @test bm.slack >= -1e2 * tol
+    # The memory holds the sources: EC = Ŵ.
+    E = bm.memory[:, 1:bm.columns]
+    @test E * bm.coordinates[1:bm.columns, :] ≈ Ŵ atol = 1e2 * tol
+    @test E' * E ≈ I atol = 1e2 * tol
+    # Shrinking: magnitudes only.
+    shrinkWalls!(bm, L, 0.25)
+    @test certificates(L, 1).energy ≈ 0.25e-2 rtol = tol
+    @test barrierBudget(bm) ≈ 0.25e-2 && bm.shrinkSince == 0.25
+    @test L.evalSlots[1].stage === :solved
+    # Checks.
+    @test_throws ArgumentError shrinkWalls!(bm, L, 0)
+    @test_throws ArgumentError shrinkWalls!(bm, L, 1.5)
+    @test_throws ArgumentError recentreWalls!(bm, L, 1; only = :some)
+    other, _, _ = wallInstance(rng, T, B.to)
+    @test_throws ArgumentError recentreWalls!(bm, other, 1)
+    setMultipliers!(L, 2, multipliers(L, 1))
+    @test_throws StaleEvalSlotError recentreWalls!(bm, L, 2)
+end
+
+@testset "re-centring at eigenvector sources: the log barrier's weights, \
+          and the majorizer tangent" begin
+    # A_λ diagonal: eigenvector sources, μₖ² = rθₖ, slack zero, and the
+    # majorizer's value and derivative the log barrier's at the anchor.
+    n = 6
+    d = [0.5, 0.8, 1.5, 3.0, 4.0, 5.0]
+    objective = Quadratic(n; D = d)
+    family = DiagonalFamily(zeros(n), zeros(n), ones(n); label = :equality)
+    L = Lagrangian(objective, family; multipliers = [0.1], evalSlots = 1,
+                   wallCapacity = 3)
+    foreach(k -> addWallSource!(L, Float64.(1:n .== k)), 1:3)
+    solved!(L, 1)
+    bm = BarrierModel(L; budget = 0.3, memoryCapacity = 5, slack = true)
+    recentreWalls!(bm, L, 1)
+    ℓ = d[1:3] .+ 0.1
+    μ = wallSources(L)[2]
+    @test sort(μ .^ 2) ≈ 0.1 .* ℓ rtol = 1e-14
+    @test abs(bm.slack) < 1e-14
+    # The majorizer tangency: Tr(A_λ⁻¹S) against −r log det(PᴴA_λP) + const
+    # along a ray of λ, value and derivative at the anchor (dense).
+    S = (Ŵ = Array(wallSources(L)[1]); Ŵ * Diagonal(μ .^ 2) * Ŵ')
+    P = Ŵ
+    barrier(t) = tr((Diagonal(d .+ t)) \ S)
+    logBarrier(t) = -0.1 * logdet(P' * Diagonal(d .+ t) * P)
+    h = 1e-6
+    @test barrier(0.1) ≈ 0.3 rtol = 1e-14
+    @test (barrier(0.1 + h) - barrier(0.1 - h)) / 2h ≈
+          (logBarrier(0.1 + h) - logBarrier(0.1 - h)) / 2h rtol = 1e-7
+    @test all(t -> barrier(t) >= logBarrier(t) - logBarrier(0.1) + 0.3 - 1e-12,
+              range(-0.4, 3; length = 50))
+end
+
+@testset "truncation: the dropped outer products, point errors and energy \
+          exactly ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(505)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    n = 7
+    L, _, _ = wallInstance(rng, T, B.to; n, K = 2)
+    # A third source nearly the sum of the first two: one small σ.
+    Ŵ = Array(wallSources(L)[1])
+    addWallSource!(L, B.to(Ŵ[:, 1] + Ŵ[:, 2] + 1e-3 * rnd(rng, T, n)))
+    solved!(L, 1)
+    definiteCheck!(L, 1)
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 7,
+                      feasTolerance = 1e-30, gapTolerance = 1e-30)
+    recentreWalls!(bm, L, 1)
+    report = deflationReport(bm, L, 1)
+    Y = scaledFields(L, 1)
+    σ² = eigvals(Hermitian(Y' * Y))
+    @test report.σ .^ 2 ≈ σ² rtol = 1e-8 atol = 1e2 * tol * σ²[end]
+    @test report.tail == 0 && report.sources == [0, 0, 0]
+    # Each candidate's error column and energy, against the rotated fields.
+    V = report.coefficients
+    Yc = Y * V
+    E = zeros(RealT, n, 4)
+    worst = zeros(RealT, 3)
+    for f in eachindex(L.families)
+        count_ = L.families[f].count
+        Ef = Array(errors!(B.to(zeros(RealT, count_, 4)), L, 1, f;
+                           fields = B.to(Matrix{T}(Yc))))
+        worst .= max.(worst, vec(maximum(abs, Ef[:, 2:4]; dims = 1)))
+    end
+    @test report.errors ≈ worst rtol = 1e2 * tol
+    G, _, _ = wallGrams(L, 1)
+    μ = wallSources(L)[2]
+    @test report.energy ≈ real.(diag(V' * (μ .* G .* transpose(μ)) * V)) rtol =
+        1e2 * tol
+    @test sum(report.energy) ≈ certificates(L, 1).energy rtol = 1e2 * tol
+    # The gap term's move when the smallest goes, against two certificates.
+    gap = certificates(L, 1).gap
+    # Tolerances that drop exactly the smallest: the effects, exactly.
+    bm2 = BarrierModel(L; budget = 1e-2, memoryCapacity = 7,
+                       feasTolerance = (report.cumulativeErrors[1] +
+                                        report.cumulativeErrors[2]) / 2,
+                       gapTolerance = 1e10)
+    Z = Y * Y'
+    errorsBefore = [Array(errors!(B.to(zeros(RealT, L.families[f].count, 4)),
+                                  L, 1, f)) for f in eachindex(L.families)]
+    dropped = truncateWalls!(bm2, L, 1)
+    @test dropped.tail == 1 && length(wallSources(L)[2]) == 2
+    Y1 = scaledFields(L, 1)
+    @test opnorm(Z - Y1 * Y1') ≈ σ²[1] rtol = 1e-6
+    # The point errors move by the dropped column, each family's.
+    for f in eachindex(L.families)
+        count_ = L.families[f].count
+        after = Array(errors!(B.to(zeros(RealT, count_, 3)), L, 1, f))
+        Ef = Array(errors!(B.to(zeros(RealT, count_, 2)), L, 1, f;
+                           fields = B.to(Matrix{T}(Yc[:, 1:1]))))
+        @test sum(after[:, 2:3]; dims = 2) ≈
+              sum(errorsBefore[f][:, 2:4]; dims = 2) - Ef[:, 2:2] rtol =
+            1e-6 atol = 1e2 * tol * maximum(abs, errorsBefore[f])
+    end
+    @test certificates(L, 1).energy ≈ sum(report.energy[2:3]) rtol = 1e2 * tol
+    @test certificates(L, 1).gap - gap ≈ report.gap[1] rtol = 1e-6 atol =
+        1e3 * tol * abs(gap)
+    # The memory follows: EC = Ŵ.
+    E = bm2.memory[:, 1:bm2.columns]
+    @test E * bm2.coordinates[1:bm2.columns, :] ≈
+          Array(wallSources(L)[1]) atol = 1e2 * tol
+    # rotate = false: the candidates are the sources.
+    single = deflationReport(bm2, L, 1; rotate = false)
+    @test sort(single.sources) == [1, 2]
+end
+
+@testset "packing: exact on decoupled blocks; on coupled ones the gradient \
+          kept at the anchor and the value offset by the objective's \
+          pairing ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(506)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    m = 4
+    λAnchor = [9.0, 8.0]
+    # Two blocks with constraints of their own.
+    families = [DiagonalFamily{T}(zeros(m), fill(1 // 2, m), ones(m);
+                                  label = :equality, into = [b])
+                for b in 1:2]
+    function build(objective, sources)
+        built = Lagrangian(B.to(objective), families; multipliers = λAnchor,
+                           evalSlots = 1, wallCapacity = 2)
+        foreach(w -> addWallSource!(built, B.to(w); μ = norm(w)), sources)
+        solved!(built, 1)
+        definiteCheck!(built, 1)
+        return built
+    end
+    at(Lx, λ) = (setMultipliers!(Lx, 1, vcat(λ, [0.0, 0.0])); assemble!(Lx, 1);
+                 solve!(Lx, 1); Lx)
+    # Fields on separate blocks, and their sources at the anchor λAnchor:
+    # w = A_λAnchor y. A decoupled objective keeps the fields apart at every λ,
+    # a coupled one (a factor group across the blocks) only at λAnchor.
+    y₁ = vcat(rnd(rng, T, m), zeros(T, m))
+    y₂ = vcat(zeros(T, m), rnd(rng, T, m))
+    decoupled = Quadratic{T}(2m; D = rand(rng, 2m) .+ 1, b = rnd(rng, T, 2m),
+                             blockSizes = [m, m])
+    coupled = Quadratic{T}(2m; D = rand(rng, 2m) .+ 1, b = rnd(rng, T, 2m),
+                           blockSizes = [m, m],
+                           lowRank = LowRank(rnd(rng, T, 2m), T(0), 0.5))
+    for (objective, exact) in ((decoupled, true), (coupled, false))
+        AAnchor = denseA(build(objective, []), 1)
+        sources = [AAnchor * y₁, AAnchor * y₂]
+        L = build(objective, sources)
+        @test scaledFields(L, 1) ≈ hcat(y₁, y₂) rtol = 1e2 * tol
+        bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 5)
+        report = packingReport(bm, L, 1)
+        A₀ = Matrix(applyA(adapt(Array, objective), Matrix{T}(I, 2m, 2m)))
+        offset = 2 * real(y₁' * A₀ * y₂)
+        @test report.pairings[1, 2] <= 1e2 * tol * norm(y₁) * norm(y₂)
+        @test abs(report.gap[1, 2]) <= 1e2 * tol * norm(y₁) * norm(y₂) *
+                                       opnorm(AAnchor)
+        @test report.valueOffsets[1, 2] ≈ offset rtol = 1e-8 atol =
+            1e2 * tol * opnorm(A₀) * norm(y₁) * norm(y₂)
+        # The penalized dual moves by 2Re(w₁ᴴA⁻¹w₂) = 2Re(y₁ᴴA_λAnchory₂), which
+        # is the objective's pairing when the constraints' vanish.
+        @test report.energyOffsets[1, 2] ≈ offset rtol = 1e-8 atol =
+            1e2 * tol * opnorm(AAnchor) * norm(y₁) * norm(y₂)
+        @test !report.graph[1, 2] && report.packable == 1 &&
+              report.colours[1] == report.colours[2]
+        before = certificates(L, 1)
+        g = gradient!(zeros(RealT, 4), L, 1)
+        packWalls!(bm, L, 1)
+        @test length(wallSources(L)[2]) == 1 &&
+              barrierReport(bm, L).packSizes == [2]
+        after = certificates(L, 1)
+        scale = abs(before.penalizedDual) + before.energy
+        @test after.penalizedDual - before.penalizedDual ≈ offset atol =
+            1e2 * tol * scale
+        # At the anchor the gradient is unchanged: the trajectory, to first
+        # order.
+        @test gradient!(zeros(RealT, 4), L, 1) ≈ g rtol = 1e2 * tol atol =
+            1e2 * tol * norm(g)
+        if exact
+            # Decoupled: the packed source and the two apart agree at every
+            # λ, value and gradient.
+            W = Array(wallSources(L)[1]) .* transpose(wallSources(L)[2])
+            apart = build(objective, sources)
+            packed = build(objective, [W[:, 1]])
+            for λ in ([7.5, 8.5], [10.0, 6.0])
+                at(apart, λ)
+                at(packed, λ)
+                ga = gradient!(zeros(RealT, 4), apart, 1)
+                @test gradient!(zeros(RealT, 4), packed, 1) ≈ ga rtol =
+                    1e2 * tol atol = 1e2 * tol * norm(ga)
+                @test certificates(packed, 1).penalizedDual ≈
+                      certificates(apart, 1).penalizedDual rtol = 1e2 * tol
+            end
+        end
+        # Re-centring gives the pack two shares: all of R⋆.
+        recentreWalls!(bm, L, 1)
+        G, _, _ = wallGrams(L, 1)
+        @test wallSources(L)[2][1]^2 * real(G[1, 1]) ≈ 1e-2 rtol = tol
+    end
+    # Fields that overlap on a block interact: no pack.
+    L = build(decoupled, [vcat(rnd(rng, T, m), zeros(T, m)),
+                          vcat(rnd(rng, T, m), zeros(T, m))])
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 5)
+    report = packingReport(bm, L, 1)
+    @test report.graph[1, 2] && report.colours[1] != report.colours[2]
+    @test packWalls!(bm, L, 1).packable == 0 && length(wallSources(L)[2]) == 2
+end
+
+@testset "a pack dissolved at its blind spot, its constituents returned \
+          ($(B.name))" for B in BACKENDS
+    rng = Xoshiro(513)
+    m = 4
+    families = [DiagonalFamily(zeros(m), fill(0.5, m), ones(m);
+                               label = :equality, into = [b]) for b in 1:2]
+    objective = Quadratic(2m; D = rand(rng, 2m) .+ 1, b = randn(rng, 2m),
+                          blockSizes = [m, m])
+    L = Lagrangian(B.to(objective), families; multipliers = [9.0, 8.0],
+                   evalSlots = 1, wallCapacity = 3)
+    w₁ = vcat(randn(rng, m), zeros(m))
+    w₂ = vcat(zeros(m), randn(rng, m))
+    addWallSource!(L, B.to(w₁); μ = 0.3)
+    addWallSource!(L, B.to(w₂); μ = 0.2)
+    solved!(L, 1)
+    definiteCheck!(L, 1)
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 6)
+    recentreWalls!(bm, L, 1)
+    packWalls!(bm, L, 1)
+    @test barrierReport(bm, L).packSizes == [2]
+    # A direction in the constituents' span, orthogonal to the pack.
+    pack = Array(wallSources(L)[1])[:, 1]
+    u₁, u₂ = w₁ / norm(w₁), w₂ / norm(w₂)
+    blind = (u₁ * dot(pack, u₂) - u₂ * dot(pack, u₁))
+    @test abs(dot(blind, pack)) < 1e-12 * norm(blind)
+    columns = bm.columns
+    out = observeWall!(bm, L, 1; direction = B.to(blind))
+    @test out.dissolved == 1 && !out.appended && bm.columns == columns
+    Ŵ = Array(wallSources(L)[1])
+    @test size(Ŵ, 2) == 3 && barrierReport(bm, L).packSizes == [1, 1, 1]
+    # The constituents are back, with the crash direction, all fresh.
+    @test abs(dot(Ŵ[:, 1], u₁)) ≈ 1 || abs(dot(Ŵ[:, 1], u₂)) ≈ 1
+    @test all(st -> st.fresh, bm.states) && all(iszero, wallSources(L)[2])
+    E = bm.memory[:, 1:bm.columns]
+    @test E * bm.coordinates[1:bm.columns, :] ≈ Ŵ atol = 1e-12
+    solve!(L, 1)
+    recentreWalls!(bm, L, 1; only = :new)
+    G, _, _ = wallGrams(L, 1)
+    @test wallSources(L)[2] .^ 2 .* real.(diag(G)) ≈ fill(1e-2 / 3, 3) rtol =
+        1e-12
+    # A crash along the pack itself would not have dissolved it.
+    L2 = Lagrangian(B.to(objective), families; multipliers = [9.0, 8.0],
+                    evalSlots = 1, wallCapacity = 3)
+    addWallSource!(L2, B.to(w₁); μ = 0.3)
+    addWallSource!(L2, B.to(w₂); μ = 0.2)
+    solved!(L2, 1)
+    definiteCheck!(L2, 1)
+    bm2 = BarrierModel(L2; budget = 1e-2, memoryCapacity = 6)
+    recentreWalls!(bm2, L2, 1)
+    packWalls!(bm2, L2, 1)
+    along = Array(wallSources(L2)[1])[:, 1]
+    @test observeWall!(bm2, L2, 1; direction = B.to(along)).dissolved == 0
+end
+
+@testset "the proactive rank-up: a cluster beyond K brings the memory's \
+          bottom direction in" begin
+    n = 8
+    e(k) = Float64.(1:n .== k)
+    triple = [0.0 1.0 1.0; 1.0 0.0 1.0; 1.0 1.0 0.0]
+    d = vcat([1e-3, 2e-3, 3e-3], [10.0, 11, 12, 13, 14])
+    objective = Quadratic(n; D = d)
+    coupling = ScalarConstraint(Quadratic(n; lowRank = LowRank(
+        Matrix(1.0I, n, 3), triple)); label = :equality)
+    L = Lagrangian(objective, coupling; multipliers = [0.0], evalSlots = 2,
+                   wallCapacity = 3)
+    addWallSource!(L, e(1) + e(3))
+    addWallSource!(L, e(2) - e(3))
+    bm = BarrierModel(L; budget = 1.0, memoryCapacity = 6, proactive = true)
+    # The memory holds directions beyond the sources: the third level, and
+    # a far one.
+    Quadratics._absorb!(bm, e(1) + e(2) + e(3) ./ sqrt(3), :crash)
+    Quadratics._absorb!(bm, e(8), :crash)
+    solved!(L, 1)
+    setMultipliers!(L, 2, [8e-4, 0.0])
+    solved!(L, 2)
+    @test observeStep!(bm, L, 1, 2) == 3
+    # The bottom Ritz direction of the memory outside the sources, a fresh
+    # source with no magnitude yet: the cluster's third level, not e₈.
+    Ŵ = Array(wallSources(L)[1])
+    @test size(Ŵ, 2) == 3 && bm.states[3].fresh && wallSources(L)[2][3] == 0
+    @test abs(Ŵ[8, 3]) < 1e-12
+    @test norm(Ŵ[1:3, 3]) ≈ 1
+end
+
+@testset "the budgeted colouring: proper, and within the budgets" begin
+    rng = Xoshiro(507)
+    for _ in 1:20
+        K = 8
+        pairings = rand(rng, K, K)
+        pairings = (pairings + pairings') / 2
+        gap = zeros(K, K)
+        graph = [k != l && pairings[k, l] > 0.6 for k in 1:K, l in 1:K]
+        colours = Quadratics._budgetedColouring(graph, pairings, gap, 1:K,
+                                                1.0, 1.0)
+        for c in unique(colours)
+            members = findall(==(c), colours)
+            @test !any(graph[k, l] for k in members, l in members)
+            @test sum(pairings[k, l] for k in members, l in members
+                      if k < l; init = 0.0) <= 1.0
+        end
+    end
+    # Vertices outside the candidates keep colours of their own.
+    colours = Quadratics._budgetedColouring(falses(3, 3), zeros(3, 3),
+                                            zeros(3, 3), [1, 2], 1.0, 1.0)
+    @test colours[1] == colours[2] != colours[3]
+end
+
+@testset "crashes: the memory, the rank-up and its shares, the capacity \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(508)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    n = 9
+    L, _, _ = wallInstance(rng, T, B.to; n, K = 2, capacity = 3)
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 6, reserve = 2)
+    recentreWalls!(bm, L, 1)
+    w = rnd(rng, T, n)
+    out = observeWall!(bm, L, 1; direction = B.to(w))
+    @test out.appended && out.replaced == 0 && bm.columns == 3
+    @test wallSources(L)[2][3] == 0 && L.evalSlots[1].stage === :assembled
+    @test Array(wallSources(L)[1])[:, 3] ≈ w / norm(w) rtol = tol
+    solve!(L, 1)
+    recentreWalls!(bm, L, 1; only = :new)
+    G, _, _ = wallGrams(L, 1)
+    μ = wallSources(L)[2]
+    # The rank-up shrank the shares by 2/3: the energy sums to R⋆ again.
+    @test μ .^ 2 .* real.(diag(G)) ≈ fill(RealT(1e-2) / 3, 3) rtol = 1e2 * tol
+    E = bm.memory[:, 1:bm.columns]
+    @test E * bm.coordinates[1:bm.columns, :] ≈
+          Array(wallSources(L)[1]) atol = 1e2 * tol
+    # At capacity, :error throws; :replaceWeakest replaces, with the warning.
+    definiteCheck!(L, 1)
+    strict = BarrierModel(L; budget = 1e-2, memoryCapacity = 6,
+                          onFull = :error)
+    recentreWalls!(strict, L, 1)
+    @test_logs (:warn, r"at capacity") match_mode = :any (
+        @test_throws ArgumentError observeWall!(
+            strict, L, 1; direction = B.to(rnd(rng, T, n))))
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 6)
+    recentreWalls!(bm, L, 1)
+    out = @test_logs (:warn, r"at capacity") match_mode = :any observeWall!(
+        bm, L, 1; direction = B.to(rnd(rng, T, n)))
+    @test out.replaced in 1:3 && length(wallSources(L)[2]) == 3
+    @test bm.warned
+    # A direction in the memory's span is not appended.
+    solve!(L, 1)
+    recentreWalls!(bm, L, 1; only = :new)
+    definiteCheck!(L, 1)
+    Ŵ = Array(wallSources(L)[1])
+    columns = bm.columns
+    removeWallSource!(L, 3)                      # without the model
+    out = observeWall!(bm, L, 1; direction = B.to(Ŵ[:, 3]))
+    @test !out.appended && bm.columns == columns
+    @test_throws ArgumentError observeWall!(bm, L, 1; direction = nothing)
+end
+
+@testset "the memory's consolidation keeps the sources and ranks the rest \
+          by Ritz values ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(509)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    n = 10
+    L, _, _ = wallInstance(rng, T, B.to; n, K = 2, capacity = 3)
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 7, reserve = 2,
+                      panelColumns = 2)
+    recentreWalls!(bm, L, 1)
+    # Crash directions fill the memory beyond the sources.
+    for _ in 1:4
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, rnd(rng, T, n)),
+                            :crash)
+    end
+    @test bm.columns == 6
+    E₀ = bm.memory[:, 1:bm.columns]
+    report = consolidateMemory!(bm, L, 1)
+    @test report.kept == 2 && report.products == 4
+    @test bm.columns == 5 && length(report.ritz) == 3
+    E = bm.memory[:, 1:bm.columns]
+    @test E' * E ≈ I atol = 1e2 * tol
+    @test E * bm.coordinates[1:bm.columns, :] ≈
+          Array(wallSources(L)[1]) atol = 1e2 * tol
+    # The Ritz values: dense Rayleigh–Ritz of A_λ on the memory's part
+    # orthogonal to the sources.
+    A = denseA(L, 1)
+    Ŵ = Array(wallSources(L)[1])
+    Pw = Matrix(qr(Ŵ).Q)[:, 1:2]
+    Eperp = E₀ - Pw * (Pw' * E₀)                 # rank 4: its range by SVD
+    basis = svd(Eperp).U[:, 1:4]
+    θ = eigvals(Hermitian(basis' * A * basis))
+    @test report.ritz ≈ θ[1:3] rtol = 1e-8
+    @test issorted(report.ritz) && barrierReport(bm, L).outsideRitz ==
+                                   report.ritz
+    @test all(==(:ritz), bm.origins[3:5]) && all(==(:source), bm.origins[1:2])
+    # The kept span contains the bottom Ritz directions.
+    bottom = basis * eigen(Hermitian(basis' * A * basis)).vectors[:, 1:3]
+    @test norm(bottom - E * (E' * bottom)) < 1e2 * tol
+end
+
+@testset "a coarser memory: ComplexF32 for a ComplexF64 Lagrangian" begin
+    rng = Xoshiro(510)
+    L, _, _ = wallInstance(rng, ComplexF64, identity; K = 3)
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 6,
+                      memoryType = ComplexF32)
+    recentreWalls!(bm, L, 1)
+    E = bm.memory[:, 1:bm.columns]
+    @test eltype(E) === ComplexF32
+    @test E * bm.coordinates[1:bm.columns, :] ≈
+          ComplexF32.(Array(wallSources(L)[1])) atol = 1e-5
+    out = observeWall!(bm, L, 1; direction = rnd(rng, ComplexF64, 7))
+    @test out.appended && bm.columns == 4
+    @test_throws ArgumentError BarrierModel(L; budget = 1.0,
+                                            memoryType = Float64)
+end
+
+@testset "changes made without the model are adopted" begin
+    rng = Xoshiro(511)
+    L, _, _ = wallInstance(rng, Float64, identity; K = 2, capacity = 4)
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 7)
+    recentreWalls!(bm, L, 1)
+    addWallSource!(L, randn(rng, 7))
+    recombineWallSources!(L, randn(rng, 3, 3))
+    solved!(L, 1)
+    recentreWalls!(bm, L, 1)
+    @test length(bm.states) == 3
+    E = bm.memory[:, 1:bm.columns]
+    @test E * bm.coordinates[1:bm.columns, :] ≈
+          Array(wallSources(L)[1]) atol = 1e-12
+    @test bm.changes == L.wallChanges
+end
+
+# The cluster test between λ = 0 and λ₂ for A_λ = D + λJ, J coupling the
+# coordinates of the bottom levels, whose gaps set what the step rotates.
+function clusterStep(d, J, λ₂, sources)
+    n = length(d)
+    objective = Quadratic(n; D = d)
+    coupling = ScalarConstraint(Quadratic(n; lowRank = LowRank(
+        Matrix(1.0I, n, size(J, 1)), J)); label = :equality)
+    L = Lagrangian(objective, coupling; multipliers = [0.0], evalSlots = 2,
+                   wallCapacity = length(sources))
+    foreach(w -> addWallSource!(L, w), sources)
+    bm = BarrierModel(L; budget = 1.0, memoryCapacity = length(sources) + 2)
+    solved!(L, 1)
+    setMultipliers!(L, 2, [λ₂, 0.0])
+    solved!(L, 2)
+    return observeStep!(bm, L, 1, 2), bm
+end
+
+@testset "the cluster test on constructed spectra: an isolated bottom, an \
+          avoided crossing, a triple cluster" begin
+    e(k, n) = Float64.(1:n .== k)
+    n = 8
+    pair = [0.0 1.0; 1.0 0.0]
+    tail = [10.0, 11, 12, 13, 14, 15]
+    # Isolated: a gap of 1 against a coupling of 0.01.
+    d, bm = clusterStep(vcat([1.0, 2.0], tail), pair, 0.01,
+                    [e(1, n) + 0.1e(3, n), e(2, n) + 0.1e(4, n)])
+    @test d == 1 && bm.angles[1] < 1
+    # An avoided crossing: a gap of 10⁻³ against a coupling of 10⁻³ rotates
+    # the bottom vector by 22.5°, and the pair's span not at all.
+    d, bm = clusterStep(vcat([1.0, 1.001], tail), pair, 1e-3,
+                    [e(1, n) + 0.1e(3, n), e(2, n) + 0.1e(4, n)])
+    @test d == 2 && bm.angles[1] > 15 && bm.angles[2] < 1
+    # A triple cluster near the wall seen by two sources: A_λ⁻¹ amplifies the
+    # three levels, and a coupling comparable to their gaps turns the fields'
+    # span among them, so no bottom subspace of at most two is rigid (32° and
+    # 25°, computed densely when the test was written).
+    triple = [0.0 1.0 1.0; 1.0 0.0 1.0; 1.0 1.0 0.0]
+    d, bm = clusterStep(vcat([1e-3, 2e-3, 3e-3], tail[1:5]), triple, 8e-4,
+                        [e(1, n) + e(3, n), e(2, n) - e(3, n)])
+    @test d == 3 && minimum(bm.angles) > 15
+    @test barrierReport(bm, bm.lagrangian).dimension == 3
+end
+
+@testset "reports, the warning and checks" begin
+    rng = Xoshiro(512)
+    L, _, _ = wallInstance(rng, Float64, identity; K = 3, capacity = 4)
+    @test_throws ArgumentError BarrierModel(L; budget = 0)
+    @test_throws ArgumentError BarrierModel(L; budget = 1, memoryCapacity = 5)
+    @test_throws ArgumentError BarrierModel(L; budget = 1, memoryCapacity = 8)
+    @test_throws ArgumentError BarrierModel(L; budget = 1, onFull = :ignore)
+    @test_throws ArgumentError BarrierModel(L; budget = 1, rigidAngle = 90)
+    @test_throws ArgumentError BarrierModel(L; budget = 1, warnFraction = 0)
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 6, warnFraction = 0.6)
+    @test occursin("BarrierModel{Float64}(3 of 4 wall sources",
+                   sprint(show, bm))
+    recentreWalls!(bm, L, 1)
+    r = barrierReport(bm, L)
+    @test r isa BarrierReport && r.sources == 3 && r.memoryColumns == 3
+    @test r.energies ≈ fill(1e-2 / 3, 3) rtol = 1e-12
+    @test length(r.singularValues) == 3 && issorted(r.singularValues)
+    @test r.share ≈ 1e-2 / 3 && r.budget == 1e-2 && r.dimension == 0
+    # Pataki's p for 6 active multipliers: p(p + 1)/2 ≤ 7, so 3.
+    @test r.pataki == 3 && r.packSizes == [1, 1, 1]
+    @test Quadratics._patakiRank(1, false) == 1 &&
+          Quadratics._patakiRank(5, false) == 3 &&
+          Quadratics._patakiRank(3, true) == 2 &&
+          Quadratics._patakiRank(0, false) == 1
+    @test r.diagnosis === :ok && occursin(":ok", sprint(show, r))
+    # The warning: once at 0.6·6 = 3.6, i.e. at the fourth source, and again
+    # only after K has fallen back below.
+    out = @test_logs (:warn, r"reach 0.6") observeWall!(
+        bm, L, 1; direction = randn(rng, 7))
+    @test bm.warned
+    solved!(L, 1)
+    recentreWalls!(bm, L, 1; only = :new)
+    @test_logs consolidateWalls!(bm, L, 1)
+    # Re-centring refuses a violated slot.
+    setMultipliers!(L, 2, [-50.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    solved!(L, 2)
+    @test definiteness(L, 2) === :violated
+    @test_throws ArgumentError recentreWalls!(bm, L, 2)
+end
+
+@testset "with rule parts: the model through the rules' products" begin
+    rng = Xoshiro(514)
+    n = 6
+    R₀ = randn(rng, n, n)
+    R₀ = (R₀ + R₀') / 2
+    rule = Quadratics.DenseRule(R₀)
+    ϑ = Quadratics.DiagonalParameter(0.1, fill(3.0, n))
+    objective = Quadratic(n; b = randn(rng, n),
+                          rules = Quadratics.RuleTerm(1, rule, ϑ))
+    family = binaryFamily(Float64, n)
+    sources = [randn(rng, n) for _ in 1:3]
+    function built()
+        Lr = Lagrangian(objective, family; multipliers = [1.0], evalSlots = 1,
+                        wallCapacity = 4)
+        foreach(w -> addWallSource!(Lr, w; μ = 0.2), sources)
+        solved!(Lr, 1)
+        definiteCheck!(Lr, 1)
+        return Lr
+    end
+    L = built()
+    @test definiteness(L, 1) === :verified
+    A = denseA(L, 1)
+    # Ritz pairs and a recombination, against dense references.
+    ritz = wallRitz(L, 1)
+    Ŷ = Array(moments(L, 1)[2])
+    basis = Matrix(qr(Ŷ).Q)[:, 1:3]
+    @test ritz.θ ≈ eigvals(Hermitian(basis' * A * basis)) rtol = 1e-10
+    W = Array(wallSources(L)[1]) .* transpose(wallSources(L)[2])
+    T = randn(rng, 3, 2)
+    recombineWallSources!(L, T)
+    fresh = Lagrangian(objective, family; multipliers = [1.0], evalSlots = 1,
+                       wallCapacity = 4)
+    foreach(k -> addWallSource!(fresh, (W * T)[:, k]), 1:2)
+    reference = solved!(fresh, 1)
+    @test certificates(L, 1).penalizedDual ≈ reference.penalizedDual rtol =
+        1e-10
+    @test certificates(L, 1).fields.residual < 1e-12
+    # The model's operations: re-centring, the reports, the memory.
+    L = built()
+    bm = BarrierModel(L; budget = 1e-2, memoryCapacity = 6)
+    recentreWalls!(bm, L, 1)
+    G, _, _ = wallGrams(L, 1)
+    @test wallSources(L)[2] .^ 2 .* real.(diag(G)) ≈ fill(1e-2 / 3, 3) rtol =
+        1e-12
+    @test deflationReport(bm, L, 1).tail == 0
+    report = packingReport(bm, L, 1)
+    @test size(report.pairings) == (3, 3)
+    Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)), :crash)
+    Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)), :crash)
+    E₀ = bm.memory[:, 1:bm.columns]
+    memory = consolidateMemory!(bm, L, 1)
+    @test memory.kept == 3 && memory.products == 2 &&
+          length(memory.ritz) == 1                  # room for one: 6 − 2 − 3
+    E = bm.memory[:, 1:bm.columns]
+    @test E * bm.coordinates[1:bm.columns, :] ≈
+          Array(wallSources(L)[1]) atol = 1e-12
+    # Dense Rayleigh–Ritz on the memory's part orthogonal to the sources,
+    # before the consolidation (rank 2).
+    Ŵ = Array(wallSources(L)[1])
+    Pw = Matrix(qr(Ŵ).Q)[:, 1:3]
+    span = svd(E₀ - Pw * (Pw' * E₀)).U[:, 1:2]
+    @test memory.ritz ≈ eigvals(Hermitian(span' * A * span))[1:1] rtol = 1e-8
+end
+
+@testset "the default loop on a Max-Cut SDP: certified against a dense \
+          reference" begin
+    rng = Xoshiro(3)
+    n = 12
+    objective, families, W = maxCutInstance(rng, n)
+    reference, λOptimal = denseSDPDual(W)
+    face = count(<(1e-8), eigvals(Symmetric(Diagonal(λOptimal) - W)))
+    L = Lagrangian(objective, families; multipliers = (opnorm(W) + 1) .*
+                                                      ones(n),
+                   evalSlots = 2, wallCapacity = 6)
+    bm = BarrierModel(L; budget = 1.0, memoryCapacity = 10,
+                      feasTolerance = 1e-7, gapTolerance = 1e-7)
+    k = 1
+    assemble!(L, k)
+    solve!(L, k)
+    definiteCheck!(L, k)
+    crashes, best = 0, nothing
+    for _ in 1:60
+        k, wall = newtonInner!(L, bm, k)
+        if wall !== nothing || (definiteCheck!(L, k);
+                                definiteness(L, k) !== :verified)
+            crashes += 1
+            observeWall!(bm, L, k; direction = something(wall,
+                                                         wallDirection(L, k)))
+            assemble!(L, k)
+            solve!(L, k)
+            definiteCheck!(L, k)
+            recentreWalls!(bm, L, k; only = :new)
+            continue
+        end
+        best = certificates(L, k; refine = true)     # at the inner optimum
+        @test best.certified && best.pointErrors < 1e-6
+        @test best.dual >= reference - 1e-9
+        consolidateWalls!(bm, L, k)
+        recentreWalls!(bm, L, k)
+        @test certificates(L, k).energy ≈ barrierBudget(bm) rtol = 1e-10
+        @test length(wallSources(L)[2]) <= 6
+        barrierBudget(bm) <= 1e-6 * abs(best.rawDual) && break
+        shrinkWalls!(bm, L, 0.3)
+    end
+    # The bracket [P̆, D] holds the SDP's optimum, and closes with R⋆.
+    @test crashes >= 3
+    @test best.shor <= reference + 1e-9 <= best.dual + 2e-9
+    @test best.dual - best.shor < 1e-4
+    # The indicators count the optimal face: dim ker A_λOptimal.
+    report = barrierReport(bm, L)
+    @test report.faceCount == face
+    @test report.pataki == 4                          # p(p + 1)/2 ≤ 13
+end
