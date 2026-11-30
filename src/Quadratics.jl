@@ -155,10 +155,13 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #                                                         src/qcqp/walls.jl
 @compat public recombineWallSources!, wallGrams, wallRitz, wallRitzVectors,
                slotCrossGram, crossPairings!
-#   the barrier model: a memory of wall directions on the host, the sources
-#   as combinations of it, and the operations that keep the barrier accurate
-#   and of low rank                               src/qcqp/barrierModel.jl
-@compat public BarrierModel, BarrierReport, recentreWalls!, shrinkWalls!,
+#   the barrier model, an option of the Lagrangian: a memory of wall
+#   directions on the host, the sources as combinations of it, its response
+#   to a wall, and the operations that keep the barrier accurate and of low
+#   rank (barrierModel, the accessor, in src/qcqp/lagrangian.jl)
+#                                                 src/qcqp/barrierModel.jl
+@compat public BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
+               barrierModel, updateBarrier!, recentreWalls!, shrinkWalls!,
                barrierBudget, deflationReport, truncateWalls!,
                packingReport, packWalls!, observeWall!, observeStep!,
                consolidateWalls!, consolidateMemory!, barrierReport

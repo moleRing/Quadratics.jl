@@ -15,9 +15,9 @@
 #   8. Solve and definiteCheck     src/solve.jl, src/rules/coupled.jl,
 #                                  src/rules/iterative.jl, src/rules/davidson.jl
 #   9. Constraint families         src/qcqp/families.jl
-#  10. The Lagrangian              src/qcqp/lagrangian.jl,
+#  10. The barrier model           src/qcqp/barrierModel.jl
+#  11. The Lagrangian              src/qcqp/lagrangian.jl,
 #                                  src/qcqp/evalSlots.jl, src/qcqp/walls.jl
-#  11. The barrier model           src/qcqp/barrierModel.jl
 
 # =============================================================================
 # 1. Linear algebra backends (src/linalg/)
@@ -1464,7 +1464,168 @@ const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
                                              Nothing, <:_ScalarErrors}
 
 # =============================================================================
-# 10. The Lagrangian (src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl)
+# 10. The barrier model (src/qcqp/barrierModel.jl)
+# =============================================================================
+
+"""
+    BarrierReport
+
+The state of a [`BarrierModel`](@ref) and its diagnosis
+([`barrierReport`](@ref)), in the notation of the developer notes, §10:
+
+- `sources`, `wallCapacity`: K and the Lagrangian's capacity;
+  `memoryColumns`, `memoryCapacity`: n_E and the memory's capacity.
+- `budget`: R⋆, the barrier's energy budget; `share`: r = R⋆/Σₖpₖ.
+- `energies`: Rₖ = μₖ²ŵₖᴴŷₖ per source at the current evaluation slot when
+  it is solved (empty otherwise); `singularValues`: the fields' singular
+  values there, ascending, and `conditioning` σ_min/σ_max (NaN without).
+- `dimension`: the last cluster dimension d of [`observeStep!`](@ref) (0
+  before the first measurement, K + 1 or more when no bottom subspace of at
+  most K Ritz vectors moved rigidly), with its `angles` in degrees, the
+  largest principal angle of each bottom subspace.
+- `ritzIndicators`, `singularIndicators`: the Tapia indicators ρₖ (→ 1 on
+  the optimal face) and ςₖ (→ 1 off it) of the last re-centring that could
+  compare with the one before, and `faceCount`, the number of ρₖ at least the
+  threshold (−1 when not measured).
+- `pataki`: Barvinok and Pataki's p for the current number m of active
+  multipliers, p(p + 1)/2 ≤ m + 1 (p² ≤ m + 1 for complex data): some
+  optimal moment has rank p, so K = p − 1 sources suffice for some optimum.
+  A diagnostic, never a cap.
+- `packSizes`: pₖ per source (1 unpacked); `slack`: the majorizer's slack at
+  the last re-centring (NaN unless computed, `slack = true`);
+  `addedSinceConsolidation`: the sources added since the last consolidation;
+  `outsideRitz`: the bottom Ritz values of the memory outside the sources at
+  the last memory consolidation.
+- `diagnosis`: `:redundant` (d < K, with a droppable tail or packable pairs
+  at the last consolidation: consolidation should recover room),
+  `:genuineRank` (d ≥ K and a face count of at least K: the capacities
+  should grow), `:memoryFull` (the memory or the Lagrangian at capacity
+  without either explanation), or `:ok`.
+"""
+struct BarrierReport
+    sources::Int
+    wallCapacity::Int
+    memoryColumns::Int
+    memoryCapacity::Int
+    budget::Float64
+    share::Float64
+    energies::Vector{Float64}
+    singularValues::Vector{Float64}
+    conditioning::Float64
+    dimension::Int
+    angles::Vector{Float64}
+    ritzIndicators::Vector{Float64}
+    singularIndicators::Vector{Float64}
+    faceCount::Int
+    pataki::Int
+    packSizes::Vector{Int}
+    slack::Float64
+    addedSinceConsolidation::Int
+    outsideRitz::Vector{Float64}
+    diagnosis::Symbol
+end
+
+# Per wall source of a BarrierModel: the size p of its pack (1 when
+# unpacked), the coordinates in the memory of its constituents' unit
+# directions (capacity × p; none for an unpacked source or a frozen pack,
+# which stands for itself when packed again), and whether its share is still
+# to be set (a source added since the last re-centring).
+struct _WallState{M<:AbstractMatrix}
+    packSize::Int
+    constituents::M
+    fresh::Bool
+end
+
+# What a Lagrangian's barrier model is asked for (`BarrierOptions`, which
+# documents each option): `nothing` where the default depends on the
+# Lagrangian's element type or methods, resolved when the model is built.
+struct BarrierOptions
+    budget::Real
+    memoryCapacity::Int
+    reserve::Int
+    warnFraction::Float64
+    feasTolerance::Union{Nothing, Real}
+    gapTolerance::Union{Nothing, Real}
+    packTolerance::Union{Nothing, Real}
+    rigidAngle::Float64
+    tapiaThreshold::Float64
+    memoryType::Union{Nothing, Type}
+    panelColumns::Int
+    onFull::Symbol
+    slack::Bool
+    proactive::Bool
+    memoryTolerance::Union{Nothing, Real}
+    dependenceTolerance::Union{Nothing, Real}
+    blindSpotFraction::Float64
+    coveredFraction::Float64
+    eigenMethod::Union{Nothing, EigenMethod}
+end
+
+# The options of a BarrierModel, resolved for its Lagrangian's element type
+# and methods.
+struct _BarrierOptions{R<:Real}
+    memoryCapacity::Int
+    reserve::Int
+    warnFraction::Float64
+    feasTolerance::R
+    gapTolerance::R
+    packTolerance::R
+    rigidAngle::Float64                  # degrees
+    tapiaThreshold::Float64
+    panelColumns::Int
+    onFull::Symbol
+    slack::Bool
+    proactive::Bool
+    memoryTolerance::Float64
+    dependenceTolerance::R
+    blindSpotFraction::Float64
+    coveredFraction::Float64
+    eigenMethod::EigenMethod             # the minimal eigenpair's method
+end
+
+# The barrier model of a Lagrangian's wall sources, which the Lagrangian
+# holds (its option `barrier`): the memory E of wall directions on the host
+# (n × capacity, the first `columns` orthonormal), with per column its origin,
+# the re-centring it entered at and its last Ritz value; the coordinates C of
+# the unit sources, Ŵ = EC (capacity × K, zero beyond the memory's columns);
+# the per-source states; the budget R⋆; what the cluster test, the
+# indicators, the reports and the warning keep; and the options as given.
+# Built by `setBarrier!` (src/qcqp/barrierModel.jl).
+mutable struct BarrierModel{MT<:Number, RealT<:Real}
+    const memory::Matrix{MT}
+    columns::Int                         # n_E
+    const origins::Vector{Symbol}        # :source, :crash or :ritz
+    const entered::Vector{Int}
+    const ritzValues::Vector{Float64}
+    coordinates::Matrix{MT}              # C, capacity × K
+    states::Vector{_WallState{Matrix{MT}}}
+    budget::RealT                        # R⋆
+    iteration::Int                       # full re-centrings so far
+    dimension::Int                       # the last d (0: none yet)
+    angles::Vector{Float64}
+    lastRitz::Vector{Float64}            # θ at the last re-centring
+    lastSingular::Vector{Float64}        # σ at the last re-centring
+    shrinkSince::Float64                 # Πω since the last re-centring
+    comparable::Bool                     # no crash since it
+    ritzIndicators::Vector{Float64}
+    singularIndicators::Vector{Float64}
+    faceCount::Int
+    slack::Float64
+    lastTail::Int                        # at the last consolidation
+    lastPackable::Int
+    addedSinceConsolidation::Int
+    outsideRitz::Vector{Float64}
+    changes::Int                         # L.wallChanges after the last sync
+    warned::Bool
+    # The current slot of the last cluster test, with what its Ritz
+    # coefficients were computed at, for the next test to reuse.
+    lastStep::Union{Nothing, NamedTuple}
+    const configuration::Any             # the BarrierOptions given
+    const options::_BarrierOptions{RealT}
+end
+
+# =============================================================================
+# 11. The Lagrangian (src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl)
 # =============================================================================
 
 """
@@ -1595,8 +1756,9 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const solveMethod::SM
     const eigenMethod::EM
     # Counts the changes of the sources' directions (added, removed,
-    # recombined), so that a BarrierModel sees changes made without it.
+    # recombined), so that its barrier model sees changes made without it.
     wallChanges::Int
+    barrier::Union{Nothing, BarrierModel}   # the option `barrier`
 end
 
 """
@@ -1714,135 +1876,4 @@ struct DualCertificates{R<:Real}
     stationary::SolveResult
     fields::Union{Nothing, SolveResult}
     definiteCheck::Union{Nothing, EigenResult}
-end
-
-# =============================================================================
-# 11. The barrier model (src/qcqp/barrierModel.jl)
-# =============================================================================
-
-"""
-    BarrierReport
-
-The state of a [`BarrierModel`](@ref) and its diagnosis
-([`barrierReport`](@ref)), in the notation of the developer notes, §10:
-
-- `sources`, `wallCapacity`: K and the Lagrangian's capacity;
-  `memoryColumns`, `memoryCapacity`: n_E and the memory's capacity.
-- `budget`: R⋆, the barrier's energy budget; `share`: r = R⋆/Σₖpₖ.
-- `energies`: Rₖ = μₖ²ŵₖᴴŷₖ per source at the current evaluation slot when
-  it is solved (empty otherwise); `singularValues`: the fields' singular
-  values there, ascending, and `conditioning` σ_min/σ_max (NaN without).
-- `dimension`: the last cluster dimension d of [`observeStep!`](@ref) (0
-  before the first measurement, K + 1 or more when no bottom subspace of at
-  most K Ritz vectors moved rigidly), with its `angles` in degrees, the
-  largest principal angle of each bottom subspace.
-- `ritzIndicators`, `singularIndicators`: the Tapia indicators ρₖ (→ 1 on
-  the optimal face) and ςₖ (→ 1 off it) of the last re-centring that could
-  compare with the one before, and `faceCount`, the number of ρₖ at least the
-  threshold (−1 when not measured).
-- `pataki`: Barvinok and Pataki's p for the current number m of active
-  multipliers, p(p + 1)/2 ≤ m + 1 (p² ≤ m + 1 for complex data): some
-  optimal moment has rank p, so K = p − 1 sources suffice for some optimum.
-  A diagnostic, never a cap.
-- `packSizes`: pₖ per source (1 unpacked); `slack`: the majorizer's slack at
-  the last re-centring (NaN unless computed, `slack = true`);
-  `addedSinceConsolidation`: the sources added since the last consolidation;
-  `outsideRitz`: the bottom Ritz values of the memory outside the sources at
-  the last memory consolidation.
-- `diagnosis`: `:redundant` (d < K, with a droppable tail or packable pairs
-  at the last consolidation: consolidation should recover room),
-  `:genuineRank` (d ≥ K and a face count of at least K: the capacities
-  should grow), `:memoryFull` (the memory or the Lagrangian at capacity
-  without either explanation), or `:ok`.
-"""
-struct BarrierReport
-    sources::Int
-    wallCapacity::Int
-    memoryColumns::Int
-    memoryCapacity::Int
-    budget::Float64
-    share::Float64
-    energies::Vector{Float64}
-    singularValues::Vector{Float64}
-    conditioning::Float64
-    dimension::Int
-    angles::Vector{Float64}
-    ritzIndicators::Vector{Float64}
-    singularIndicators::Vector{Float64}
-    faceCount::Int
-    pataki::Int
-    packSizes::Vector{Int}
-    slack::Float64
-    addedSinceConsolidation::Int
-    outsideRitz::Vector{Float64}
-    diagnosis::Symbol
-end
-
-# Per wall source of a BarrierModel: the size p of its pack (1 when
-# unpacked), the coordinates in the memory of its constituents' unit
-# directions (capacity × p, none for an unpacked source), and whether its
-# share is still to be set (a source added since the last re-centring).
-struct _WallState{M<:AbstractMatrix}
-    packSize::Int
-    constituents::M
-    fresh::Bool
-end
-
-# The options of a BarrierModel (its constructor documents them).
-struct _BarrierOptions{R<:Real}
-    memoryCapacity::Int
-    reserve::Int
-    warnFraction::Float64
-    feasTolerance::R
-    gapTolerance::R
-    packTolerance::R
-    rigidAngle::Float64                  # degrees
-    tapiaThreshold::Float64
-    panelColumns::Int
-    onFull::Symbol
-    slack::Bool
-    proactive::Bool
-    memoryTolerance::Float64
-    dependenceTolerance::R
-    blindSpotFraction::Float64
-end
-
-# The barrier model of a Lagrangian's wall sources: the memory E of wall
-# directions on the host (n × capacity, the first `columns` orthonormal), with
-# per column its origin, the re-centring it entered at and its last Ritz
-# value; the coordinates C of the unit sources, Ŵ = EC (capacity × K, zero
-# beyond the memory's columns); the per-source states; the budget R⋆; and
-# what the cluster test, the indicators, the reports and the warning keep.
-# Constructor and documentation: src/qcqp/barrierModel.jl.
-mutable struct BarrierModel{LT<:Lagrangian, MT<:Number, RealT<:Real}
-    const lagrangian::LT
-    const memory::Matrix{MT}
-    columns::Int                         # n_E
-    const origins::Vector{Symbol}        # :source, :crash or :ritz
-    const entered::Vector{Int}
-    const ritzValues::Vector{Float64}
-    coordinates::Matrix{MT}              # C, capacity × K
-    states::Vector{_WallState{Matrix{MT}}}
-    budget::RealT                        # R⋆
-    iteration::Int                       # full re-centrings so far
-    dimension::Int                       # the last d (0: none yet)
-    angles::Vector{Float64}
-    lastRitz::Vector{Float64}            # θ at the last re-centring
-    lastSingular::Vector{Float64}        # σ at the last re-centring
-    shrinkSince::Float64                 # Πω since the last re-centring
-    comparable::Bool                     # no crash since it
-    ritzIndicators::Vector{Float64}
-    singularIndicators::Vector{Float64}
-    faceCount::Int
-    slack::Float64
-    lastTail::Int                        # at the last consolidation
-    lastPackable::Int
-    addedSinceConsolidation::Int
-    outsideRitz::Vector{Float64}
-    changes::Int                         # L.wallChanges after the last sync
-    warned::Bool
-    # The current slot of the last cluster test, with what its Ritz
-    # coefficients were computed at, for the next test to reuse.
-    lastStep::Union{Nothing, NamedTuple}
-    const options::_BarrierOptions{RealT}
 end

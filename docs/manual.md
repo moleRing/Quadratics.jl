@@ -602,10 +602,10 @@ binary isa Quad.DiagonalFamily, binary.count         # (true, 3)
 
 ### 6.2 `Lagrangian` and its accessors
 
-`Lagrangian(objective, families; multipliers, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod, eigenMethod)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, and room for `wallCapacity` wall sources; `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
+`Lagrangian(objective, families; multipliers, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod, eigenMethod, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
 The element type and device are the objective's: the families are converted and moved to them.
 
-The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$; and `hessianReport(L, k)` (§6.3).
+The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$; `barrierModel(L)`, the barrier model or `nothing` (§6.6); and `hessianReport(L, k)` (§6.3).
 At a solved slot, `wallGrams(L, k)` gives the $K\times K$ Grams $(\hat{\mathbf{W}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{Y}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{W}}^{\dagger}\hat{\mathbf{W}})$ on the host, the first the matrix of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the fields' span, and `slotCrossGram(L, k₁, k₂)` the overlaps $\hat{\mathbf{Y}}_{k_{1}}^{\dagger}\hat{\mathbf{Y}}_{k_{2}}$ of two solved slots' fields: reductions on the device, from which the barrier model works (§6.6).
 
 ```julia
@@ -705,6 +705,7 @@ The wall sources change only right-hand sides, never $\mathbf{A}_{\boldsymbol{\l
 - `compress!(L; families)`: fold the representatives into the compressed constraints, $Q_{f}\leftarrow\nu_{f}Q_{f} + \lambda_{f}R_{f}$, $\nu_{f}\leftarrow 1$, $\lambda_{f}\leftarrow 0$, which leaves the dual value unchanged;
 - `addWallSource!(L, w; μ)`, `removeWallSource!(L, k)` and `setWallMagnitudes!(L, μ)`: the wall sources, kept as unit directions with magnitudes, so that shrinking the magnitudes needs no new solve;
 - `recombineWallSources!(L, T)`: the sources $\mathbf{W} = \hat{\mathbf{W}}\mathrm{diag}(\boldsymbol{\mu})$ become $\mathbf{W}\mathbf{T}$ ($K\times K'$), and every solved slot's fields follow without a solve, since $\mathbf{A}_{\boldsymbol{\lambda}}(\hat{\mathbf{Y}}\mathbf{T}) = \hat{\mathbf{W}}\mathbf{T}$: the slots keep their stages and labels, a unitary $\mathbf{T}$ changes no certificate beyond rounding, and a general one gives what a solve with $\mathbf{W}\mathbf{T}$ gives;
+- `setBarrier!(L, options)`: give the Lagrangian a barrier model, or remove it (`nothing`), §6.6;
 - `accept!(L, k)`: make slot $k$ current (only an index changes);
 - `embed(L, blockSizes, into; objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables.
 
@@ -734,14 +735,23 @@ Quad.removeWallSource!(L, 1); size(first(Quad.wallSources(L)), 2)   # 0
 
 ### 6.6 The barrier model
 
-`BarrierModel(L; budget, memoryCapacity = 16, …)` manages a Lagrangian's wall sources for a dual program (developer notes §10, "The barrier model"): a memory of wall directions kept on the host, the sources as combinations of it, and the operations that keep the barrier accurate and of low rank.
-It is optional, a Lagrangian works without one, and it decides nothing by itself: the program calls its operations, in the order of the default loop below or its own.
+A Lagrangian given the option `barrier = BarrierOptions(budget, memoryCapacity = 16, …)` (or `setBarrier!(L, options)` later) holds a barrier model that manages its wall sources for a dual program (developer notes §10, "The barrier model"): a memory of wall directions kept on the host, the sources as combinations of it, and the operations that keep the barrier accurate and of low rank; `barrierModel(L)` returns it.
+It is optional, a Lagrangian works without one, and it decides nothing by itself.
 The barrier's budget is an energy $\mathbf{R}_{\star}$ split in equal shares over the sources, $\mu_{k}^{2} = p_{k}r/\epsilon_{k}$ with $r = \mathbf{R}_{\star}/\sum_{k}p_{k}$ and $\epsilon_{k}$ the unit energy, which is the log barrier's weighting at eigenvector sources; $\mathbf{R}$ is also the gap term and the stopping test, so budget, schedule and stop are one number.
 
-- `recentreWalls!(bm, L, k)` re-anchors the sources to the Ritz vectors of their fields and gives each its share of the budget; `shrinkWalls!(bm, L, ω)` multiplies the budget by `ω`, and `barrierBudget(bm)` returns it. Neither solves.
-- `observeWall!(bm, L, k)` takes the wall direction of a failed definite check into the memory and adds it as a source, with magnitude zero until `recentreWalls!(…; only = :new)` gives it its share once the program's restart has solved for its field.
-- `consolidateWalls!(bm, L, k)` removes fields whose removal moves no point error past `feasTolerance` and neither the gap term nor $\mathbf{R}$ past `gapTolerance`·$\lvert\mathtt{D}\rvert$ (`truncateWalls!`), superposes sources whose fields no constraint can tell apart (`packWalls!`), and compresses a full memory by Rayleigh–Ritz (`consolidateMemory!`); `deflationReport` and `packingReport` say what the first two would do.
-- `observeStep!(bm, L, kPrev, k)` measures the cluster dimension between accepted points; `barrierReport(bm, L)` gathers the diagnostics, and a warning with a diagnosis is raised as the sources approach the memory's size.
+**The alert and the update.**
+A solve alerts the program that its slot has stepped past the wall by its label (`definiteness(L, k) === :violated`, from the direct solve's count at zero or conjugate gradients' negative curvature), and a definite check by `:violated` past the wall or `:singular` at it.
+Nothing happens by itself: on an alert, the program may call `updateBarrier!(L, k)`, the update mechanism, which
+
+1. runs the minimal eigenpair routine at slot $k$ (unless its last check gave the eigenpair);
+2. updates the model from the eigenvector, the wall direction: when the sources' span holds most of it (`coveredFraction`, 0.75) the barrier sees this wall already and the step overshot, so nothing changes; otherwise the direction enters the memory and becomes a source, every share returning to $\mathbf{R}_{\star}/P$ for the new $P = \sum_{k}p_{k}$;
+3. updates, from the new model, the Lagrangian's wall sources and fields at the anchor, the current slot when it is solved and not past the wall (else the first such slot): the decisions that read fields are made there (at `wallCapacity`, the consolidation and the weakest source to replace), and it is solved again with the new source, whose share is set there. The other slots return to `:assembled`.
+
+The program's other operations:
+
+- `recentreWalls!(L, k)` re-anchors the sources to the Ritz vectors of their fields and gives each its share of the budget; `shrinkWalls!(L, ω)` multiplies the budget by `ω`, and `barrierBudget(L)` returns it. Neither solves.
+- `consolidateWalls!(L, k)` removes fields whose removal moves no point error past `feasTolerance` and neither the gap term nor $\mathbf{R}$ past `gapTolerance`·$\lvert\mathtt{D}\rvert$ (`truncateWalls!`), superposes sources whose fields no constraint can tell apart (`packWalls!`), and compresses a full memory by Rayleigh–Ritz (`consolidateMemory!`); `deflationReport` and `packingReport` say what the first two would do.
+- `observeWall!(L, k; direction)` is the update's second step alone, for a direction of the program's choosing; `observeStep!(L, kPrev, k)` measures the cluster dimension between accepted points; `barrierReport(L)` gathers the diagnostics, and a warning with a diagnosis is raised as the sources approach the memory's size.
 - `wallRitz(L, k)` and `wallRitzVectors(L, k)` give the Ritz pairs of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the span of the fields from inner products alone, and the warm start of the next definite check.
 
 ```julia
@@ -749,59 +759,66 @@ sw, vw = collect(1.0:8.0), 19.0
 Lw = Quad.Lagrangian(Quad.Quadratic(8; lowRank = Quad.LowRank(sw, -vw)),
                      Quad.DiagonalFamily(zeros(8), fill(0.5, 8), ones(8);
                                          label = :equality);
-                     multipliers = [1.0], wallCapacity = 3)
-bm = Quad.BarrierModel(Lw; budget = 1e-2, memoryCapacity = 5)
-Quad.setMultipliers!(Lw, 2, [-0.5, 0.0])     # a trial point past the wall
-Quad.assemble!(Lw, 2)
-Quad.definiteCheck!(Lw, 2).λ < 0             # true: the check fails
-Quad.observeWall!(bm, Lw, 2).appended        # true: the direction, and a source
-Quad.wallSources(Lw)[2]                      # [0.0]: no share before its field
-Quad.assemble!(Lw, 1); Quad.solve!(Lw, 1)    # the program's restart, at λ = 1
-Quad.recentreWalls!(bm, Lw, 1; only = :new)  # its share of R⋆
-Quad.certificates(Lw, 1).energy ≈ 1e-2       # true: R = R⋆
+                     multipliers = [1.0], wallCapacity = 3,
+                     barrier = Quad.BarrierOptions(budget = 1e-2,
+                                                   memoryCapacity = 5))
+Quad.assemble!(Lw, 1); Quad.solve!(Lw, 1)    # the current point, inside
+Quad.setMultipliers!(Lw, 2, [-0.5, 0.0])     # a trial step past the wall
+Quad.assemble!(Lw, 2); Quad.solve!(Lw, 2)
+Quad.definiteness(Lw, 2)                     # :violated: the alert
+update = Quad.updateBarrier!(Lw, 2)          # the program's call
+update.wall, update.covered, update.anchor   # (true, false, 1)
+Quad.certificates(Lw, 1).energy ≈ 1e-2       # true: R = R⋆, at the current point
+Quad.updateBarrier!(Lw, 2).covered           # true: the barrier sees it now
 Quad.definiteCheck!(Lw, 1)
-Quad.consolidateWalls!(bm, Lw, 1).truncation.tail   # 0: nothing to drop
-Quad.recentreWalls!(bm, Lw, 1)               # Ritz re-anchoring, equal shares
-Quad.shrinkWalls!(bm, Lw, 0.5)               # magnitudes only, no solve
-Quad.barrierBudget(bm)                       # 0.005
+Quad.consolidateWalls!(Lw, 1).truncation.tail   # 0: nothing to drop
+Quad.recentreWalls!(Lw, 1)                   # Ritz re-anchoring, equal shares
+Quad.shrinkWalls!(Lw, 0.5)                   # magnitudes only, no solve
+Quad.barrierBudget(Lw)                       # 0.005
 Quad.certificates(Lw, 1).energy ≈ 0.005      # true
-Quad.barrierReport(bm, Lw).diagnosis         # :ok
+Quad.barrierReport(Lw).diagnosis             # :ok
 θ, C, residuals = Quad.wallRitz(Lw, 1)       # A_λ on the fields' span
 θ                                            # [1.0]: the field is an eigenvector
 Quad.recombineWallSources!(Lw, fill(-1.0, 1, 1))   # W ← −W: S unchanged
 Quad.certificates(Lw, 1).energy ≈ 0.005      # true
 ```
 
-The default loop, in outline (the inner minimization and the restart are the program's; developer notes §10):
+A dual program's loop, in outline (the inner minimization and the restart are the program's; developer notes §10):
 
 ```julia
-# bm = Quad.BarrierModel(L; budget = R0)
+# L = Quad.Lagrangian(…; wallCapacity,
+#                     barrier = Quad.BarrierOptions(budget = R0))
 # k = Quad.currentEvalSlot(L)
 # while true
-#     k = innerMinimize!(L, bm, k)         # Newton at frozen sources and
-#                                          # magnitudes; observeStep! at each
-#                                          # acceptance
+#     k = innerMinimize!(L, k)   # Newton at frozen sources and magnitudes;
+#                                # a trial past the wall (:violated) is
+#                                # refused and the step backtracks; after
+#                                # the line search, Quad.updateBarrier! at
+#                                # the last trial past the wall decides at
+#                                # k and solves it again when it adds a
+#                                # source; Quad.observeStep! at acceptances
 #     Quad.definiteCheck!(L, k; warmStart = Quad.wallRitzVectors(L, k))
 #     if Quad.definiteness(L, k) in (:violated, :singular)
-#         Quad.observeWall!(bm, L, k)      # the memory and a new source
-#         k = restart!(L, k)               # back to the last verified point
-#         Quad.recentreWalls!(bm, L, k; only = :new)
-#         continue
-#     end
-#     Quad.consolidateWalls!(bm, L, k)     # truncate, pack; the memory
-#     Quad.recentreWalls!(bm, L, k)        # equal shares, the indicators
-#     Quad.barrierBudget(bm) <= εgap * abs(Quad.certificates(L, k).rawDual) &&
+#         Quad.updateBarrier!(L, k)  # from this check's eigenpair; k past
+#         continue                   # the wall: restart from a verified
+#     end                            # point and Quad.recentreWalls!(L, k;
+#                                    # only = :new) there
+#     Quad.consolidateWalls!(L, k)   # truncate, pack; the memory
+#     Quad.recentreWalls!(L, k)      # equal shares, the indicators
+#     Quad.barrierBudget(L) <= εgap * abs(Quad.certificates(L, k).rawDual) &&
 #         break
-#     Quad.shrinkWalls!(bm, L, ω)
+#     Quad.shrinkWalls!(L, ω)
 # end
 ```
 
+- **!** The alert is a label, and the update is the program's call: no solve or check updates the barrier by itself. `updateBarrier!` solves the current slot again when it adds a source (`update.anchor`): an optimizer reads that point's certificates, gradient and Hessian again then, and restarts its step there.
+- **!** Update at the last trial past the wall, once the line search has ended, not at the full step: a full Newton step far from the wall lands far past it, where the bottom eigenvector says little about the wall the step crossed, and updating there replaces sources without progress (developer notes §10, "The default loop").
 - **!** Re-centre and shrink between inner solves only. Weights that follow the multipliers are no barrier (equal shares make it the constant $rK$) or no longer convex (shares proportional to energy).
 - **!** `recentreWalls!`, `truncateWalls!` and `packWalls!` change the barrier without a solve: the slot stays solved, but its certificates change (and read `:recombined`, §6.5); compute them again. Read the bracket of an inner optimum before them, not after.
 - **!** Do not merge sources by adding them. Two sources with parallel fields double the moment along their common direction when added; `truncateWalls!` merges those, and `packWalls!` adds only sources whose fields no constraint sees together.
 - **!** A pack is exact to first order on coupled problems, and exactly on decoupled blocks; packs are re-examined at every consolidation and dissolved at their blind spot, a crash direction in the span of their constituents but orthogonal to the pack, which brings the constituents back as sources whose fields the next solve takes.
 - **!** The cluster dimension depends on the steps: near an inner optimum it reads 1. Read it at barrier reductions, representative updates and crashes.
-- **!** The memory lives on the host and holds `memoryCapacity` columns of length $n$ (26 GB at $n = 10^{8}$ in ComplexF64 for 16 columns, half that with `memoryType = ComplexF32`). Only `observeWall!` and `consolidateMemory!` touch it, the latter streaming it to the device at a product per column; nothing per step does.
+- **!** The memory lives on the host and holds `memoryCapacity` columns of length $n$ (26 GB at $n = 10^{8}$ in ComplexF64 for 16 columns, half that with `memoryType = ComplexF32`). Only `observeWall!` and `consolidateMemory!` touch it, the latter streaming it to the device at a product per column; nothing per step does. When the sources and the packs' constituents alone fill it, packs forget their constituents, largest first (`frozen` in the update's result): they keep their shares but can no longer be dissolved.
 - **!** Changes made to the sources without the model (`addWallSource!`, `removeWallSource!`, `recombineWallSources!`) are adopted at its next operation, as single sources: packs and the cluster test's history are reset.
 - **!** The warning prints Pataki's bound for the current aggregated dual as context; the model never caps the sources by it.
 
@@ -1093,7 +1110,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallGrams`, `slotCrossGram` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
-| `BarrierModel`, `BarrierReport`, `recentreWalls!`, `shrinkWalls!`, `barrierBudget`, `observeWall!`, `consolidateWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
+| `BarrierOptions`, `BarrierModel`, `BarrierReport`, `setBarrier!`, `barrierModel`, `updateBarrier!`, `recentreWalls!`, `shrinkWalls!`, `barrierBudget`, `observeWall!`, `consolidateWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
 | `TwoPathDavidson`, `ShiftInvertDavidson`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
