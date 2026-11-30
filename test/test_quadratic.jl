@@ -288,15 +288,25 @@ end
     @test_throws DimensionMismatch hPair(q, lift(B.to(zeros(T, 5))))
 end
 
+# The units of ε Σ|terms| within which the tests hold a pairwise sum of n
+# terms against BigFloat (developer notes §9). Base halves a sum until its
+# leaves hold at most 1024 terms and adds each leaf in sequence; under
+# --check-bounds=yes, as Pkg.test runs, LLVM does not vectorize the leaves,
+# and on terms of one sign their errors walk to about m/(8√n) units rms for
+# leaves of m terms (2 at n = 1025, measured). The bound is eight times that,
+# and never below 4.
+leafLength(n::Integer)::Integer = n <= 1024 ? n : leafLength(cld(n, 2))
+sumUnits(n::Integer)::Real = max(4, leafLength(n) / sqrt(n))
+
 @testset "lazy sums: pairwise on the host, one reduction on the device \
           ($(B.name))" for B in BACKENDS
     # `_sumOf` reduces a broadcast without forming it (developer notes §9): on
     # the host a vector pairwise, as Base reduces an array, and a matrix
     # column by column, each column pairwise; on a device in one reduction.
-    # Against the sum in BigFloat its error stays within a few units of
-    # ε Σ|terms|, as a pairwise sum's does (a sequential sum of the n × K
+    # Against the sum in BigFloat its error stays within `sumUnits(n)` units
+    # of ε Σ|terms|, as a pairwise sum's does (a sequential sum of the n × K
     # entries would be off by about √(nK)/6 units, 100 at the largest size
-    # here). An empty broadcast sums to zero.
+    # here, against 4 allowed). An empty broadcast sums to zero.
     rng = Xoshiro(23)
     energy(d, y) = d * abs2(y)
     centred(d, b, o, τ) = d * abs2(b - o * τ)
@@ -313,7 +323,7 @@ end
             scale = sum(abs, terms; init = big(0.0))
             value = Quadratics._sumOf(f, map(B.to, arguments)...)
             @test value isa RealT
-            @test abs(value - exact) <= 4 * eps(RealT) * scale
+            @test abs(value - exact) <= sumUnits(n) * eps(RealT) * scale
         end
     end
 end
@@ -322,9 +332,9 @@ end
           broadcast ($(B.name))" for B in BACKENDS
     # The device's inner product and the iterative methods' column sums
     # reduce their broadcast (on a device without forming it on Julia 1.12
-    # and later, developer notes §9): against BigFloat, within a few units of
-    # ε Σ|terms| per column; the host's column sums are those of the formed
-    # array, bit for bit.
+    # and later, developer notes §9): against BigFloat, within `sumUnits(n)`
+    # units of ε Σ|terms| per column; the host's column sums are those of the
+    # formed array, bit for bit.
     rng = Xoshiro(24)
     for T in (Float64, Float32, ComplexF64), (n, c) in ((1, 1), (1025, 3),
                                                        (10^5, 5))
@@ -338,14 +348,14 @@ end
             for j in 1:c
                 terms = f.(big.(X[:, j]), big.(Y[:, j]))
                 @test abs(values[j] - sum(terms)) <=
-                      4 * eps(RealT) * sum(abs, terms)
+                      sumUnits(n) * eps(RealT) * sum(abs, terms)
             end
             B.name == "CPU" && @test values == vec(sum(f.(X, Y); dims = 1))
         end
         value = innerProduct(Xd, Yd)
         exact = sum(conj.(big.(X)) .* big.(Y))
         @test abs(value - exact) <=
-              4 * eps(RealT) * sum(abs, conj.(big.(X)) .* big.(Y))
+              sumUnits(n * c) * eps(RealT) * sum(abs, conj.(big.(X)) .* big.(Y))
     end
     if B.name != "CPU" && VERSION >= v"1.12"
         n = 10^5

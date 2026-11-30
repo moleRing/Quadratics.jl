@@ -9,12 +9,20 @@
 # =============================================================================
 
 # R(ϑ) − σ by MINRES preconditioned with the rule's preconditioner at (ϑ, σ),
-# to the tolerance and iterations of a DirectSolve.
+# to the tolerance and iterations of a DirectSolve, or of the border of a
+# ShiftInvertDavidson's coupled system (src/rules/shiftInvert.jl).
 function _krylovRuleSolve(rule::RulePart, ϑ, σ::Real,
                           method::DirectSolve)::_KrylovRuleSolve
-    return _KrylovRuleSolve(rule, ϑ, σ, rulePreconditioner(rule, ϑ, σ),
-                            method.ruleTolerance, method.ruleIterations,
-                            Ref(0), Ref(true))
+    return _krylovRuleSolve(rule, ϑ, σ, rulePreconditioner(rule, ϑ, σ),
+                            method.ruleTolerance, method.ruleIterations)
+end
+
+function _krylovRuleSolve(rule::RulePart, ϑ, σ::Real, preconditioner,
+                          tolerance::Real,
+                          maxIterations::Integer)::_KrylovRuleSolve
+    return _KrylovRuleSolve(rule, ϑ, σ, preconditioner, Float64(tolerance),
+                            Int(maxIterations), Ref(0), Ref(true), Ref(0),
+                            Ref(0))
 end
 
 function LinearAlgebra.ldiv!(Y::AbstractVecOrMat, F::_KrylovRuleSolve,
@@ -25,6 +33,8 @@ function LinearAlgebra.ldiv!(Y::AbstractVecOrMat, F::_KrylovRuleSolve,
                                      F.maxIterations)
     F.iterations[] = max(F.iterations[], iterations)
     F.converged[] &= converged
+    F.iterationSum[] += iterations
+    F.products[] += iterations * size(_asMatrix(X), 2)
     return Y
 end
 
@@ -139,8 +149,8 @@ end
 # on it (developer notes §11).
 function _scaleRuleRows!(scaling::AbstractVector, q::Quadratic)::AbstractVector
     q.rules === nothing && return scaling
-    scale = maximum(term -> real(eltype(scaling))(ruleNormBound(term.rule,
-                                                                term.ϑ)),
+    RealT, like = real(eltype(scaling)), _typedPrototype(q)
+    scale = maximum(term -> RealT(_ruleNormBound(term.rule, term.ϑ, like)),
                     q.rules)
     value = scale > 0 ? inv(sqrt(scale)) : one(real(eltype(scaling)))
     foreach(term -> fill!(view(scaling, blockRange(q.layout, term.block)),

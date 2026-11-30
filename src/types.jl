@@ -241,7 +241,10 @@ R(ϑ). The built-in ones are [`DiagonalParameter`](@ref) and
 [`PortParameter`](@ref). A parameter of another kind (a new closure pattern)
 implements [`parameterSize`](@ref), [`absorbsPorts`](@ref),
 [`absorb!`](@ref) and [`combineParameters!`](@ref), with `copy` and
-`Adapt.adapt_structure`, and its rule implements [`applyRule!`](@ref).
+`Adapt.adapt_structure`, and optionally [`parameterArrays`](@ref), which say
+where it lives; its rule implements [`applyRule!`](@ref). A quadratic copies
+it in its own element type, and the operations take the device and element
+type of their estimates and buffers from the quadratic.
 """
 abstract type RuleParameter end
 
@@ -442,6 +445,13 @@ struct RuleReport
     checks::Vector{NamedTuple{(:name, :value, :threshold, :passed, :detail),
                               Tuple{Symbol, Float64, Float64, Bool, String}}}
     passed::Bool
+end
+
+# A rule with its factorization withheld, by which checkRule tests the
+# MINRES route (src/rules/conformance.jl): the same products, ports,
+# preconditioner and bounds, no factorization.
+struct _WithoutFactorization{R<:RulePart} <: RulePart
+    rule::R
 end
 
 """
@@ -1012,7 +1022,15 @@ struct TwoPathDavidson <: EigenMethod
     restartSize::Int
     paths::Symbol
     couplingCorrection::Bool
+    # The root of the Rayleigh functional: Newton's resolution, its steps (with
+    # the bisection's) and its steps with the package's bottom eigenvector
+    # deflated; near the pole, the package's bisection tolerance for the
+    # lower bound on λ_min(Q) Newton starts from, and its margin below it.
     newtonTolerance::Float64
+    newtonSteps::Int
+    deflatedNewtonSteps::Int
+    packageTolerance::Float64
+    poleMargin::Float64
     smallDiagonal::Float64
     coreTolerance::Float64
     pointwise::PointwiseFactorization
@@ -1020,12 +1038,15 @@ struct TwoPathDavidson <: EigenMethod
                              blockSize::Integer, basisSize::Integer,
                              restartSize::Integer, paths::Symbol,
                              couplingCorrection::Bool,
-                             newtonTolerance::Real, smallDiagonal::Real,
-                             coreTolerance::Real,
+                             newtonTolerance::Real, newtonSteps::Integer,
+                             deflatedNewtonSteps::Integer,
+                             packageTolerance::Real, poleMargin::Real,
+                             smallDiagonal::Real, coreTolerance::Real,
                              pointwise::PointwiseFactorization
                              )::TwoPathDavidson
         _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
-                          smallDiagonal, coreTolerance)
+                          newtonSteps, deflatedNewtonSteps, packageTolerance,
+                          poleMargin, smallDiagonal, coreTolerance)
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         1 <= restartSize < basisSize || throw(ArgumentError(
             "need 1 ≤ restartSize < basisSize; got $restartSize and " *
@@ -1036,8 +1057,90 @@ struct TwoPathDavidson <: EigenMethod
             "paths must be :both, :reduced or :blockwise; got :$paths"))
         return new(tolerance, maxIterations, blockSize, basisSize,
                    restartSize, paths, couplingCorrection, newtonTolerance,
-                   smallDiagonal, coreTolerance, pointwise)
+                   newtonSteps, deflatedNewtonSteps, packageTolerance,
+                   poleMargin, smallDiagonal, coreTolerance, pointwise)
     end
+end
+
+# The options of the shift-and-invert Davidson method: Davidson on full
+# vectors, its directions from inexact solves with A − σ through the coupled
+# system of the direct methods. Constructor, defaults and documentation:
+# src/rules/shiftInvert.jl.
+struct ShiftInvertDavidson <: EigenMethod
+    tolerance::Float64
+    maxIterations::Int
+    blockSize::Int
+    basisSize::Int
+    restartSize::Int
+    # MINRES on a rule block without a factorization: the expansions' solves
+    # (m iterations, or fewer at innerTolerance) and the border's at each
+    # shift.
+    innerIterations::Int
+    innerTolerance::Float64
+    borderIterations::Int
+    borderTolerance::Float64
+    # The shift policy: σ = θ₁ − margin, margin = gapFraction·(θ₂ − θ₁)
+    # once the lowest Ritz pair is resolved (‖r‖ ≤ resolution·(θ₂ − θ₁)) and
+    # ‖r‖ before, floored at minimumMargin·max(|θ₁|, d_max); a new shift once
+    # the estimated contraction |θ₁ − σ|/(θ₂ − σ) exceeds reshift.
+    gapFraction::Float64
+    resolution::Float64
+    reshift::Float64
+    minimumMargin::Float64
+    smallDiagonal::Float64
+    coreTolerance::Float64
+    pointwise::PointwiseFactorization
+    # The method that starts it, its vector the start of the basis (nothing:
+    # a cold start).
+    startMethod::Union{Nothing, EigenMethod}
+    function ShiftInvertDavidson(tolerance::Real, maxIterations::Integer,
+                                 blockSize::Integer, basisSize::Integer,
+                                 restartSize::Integer,
+                                 innerIterations::Integer,
+                                 innerTolerance::Real,
+                                 borderIterations::Integer,
+                                 borderTolerance::Real, gapFraction::Real,
+                                 resolution::Real, reshift::Real,
+                                 minimumMargin::Real,
+                                 smallDiagonal::Real, coreTolerance::Real,
+                                 pointwise::PointwiseFactorization,
+                                 startMethod::Union{Nothing, EigenMethod}
+                                 )::ShiftInvertDavidson
+        _checkNonnegative(; tolerance, maxIterations, innerTolerance,
+                          borderTolerance, resolution, reshift,
+                          minimumMargin, smallDiagonal, coreTolerance)
+        blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
+        innerIterations >= 1 && borderIterations >= 1 || throw(ArgumentError(
+            "innerIterations and borderIterations must be at least 1"))
+        1 <= restartSize < basisSize || throw(ArgumentError(
+            "need 1 ≤ restartSize < basisSize; got $restartSize and " *
+            "$basisSize"))
+        basisSize >= blockSize + 1 || throw(ArgumentError(
+            "basisSize must be at least blockSize + 1"))
+        gapFraction > 0 || throw(ArgumentError(
+            "gapFraction must be positive; got $gapFraction"))
+        return new(tolerance, maxIterations, blockSize, basisSize,
+                   restartSize, innerIterations, innerTolerance,
+                   borderIterations, borderTolerance, gapFraction,
+                   resolution, reshift, minimumMargin, smallDiagonal,
+                   coreTolerance, pointwise, startMethod)
+    end
+end
+
+# Internal: the work of one call of ShiftInvertDavidson, for its `products`
+# and `details` (src/rules/shiftInvert.jl).
+mutable struct _ShiftInvertCost
+    products::Int
+    shifts::Int
+    factorizations::Int
+    counts::Int
+    innerIterations::Int
+    borderIterations::Int
+    ruleProducts::Int
+    portProducts::Int
+    startIterations::Int
+    startProducts::Int
+    _ShiftInvertCost() = new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 end
 
 # The options of the definite check by inertia counts alone. Constructor,
@@ -1074,8 +1177,11 @@ certificates:
   below what the products resolve); or `:maxIterations`. For `InertiaCount`,
   the classification: `:definite`, `:singular` or `:notConcave`.
 - `iterations`: counts of bisection, accelerated or not (direct), shift
-  updates (iterative), or counts (`InertiaCount`).
-- `products`: products of A with a single vector.
+  updates (preconditioned Lanczos), outer iterations (the Davidson
+  methods), or counts (`InertiaCount`).
+- `products`: products of A with a single vector; for
+  `ShiftInvertDavidson` also the products with a rule block (one per column)
+  of its MINRES solves and of the error checks of its rule solves.
 - `negativeCount`: the number of negative eigenvalues of A (direct only;
   `InertiaCount`: those below −singularTolerance·d_max), otherwise `nothing`.
 - `factorizationError` and `coreRank`: as in [`SolveResult`](@ref).
@@ -1086,7 +1192,13 @@ certificates:
   `PreconditionedLanczos`: below, the shift of the confirming run, under
   which it found no eigenvalue (−Inf without a confirmed fixed point); above,
   λ, a Rayleigh quotient. `InertiaCount`: ±singularTolerance·d_max, as its
-  counts place λ_min.
+  counts place λ_min. `ShiftInvertDavidson`: above, λ; below, the count
+  that closed it when every rule has a factorization (or there are none),
+  −Inf otherwise.
+- `details`: a method's counts of its own work, which certify nothing (an
+  empty NamedTuple for most methods). `ShiftInvertDavidson`: `shifts`,
+  `factorizations`, `counts`, `innerIterations`, `borderIterations`,
+  `ruleProducts` and `portProducts`.
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
@@ -1099,6 +1211,7 @@ struct EigenResult{TR, TW, TB}
     factorizationError::Float64
     coreRank::Union{Int, Nothing}
     bracket::Tuple{TB, TB}
+    details::NamedTuple
 end
 
 # Internal: the direct methods' compressed structure and bordered systems.
@@ -1228,7 +1341,9 @@ end
 # Internal: R(ϑ) − σ solved by preconditioned MINRES to a relative tolerance,
 # in place of a rule's factorization in the coupled systems
 # (src/rules/iterative.jl): it solves (`ldiv!`) but does not count. It keeps
-# the most iterations a solve took and whether every solve met the tolerance.
+# the most iterations a solve took and whether every solve met the tolerance,
+# and for the cost measures the iterations summed over its solves and the
+# products with R(ϑ) they took (one per column per iteration).
 struct _KrylovRuleSolve{R, P, M, RealT}
     rule::R
     ϑ::P
@@ -1238,6 +1353,8 @@ struct _KrylovRuleSolve{R, P, M, RealT}
     maxIterations::Int
     iterations::Base.RefValue{Int}
     converged::Base.RefValue{Bool}
+    iterationSum::Base.RefValue{Int}
+    products::Base.RefValue{Int}
 end
 
 # What every right-hand side of a direct solve shares, at σ = 0 (src/solve.jl):
@@ -1425,6 +1542,10 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     const Ŷ::M
     const wall::V
     hasWall::Bool
+    # The wall direction holds the last one found by a check or a solve of
+    # this slot, at any multipliers: the Davidson methods' default start
+    # (definiteCheck!, src/qcqp/evalSlots.jl). New multipliers keep it.
+    hasLastWall::Bool
     stationary::Union{Nothing, SolveResult}
     fields::Union{Nothing, SolveResult}
     check::Union{Nothing, EigenResult}
@@ -1491,38 +1612,86 @@ end
     DualCertificates
 
 The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
-([`certificates`](@ref)), in the notation of the developer notes, §1:
+([`certificates`](@ref)), in the notation of the developer notes, §1, where
+"Rounding and residuals" derives the bounds:
 
-- `dual`: the dual value D(λ) = q_λ(x⊛), the Lagrangian's stationary value.
-- `energy`: the wall-source energy R = Σₖ μₖ² Re(ŵₖᴴŷₖ).
-- `penalizedDual`: D̆ = D + R.
-- `shor`: the Shor value P̆ = pair(q₀, x⊛, Y), with Y = Ŷ diag(μ).
+- `dual`: the bound on D(λ) = max q_λ that the slot certifies, `rawDual +
+  dualCorrection + dualRounding`: D(λ) = q_λ(x̃) + rᴴA_λ⁻¹r exactly for the
+  computed x̃ and its error r = b − A_λx̃, and rᴴA_λ⁻¹r ≤ ‖r‖²/λ_lower, with
+  λ_lower the lower end of the slot's last definite check's bracket. `Inf`
+  without a positive λ_lower (no definite check, or one that bounds λ_min
+  only above), unless r = 0.
+- `rawDual`: q_λ(x̃), the stationary value: a lower bound on D(λ), off by
+  rᴴA_λ⁻¹r, second order in r; the value a dual program minimizes.
+- `dualCorrection`: ‖r‖²/λ_lower, with r computed in the factored form.
+- `dualRounding`: `roundingUnits`·ε·`dualScale`, the allowance for the
+  rounding of q_λ(x̃) and of the parts it is assembled from.
+- `dualScale`: the sum of the magnitudes of the terms of q₀(x̃) and of each
+  |λ_f|R_f(x̃) and |ν_f|Q_f(x̃), so that the rounding of the dual's
+  evaluation and assembly is a small multiple of ε·`dualScale`;
+  `dualScale/|rawDual|` is the cancellation in the dual.
+- `refined`: whether `dualCorrection`, `displacement`, `energy` and
+  `energyError` come from the refinement (`certificates(…; refine =
+  true)`): the residuals in twice the working precision and one more solve.
+- `energy`: the wall-source energy R = Σₖ μₖ² ŵₖᴴA⁻¹ŵₖ, as Σₖ μₖ²
+  Re(ŵₖᴴŷₖ), first order in the fields' errors rₖ = ŵₖ − Aŷₖ; refined, each
+  source in the form whose bound is the smaller, that one or the
+  second-order 2Re(ŵₖᴴŷₖ) − ŷₖᴴAŷₖ, below ŵₖᴴA⁻¹ŵₖ by rₖᴴA⁻¹rₖ.
+- `penalizedDual`: D̆ = q_λ(x̃) + R, from the raw dual.
+- `shor`: the Shor value P̆ = pair(q₀, x̃, Y), with Y = Ŷ diag(μ).
 - `gap`: the gap term λᵀe = Σ_f (λ_f g_f + ν_f g_{F+f}), g the gradient.
 - `pointErrors`: ‖e‖∞, the largest point error of the underlying constraints
   of every family.
 - `defect`: |D̆ − P̆ − λᵀe − 2R|, the defect of the identity
   D̆ − P̆ = λᵀe + 2R, zero to the accuracy of the solve: a check for free.
+- `displacement`: ‖r‖/λ_lower ≥ ‖x⊛ − x̃‖, how far the computed point can be
+  from the stationary point (`Inf` as for `dual`).
+- `fieldDisplacement`: maxₖ μₖ‖rₖ‖/λ_lower ≥ maxₖ ‖yₖ − ỹₖ‖, the same for
+  the fields Y = Ŷ diag(μ), with rₖ = ŵₖ − A_λŷₖ (0 without wall sources).
+- `gradientError`: a bound on the error of every entry of the gradient
+  (`gradient!`) from the displacements: for a constraint q (a representative
+  or a fold) on the family's rows, 2(‖b_q‖ + ‖A_q‖‖x̃‖)δ + ‖A_q‖δ² +
+  Σₖ (2‖A_q‖‖ỹₖ‖δₖ + ‖A_q‖δₖ²), δ and δₖ the displacements, ‖A_q‖ its
+  `normBound` and ‖b_q‖ its `linearTerm`'s norm (bounded part by part);
+  first order in the residuals. `Inf` without finite displacements.
+- `energyError`: a bound on |R − `energy`|, Σₖ μₖ²‖rₖ‖/λ_lower; refined,
+  with rₖ in twice the working precision and ‖rₖ‖²/λ_lower for the sources
+  in the second-order form.
 - `definiteness`: the slot's label, `:unverified`, `:violated`, `:verified`
   or `:singular`.
 - `inCone`: every active inequality multiplier is nonnegative.
 - `certified`: the label is `:verified` and the multipliers are in the cone,
-  so D(λ) is a certified bound (for valid representatives and folds, which
-  nothing checks); otherwise it is the stationary value only.
+  so `dual` bounds the primal (for valid representatives and folds, which
+  nothing checks); otherwise no bound is certified.
 - `status`, `residual`, `factorizationError`, `coreRank`: the solve's: the
   first status that is not `:converged` (the stationary point's first), the
   larger residual and factorization error.
 - `stationary`, `fields`: the two `SolveResult`s (`fields` is `nothing`
   without wall sources); `definiteCheck`: the slot's last `EigenResult`, or
   `nothing`.
+
+The bounds are certified to rounding (CLAUDE.md): λ_lower is the check's
+and the residuals are computed in working precision, so near the wall the
+floor of `dualCorrection`, the displacements and the error bounds is set by
+the residuals' own rounding, not by the solve (developer notes §1).
 """
 struct DualCertificates{R<:Real}
     dual::R
+    rawDual::R
+    dualCorrection::R
+    dualRounding::R
+    dualScale::R
+    refined::Bool
     energy::R
     penalizedDual::R
     shor::R
     gap::R
     pointErrors::R
     defect::R
+    displacement::R
+    fieldDisplacement::R
+    gradientError::R
+    energyError::R
     definiteness::Symbol
     inCone::Bool
     certified::Bool

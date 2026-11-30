@@ -2,7 +2,7 @@
 
 The first steps of the plan "Rule blocks coupled to the package's parts" (discussions of 2026-11-24 and 2026-11-25) are built and documented in the developer notes, §11: the interface with its traits, rule terms in quadratics, ports on pointwise couplings, the closure check, the elimination solve with the generalized bordered system and its Haynsworth count, MINRES in place of a missing factorization, the two-path Davidson method, the reference rules, the conformance kit, and the Lagrangian with rule families.
 This file keeps the rest of the plan, and what building the first steps turned up, until each item is built; its decisions then move into §11 and the item leaves this file.
-The review of 2026-11-28 found more on the rules, kept with its other findings in `docs/plans/review.md`: a rule with a parameter of its own does not run yet, `TwoPathDavidson`'s restart in deflated mode can drop the Ritz vector, the rule's norm is estimated again at every call site, and rule products allocate.
+The review of 2026-11-28 found more on the rules, kept with its other findings in `docs/plans/review.md`: the rule's norm is estimated again at every call site (now `certificates` too, for its scale, where a rule gives no bound), and rule products allocate; a rule with a parameter of its own, and `TwoPathDavidson`'s restart in deflated mode, were fixed on 2026-11-29 (developer notes §11).
 
 ## Certificates without a factorization
 
@@ -10,7 +10,7 @@ Products cannot show that nothing lies below a Rayleigh quotient, so a rule know
 The plan's four routes, in its order:
 
 - **The filtered one-sided certificate**, built 2026-11-26 without a preconditioner (`filteredCertificate`, developer notes §11). What remains:
-  - **A preconditioned filter.** On $\mathbf{A}\mathbf{M}^{-1}$, self-adjoint in the $\mathbf{M}^{-1}$ inner product, the filter's degree would follow $\sqrt{\kappa}$ of the preconditioned spectrum rather than of $\mathbf{A}$'s; but Kuczyński and Woźniakowski's bound needs a start uniform in that inner product, $\mathbf{M}^{1/2}\mathbf{g}$, which `ldiv!` alone cannot give, and a Gaussian start in the plain inner product weakens the bound by a factor tied to $\operatorname{cond}(\mathbf{M})$.
+  - **A preconditioned filter.** On $\mathbf{A}\mathbf{M}^{-1}$, self-adjoint in the $\mathbf{M}^{-1}$ inner product, the filter's degree would follow $\sqrt{\kappa}$ of the preconditioned spectrum rather than of $\mathbf{A}$'s; but Kuczyński and Woźniakowski's bound needs a start uniform in that inner product, $\mathbf{M}^{1/2}\mathbf{g}$, which `ldiv!` alone cannot give, and a Gaussian start in the plain inner product weakens the bound by a factor tied to $\mathrm{cond}(\mathbf{M})$.
   - **The label.** The certificate is probabilistic: on a Lagrangian's slot it needs a label of its own (`:verifiedProbably`?) or a field beside `:verified`, the group's decision; today it is a separate call with its own report and labels nothing.
 - **The capped count**, the **Frobenius budget** and **propagation** of a certificate from one multiplier point to nearby ones (Weyl, with the change of $\mathbf{A}_{\boldsymbol{\lambda}}$ bounded through the rules' norm bounds): as in the plan, after the filtered certificate, whose machinery they share.
 - The filtered certificate needs no trusted norm: its filter exceeds its threshold on all of $(-\infty, 0]$ whatever its interval, so a wrong `upper` makes it inconclusive, never false. The capped count, the budget and propagation do trust `portNormBound` and `operatorNormBound`, which an estimate (power iteration, with its safety factor) must never replace; a rule's author supplies them (the norm of $\mathbf{G}_{0}$ from the symbol of its circulant embedding is not planned: dropped 2026-11-26, below).
@@ -34,6 +34,16 @@ The plan's four routes, in its order:
 - **The energy split of the coupled bordered system** for the Lagrangian's Hessian (§10): with rule parts the direct method takes the solve-based form (`:solve`), which can lose digits along dominant factored directions where the energy split does not; the split needs the rule block's energy $\mathbf{x}^{\dagger}(\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma)\mathbf{x}$ from the rule's solves, and its cancellation report.
 - **Counts from factorizations that perturb pivots.** Today they solve but give no count; a recount with a stricter pivot threshold, or the filtered certificate above, would give one.
 - **A cluster at the bottom of the package in `TwoPathDavidson`.** The root near the package's pole is bracketed and the pole itself deflated (§11, built 2026-11-26), one eigenvector deep: a package whose bottom eigenvalues cluster (λ₂(Q) next to λ₁(Q)) needs a block of them deflated, and until then hands over to Lanczos.
+
+## Shift-and-invert Davidson: what is left
+
+Built 2026-11-28 from the group's plan of that day (`ShiftInvertDavidson`, developer notes §11, "Shift-and-invert Davidson", with the measurements and the plan's decision); left:
+
+- **Prune or keep** (the group's call of 2026-11-29: kept until it meets real problems, a candidate for pruning; `TwoPathDavidson` stays the products-only method). The test that decides is the factored regime on a real problem: two factorizations against `DirectEigen`'s 4 to 25 on the toy, where the two-path method certifies nothing, with the augmented system's sparse factorization of §12. If it does not hold there, the method goes, with its measurements kept in the notes as LOBPCG's are in §7.
+- **Across a dual loop.** The previous wall direction as the start, and the shift's factorization (or border) kept while the multipliers move by less than a fraction of the gap: §12's lazy refactorization, which the counts here guard; to measure with the dual policies.
+- **The start's tolerance** is relative to $\lVert\mathbf{A}\rVert$, loose for graded spectra (at $10^{-4}$ graded instances took up to 21 factorizations, at $10^{-6}$ every instance two); a tolerance relative to the bottom of the spectrum, or a start that stops once the lowest pair is resolved, would follow the spectrum rather than the norm.
+- **On a GPU**: MINRES makes seven transfers per iteration (the review), and the inner effort pays them; fused reductions of its column dots would cut them (`gpuCounts.jl`, developer notes §9).
+- **Clusters at the bottom of A** (not of the package): one direction per step, the cluster's members resolved by Rayleigh–Ritz; a block expansion if a cluster is slow.
 
 ## Experiments
 

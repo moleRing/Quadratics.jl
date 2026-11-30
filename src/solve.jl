@@ -456,6 +456,14 @@ InertiaCount(T::Type{<:Number} = Float64;
              pointwise = PointwiseFactorization())::InertiaCount =
     InertiaCount(singularTolerance, smallDiagonal, coreTolerance, pointwise)
 
+# The result of a method without counts of its own beyond its fields: the
+# details empty.
+EigenResult(λ, w, residual::Real, status::Symbol, iterations::Integer,
+            products::Integer, negativeCount, factorizationError::Real,
+            coreRank, bracket::Tuple)::EigenResult =
+    EigenResult(λ, w, residual, status, iterations, products, negativeCount,
+                factorizationError, coreRank, bracket, NamedTuple())
+
 function Base.show(io::IO, result::SolveResult)::Nothing
     print(io, "SolveResult(status = :", result.status, ", residual = ",
           result.residual, ", iterations = ", result.iterations,
@@ -486,6 +494,7 @@ function Base.show(io::IO, result::EigenResult)::Nothing
         print(io, ", negativeCount = ", result.negativeCount)
     iszero(result.factorizationError) ||
         print(io, ", factorizationError = ", result.factorizationError)
+    isempty(result.details) || print(io, ", details = ", result.details)
     print(io, ")")
 end
 
@@ -1561,7 +1570,8 @@ _withSolution(r::SolveResult, X)::SolveResult =
                 r.coreRank)
 _withEigenvector(r::EigenResult, w)::EigenResult =
     EigenResult(r.λ, w, r.residual, r.status, r.iterations, r.products,
-                r.negativeCount, r.factorizationError, r.coreRank, r.bracket)
+                r.negativeCount, r.factorizationError, r.coreRank, r.bracket,
+                r.details)
 
 # =============================================================================
 # Shared helpers (GPU safe)

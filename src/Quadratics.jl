@@ -57,6 +57,7 @@ include("solve.jl")
 include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
 include("rules/davidson.jl")        # the two-path Davidson method,
+include("rules/shiftInvert.jl")     # shift-and-invert Davidson,
 include("rules/conformance.jl")     # and the conformance kit
 include("certificate.jl")            # the filtered one-sided certificate
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
@@ -86,8 +87,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 # portCount, applyPort! and applyPortAdjoint! for a PortRule; optional, by
 # traits: rulePreconditioner, ruleFactorization with ruleInertia and
 # perturbedPivots, the norm bounds), the parameter's protocol (parameterSize,
-# absorbsPorts, absorb!, combineParameters!), the reference rules, and the
-# structured errors.
+# absorbsPorts, absorb!, combineParameters!; optional: parameterArrays), the
+# reference rules, and the structured errors.
 #   the interface                                         src/rules/interface.jl
 #   DenseRule, DensePortRule                              src/rules/reference.jl
 @compat public RulePart, OperatorRule, PortRule, RuleParameter
@@ -96,7 +97,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
                ruleFactorization, ruleInertia, perturbedPivots, backwardError,
                operatorNormBound, operatorDiagonal, portNormBound,
                ruleNormBound, ruleWitnesses, portDiagonal, portColumnNorms
-@compat public parameterSize, absorbsPorts, absorb!, combineParameters!
+@compat public parameterSize, absorbsPorts, absorb!, combineParameters!,
+               parameterArrays
 @compat public DenseRule, DensePortRule, RuleCouplingError,
                RuleUnsupportedError
 #   checkRule, RuleReport (the conformance kit)         src/rules/conformance.jl
@@ -125,7 +127,8 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
 @compat public DirectSolve, ConjugateGradient, DirectEigen,
                PreconditionedLanczos, InertiaCount, PointwiseFactorization
 #   TwoPathDavidson (with rule parts)                      src/rules/davidson.jl
-@compat public TwoPathDavidson
+#   ShiftInvertDavidson (any quadratic)                 src/rules/shiftInvert.jl
+@compat public TwoPathDavidson, ShiftInvertDavidson
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (λ_f R_f + ν_f Q_f) of an objective and

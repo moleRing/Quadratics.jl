@@ -4,7 +4,7 @@
 
 """
     checkRule(rule, ϑ; σ = 0, T = nothing, rng = Xoshiro(0), tolerance,
-              denseLimit = 300, ϑ₂ = nothing) -> RuleReport
+              denseLimit = 300, ϑ₂ = nothing, like = nothing) -> RuleReport
 
 Check a rule at the parameter `ϑ` (and the shift σ where a method takes
 one) against references built from its own products, and return a
@@ -44,28 +44,40 @@ bit-identity harness (developer notes §11). The checks:
   the rule's factorization and with it withheld (MINRES), and its minimal
   eigenvalue by [`TwoPathDavidson`](@ref) (and the counts at shifts across
   the spectrum, with a factorization), against the dense quadratic.
+- `:shiftInvertEigen` (m ≤ `denseLimit`): its minimal eigenvalue by
+  [`ShiftInvertDavidson`](@ref), whose solves eliminate into the rule's
+  reduced parameter and take MINRES with the rule's preconditioner there
+  (and with a factorization, exact solves and a bracket that must hold the
+  dense λ_min).
 
-`T` is the element type of the coupled quadratic (by default promoted from
-the rule's and the parameter's); give it for a complex rule with a real
-parameter. The kit converts the built-in parameters to T, as a quadratic
-converts its rule terms' (a Float64 parameter of a Double64 rule is checked
-in Double64); a parameter of another kind is checked as it is, so one that
-rounds to a coarser type than T fails `:linear` and `:absorb`, as it would
-lose those digits in the solves.
+The checks run on the device of `like`, an array there, by default that of
+the parameter's arrays ([`parameterArrays`](@ref)), and on the host for a
+parameter that declares none. `T` is the element type of the checks and the
+coupled quadratic (by default promoted from the rule's, the parameter's and
+`like`'s); give it for a complex rule with a real parameter. The kit converts
+the built-in parameters to T, as a quadratic converts its rule terms' (a
+Float64 parameter of a Double64 rule is checked in Double64); a parameter of
+another kind is checked as it is, so one that rounds to a coarser type than
+T fails `:linear` and `:absorb`, as it would lose those digits in the
+solves.
 """
 function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
                    rng::AbstractRNG = Xoshiro(0), tolerance = nothing,
-                   denseLimit::Integer = 300, ϑ₂ = nothing)::RuleReport
-    like = _parameterArray(ϑ)
-    like === nothing && throw(ArgumentError(
-        "checkRule needs a parameter with arrays (on the rule's device)"))
+                   denseLimit::Integer = 300, ϑ₂ = nothing,
+                   like = nothing)::RuleReport
+    # The device: `like`'s, or the parameter's, or the host.
+    like = something(like, _parameterArray(ϑ), Some(nothing))
     T = something(T, float(promote_type(_ruleEltype(rule),
                                         _parameterEltype(ϑ),
-                                        eltype(like))))
+                                        like === nothing ? Bool :
+                                                           eltype(like))))
+    like = something(like, Vector{T}())
     RealT = real(T)
     tolerance = something(tolerance, 1e4 * eps(RealT))
     ϑ = _parameterAs(T, ϑ, like)
     ϑ₂ === nothing || (ϑ₂ = _parameterAs(T, ϑ₂, like))
+    # The norm estimates of a parameter of one's own take the device and T.
+    probe = similar(like, T, 0)
     m = parameterSize(ϑ)
     checks = NamedTuple{(:name, :value, :threshold, :passed, :detail),
                         Tuple{Symbol, Float64, Float64, Bool, String}}[]
@@ -76,7 +88,7 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
                        detail = detail))
     apply(parameter, X) = _applied(applyRule!, similar(X), rule, parameter, X)
     random(k) = _randomBlock(rng, like, T, m, k)
-    bound = RealT(ruleNormBound(rule, ϑ))
+    bound = RealT(_ruleNormBound(rule, ϑ, probe))
     dense = m <= denseLimit ? _denseOperator(X -> apply(ϑ, X), like, T, m) :
                               nothing
     normR = dense === nothing ? bound : RealT(opnorm(Hermitian(
@@ -97,7 +109,7 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
         combined = combineParameters!(copy(ϑ), [α, β], [ϑ, ϑ₂])
         expected = α .* apply(ϑ, X) .+ β .* apply(ϑ₂, X)
         record(:linear, norm(apply(combined, X) .- expected) /
-                        (max(normR, RealT(ruleNormBound(rule, ϑ₂))) *
+                        (max(normR, RealT(_ruleNormBound(rule, ϑ₂, probe))) *
                          norm(X) * (abs(α) + abs(β))), tolerance)
     end
     r = portCount(rule)
@@ -124,7 +136,7 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
         for j in 2:r
             LX = _portProduct(rule, j, X, false)
             LᴴY = _portProduct(rule, j, Y, true)
-            normL = RealT(_portNorm(rule, ϑ, j))
+            normL = RealT(_portNorm(rule, ϑ, j, probe))
             worst = max(worst, abs(sum(conj.(LX) .* Y) -
                                    sum(conj.(X) .* LᴴY)) /
                                (max(normL, floatmin(RealT)) * norm(X) *
@@ -159,7 +171,8 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
         estimated = rule isa OperatorRule ?
                     operatorNormBound(rule) === nothing :
                     rule isa PortRule ? any(j -> portNormBound(rule, j) ===
-                                                 nothing, 2:r) : true
+                                                 nothing, 2:r) :
+                    _genericNormBound(rule, ϑ)
         record(:normBound, normR > bound * (1 + 10 * eps(RealT)) ?
                            (normR - bound) / normR : zero(RealT),
                estimated ? RealT(Inf) : tolerance,
@@ -313,21 +326,57 @@ function _checkCoupled!(record, guarded, rule::RulePart, ϑ, ::Type{T}, dense,
                "shifts with a count other than the dense one, of " *
                "$(length(shifts))")
     end)
-    guarded(:coupledEigen, 1e-7, () -> begin
+    eigen = _eigenCheckTolerances(RealT)
+    guarded(:coupledEigen, eigen.threshold, () -> begin
         check = definiteCheck(withheld; method = TwoPathDavidson(
-            T; tolerance = 1e-9))
+            T; tolerance = eigen.tolerance))
         record(:coupledEigen, abs(check.λ - values[1]) /
-                              max(abs(values[1]), scale), 1e-7,
+                              max(abs(values[1]), scale), eigen.threshold,
                "TwoPathDavidson against the dense λ_min")
+    end)
+    # Shift-and-invert Davidson: the elimination with MINRES on the rule
+    # block at its reduced parameter (the rule's preconditioner there, the
+    # border and the coupled solve at shifts below λ_min), and with a
+    # factorization exact, its bracket certified by counts.
+    guarded(:shiftInvertEigen, eigen.threshold, () -> begin
+        method = ShiftInvertDavidson(T; tolerance = eigen.tolerance)
+        worst = zero(RealT)
+        detail = "ShiftInvertDavidson against the dense λ_min"
+        for route in (hasRuleFactorization(rule) ? (withheld, q) :
+                                                   (withheld,))
+            check = definiteCheck(route; method)
+            worst = max(worst, abs(check.λ - values[1]) /
+                               max(abs(values[1]), scale))
+            lower, upper = check.bracket
+            # A counted bracket must hold λ_min, to the rounding of the
+            # counts, of the Rayleigh quotient at its upper end and of the
+            # dense reference (in Float64).
+            slack = 1e3 * max(eps(RealT), eps(Float64)) * scale
+            isfinite(lower) &&
+                !(lower <= values[1] + slack && upper >= values[1] - slack) &&
+                (worst = RealT(Inf);
+                 detail *= "; the counted bracket misses it")
+        end
+        record(:shiftInvertEigen, worst, eigen.threshold,
+               detail * (hasRuleFactorization(rule) ?
+                         " (by MINRES and factored)" : " (by MINRES)"))
     end)
     return nothing
 end
 
-# A rule with its factorization withheld: the same products, ports,
-# preconditioner and bounds, no factorization (the MINRES route).
-struct _WithoutFactorization{R<:RulePart} <: RulePart
-    rule::R
+# The eigenvalue checks' precision constants: the methods' tolerance (on
+# ‖Aw − λw‖/‖A‖) and the threshold on |λ − λ_min|/max(|λ_min|, ‖R‖), 10⁻⁹
+# and 10⁻⁷ where the working type resolves them, and otherwise (Float32) the
+# methods' default tolerance ε^(2/3) and a hundred times it: a method cannot
+# converge below its type's resolution.
+function _eigenCheckTolerances(::Type{RealT})::NamedTuple where {RealT}
+    resolvable = Float64(eps(RealT))^(2 / 3)
+    return (tolerance = max(1e-9, resolvable),
+            threshold = max(1e-7, 100 * resolvable))
 end
+
+# A rule with its factorization withheld forwards everything else to its
+# rule.
 applyRule!(Y, wrapper::_WithoutFactorization, ϑ, X)::AbstractVecOrMat =
     applyRule!(Y, wrapper.rule, ϑ, X)
 portCount(wrapper::_WithoutFactorization)::Int = portCount(wrapper.rule)
@@ -340,6 +389,8 @@ rulePreconditioner(wrapper::_WithoutFactorization, ϑ, σ)::Any =
     rulePreconditioner(wrapper.rule, ϑ, σ)
 ruleNormBound(wrapper::_WithoutFactorization, ϑ)::Real =
     ruleNormBound(wrapper.rule, ϑ)
+_ruleNormBound(wrapper::_WithoutFactorization, ϑ, like)::Real =
+    _ruleNormBound(wrapper.rule, ϑ, like)
 portNormBound(wrapper::_WithoutFactorization,
               j::Integer)::Union{Nothing, Real} =
     portNormBound(wrapper.rule, j)

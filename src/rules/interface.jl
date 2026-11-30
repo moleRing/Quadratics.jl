@@ -240,12 +240,13 @@ A bound on ‖R(ϑ)‖₂ from the rule's bounds: |w|·‖R₀‖ + max|dᵢ| fo
 [`OperatorRule`](@ref), maxᵢ‖ϑᵢ‖₂ · Σⱼ‖Lⱼ‖² for a [`PortRule`](@ref), with
 the norms of R₀ and Lⱼ estimated by products where the rule gives no bound
 (an estimate then, not a bound). A rule with a parameter of its own may
-define it; otherwise the norm is estimated from products.
+define it; otherwise the norm is estimated from products: by the operations
+of a quadratic on its device and in its element type, and called here on
+the device of the parameter's arrays ([`parameterArrays`](@ref)), in complex
+arithmetic (a parameter that declares none throws).
 """
 function ruleNormBound(rule::RulePart, ϑ)::Real
-    return _powerEstimate(X -> _applied(applyRule!, similar(X), rule, ϑ, X),
-                          _parameterArray(ϑ), parameterSize(ϑ),
-                          _parameterReal(ϑ))
+    return _estimatedRuleNorm(rule, ϑ, nothing)
 end
 
 function ruleNormBound(rule::OperatorRule, ϑ)::Real
@@ -320,6 +321,23 @@ The size m of the block a rule parameter acts on.
 """
 parameterSize(ϑ::DiagonalParameter)::Int = length(ϑ.d)
 parameterSize(ϑ::PortParameter)::Int = size(ϑ.blocks, 1)
+
+"""
+    parameterArrays(ϑ)
+
+The arrays of a rule parameter, as a tuple (or any collection of arrays):
+where it lives and what it brings to a quadratic's element type. A
+quadratic's parts meet on one device, and the arrays say on which a
+parameter is; a quadratic whose only arrays are its parameters' lives where
+they do; and the norm estimate ([`ruleNormBound`](@ref)) and
+[`checkRule`](@ref), given the parameter alone, work on their device.
+Optional for a parameter of one's own: empty by default, and the device and
+element type then come from the quadratic (or `checkRule`'s `like`). The
+built-in parameters give `(ϑ.d,)` and `(ϑ.blocks,)`.
+"""
+parameterArrays(ϑ)::Any = ()
+parameterArrays(ϑ::DiagonalParameter)::Tuple = (ϑ.d,)
+parameterArrays(ϑ::PortParameter)::Tuple = (ϑ.blocks,)
 
 """
     absorbsPorts(ϑ, ports)
@@ -478,8 +496,9 @@ end
 
 # The parameter converted to the quadratic's element type T (real(T) for a
 # diagonal, T for port blocks), as a copy on the device of `like` (that of
-# the parameter when nothing). A parameter of another kind is copied as it
-# is.
+# the parameter when nothing). A parameter of another kind is copied in its
+# own element type, and moved to the device of `like` (by its
+# `adapt_structure`) when its arrays say it lives elsewhere.
 function _parameterAs(::Type{T}, ϑ::DiagonalParameter,
                       like)::DiagonalParameter where {T}
     d = _copyAs(real(T), ϑ.d, like)
@@ -495,22 +514,27 @@ function _parameterAs(::Type{T}, ϑ::PortParameter,
     return PortParameter{T, typeof(blocks)}(blocks)
 end
 
-(_parameterAs(::Type{T}, ϑ, like)::Any) where {T} = copy(ϑ)
+function _parameterAs(::Type{T}, ϑ, like)::Any where {T}
+    array = _parameterArray(ϑ)
+    (like === nothing || array === nothing || _sameDevice(like, array)) &&
+        return copy(ϑ)
+    return copy(adapt(_adaptorOf(like), ϑ))
+end
 
 # Whether terms with the rules a and b on one block may combine in a sum:
 # the same object, or rules equal by `==` (the reference rules compare their
 # matrices, so that copies made by adapting terms one by one combine).
 _sameRule(a::RulePart, b::RulePart)::Bool = a === b || a == b
 
-# The element type a parameter brings to a quadratic's promotion, and one of
-# its arrays (which says where it lives).
+# The element type a parameter brings to a quadratic's promotion (that of
+# its arrays for a parameter of one's own: neutral, Bool, without them), and
+# its first array, which says where it lives (nothing without arrays).
 _parameterEltype(ϑ::DiagonalParameter)::Type = typeof(ϑ.weight)
 _parameterEltype(ϑ::PortParameter)::Type = eltype(ϑ.blocks)
-_parameterEltype(ϑ)::Type = Bool
-_parameterArray(ϑ::DiagonalParameter)::AbstractArray = ϑ.d
-_parameterArray(ϑ::PortParameter)::AbstractArray = ϑ.blocks
+_parameterEltype(ϑ)::Type =
+    mapreduce(eltype, promote_type, parameterArrays(ϑ); init = Bool)
 function _parameterArray(ϑ)::Union{Nothing, AbstractArray}
-    arrays = _collectArrays!(AbstractArray[], ϑ)
+    arrays = _collectArrays!(AbstractArray[], parameterArrays(ϑ))
     return isempty(arrays) ? nothing : first(arrays)
 end
 # Whether the parameter is real (so that its rule maps real vectors to real
@@ -518,6 +542,53 @@ end
 _parameterReal(ϑ::DiagonalParameter)::Bool = true
 _parameterReal(ϑ::PortParameter)::Bool = eltype(ϑ.blocks) <: Real
 _parameterReal(ϑ)::Bool = false
+
+# The vectors of a norm estimate of a rule at the parameter ϑ, as an array
+# whose device and element type they take and whether they are real: for a
+# built-in parameter its array, real when it is (as the quadratic converted
+# it); for a parameter of one's own those of `like`, an array of the
+# quadratic, and without one the device of its arrays, complex (which any
+# rule can take). `caller` names the operation in the error for a parameter
+# with neither.
+_estimateLike(ϑ::Union{DiagonalParameter, PortParameter}, like,
+              caller::String)::Tuple =
+    (_parameterArray(ϑ), _parameterReal(ϑ))
+function _estimateLike(ϑ, like, caller::String)::Tuple
+    like === nothing || return like, eltype(like) <: Real
+    array = _parameterArray(ϑ)
+    array === nothing && throw(ArgumentError(
+        "$caller: the norm of a rule at a parameter of its own " *
+        "($(nameof(typeof(ϑ)))) is estimated on the device of the " *
+        "parameter's arrays, which it does not declare: declare them " *
+        "(parameterArrays), or define ruleNormBound for the rule (in a " *
+        "quadratic, the estimate runs on the quadratic's device)"))
+    return array, false
+end
+
+# The power estimate of ‖R(ϑ)‖₂, on vectors like `like` for a parameter of
+# one's own (`_estimateLike`).
+function _estimatedRuleNorm(rule::RulePart, ϑ, like)::Real
+    probe, isReal = _estimateLike(ϑ, like, "ruleNormBound")
+    return _powerEstimate(X -> _applied(applyRule!, similar(X), rule, ϑ, X),
+                          probe, parameterSize(ϑ), isReal)
+end
+
+# ‖R(ϑ)‖₂ beside a quadratic: `ruleNormBound(rule, ϑ)`, except that its
+# generic estimate runs on vectors like `like`, an array of the quadratic
+# (developer notes §11). The method that applies is found by its positional
+# arguments: a rule's own `ruleNormBound(rule::MyRule, ϑ)` is called as it
+# is. (A keyword `like` on ruleNormBound would bypass such a method: a call
+# with a keyword goes to the most specific method that takes keywords.)
+function _ruleNormBound(rule::RulePart, ϑ, like)::Real
+    _genericNormBound(rule, ϑ) || return ruleNormBound(rule, ϑ)
+    return _estimatedRuleNorm(rule, ϑ, like)
+end
+
+# Whether `ruleNormBound(rule, ϑ)` is the generic estimate from products,
+# rather than a bound of the rule's (or of a built-in kind's).
+_genericNormBound(rule::RulePart, ϑ)::Bool =
+    which(ruleNormBound, Tuple{typeof(rule), typeof(ϑ)}) ===
+    which(ruleNormBound, Tuple{RulePart, Any})
 
 # The element type a rule brings to a quadratic's promotion: that of its
 # arrays for the references, neutral (Bool) for any other rule, whose
@@ -528,14 +599,8 @@ _ruleEltype(term::RuleTerm)::Type =
 
 # The arrays of a rule term (its parameter's) for the device checks.
 _collectArrays!(arrays::Vector{AbstractArray},
-                ϑ::DiagonalParameter)::Vector{AbstractArray} =
-    push!(arrays, ϑ.d)
-_collectArrays!(arrays::Vector{AbstractArray},
-                ϑ::PortParameter)::Vector{AbstractArray} =
-    push!(arrays, ϑ.blocks)
-_collectArrays!(arrays::Vector{AbstractArray},
                 term::RuleTerm)::Vector{AbstractArray} =
-    _collectArrays!(arrays, term.ϑ)
+    _collectArrays!(arrays, parameterArrays(term.ϑ))
 
 # Wⱼ = Σₗ ϑⱼₗ ∘ Zₗ, the pointwise combination of the ports' values that port
 # j receives, into W.
@@ -565,14 +630,16 @@ end
 
 # ‖Lⱼ‖₂ of port j of any rule with ports (the port functions are all that
 # is asked, not the abstract type): its bound, or an estimate from products
-# with LⱼᴴLⱼ, on vectors like the parameter's.
-function _portNorm(rule::RulePart, ϑ, j::Integer)::Real
+# with LⱼᴴLⱼ, on vectors like the parameter's (like `like`, an array of the
+# quadratic, for a parameter of one's own; `_estimateLike`).
+function _portNorm(rule::RulePart, ϑ, j::Integer, like = nothing)::Real
     bound = portNormBound(rule, j)
     bound === nothing || return bound
+    probe, isReal = _estimateLike(ϑ, like, "the norm of port $j")
     return sqrt(_powerEstimate(
         X -> _applied(applyPortAdjoint!, similar(X), rule, j,
                       _applied(applyPort!, similar(X), rule, j, X)),
-        _parameterArray(ϑ), parameterSize(ϑ), _parameterReal(ϑ)))
+        probe, parameterSize(ϑ), isReal))
 end
 
 # An estimate of the largest |eigenvalue| of a Hermitian operator `apply` on

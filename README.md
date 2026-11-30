@@ -15,7 +15,7 @@ objective = Quad.Quadratic(3; lowRank = Quad.LowRank([3.0, 5.0, 7.0], -8.0))
 binary = Quad.DiagonalFamily(zeros(3), fill(0.5, 3), ones(3); label = :equality)
 L = Quad.Lagrangian(objective, binary; multipliers = [1.0])
 Quad.assemble!(L, 1); Quad.solve!(L, 1); Quad.definiteCheck!(L, 1)
-Quad.certificates(L, 1)                    # D(λ), R, the Shor value, λᵀe, ‖e‖∞, …
+Quad.certificates(L, 1)                    # the certified D(λ), R, λᵀe, ‖e‖∞, …
 ```
 
 The manual (`docs/manual.md`) describes the interface, and the developer notes
@@ -103,7 +103,7 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 runs the default tier: every operation on plain arrays and on JLArrays (a
 CPU-hosted GPU array, with scalar indexing disabled), in Float64, ComplexF64
 and Double64, against dense, closed-form and high-precision references, and
-every example of the manual. It takes about 50 minutes with two
+every example of the manual. It takes about 80 minutes with two
 threads, mostly compilation. `QUADRATICS_EXTENDED=true` adds the extended
 tier (every element type in every battery, and the full precision grids),
 which CI runs nightly. Where the Julia package server is unreachable,

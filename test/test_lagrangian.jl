@@ -176,15 +176,16 @@ end
         foreach(L -> addWallSource!(L, B.to(Float32.(randn(Xoshiro(1), n)))),
                 (L64, L32))
         c64, c32 = solved!(L64, 1), solved!(L32, 1)
+        # Exact data: bit for bit.
         @test all(name -> isequal(getfield(c64, name), getfield(c32, name)),
-                  (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors,
-                   :defect))   # exact data: bit for bit
+                  (:dual, :rawDual, :dualScale, :energy, :penalizedDual,
+                   :shor, :gap, :pointErrors, :defect))
         # One family alone, or a tuple, is the vector of one.
         for families in (native, (native,))
             @test isequal(solved!(Lagrangian(B.to(objective), families;
-                                             multipliers = [1.0]), 1).dual,
+                                             multipliers = [1.0]), 1).rawDual,
                           solved!(Lagrangian(B.to(objective), [native];
-                                             multipliers = [1.0]), 1).dual)
+                                             multipliers = [1.0]), 1).rawDual)
         end
     end
 
@@ -213,7 +214,7 @@ end
         @test c.status === :converged &&
               c.definiteness === :verified &&
               c.certified
-        @test c.defect <= 1e3 * eps(Float32) * (abs(c.dual) + abs(c.shor))
+        @test c.defect <= 1e3 * eps(Float32) * (abs(c.rawDual) + abs(c.shor))
     end
 end
 
@@ -405,7 +406,7 @@ end
     addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.25)
     F = length(families)
     reference = solved!(L, 1)
-    tolerance(c) = 1e3 * eps(real(T)) * (abs(c.dual) + abs(c.energy) + 1)
+    tolerance(c) = 1e3 * eps(real(T)) * (abs(c.rawDual) + abs(c.energy) + 1)
     # A sub-selection: family 3 has λ = 0 and an inactive Q (skipped), the
     # scalar constraint 6 is skipped, 2 and 4 fold.
     compress!(L; families = [2, 3, 4, 6])
@@ -423,7 +424,7 @@ end
     # copied into the other evaluation slots
     @test multipliers(L, 2) == m
     folded = solved!(L, 1)
-    @test abs(folded.dual - reference.dual) <= tolerance(reference)
+    @test abs(folded.rawDual - reference.rawDual) <= tolerance(reference)
     @test abs(folded.penalizedDual - reference.penalizedDual) <=
           tolerance(reference)
     # Every family, then again: the second fold scales Q by ν (= 1) and adds λR
@@ -464,11 +465,11 @@ end
     addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.3)
     addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.1)
     c = solved!(L, 1)
-    scale = abs(c.dual) + abs(c.shor) + abs(c.gap) + abs(c.energy)
+    scale = abs(c.rawDual) + abs(c.shor) + abs(c.gap) + abs(c.energy)
     @test c.defect <= 1e3 * eps(real(T)) * scale
     @test c.penalizedDual - c.shor - c.gap -
           2c.energy ≈ 0 atol = 1e3 * eps(real(T)) * scale
-    @test c.energy > 0 && c.penalizedDual == c.dual + c.energy
+    @test c.energy > 0 && c.penalizedDual == c.rawDual + c.energy
     # g_f = rᵀe_f and g_{F+f} = r_Qᵀe_f for the built-in structures.
     g = gradient!(zeros(real(T), 12), L, 1)
     rQ = Dict(1 => 1.5 .* r[1], 3 => 0.2 .* r[3])
@@ -498,6 +499,86 @@ end
                         f));
                 dims = 2)),
         1:6)
+end
+
+@testset "certificates: [rawDual, dual] brackets D(λ), and the residual \
+          bounds hold ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # D(λ) = q(x̃) + rᴴA⁻¹r for any x̃ (developer notes §1, "Rounding and
+    # residuals"): the raw dual lies below D(λ) and the certified one above,
+    # and the displacements of x̃ and of the fields and the bounds on the
+    # gradient and on R hold, against BigFloat from the stored parts. Near
+    # the wall (λ = 10⁻⁴) conjugate gradients end with a small normwise
+    # residual and a raw dual below D(λ) by much more than rounding.
+    rng = Xoshiro(311)
+    n = 24
+    s = Float64.(rand(rng, 1:200, n))
+    v = sum(s) / 2 + 1 // 2
+    RealT = real(T)
+    for λ in (1.0, 1e-4), method in (DirectSolve(T), ConjugateGradient(T))
+        objective, family = subsetSumObjective(T, s, v), binaryFamily(T, n)
+        L = Lagrangian(B.to(objective), family; multipliers = [λ],
+                       wallCapacity = 1)
+        setMultipliers!(L, 1, [λ, 0.0])
+        ŵ = rnd(rng, T, n)
+        addWallSource!(L, B.to(ŵ); μ = 0.1)
+        assemble!(L, 1)
+        solve!(L, 1; method)
+        # Without a check nothing bounds λ_min below: no finite bound.
+        unchecked = certificates(L, 1)
+        @test !unchecked.certified && isinf(unchecked.dual) &&
+              isinf(unchecked.displacement) && isfinite(unchecked.rawDual)
+        definiteCheck!(L, 1; method = DirectEigen(T))
+        c = certificates(L, 1)
+        @test c.certified
+        @test c.dual == c.rawDual + c.dualCorrection + c.dualRounding
+        @test certificates(L, 1; roundingUnits = 0).dual ==
+              c.rawDual + c.dualCorrection
+        # The exact D(λ), x⊛, the field and R from the stored parts.
+        q = quadratic(L, 1)
+        A, rhs = exactSystem(q)
+        constant = real(homogeneousMatrix(bigCopy(q))[1, 1])
+        xExact = A \ rhs
+        D = constant + real(dot(rhs, xExact))
+        # μ as stored, squared exactly (0.1² is not 0.01 in Float64).
+        μ = big(only(wallSources(L)[2]))
+        ŵunit = big.(ŵ) / norm(big.(ŵ))
+        yExact = μ * (A \ ŵunit)
+        RExact = μ^2 * real(dot(ŵunit, A \ ŵunit))
+        x, Ŷ = moments(L, 1)
+        @test c.rawDual <= D + c.dualRounding && D <= c.dual
+        @test norm(big.(Array(x)) - xExact) <= c.displacement
+        @test norm(μ * big.(Array(Ŷ)[:, 1]) - yExact) <= c.fieldDisplacement
+        @test abs(c.energy - RExact) <=
+              c.energyError + 1e3 * eps(RealT) * RExact
+        # The gradient's one entry (the family is not folded), exactly.
+        g = gradient!(zeros(RealT, 2), L, 1)
+        gExact = real(pair(bigCopy(L.representatives[1]), xExact,
+                           reshape(yExact, :, 1)))
+        @test abs(g[1] - gExact) <=
+              c.gradientError + 1e3 * eps(RealT) * (abs(gExact) + 1)
+        # The rounding allowance covers the raw dual's own rounding, from
+        # the parts: q₀(x̃) + λ R(x̃) in BigFloat at the computed x̃.
+        xBig = big.(Array(x))
+        exactAtX = evaluate(bigCopy(objective), xBig) +
+                   λ * evaluate(bigCopy(L.representatives[1]), xBig)
+        @test abs(c.rawDual - exactAtX) <= c.dualRounding
+        # The correction is tight where it matters: when the raw dual is off
+        # by much more than rounding, within a factor of 4.
+        gap = D - exactAtX
+        gap > 1e-6 * abs(D) && @test c.dualCorrection <= 4 * gap
+        # Refined (the residual in twice the working precision and one more
+        # solve): never looser, and still a bound.
+        r = certificates(L, 1; refine = true)
+        @test r.refined && !c.refined
+        @test r.dualCorrection <= c.dualCorrection &&
+              r.displacement <= c.displacement
+        @test D <= r.dual && norm(big.(Array(x)) - xExact) <= r.displacement
+        @test r.rawDual == c.rawDual
+        # The energy refined: each source in the form with the smaller bound,
+        # within it.
+        @test abs(r.energy - RExact) <=
+              r.energyError + 1e3 * eps(RealT) * RExact
+    end
 end
 
 # =============================================================================
@@ -1608,14 +1689,15 @@ end
     setWallMagnitudes!(L, [0.05, 0.4, 0.2])
     fresh = solved!(build([0.05, 0.4, 0.2], sources), 1)
     after = certificates(L, 1)
-    for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors)
         @test getfield(after, name) ≈ getfield(fresh, name) rtol =
             1e3 * eps(real(T)) atol = 1e3 * eps(real(T))
     end
     @test after.defect <=
           1e3 *
           eps(real(T)) *
-          (abs(after.dual) + abs(after.shor) + after.energy)
+          (abs(after.rawDual) + abs(after.shor) + after.energy)
     # Removing a source keeps the other columns exactly.
     Ŷ = Array(moments(L, 1)[2])
     removeWallSource!(L, 2)
@@ -1696,11 +1778,12 @@ end
     removeWallSource!(L, 2)
     for (j, k) in enumerate([3, 2, 2])
         embedded, original = solved!(E, j), solved!(L, k)
-        for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+        for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                     :pointErrors)
             @test isapprox(getfield(embedded, name), getfield(original, name);
                            rtol = tolerance(T),
                            atol = tolerance(T) *
-                                  (abs(original.dual) + abs(original.shor)))
+                                  (abs(original.rawDual) + abs(original.shor)))
         end
     end
 
@@ -1766,7 +1849,7 @@ end
     @test host.c.defect <=
           1e3 *
           eps(RealT) *
-          (abs(host.c.dual) +
+          (abs(host.c.rawDual) +
            abs(host.c.shor) +
            abs(host.c.gap) +
            host.c.energy)
@@ -1779,11 +1862,12 @@ end
         device = life(q -> adapt(JLArray, q))
         # On the scale of the terms: the gap and the point errors can cancel far
         # below it.
-        scale = abs(host.c.dual) +
+        scale = abs(host.c.rawDual) +
                 abs(host.c.shor) +
                 abs(host.c.gap) +
                 host.c.energy
-        for name in (:dual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+        for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                     :pointErrors)
             @test getfield(device.c, name) ≈
                   getfield(host.c, name) rtol = 1e-12 atol = 1e-12 * scale
         end

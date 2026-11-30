@@ -56,8 +56,9 @@ function _ruleShiftedSystems(q::Quadratic{T}, method,
     onPairs = q.pointwise === nothing ? nothing :
               _groupsOnPairs(q, pairs, workspace)
     normA, scale = normBound(q), _pointwiseNorm(q)
-    ruleScale = maximum(term -> RealT(ruleNormBound(term.rule, term.ϑ)),
-                        q.rules)
+    like = _typedPrototype(q)
+    ruleScale = maximum(term -> RealT(_ruleNormBound(term.rule, term.ϑ,
+                                                     like)), q.rules)
     dMax = max(scale, ruleScale)
     dMax > 0 || (dMax = normA)
     factorizationError = Ref(0.0)
@@ -210,9 +211,8 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
             _krylovRuleSolve(term.rule, ϑ, σ, systems.method)
         # W = [Φᴴ Ξ̃_S, U_x − Φᴴ Ξ̃_S̄ D_S̄⁻¹ Ũ_S̄].
         TW = promote_type(T, TU, eltype(Vpad))
-        W = fill!(_scratch(workspace, (:ruleBorder, r),
-                           _parameterArray(term.ϑ), TW, length(rows), s + p),
-                  0)
+        W = fill!(_scratch(workspace, (:ruleBorder, r), _prototype(q), TW,
+                           length(rows), s + p), 0)
         for (c, j) in zip(columns, ports)
             if s > 0                               # Ξ̃_S on port j
                 P = _smallSetPorts(q.ruleStructure.pixelOf[r], Vpad, c, Shost,
@@ -547,6 +547,7 @@ function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem,
     end
     Rz = _applied(applyRule!, similar(z), term.rule, block.ϑ, z)
     residual = norm(Rz .- σ .* z .- w)
-    scale = ruleNormBound(term.rule, block.ϑ) * norm(z) + norm(w)
+    scale = _ruleNormBound(term.rule, block.ϑ, _typedPrototype(q)) *
+            norm(z) + norm(w)
     return scale > 0 ? Float64(residual / scale) : 0.0
 end

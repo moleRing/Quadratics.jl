@@ -835,6 +835,88 @@ _liftedEnergy(d::Real, b::Number, o::Number, t::Number)::Real =
     d * abs2(b - o * t)
 _couplingTerm(a::Number, ξ::Number, b::Number)::Number = conj(a) * ξ * b
 
+# |U|ᴴ|x| for a factor group, on the host: column by column over the rows the
+# group shares with x, by lazy sums that form neither |U| nor |x| (the scale
+# of the rounding of the measurement Uᴴx, for `_evaluationScale`).
+function _absMeasure(layout::BlockLayout, group,
+                     x::AbstractVector)::Vector{<:Real}
+    U = group.U
+    RealT = real(promote_type(eltype(U), eltype(x)))
+    z = zeros(RealT, size(U, 2))
+    for (rowsU, rowsX) in _sharedRuns(layout, group.support,
+                                      _allBlocks(layout)), j in axes(U, 2)
+        z[j] += RealT(_sumOf(_absTerm, view(U, rowsU, j),
+                             _rowView(x, rowsX)))
+    end
+    return z
+end
+
+# An upper bound on ‖linearTerm(q)‖ = ‖b + Σ_t D_t o_t − Σ_g U_gC_gβ_g‖ that
+# forms no vector of length n, by the triangle inequality: ‖b‖ +
+# Σ_t ‖d_t ∘ o_t‖ + Σ_g ‖U_g‖_F‖C_gβ_g‖ (for the gradient's error bound in
+# the certificates, src/qcqp/evalSlots.jl).
+function _linearTermBound(q::Quadratic)::Real
+    RealT = real(eltype(q))
+    bound = q.b === nothing ? zero(RealT) : RealT(norm(q.b))
+    q.offsets === nothing ||
+        (bound += sum(part -> sqrt(RealT(_sumOf(_productSquare, part.d,
+                                                part.o))), q.offsets))
+    q.lowRank === nothing ||
+        (bound += sum(group -> RealT(norm(group.U)) *
+                               RealT(norm(multiply(group.C, group.β))),
+                      q.lowRank))
+    return bound
+end
+_productSquare(d::Real, o::Number)::Real = abs2(d * o)
+
+# Their magnitudes, the summands of `_evaluationScale`.
+_absDiagonalEnergy(d::Real, x::Number)::Real = abs(d) * abs2(x)
+_absCentredEnergy(d::Real, x::Number, o::Number)::Real = abs(d) * abs2(x - o)
+_absCouplingTerm(a::Number, ξ::Number, b::Number)::Real =
+    abs(a) * abs(ξ) * abs(b)
+
+# The scale of evaluate(q, x): the sum of the magnitudes of the terms it
+# adds, |c| + 2Σ|bᵢ||xᵢ| + Σ|dᵢ||xᵢ − oᵢ|² + 2Σ|ξ||x_r||x_c| over the
+# couplings, for each factor group 2zᵀ|Cζ| + |ζ|ᵀ|C||ζ| with ζ = Uᴴx + β and
+# z = |U|ᴴ|x| + |β| (the scale of ζ's rounding), and ‖R‖Σ‖x_b‖² for the rule
+# parts, with ‖R‖ their norm bound. To first order evaluate's rounding is a
+# small multiple of ε times it, and so is the effect on q(x) of rounding the
+# parts themselves (developer notes §1, "Rounding and residuals").
+function _evaluationScale(q::Quadratic{T},
+                          x::AbstractVector)::real(T) where {T}
+    RealT = real(T)
+    scale = RealT(abs(q.c))
+    q.b === nothing || (scale += 2 * RealT(_sumOf(_absTerm, q.b, x)))
+    if q.offsets !== nothing
+        scale += sum(part -> RealT(_sumOf(_absCentredEnergy, part.d, x,
+                                          part.o)), q.offsets)
+    elseif q.D !== nothing
+        scale += RealT(_sumOf(_absDiagonalEnergy, q.D.diag, x))
+    end
+    if q.couplings !== nothing
+        for (ξ, rows, cols) in _couplingsOn(q)
+            scale += 2 * RealT(_sumOf(_absCouplingTerm, _rowView(x, rows), ξ,
+                                      _rowView(x, cols)))
+        end
+    end
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            ζ = _measure(q.layout, group, x) .+ group.β
+            # On the host: r numbers each.
+            z = _absMeasure(q.layout, group, x) .+ abs.(Array(group.β))
+            scale += 2 * RealT(sum(z .* abs.(Array(multiply(group.C, ζ))))) +
+                     RealT(_sumOf(_absTerm, ζ,
+                                  multiply(abs.(group.C), abs.(ζ))))
+        end
+    end
+    if q.rules !== nothing
+        squares = sum(term -> RealT(sum(abs2, _ruleRows(x, blockRange(
+                          q.layout, term.block)))), q.rules)
+        scale += _rulesNormBound(q) * squares
+    end
+    return scale
+end
+
 # -----------------------------------------------------------------------------
 # Construction: parts, element types, factor groups and couplings
 # -----------------------------------------------------------------------------
@@ -1333,13 +1415,17 @@ _checkLifted(q::Quadratic, F̂::Lifted)::Bool = size(F̂.body, 1) == q.n ||
         "$(size(F̂.body, 1))"))
 
 # An array of the quadratic's, which says where it lives, or nothing when it
-# holds none (it then works with arrays on any device).
+# holds none (it then works with arrays on any device): a rule parameter's
+# only when it declares its arrays (parameterArrays).
 function _deviceArray(q::Quadratic)::Union{Nothing, AbstractArray}
     q.b !== nothing && return q.b
     q.D !== nothing && return q.D.diag
     q.lowRank !== nothing && return first(q.lowRank).U
     q.couplings !== nothing && return first(q.couplings).ξ
-    q.rules !== nothing && return _parameterArray(first(q.rules).ϑ)
+    for term in something(q.rules, ())
+        array = _parameterArray(term.ϑ)
+        array === nothing || return array
+    end
     return nothing
 end
 
@@ -1424,6 +1510,12 @@ function _prototype(q::Quadratic{T})::AbstractArray where {T}
     array = _deviceArray(q)
     return array === nothing ? Vector{T}() : array
 end
+
+# An empty array on the quadratic's device in its element type T (that of
+# `_prototype` can be real(T)): where the operations estimate the norm of a
+# rule at a parameter of its own, which need not say where it lives.
+(_typedPrototype(q::Quadratic{T})::AbstractVector{T}) where {T} =
+    similar(_prototype(q), T, 0)
 
 # -----------------------------------------------------------------------------
 # Factor groups: products by block

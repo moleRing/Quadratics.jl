@@ -18,8 +18,9 @@
 """
     TwoPathDavidson(T = Float64; tolerance, maxIterations, blockSize,
                     basisSize, restartSize, paths, couplingCorrection,
-                    newtonTolerance, smallDiagonal, coreTolerance,
-                    pointwise)
+                    newtonTolerance, newtonSteps, deflatedNewtonSteps,
+                    packageTolerance, poleMargin, smallDiagonal,
+                    coreTolerance, pointwise)
 
 The minimum eigenvalue of A and its eigenvector for a quadratic with rule
 parts, from the rules' products and preconditioners alone (developer notes
@@ -59,24 +60,34 @@ method continue as [`PreconditionedLanczos`](@ref) from its best vector.
 
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
 ‖Aw − λw‖/‖A‖), `maxIterations = 200` (outer iterations), `blockSize = 2`
-(the start, from the warm start's rule rows and random vectors),
-`basisSize = 30` and `restartSize = 4` (restarts keep the lowest Ritz vectors
-of the projected T(θ)), `couplingCorrection = true`, `newtonTolerance = 10ε`
-(relative to max(|σ|, the scale of A's diagonal)), and the options of the
-package's direct solves, `smallDiagonal = √ε`, `coreTolerance = 100ε` and
+(the start, from the warm start's rule rows, the rules' witnesses and random
+vectors), `basisSize = 30` and `restartSize = 4` (restarts keep the lowest
+Ritz vectors of the projected T(θ), bordered when deflated),
+`couplingCorrection = true`; for the root, `newtonTolerance = 10ε`
+(relative to max(|σ|, the scale of A's diagonal)), `newtonSteps = 200` (the
+steps of each search, Newton's and the bisection's) and
+`deflatedNewtonSteps = 100` (Newton's, deflated); near the pole,
+`packageTolerance = 1e-8` (the package's bisection for the lower bound on
+λ_min(Q) that Newton starts from, relative, never below `DirectEigen`'s 4ε
+of the problem's type) and `poleMargin = 1e-6` (the start lies below that
+bound by its bracket's width or by poleMargin·max(|λ_min(Q)|, the scale of
+A's diagonal), whichever is larger); and the options of the package's
+direct solves, `smallDiagonal = √ε`, `coreTolerance = 100ε` and
 `pointwise = PointwiseFactorization()`.
 """
 TwoPathDavidson(T::Type{<:Number} = Float64;
                 tolerance = eps(real(T))^(2 / 3), maxIterations = 200,
                 blockSize = 2, basisSize = 30, restartSize = 4,
                 paths = :both, couplingCorrection = true,
-                newtonTolerance = 10 * eps(real(T)),
-                smallDiagonal = sqrt(eps(real(T))),
+                newtonTolerance = 10 * eps(real(T)), newtonSteps = 200,
+                deflatedNewtonSteps = 100, packageTolerance = 1e-8,
+                poleMargin = 1e-6, smallDiagonal = sqrt(eps(real(T))),
                 coreTolerance = 100 * eps(real(T)),
                 pointwise = PointwiseFactorization())::TwoPathDavidson =
     TwoPathDavidson(tolerance, maxIterations, blockSize, basisSize,
                     restartSize, paths, couplingCorrection, newtonTolerance,
-                    smallDiagonal, coreTolerance, pointwise)
+                    newtonSteps, deflatedNewtonSteps, packageTolerance,
+                    poleMargin, smallDiagonal, coreTolerance, pointwise)
 
 function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                         rng, workspace::Workspace)::EigenResult where {T}
@@ -175,8 +186,12 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                                          Qy, _denseRows(r, side.rules), θ,
                                          workspace; deflation)
         if size(V, 2) + size(directions, 2) > method.basisSize
+            # Deflated, the restart keeps the Ritz vector through the
+            # border (CVᴴq₁, λ_Q) of the projected problem.
+            border = deflation === nothing ? nothing :
+                     (Array(multiply(CV', deflation[1])), deflation[2])
             V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ,
-                                     method.restartSize)
+                                     method.restartSize; border)
         end
         new = _orthonormalize(_projectOut(directions, V))
         if size(new, 2) == 0
@@ -336,7 +351,7 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
     lo, hi = RealT(-Inf), RealT(upper)
     σ = RealT(σ₀)
     left = nothing             # the last point left of the root and the pole
-    for step in 1:200
+    for step in 1:method.newtonSteps
         factor, compressed, σᵦ = _shifted(Qsystems, σ, work)
         system = _solvingSystem(Qsystems, factor, compressed, σᵦ, σ)
         countQ = _inertiaCount(compressed, system)
@@ -392,7 +407,7 @@ function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
     PCV = CV .- multiply(q₁, _onDeviceOf(CV, Matrix(b')))
     work = _subWorkspace(workspace, :deflatedRoot)
     σ = min(RealT(upper), RealT(λQ))
-    for step in 1:100
+    for step in 1:method.deflatedNewtonSteps
         factor, compressed, σᵦ = _shifted(Qdsystems, σ, work)
         system = _solvingSystem(Qdsystems, factor, compressed, σᵦ, σ)
         _inertiaCount(compressed, system) == 0 || return nothing
@@ -455,24 +470,26 @@ function _packageBottom(Qy::Quadratic{T}, method::TwoPathDavidson,
 end
 
 # A start for Newton below λ_min(Q): the lower end of the package's
-# bisection bracket (count 0 there; by its direct method to a relative 10⁻⁸),
-# moved down by the bracket's width and 10⁻⁶ of the scale, since the lower
-# end can lie within rounding of λ_min(Q), where Q − σ is singular to working
-# precision and the solves with it are noise. Not a certificate of anything
-# reported.
+# bisection bracket (count 0 there; by its direct method to the relative
+# `packageTolerance`, never below DirectEigen's default 4ε of the problem's
+# type), moved down by the bracket's width and `poleMargin` of the scale,
+# since the lower end can lie within rounding of λ_min(Q), where Q − σ is
+# singular to working precision and the solves with it are noise. Not a
+# certificate of anything reported.
 function _packageLowerBound(Qy::Quadratic{T}, method::TwoPathDavidson,
                             scale::Real, workspace::Workspace,
                             packageError::Base.RefValue{Float64}
                             )::real(T) where {T}
     RealT = real(T)
     check = definiteCheck(Qy; method = DirectEigen(
-        T; tolerance = max(1e-8, 4 * eps(RealT)),
+        T; tolerance = max(method.packageTolerance, 4 * eps(RealT)),
         smallDiagonal = method.smallDiagonal,
         coreTolerance = method.coreTolerance, pointwise = method.pointwise),
         workspace = _subWorkspace(workspace, :davidsonPackageBound))
     packageError[] = max(packageError[], check.factorizationError)
     lo, hi = RealT.(check.bracket)
-    return lo - max(hi - lo, RealT(1e-6) * max(abs(lo), RealT(scale)))
+    return lo - max(hi - lo,
+                    RealT(method.poleMargin) * max(abs(lo), RealT(scale)))
 end
 
 # The completed Ritz vector ũ = (V c, y), unit, and its product
@@ -577,11 +594,26 @@ function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
 end
 
 # A restart: the restartSize lowest eigenvectors of the projected T(θ),
-# H − θI − CVᴴZ, rotate the basis and its products.
-function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize)::Tuple
+# H − θI − CVᴴZ, rotate the basis and its products. Deflated (`border` the
+# pair (CVᴴq₁, λ_Q) for the unprojected CV, with CV and Z then P⊥CV and Z⊥),
+# they are the eigenvectors of the bordered T̃(θ) of _deflatedRoot, of order
+# k + 1, whose lowest is the Ritz vector's (c, α): their first k rows,
+# orthonormalized, keep c in the basis, which the eigenvectors of T(θ)
+# without its border need not (developer notes §11).
+function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize;
+                          border = nothing)::Tuple
     M = H - θ * I - (size(Z, 1) == 0 ? zero(H) : Array(multiply(CV', Z)))
-    _, vectors = hermitianEigen((M + M') / 2)
-    keep = _onDeviceOf(V, vectors[:, 1:min(restartSize, size(vectors, 2))])
+    k = size(M, 1)
+    if border === nothing
+        _, vectors = hermitianEigen((M + M') / 2)
+        keep = vectors[:, 1:min(restartSize, k)]
+    else
+        b, λQ = border
+        M = [M b; Matrix(b') λQ - θ]
+        _, vectors = hermitianEigen((M + M') / 2)
+        keep = _orthonormalize(vectors[1:k, 1:min(restartSize, k)])
+    end
+    keep = _onDeviceOf(V, keep)
     return multiply(V, keep), multiply(AV, keep)
 end
 
