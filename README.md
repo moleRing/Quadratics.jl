@@ -3,8 +3,9 @@
 Quadratics with diagonal, low-rank, pointwise and rule parts, their solves
 and definiteness checks with certificates, and the Lagrangians of
 quadratically constrained programs (QCQPs), assembled, solved and checked at
-several multiplier points at once: the building blocks of precise QCQP dual
-solvers.
+several multiplier points at once, with an optional barrier model that keeps
+their wall sources accurate and of low rank: the building blocks of precise
+QCQP dual solvers.
 
 ```julia
 import Quadratics as Quad

@@ -72,8 +72,8 @@ order of the default loop of the manual (§6.6) or its own. Its options:
 The model sees changes the program makes to the sources without it
 (`addWallSource!`, `removeWallSource!`, `recombineWallSources!`): at its next
 operation it takes the current sources into its memory again, as single
-sources. Operations on shared state, all of its operations run serially, as
-the Lagrangian's do (manual §6.5).
+sources. All of its operations run serially, as the Lagrangian's operations
+on shared state do (manual §6.5).
 """
 function BarrierModel(L::Lagrangian{T, RealT}; budget::Real,
                       memoryCapacity::Integer = 16, reserve::Integer = 2,
