@@ -65,13 +65,15 @@ end
 
 # The largest values of f(args…) over the columns of their broadcast, as a
 # 1 × m array on the arguments' device: on a device one reduction of the
-# broadcast along its first dimension, which forms no n × m array; on the
-# host the reduction of the array formed. A maximum is exact in any order.
+# broadcast along its first dimension, on the host a lazy reduction per
+# column; neither forms the n × m array. A maximum is exact in any order.
 function _columnMaxima(f::F,
                        args::Vararg{Any, N})::AbstractMatrix where {F, N}
     broadcast = _lazy(f, args...)
     _isDeviceBroadcast(broadcast) && return maximum(broadcast; dims = 1)
-    return maximum(f.(args...); dims = 1)
+    ndims(broadcast) == 1 && return fill(maximum(broadcast), 1, 1)
+    return reshape([maximum(_lazy(f, map(arg -> _columnOf(arg, j), args)...))
+                    for j in axes(broadcast, 2)], 1, :)
 end
 
 # The broadcast of f over args, not materialized: what a reduction reads.

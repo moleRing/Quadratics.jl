@@ -589,7 +589,7 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      zerosLike(q₀.n, wallCapacity), zerosLike(q₀.n), false,
                      false, nothing, nothing, nothing, :unverified,
                      :multipliers,
-                     Workspace(), nothing, nothing)
+                     Workspace(), nothing, nothing, 0)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'

@@ -895,6 +895,37 @@ end
                         [e(1, n) + e(3, n), e(2, n) - e(3, n)])
     @test d == 3 && minimum(bm.angles) > 15
     @test barrierReport(bm, bm.lagrangian).dimension == 3
+    # The next test reuses the last one's coefficients for its previous slot
+    # (still holding the same fields), with the result of a fresh start.
+    L = bm.lagrangian
+    angles = copy(bm.angles)
+    @test bm.lastStep.slot == 2
+    back = observeStep!(bm, L, 2, 1)
+    reused = copy(bm.angles)
+    bm.lastStep = nothing
+    @test observeStep!(bm, L, 2, 1) == back && bm.angles == reused
+    # The cache's key: coefficients planted in it (zeros, which would give
+    # angles of 90°) are used only while the slot holds the fields they were
+    # computed for, so a slot solved again (at any multipliers, with any
+    # representative) or new sources compute afresh.
+    bm.lastStep = nothing
+    observeStep!(bm, L, 2, 1)
+    fresh = copy(bm.angles)
+    planted(solves, changes) = (slot = 2, solves, changes,
+                                coefficients = zeros(2, 2))
+    bm.lastStep = planted(L.evalSlots[2].solves - 1, L.wallChanges)
+    observeStep!(bm, L, 2, 1)
+    @test bm.angles ≈ fresh
+    bm.lastStep = planted(L.evalSlots[2].solves, L.wallChanges - 1)
+    observeStep!(bm, L, 2, 1)
+    @test bm.angles ≈ fresh
+    bm.lastStep = planted(L.evalSlots[2].solves, L.wallChanges)
+    observeStep!(bm, L, 2, 1)
+    @test all(==(90), bm.angles)
+    solved!(L, 2)                                # the same quadratic, again
+    bm.lastStep = planted(L.evalSlots[2].solves - 1, L.wallChanges)
+    observeStep!(bm, L, 2, 1)
+    @test bm.angles ≈ fresh
 end
 
 @testset "reports, the warning and checks" begin

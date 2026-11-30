@@ -117,6 +117,7 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
     end
     s.stationary, s.fields = stationary, fields
     s.stage = :solved
+    s.solves += 1
     count = stationary.negativeCount
     count !== nothing && count > 0 && (s.definiteness = :violated)
     for result in (stationary, fields)

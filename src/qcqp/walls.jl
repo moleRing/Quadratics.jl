@@ -342,11 +342,13 @@ end
 # conditioning is the Ritz values' rather than the square of the fields'
 # (Cholesky QR's second step); and the residuals ‖Pzᵢ − θᵢQzᵢ‖ from the
 # vectors. Returns (θ, C, residuals, dependent), C with a row per source in
-# `sources`. `grams`, the slot's (G, M, N) when the caller has them.
+# `sources`. `grams`, the slot's (G, M, N) when the caller has them;
+# `residuals = false` skips the residuals (empty), for callers that need only
+# the pairs.
 function _wallRitz(L::Lagrangian{T, RealT}, s::_EvalSlot,
                    sources::AbstractVector{<:Integer}, tolerance::Real,
-                   workspace::Workspace;
-                   grams = nothing)::Tuple where {T, RealT}
+                   workspace::Workspace; grams = nothing,
+                   residuals::Bool = true)::Tuple where {T, RealT}
     K, n = length(L.μ), L.objective.n
     G, M, _ = grams === nothing ? _wallGrams(L, s) : grams
     θ₁, C₁, dependent = _ritzPencil(G[sources, sources], M[sources, sources],
@@ -363,6 +365,7 @@ function _wallRitz(L::Lagrangian{T, RealT}, s::_EvalSlot,
                               hermitian(Array(multiply(Q', Q))), tolerance)
     r₂ = length(θ)
     r₂ == 0 && return θ, zeros(T, length(sources), 0), RealT[], r
+    residuals || return θ, multiply(C₁, Z), RealT[], dependent + again
     second = _onDeviceOf(L.Ŵ, Z)
     Q₂ = workspaceArray(workspace, (:walls, :ritzVectors2), L.Ŵ, T, n, r₂)
     R = workspaceArray(workspace, (:walls, :ritzResidual), L.Ŵ, T, n, r₂)

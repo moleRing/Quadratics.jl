@@ -1559,6 +1559,7 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     const setupWorkspace::Workspace      # the kept setup's arrays
     setup::Union{Nothing, _DirectSetup}
     hessian::Union{Nothing, HessianReport}
+    solves::Int                          # solves so far: which fields it holds
 end
 
 # What a workspace keeps for hessianTimes!: copies of the families'
@@ -1840,5 +1841,8 @@ mutable struct BarrierModel{LT<:Lagrangian, MT<:Number, RealT<:Real}
     outsideRitz::Vector{Float64}
     changes::Int                         # L.wallChanges after the last sync
     warned::Bool
+    # The current slot of the last cluster test, with what its Ritz
+    # coefficients were computed at, for the next test to reuse.
+    lastStep::Union{Nothing, NamedTuple}
     const options::_BarrierOptions{RealT}
 end

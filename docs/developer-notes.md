@@ -1413,6 +1413,26 @@ Per step, nothing of size $n$ crosses: `wallRitz`, `observeStep!` and the report
 At events: a crash brings one vector to the host (and Gram–Schmidt runs there, two products $n\times n_{E}$); dissolving a pack and the proactive rank-up move one vector per new source to the device; `consolidateMemory!` streams $\mathbf{E}_{\perp}$ to the device in panels of `panelColumns` columns and brings the products back.
 The memory may be coarser than the problem (`memoryType = ComplexF32` for ComplexF64, tested: the invariant $\hat{\mathbf{W}} = \mathbf{E}\mathbf{C}$ then holds to $10^{-6}$), since nothing certified depends on it; it is not pinned (no GPU here).
 
+**What it costs** (measured on 2026-11-30, level one of subset sum with 20-bit weights and its six families, $K = 4$ sources, two solved slots, one core, beside a test run on two others, so to within the 20 to 40% the machine drifts; each the minimum of three to five calls, in units of the slot's own `solve!` with the four fields, 7.2 ms at $n = 10^{5}$ and 154 ms at $10^{6}$).
+Every operation stays below one solve except those of consolidation, as decided:
+
+| operation | $n = 10^{5}$ | $n = 10^{6}$ |
+|---|---|---|
+| `wallGrams` | 0.15 | 0.05 |
+| `wallRitz` (both passes, with residuals) | 0.39 | 0.30 |
+| `recombineWallSources!` (the fields of two slots, their residuals) | 0.75 | 0.54 |
+| `recentreWalls!` | 1.03 | 0.74 |
+| `observeStep!` (both slots' Ritz pairs) | 0.58 | 0.38 |
+| `crossPairings!`, all six families | 0.99 | 0.66 |
+| `deflationReport` | 3.15 | 1.68 |
+| `packingReport` | 2.07 | 1.48 |
+| `consolidateMemory!` (four products) | 0.72 | 0.47 |
+| `observeWall!` (its restart's solve aside) | 0.56 | 0.43 |
+
+For comparison `certificates` took 2.24 and 1.74.
+Two changes made while measuring: the column maxima of the cross pairings and the deflation report reduced each column lazily on the host instead of reducing the formed $n\times m$ array (at $n = 10^{6}$ `crossPairings!` over the six families 241 → 102 ms, `deflationReport` 437 → 259 ms; a maximum is exact in any order, so nothing moved), and `observeStep!` reuses the coefficients it computed for its current slot when the next call's previous slot still holds those fields (each slot counts its solves, `solves`), which halves it in a loop that alternates two slots; `recentreWalls!` and `observeStep!` skip the Ritz residuals they do not read.
+What remains of the reports is mostly the per-term Grams, one product per field and active term: the cheaper $\mathbf{Y}^{\dagger}(\mathbf{A}_{\boldsymbol{\lambda}} - \mathbf{A}_{0})\mathbf{Y}$ from two products would round at $\varepsilon\lVert\mathbf{s}\rVert^{2}\lVert\mathbf{y}\rVert^{2}$ through the stiff objective, the failure of the energy's second-order form in working precision (§1), and the reports run once per outer iteration.
+
 **Tests** (`test/test_barrierModel.jl`, on the CPU in Float64, Double64 and ComplexF64 and on JLArrays with scalar indexing disabled in Float64 and ComplexF64, BigFloat and the complex high-precision types in the extended tier), against references independent of the code:
 a unitary recombination keeps the certificates, the gradient and the Hessian to rounding and a general one equals a fresh solve with $\mathbf{W}\mathbf{T}$; `wallRitz` equals dense Rayleigh–Ritz, on graded fields too, and reports a repeated source as dependent; the closed-form cross pairings equal the pairings of the underlying constraints formed one by one and the polarization; truncation loses exactly the dropped $\sigma^{2}$ from $\mathbf{Z}$ in the 2-norm and moves the point errors, the energy and the gap term by the reported amounts; packing is exact on decoupled blocks at other multipliers, and on coupled ones keeps the gradient at the anchor and moves the value by $2\,\mathrm{Re}\,\mathbf{y}_{1}^{\dagger}\mathbf{A}_{0}\mathbf{y}_{2}$; re-centring gives equal shares to rounding, orthogonal fields and the majorizer's slack $r\sum_{k}(\theta_{k}\epsilon_{k} - 1)$ of a dense computation, and at eigenvector sources the log barrier's weights $r\ell_{k}$ to $10^{-14}$, a majorizer tangent to the log barrier in value and derivative and below it along a ray; the cluster test reads 1 for an isolated bottom, 2 for an avoided crossing (22.5°) and 3 > K = 2 for a triple cluster near the wall; the memory keeps $\hat{\mathbf{W}} = \mathbf{E}\mathbf{C}$ through every operation and its Ritz values equal dense Rayleigh–Ritz on the memory's part orthogonal to the sources; a pack is dissolved at its blind spot and not along itself; the proactive rank-up brings in the cluster's third level, not a far direction.
 

@@ -131,7 +131,7 @@ function BarrierModel(L::Lagrangian{T, RealT}; budget::Real,
         zeros(MT, memoryCapacity, 0), _WallState{Matrix{MT}}[],
         RealT(budget), 0, 0, Float64[], Float64[], Float64[], 1.0, false,
         Float64[], Float64[], -1, NaN, 0, 0, 0, Float64[], L.wallChanges,
-        false, options)
+        false, nothing, options)
     _adoptSources!(bm, L)
     return bm
 end
@@ -219,7 +219,7 @@ function recentreWalls!(bm::BarrierModel, L::Lagrangian{T, RealT},
     unpacked = findall(st -> st.packSize == 1, bm.states)
     packed = findall(st -> st.packSize > 1, bm.states)
     θ, Cu, _, _ = _wallRitz(L, s, unpacked, bm.options.dependenceTolerance,
-                            ws; grams)
+                            ws; grams, residuals = false)
     isempty(θ) || minimum(θ) > 0 || throw(ArgumentError(
         "a Ritz value of the fields' span is $(minimum(θ)) ≤ 0: A_λ is not " *
         "positive definite there; re-centre at a verified point"))
@@ -541,8 +541,17 @@ function observeStep!(bm::BarrierModel, L::Lagrangian{T, RealT},
         return 0
     end
     tolerance = bm.options.dependenceTolerance
-    _, Cp, _, _ = _wallRitz(L, sp, 1:K, tolerance, ws)
-    _, Cc, _, _ = _wallRitz(L, sc, 1:K, tolerance, ws)
+    # The previous slot's coefficients from the last call when it computed
+    # them for the fields that slot still holds (not solved since, sources
+    # unchanged), else afresh.
+    last = bm.lastStep
+    Cp = last !== nothing && last.slot == previous &&
+         last.solves == sp.solves && last.changes == L.wallChanges ?
+         last.coefficients :
+         _wallRitz(L, sp, 1:K, tolerance, ws; residuals = false)[2]
+    Cc = _wallRitz(L, sc, 1:K, tolerance, ws; residuals = false)[2]
+    bm.lastStep = (slot = Int(current), solves = sc.solves,
+                   changes = L.wallChanges, coefficients = Cc)
     O = multiply(Cp', multiply(slotCrossGram(L, previous, current), Cc))
     r = min(size(O)...)
     angles = [_largestAngle(O[1:j, 1:j]) for j in 1:r]
