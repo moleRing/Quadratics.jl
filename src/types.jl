@@ -15,7 +15,9 @@
 #   8. Solve and definiteCheck     src/solve.jl, src/rules/coupled.jl,
 #                                  src/rules/iterative.jl, src/rules/davidson.jl
 #   9. Constraint families         src/qcqp/families.jl
-#  10. The Lagrangian              src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl
+#  10. The Lagrangian              src/qcqp/lagrangian.jl,
+#                                  src/qcqp/evalSlots.jl, src/qcqp/walls.jl
+#  11. The barrier model           src/qcqp/barrierModel.jl
 
 # =============================================================================
 # 1. Linear algebra backends (src/linalg/)
@@ -1394,12 +1396,14 @@ end
 # that write a vector into it (update!), combine λR + νQ within the structure
 # (combine!) and give the point errors of the underlying constraints
 # (errors!), their number n_f (which sizes the point errors E_f,
-# n_f × (1 + K)), the placement of the family's blocks, its label, and the
-# columns that no function writes. A family without a combine function
-# (FC = Nothing) is a scalar constraint: one constraint, entering as λR, with
-# no compressed constraint. Constructors and documentation:
-# src/qcqp/families.jl.
-struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX}
+# n_f × (1 + K)), the placement of the family's blocks, its label, the
+# columns that no function writes, and optionally the cross pairings of the
+# fields with the underlying constraints (crossPairings!, nothing for the
+# built-in closed forms or the polarization of errors!). A family without a
+# combine function (FC = Nothing) is a scalar constraint: one constraint,
+# entering as λR, with no compressed constraint. Constructors and
+# documentation: src/qcqp/families.jl.
+struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP}
     representative::Q
     update!::FU
     combine!::FC
@@ -1408,6 +1412,7 @@ struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX}
     into::Union{Nothing, Vector{Int}}    # nothing: the Lagrangian's first
     label::Symbol                        # :equality or :inequality
     fixedColumns::FX                     # an entry of sumPlan's fixedColumns
+    crossPairings!::FP                   # nothing: closed form or polarization
 end
 
 # The functions of the built-in structures, as callable structs that hold the
@@ -1588,6 +1593,9 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const μ::Vector{RealT}               # magnitudes of the K active sources
     const solveMethod::SM
     const eigenMethod::EM
+    # Counts the changes of the sources' directions (added, removed,
+    # recombined), so that a BarrierModel sees changes made without it.
+    wallChanges::Int
 end
 
 """
@@ -1665,7 +1673,10 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   nothing checks); otherwise no bound is certified.
 - `status`, `residual`, `factorizationError`, `coreRank`: the solve's: the
   first status that is not `:converged` (the stationary point's first), the
-  larger residual and factorization error.
+  larger residual and factorization error. The fields' status is
+  `:recombined` after [`recombineWallSources!`](@ref) (or a barrier model's
+  re-centring, truncation or packing), until the next solve: the fields come
+  from a recombination, their residual computed afresh.
 - `stationary`, `fields`: the two `SolveResult`s (`fields` is `nothing`
   without wall sources); `definiteCheck`: the slot's last `EigenResult`, or
   `nothing`.
@@ -1702,4 +1713,132 @@ struct DualCertificates{R<:Real}
     stationary::SolveResult
     fields::Union{Nothing, SolveResult}
     definiteCheck::Union{Nothing, EigenResult}
+end
+
+# =============================================================================
+# 11. The barrier model (src/qcqp/barrierModel.jl)
+# =============================================================================
+
+"""
+    BarrierReport
+
+The state of a [`BarrierModel`](@ref) and its diagnosis
+([`barrierReport`](@ref)), in the notation of the developer notes, §10:
+
+- `sources`, `wallCapacity`: K and the Lagrangian's capacity;
+  `memoryColumns`, `memoryCapacity`: n_E and the memory's capacity.
+- `budget`: R⋆, the barrier's energy budget; `share`: r = R⋆/Σₖpₖ.
+- `energies`: Rₖ = μₖ²ŵₖᴴŷₖ per source at the current evaluation slot when
+  it is solved (empty otherwise); `singularValues`: the fields' singular
+  values there, ascending, and `conditioning` σ_min/σ_max (NaN without).
+- `dimension`: the last cluster dimension d of [`observeStep!`](@ref) (0
+  before the first measurement, K + 1 or more when no bottom subspace of at
+  most K Ritz vectors moved rigidly), with its `angles` in degrees, the
+  largest principal angle of each bottom subspace.
+- `ritzIndicators`, `singularIndicators`: the Tapia indicators ρₖ (→ 1 on
+  the optimal face) and ςₖ (→ 1 off it) of the last re-centring that could
+  compare with the one before, and `faceCount`, the number of ρₖ at least the
+  threshold (−1 when not measured).
+- `pataki`: Barvinok and Pataki's p for the current number m of active
+  multipliers, p(p + 1)/2 ≤ m + 1 (p² ≤ m + 1 for complex data): some
+  optimal moment has rank p, so K = p − 1 sources suffice for some optimum.
+  A diagnostic, never a cap.
+- `packSizes`: pₖ per source (1 unpacked); `slack`: the majorizer's slack at
+  the last re-centring (NaN unless computed, `slack = true`);
+  `addedSinceConsolidation`: the sources added since the last consolidation;
+  `outsideRitz`: the bottom Ritz values of the memory outside the sources at
+  the last memory consolidation.
+- `diagnosis`: `:redundant` (d < K, with a droppable tail or packable pairs
+  at the last consolidation: consolidation should recover room),
+  `:genuineRank` (d ≥ K and a face count of at least K: the capacities
+  should grow), `:memoryFull` (the memory or the Lagrangian at capacity
+  without either explanation), or `:ok`.
+"""
+struct BarrierReport
+    sources::Int
+    wallCapacity::Int
+    memoryColumns::Int
+    memoryCapacity::Int
+    budget::Float64
+    share::Float64
+    energies::Vector{Float64}
+    singularValues::Vector{Float64}
+    conditioning::Float64
+    dimension::Int
+    angles::Vector{Float64}
+    ritzIndicators::Vector{Float64}
+    singularIndicators::Vector{Float64}
+    faceCount::Int
+    pataki::Int
+    packSizes::Vector{Int}
+    slack::Float64
+    addedSinceConsolidation::Int
+    outsideRitz::Vector{Float64}
+    diagnosis::Symbol
+end
+
+# Per wall source of a BarrierModel: the size p of its pack (1 when
+# unpacked), the coordinates in the memory of its constituents' unit
+# directions (capacity × p, none for an unpacked source), and whether its
+# share is still to be set (a source added since the last re-centring).
+struct _WallState{M<:AbstractMatrix}
+    packSize::Int
+    constituents::M
+    fresh::Bool
+end
+
+# The options of a BarrierModel (its constructor documents them).
+struct _BarrierOptions{R<:Real}
+    memoryCapacity::Int
+    reserve::Int
+    warnFraction::Float64
+    feasTolerance::R
+    gapTolerance::R
+    packTolerance::R
+    rigidAngle::Float64                  # degrees
+    tapiaThreshold::Float64
+    panelColumns::Int
+    onFull::Symbol
+    slack::Bool
+    proactive::Bool
+    memoryTolerance::Float64
+    dependenceTolerance::R
+    blindSpotFraction::Float64
+end
+
+# The barrier model of a Lagrangian's wall sources: the memory E of wall
+# directions on the host (n × capacity, the first `columns` orthonormal), with
+# per column its origin, the re-centring it entered at and its last Ritz
+# value; the coordinates C of the unit sources, Ŵ = EC (capacity × K, zero
+# beyond the memory's columns); the per-source states; the budget R⋆; and
+# what the cluster test, the indicators, the reports and the warning keep.
+# Constructor and documentation: src/qcqp/barrierModel.jl.
+mutable struct BarrierModel{LT<:Lagrangian, MT<:Number, RealT<:Real}
+    const lagrangian::LT
+    const memory::Matrix{MT}
+    columns::Int                         # n_E
+    const origins::Vector{Symbol}        # :source, :crash or :ritz
+    const entered::Vector{Int}
+    const ritzValues::Vector{Float64}
+    coordinates::Matrix{MT}              # C, capacity × K
+    states::Vector{_WallState{Matrix{MT}}}
+    budget::RealT                        # R⋆
+    iteration::Int                       # full re-centrings so far
+    dimension::Int                       # the last d (0: none yet)
+    angles::Vector{Float64}
+    lastRitz::Vector{Float64}            # θ at the last re-centring
+    lastSingular::Vector{Float64}        # σ at the last re-centring
+    shrinkSince::Float64                 # Πω since the last re-centring
+    comparable::Bool                     # no crash since it
+    ritzIndicators::Vector{Float64}
+    singularIndicators::Vector{Float64}
+    faceCount::Int
+    slack::Float64
+    lastTail::Int                        # at the last consolidation
+    lastPackable::Int
+    addedSinceConsolidation::Int
+    outsideRitz::Vector{Float64}
+    changes::Int                         # L.wallChanges after the last sync
+    warned::Bool
+    const options::_BarrierOptions{RealT}
 end

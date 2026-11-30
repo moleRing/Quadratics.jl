@@ -63,6 +63,17 @@ function _columnSums(f::F,
     return sum(f.(args...); dims = 1)
 end
 
+# The largest values of f(args…) over the columns of their broadcast, as a
+# 1 × m array on the arguments' device: on a device one reduction of the
+# broadcast along its first dimension, which forms no n × m array; on the
+# host the reduction of the array formed. A maximum is exact in any order.
+function _columnMaxima(f::F,
+                       args::Vararg{Any, N})::AbstractMatrix where {F, N}
+    broadcast = _lazy(f, args...)
+    _isDeviceBroadcast(broadcast) && return maximum(broadcast; dims = 1)
+    return maximum(f.(args...); dims = 1)
+end
+
 # The broadcast of f over args, not materialized: what a reduction reads.
 (_lazy(f::F, args::Vararg{Any, N})::Broadcast.Broadcasted) where {F, N} =
     Broadcast.instantiate(Broadcast.broadcasted(f, args...))

@@ -131,7 +131,7 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
         q₀, families, representatives, compressed, falses(F), into,
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces], Ŵ,
-        RealT[], solveMethod, eigenMethod)
+        RealT[], solveMethod, eigenMethod, 0)
 end
 
 Lagrangian(objective::Quadratic, family::ConstraintFamily;
@@ -376,6 +376,7 @@ function addWallSource!(L::Lagrangian, w::AbstractVector;
         "a wall source needs a nonzero, finite direction"))
     view(L.Ŵ, :, K+1) .= w ./ wNorm
     push!(L.μ, μ)
+    L.wallChanges += 1
     for s in L.evalSlots
         s.stage === :solved || continue
         s.stage = :assembled
@@ -401,6 +402,7 @@ function removeWallSource!(L::Lagrangian, k::Integer)::Lagrangian
         fill!(view(M, :, K), 0)
     end
     deleteat!(L.μ, k)
+    L.wallChanges += 1
     # Without wall sources a slot has no fields' solve to report.
     K == 1 && foreach(s -> s.fields = nothing, L.evalSlots)
     return L
@@ -506,7 +508,7 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
     carried = [ConstraintFamily(L.representatives[f], family.update!,
                                 family.combine!, family.errors!, family.count,
                                 collect(Int, into[L.into[f]]), family.label,
-                                family.fixedColumns)
+                                family.fixedColumns, family.crossPairings!)
                for (f, family) in enumerate(L.families)]
     λ = RealT.(multipliers)
     seed = L.evalSlots[first(evalSlots)].multipliers
@@ -633,7 +635,8 @@ function _familyInEltype(::Type{T},
                                   _inPrecision(T, family.errors!)
     return ConstraintFamily(R, _inPrecision(T, family.update!),
                             family.combine!, errors!, family.count,
-                            family.into, family.label, family.fixedColumns)
+                            family.into, family.label, family.fixedColumns,
+                            family.crossPairings!)
 end
 
 # A quadratic converted to the element type T (a copy; itself when it has
