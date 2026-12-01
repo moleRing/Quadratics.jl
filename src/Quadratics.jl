@@ -62,7 +62,10 @@ include("rules/conformance.jl")     # and the conformance kit
 include("certificate.jl")            # the filtered one-sided certificate
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
 include("qcqp/lagrangian.jl")        # the type and its shared state,
-include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
+include("qcqp/evalSlots.jl")         # the operations on an evaluation slot,
+include("qcqp/walls.jl")             # the wall sources' recombination and
+                                     # Grams,
+include("qcqp/barrierModel.jl")      # and the barrier model
 
 # =============================================================================
 # The public interface
@@ -147,6 +150,21 @@ include("qcqp/evalSlots.jl")         # the operations on an evaluation slot
                removeWallSource!, setWallMagnitudes!, accept!
 @compat public setMultipliers!, assemble!, certificates, DualCertificates,
                gradient!, errors!, hessian!, hessianTimes!, HessianReport
+#   the wall sources recombined without a solve, their Grams and Ritz pairs,
+#   and the fields' cross pairings with the underlying constraints
+#                                                         src/qcqp/walls.jl
+@compat public recombineWallSources!, wallGrams, wallRitz, wallRitzVectors,
+               slotCrossGram, crossPairings!
+#   the barrier model, an option of the Lagrangian: a memory of wall
+#   directions on the host, the sources as combinations of it, its response
+#   to a wall, and the operations that keep the barrier accurate and of low
+#   rank (barrierModel, the accessor, in src/qcqp/lagrangian.jl)
+#                                                 src/qcqp/barrierModel.jl
+@compat public BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
+               barrierModel, updateBarrier!, recentreWalls!, shrinkWalls!,
+               barrierBudget, deflationReport, truncateWalls!,
+               packingReport, packWalls!, observeWall!, observeStep!,
+               consolidateWalls!, consolidateMemory!, barrierReport
 
 # Moving a quadratic, or any array, between host and device: Adapt.adapt,
 # reachable as Quadratics.adapt (the methods for this module's types are in

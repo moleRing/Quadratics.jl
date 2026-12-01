@@ -20,7 +20,7 @@
     Lagrangian(objective, families; multipliers, evalSlots = 2,
                workspaces = 1, wallCapacity = 0,
                solveMethod = DirectSolve(T; statusCounts = false),
-               eigenMethod = DirectEigen(T))
+               eigenMethod = DirectEigen(T), barrier = nothing)
 
 The Lagrangian L(λ, ν) = q₀ + Σ_f (λ_f R_f + ν_f Q_f) of the objective q₀ and
 the [`ConstraintFamily`](@ref)s `families` (a vector or a tuple of them, or a
@@ -63,6 +63,14 @@ several multiplier points at once (developer notes §10).
   [`solve!`](@ref) and [`definiteCheck!`](@ref) on an evaluation slot: by
   default a direct solve that checks nothing about definiteness beyond its own
   count at zero, and the direct eigenvalue method.
+- **Barrier.** `barrier = BarrierOptions(…)` gives the Lagrangian a barrier
+  model that manages its wall sources ([`BarrierOptions`](@ref), manual §6.6).
+  A solve or a definite check that finds its slot past the wall says so by
+  the slot's label, and nothing more; on that alert the program may call the
+  update, [`updateBarrier!`](@ref), which runs the minimal eigenpair routine
+  and from it updates the model, then the wall sources and the fields.
+  Without it (`nothing`, the default) the Lagrangian manages no sources;
+  [`setBarrier!`](@ref) gives or removes one later.
 
 Each evaluation slot starts at its multipliers (stage `:multipliers`) with the
 label `:unverified`; the compressed constraints start as copies of the
@@ -74,7 +82,8 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                     wallCapacity::Integer = 0,
                     solveMethod::SolveMethod =
                         DirectSolve(T; statusCounts = false),
-                    eigenMethod::EigenMethod = DirectEigen(T)
+                    eigenMethod::EigenMethod = DirectEigen(T),
+                    barrier::Union{Nothing, BarrierOptions} = nothing
                     )::Lagrangian where {T}
     RealT = real(T)
     all(family -> family isa ConstraintFamily, families) || throw(ArgumentError(
@@ -126,12 +135,14 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                                  vcat(λ₀, zeros(RealT, F)), wallCapacity, like)
                     for _ in 1:evalSlots]
     Ŵ = fill!(similar(like, T, objective.n, wallCapacity), 0)
-    return Lagrangian{T, RealT, typeof(q₀), eltype(evalSlotList), typeof(Ŵ),
-                      typeof(solveMethod), typeof(eigenMethod)}(
+    L = Lagrangian{T, RealT, typeof(q₀), eltype(evalSlotList), typeof(Ŵ),
+                   typeof(solveMethod), typeof(eigenMethod)}(
         q₀, families, representatives, compressed, falses(F), into,
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces], Ŵ,
-        RealT[], solveMethod, eigenMethod)
+        RealT[], solveMethod, eigenMethod, 0, nothing)
+    barrier === nothing || setBarrier!(L, barrier)
+    return L
 end
 
 Lagrangian(objective::Quadratic, family::ConstraintFamily;
@@ -147,8 +158,9 @@ function Base.show(io::IO, L::Lagrangian{T})::Nothing where {T}
           F == 1 ? "y" : "ies", ", ", slots, " evaluation slot",
           slots == 1 ? "" : "s", ", ", workspaces, " workspace",
           workspaces == 1 ? "" : "s", ", ", length(L.μ), " of ",
-          size(L.Ŵ, 2), " wall sources; current evaluation slot ", L.current,
-          ")")
+          size(L.Ŵ, 2), " wall sources",
+          L.barrier === nothing ? "" : " with a barrier model",
+          "; current evaluation slot ", L.current, ")")
 end
 
 function Base.show(io::IO, c::DualCertificates)::Nothing
@@ -287,6 +299,14 @@ wallSources(L::Lagrangian)::Tuple{AbstractMatrix, Vector} =
     (view(L.Ŵ, :, 1:length(L.μ)), copy(L.μ))
 
 """
+    barrierModel(L)
+
+The Lagrangian's [`BarrierModel`](@ref), or `nothing` without one (the
+option `barrier`, [`setBarrier!`](@ref)).
+"""
+barrierModel(L::Lagrangian)::Union{Nothing, BarrierModel} = L.barrier
+
+"""
     hessianReport(L, evalSlot)
 
 The [`HessianReport`](@ref) of the evaluation slot's last [`hessian!`](@ref):
@@ -376,6 +396,7 @@ function addWallSource!(L::Lagrangian, w::AbstractVector;
         "a wall source needs a nonzero, finite direction"))
     view(L.Ŵ, :, K+1) .= w ./ wNorm
     push!(L.μ, μ)
+    L.wallChanges += 1
     for s in L.evalSlots
         s.stage === :solved || continue
         s.stage = :assembled
@@ -401,6 +422,7 @@ function removeWallSource!(L::Lagrangian, k::Integer)::Lagrangian
         fill!(view(M, :, K), 0)
     end
     deleteat!(L.μ, k)
+    L.wallChanges += 1
     # Without wall sources a slot has no fields' solve to report.
     K == 1 && foreach(s -> s.fields = nothing, L.evalSlots)
     return L
@@ -439,7 +461,7 @@ end
 """
     embed(L, blockSizes, into; objective, families = [], multipliers = [],
           evalSlots = all, wallSources = all, wallCapacity, workspaces,
-          solveMethod, eigenMethod)
+          solveMethod, eigenMethod, barrier)
 
 The Lagrangian `L` in a larger layout, as when new moments enter as auxiliary
 variables: block k of L becomes block `into[k]` of the layout `blockSizes`, as
@@ -457,7 +479,9 @@ for a quadratic ([`embed`](@ref)`(q, blockSizes, into)`). Carried over:
   room for `wallCapacity` sources (L's capacity by default, and at least the
   sources carried);
 - the solve and eigenvalue methods and the number of workspaces, unless
-  given.
+  given;
+- the barrier model's options, at the budget it has reached (a new model,
+  which adopts the carried sources), unless `barrier` is given.
 
 `families` are added after L's, placed by their own `into` on the new layout,
 with `multipliers` their λ_f in every evaluation slot (their ν_f inactive).
@@ -476,7 +500,9 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                wallCapacity::Integer = max(size(L.Ŵ, 2), length(wallSources)),
                workspaces::Integer = length(L.workspaces),
                solveMethod::SolveMethod = L.solveMethod,
-               eigenMethod::EigenMethod = L.eigenMethod
+               eigenMethod::EigenMethod = L.eigenMethod,
+               barrier::Union{Nothing, BarrierOptions} =
+                   _carriedBarrier(L)
                )::Lagrangian where {T, RealT}
     old, layout = L.objective.layout, BlockLayout(blockSizes)
     F, Fnew = length(L.families), length(families)
@@ -506,7 +532,7 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
     carried = [ConstraintFamily(L.representatives[f], family.update!,
                                 family.combine!, family.errors!, family.count,
                                 collect(Int, into[L.into[f]]), family.label,
-                                family.fixedColumns)
+                                family.fixedColumns, family.crossPairings!)
                for (f, family) in enumerate(L.families)]
     λ = RealT.(multipliers)
     seed = L.evalSlots[first(evalSlots)].multipliers
@@ -532,6 +558,8 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
         end
         push!(E.μ, L.μ[k])
     end
+    E.wallChanges += 1
+    barrier === nothing || setBarrier!(E, barrier)
     return E
 end
 
@@ -587,7 +615,7 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      zerosLike(q₀.n, wallCapacity), zerosLike(q₀.n), false,
                      false, nothing, nothing, nothing, :unverified,
                      :multipliers,
-                     Workspace(), nothing, nothing)
+                     Workspace(), nothing, nothing, 0)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'
@@ -633,7 +661,8 @@ function _familyInEltype(::Type{T},
                                   _inPrecision(T, family.errors!)
     return ConstraintFamily(R, _inPrecision(T, family.update!),
                             family.combine!, errors!, family.count,
-                            family.into, family.label, family.fixedColumns)
+                            family.into, family.label, family.fixedColumns,
+                            family.crossPairings!)
 end
 
 # A quadratic converted to the element type T (a copy; itself when it has

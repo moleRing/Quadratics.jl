@@ -117,6 +117,7 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
     end
     s.stationary, s.fields = stationary, fields
     s.stage = :solved
+    s.solves += 1
     count = stationary.negativeCount
     count !== nothing && count > 0 && (s.definiteness = :violated)
     for result in (stationary, fields)
@@ -314,7 +315,7 @@ function gradient!(g::AbstractVector, L::Lagrangian, evalSlot::Integer;
 end
 
 """
-    errors!(E, L, evalSlot, f; workspace = 1)
+    errors!(E, L, evalSlot, f; workspace = 1, fields = nothing)
 
 The point errors of family f's underlying constraints at the evaluation
 slot's moment factor, into `E` (n_f × (1 + K), real, on the Lagrangian's
@@ -324,17 +325,33 @@ gradient of D̆ with respect to the collection's underlying multipliers. A
 separate call per family, since n_f differs from family to family. Needs the
 evaluation slot solved; an `E` on another device receives a copy, with a
 warning.
+
+`fields`, an n × K′ matrix, takes the place of the slot's scaled fields
+Y = Ŷ diag(μ), as the pairings take them, and `E` is then n_f × (1 + K′):
+the point errors of other combinations of the fields, such as those a
+recombination of the sources would give (the barrier model's deflation
+tests, developer notes §10); fields on another device are copied over, with
+a warning.
 """
 function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer,
-                 f::Integer; workspace::Integer = 1)::AbstractMatrix
+                 f::Integer; workspace::Integer = 1,
+                 fields::Union{Nothing, AbstractMatrix} = nothing
+                 )::AbstractMatrix
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     family = _family(L, f)
-    size(E) == (family.count, 1 + length(L.μ)) || throw(DimensionMismatch(
+    columns = fields === nothing ? length(L.μ) : size(fields, 2)
+    fields === nothing || size(fields, 1) == L.objective.n ||
+        throw(DimensionMismatch(
+            "fields has $(size(fields, 1)) rows; expected n = " *
+            "$(L.objective.n)"))
+    size(E) == (family.count, 1 + columns) || throw(DimensionMismatch(
         "E has size $(size(E)); family $f's point errors are " *
-        "$(family.count) × $(1 + length(L.μ))"))
+        "$(family.count) × $(1 + columns)"))
     _needStage(L, evalSlot, :solved, "errors!")
-    x, Y = _familyRows(L, f, s.x, _scaledFields(L, s, ws), ws)
+    Y = fields === nothing ? _scaledFields(L, s, ws) :
+                             _matchDevice(s.x, fields, "errors!", "fields")
+    x, Y = _familyRows(L, f, s.x, Y, ws)
     _sameDevice(E, s.x) && return family.errors!(E, x, Y)
     _warnDeviceCopy(
         "errors!",

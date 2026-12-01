@@ -15,7 +15,8 @@
 
 """
     ConstraintFamily(representative, update!, combine!, errors!; count, label,
-                     into = nothing, fixedColumns = nothing)
+                     into = nothing, fixedColumns = nothing,
+                     crossPairings = nothing)
 
 A family of `count` underlying constraints q_{f,i}(x) ≥ 0 (`label =
 :inequality`) or q_{f,i}(x) = 0 (`label = :equality`) that share one
@@ -43,6 +44,14 @@ structure, for a [`Lagrangian`](@ref):
   `:all`, the columns of R's only group, or one list per group. When an
   evaluation slot is assembled they merge with equal fixed columns of other
   terms.
+- `crossPairings`: optionally, `crossPairings!(P, x, Y)`, which writes into
+  the K × K real matrix `P` (on the host) the largest cross pairing of the
+  fields with the underlying constraints, P[k, l] = maxᵢ |Re(yₖᴴA_{f,i}yₗ)|,
+  given the rows of x and of the fields on the family's blocks as for
+  `errors!`. Without it the cross pairings come from the polarization of
+  `errors!` (K(K − 1)/2 more columns); the built-in structures have closed
+  forms. The barrier model packs wall sources by them
+  ([`crossPairings!`](@ref), developer notes §10).
 
 The functions may follow any rule within the structure, unchecked; they must
 not change it. Keeping an inequality representative, and every fold of one, a
@@ -54,13 +63,13 @@ the Lagrangian.
 """
 function ConstraintFamily(representative::Quadratic, update!, combine!,
                           errors!; count::Integer, label::Symbol,
-                          into = nothing,
-                          fixedColumns = nothing)::ConstraintFamily
+                          into = nothing, fixedColumns = nothing,
+                          crossPairings = nothing)::ConstraintFamily
     combine! === nothing && throw(ArgumentError(
         "a family needs a combine function; a single constraint without one " *
         "is a ScalarConstraint"))
     return _newFamily(representative, update!, combine!, errors!, count, label,
-                      into, fixedColumns)
+                      into, fixedColumns, crossPairings)
 end
 
 """
@@ -220,7 +229,8 @@ Adapt.adapt_structure(to, family::ConstraintFamily)::ConstraintFamily =
     ConstraintFamily(adapt(to, family.representative),
                      adapt(to, family.update!), adapt(to, family.combine!),
                      adapt(to, family.errors!), family.count, family.into,
-                     family.label, family.fixedColumns)
+                     family.label, family.fixedColumns,
+                     adapt(to, family.crossPairings!))
 
 # =============================================================================
 # The built-in structures' functions
@@ -327,8 +337,8 @@ Adapt.adapt_structure(to, errors::_ScalarErrors)::_ScalarErrors =
 # A family, checked: its label, its count, and its placement (the blocks it
 # goes to, if given: one per block of the representative, distinct).
 function _newFamily(representative::Quadratic, update!, combine!, errors!,
-                    count::Integer, label::Symbol, into,
-                    fixedColumns)::ConstraintFamily
+                    count::Integer, label::Symbol, into, fixedColumns,
+                    crossPairings = nothing)::ConstraintFamily
     label in (:equality, :inequality) || throw(ArgumentError(
         "a family's label is :equality or :inequality; got :$label"))
     count >= 1 || throw(ArgumentError(
@@ -339,7 +349,8 @@ function _newFamily(representative::Quadratic, update!, combine!, errors!,
         place(representative, into)
     end
     return ConstraintFamily(representative, update!, combine!, errors!,
-                            Int(count), into, label, fixedColumns)
+                            Int(count), into, label, fixedColumns,
+                            crossPairings)
 end
 
 # The first vector r of a built-in family: the weights (real) in RealT, all
