@@ -394,9 +394,12 @@ end
 # which acts on q₁⊥ as Q does and is nonsingular up to λ₂(Q), by the
 # package's own direct method; its count, zero below λ₂(Q), guards each
 # step. θ ≤ λ_Q, so Newton from min(upper, λ_Q) starts right of the root and
-# left of the pole, and converges monotonically (g̃′ = −1 − ‖Z⊥c‖²). Returns
-# (θ, c, y = α q₁ − Z⊥c, P⊥CV, Z⊥), or nothing (a cluster at the bottom of
-# Q, which a block would deflate).
+# left of the pole, and converges monotonically (g̃′ = −1 − ‖Z⊥c‖²). A step
+# to the right finds σ left of the root, where only rounding puts it (the
+# last root, `upper`, can lie a rounding left of the root after a restart,
+# which keeps the Ritz vector), and σ is then taken as at convergence: where
+# g̃ vanishes to the tolerance. Returns (θ, c, y = α q₁ − Z⊥c, P⊥CV, Z⊥), or
+# nothing (a cluster at the bottom of Q, which a block would deflate).
 function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
                        Qy, upper::Real, method::TwoPathDavidson, scale::Real,
                        workspace::Workspace)::Union{Nothing, Tuple}
@@ -422,11 +425,13 @@ function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
         g, c, α = RealT(values[1]), vectors[1:k, 1], vectors[k+1, 1]
         Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
         σnext = σ + g / (1 + RealT(norm(Zc))^2)
-        if abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale)
+        isfinite(σnext) || return nothing
+        # Converged, or left of the root (a step to the right).
+        if abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale) ||
+           σnext >= σ
             abs(g) <= method.tolerance * scale || return nothing
             return σ, c, α .* q₁ .- Zc, PCV, Z
         end
-        σnext < σ || return nothing        # left of the root: not monotone
         σ = σnext
     end
     return nothing
