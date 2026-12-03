@@ -1320,9 +1320,14 @@ end
         alone, Zalone, _ = solved(G[:, columns], ones(Int, length(columns)))
         @test alone.status === :converged
         stopped[g] = alone.iterations
+        # On LAPACK the block's products round by its width, and the iterates
+        # drift apart by that rounding over the iterations (Z by 8e-12, and
+        # the bounds, at the energies' rounding floor, by factors up to 190):
+        # there the iterates and bounds agree to the tolerance τ.
+        drift = onFaer() ? zero(RealT) : τ * sum(alone.lower)
         @test result.lower[columns] ≈ alone.lower rtol = 1e3 * eps(RealT)
-        @test result.upper[columns] ≈ alone.upper rtol = 1e-6
-        @test Z[:, columns] ≈ Zalone rtol = 1e3 * eps(RealT)
+        @test result.upper[columns] ≈ alone.upper rtol = 1e-6 atol = drift
+        @test Z[:, columns] ≈ Zalone rtol = onFaer() ? 1e3 * eps(RealT) : τ
     end
     @test stopped[1] == 1 && minimum(stopped[2:3]) > 2
     @test result.iterations == maximum(stopped)
