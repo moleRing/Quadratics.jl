@@ -688,12 +688,13 @@ end
 # couplings the columns go into the factor basis first, T⁻¹G, and nothing
 # comes back. g′ is formed in place of the columns in the factor basis, in
 # workspace storage under `role`, or in G itself when `overwrite` (G is then
-# lost, as the Lagrangian's Hessian allows), with fused multiply-adds column
-# by column of U (`_subtractFactorProduct!`): where Uη cancels g, a product
-# rounded before the subtraction would leave ε|Uη| in the small g′, and its
-# square in the energy (developer notes §10). The measurements U_S̄ᴴWg_S̄ are
-# (W ∘ U)ᴴg, so that no n × N array is weighted before the solve. Throws
-# SingularException when the bordered system is singular.
+# lost, as the Lagrangian's Hessian allows), with fused multiply-adds for the
+# groups of one column (`_subtractGroupProduct!`): where uη cancels g, a
+# product rounded before the subtraction would leave ε|uη| in the small g′,
+# which enters the energy at first order (developer notes §10). The
+# measurements U_S̄ᴴWg_S̄ are (W ∘ U)ᴴg, so that no n × N array is weighted
+# before the solve. Throws SingularException when the bordered system is
+# singular.
 function _energySplit!(setup::_DirectSetup, q::Quadratic, G::AbstractMatrix,
                        workspace::Workspace, role::Symbol;
                        overwrite::Bool = false)::NamedTuple
@@ -725,9 +726,9 @@ function _energySplit!(setup::_DirectSetup, q::Quadratic, G::AbstractMatrix,
     solution = s + p == 0 ? rhs :
                equilibration .* solveLU(B, equilibration .* rhs)
     XS, xS, η = rhs[1:s, :], solution[1:s, :], solution[s+1:s+p, :]
-    # g′ = g − Uη, before the division by D, with fused multiply-adds.
+    # g′ = g − Uη, before the division by D.
     for group in groups
-        _subtractFactorProduct!(P, layout, group, η[group.columns, :])
+        _subtractGroupProduct!(P, layout, group, η[group.columns, :])
     end
     WP = _scratch(workspace, (role, :weightedSplit), P, T, size(P)...)
     WP .= inverseDiagonal .* P
@@ -785,8 +786,8 @@ function _splitSolve!(Z::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
         correction = equilibration .* solveLU(B, equilibration .* residual)
         xS .+= correction[1:s, :]
         for group in groups
-            _subtractFactorProduct!(P, layout, group,
-                                    correction[s .+ group.columns, :])
+            _subtractGroupProduct!(P, layout, group,
+                                   correction[s .+ group.columns, :])
         end
     end
     inner = factor === nothing ? Z :

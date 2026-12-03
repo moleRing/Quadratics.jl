@@ -1491,6 +1491,19 @@ function _fusedSubtract(b::Complex, u::Number, w::Number)::Complex
     return complex(re, im)
 end
 
+# B − U_g W for the energy split's g′ (W on the host, a row per column of
+# U_g): with fused multiply-adds where the group has one column, a rank-one
+# update then rounded once at the size of what is left, at the cost of the
+# product; with the product where it has several, for a chain of fused steps
+# would read B once per column and still round each step (developer notes
+# §10).
+function _subtractGroupProduct!(B::AbstractMatrix, layout::BlockLayout, group,
+                                W::AbstractMatrix)::AbstractMatrix
+    size(group.U, 2) == 1 &&
+        return _subtractFactorProduct!(B, layout, group, W)
+    return _addFactorProduct!(B, layout, group, _onDeviceOf(B, W), -1)
+end
+
 # The shift t = C⁻¹(UᴴU)⁻¹Uᴴb of a factor group, on the host: UCt is the
 # least-squares projection of b onto the group's columns. Nothing when b has
 # no component on them, or when UᴴU or C is singular.

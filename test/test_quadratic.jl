@@ -657,6 +657,46 @@ end
     end
 end
 
+@testset "precision: the energy split's g′ is rounded at the size of what is \
+          left ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # g′ = G − uηᵀ for a factor group of one column u, with G along u to 10⁻⁹
+    # (developer notes §10): one rounding per entry, so for machine floats
+    # the correctly rounded difference, whatever the backend's products would
+    # do (OpenBLAS's round the product first, an error of ε|uη|). u is real,
+    # as subset sum's s is: a complex u would round each part once more, at
+    # the size of its first step. A group of several columns keeps the
+    # product, bit for bit.
+    rng = Xoshiro(342)
+    n, N = 40, 3
+    RealT = real(T)
+    q = Quadratic{T}(n; lowRank = B.to(LowRank(T.(randn(rng, n)))))
+    u = vec(Array(only(q.lowRank).U))
+    η = rnd(rng, T, 1, N)
+    G = u .* η .+ T(1e-9) .* rnd(rng, T, n, N)
+    P = Quadratics._subtractGroupProduct!(B.to(copy(G)), q.layout,
+                                          only(q.lowRank), η)
+    # exact for every type here, BigFloat's included (its products need twice
+    # its precision)
+    exact = setprecision(BigFloat, 4 * precision(BigFloat)) do
+        big.(G) .- big.(u) .* big.(η)
+    end
+    if RealT <: Base.IEEEFloat
+        @test Array(P) == T.(exact)
+    else
+        @test maximum(abs.(Array(P) .- exact) ./ abs.(exact)) <=
+              4 * eps(RealT)
+    end
+    several = B.to(randomQuadratic(rng, T, n; linear = false,
+                                   diagonal = false, rank = 3))
+    group = only(several.lowRank)
+    W = rnd(rng, T, 3, N)
+    product = Quadratics._addFactorProduct!(B.to(copy(G)), several.layout,
+                                            group, B.to(W), -1)
+    @test Array(Quadratics._subtractGroupProduct!(B.to(copy(G)),
+                                                  several.layout, group,
+                                                  W)) == Array(product)
+end
+
 @testset "diagonal offsets: the expanded quadratic's values, merged \
           like fixed columns ($(B.name), $T)" for B in BACKENDS,
                                                   T in B.eltypes
