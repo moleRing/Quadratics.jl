@@ -472,7 +472,8 @@ end
     @test c.energy > 0 && c.penalizedDual == c.rawDual + c.energy
     # g_f = rᵀe_f and g_{F+f} = r_Qᵀe_f for the built-in structures.
     g = gradient!(zeros(real(T), 12), L, 1)
-    rQ = Dict(1 => 1.5 .* r[1], 3 => 0.2 .* r[3])
+    # exactly: 0.2 rᵢ rounds in Float64, by 10⁻¹⁷, far above BigFloat's ε
+    rQ = Dict(1 => big(1.5) .* big.(r[1]), 3 => big(0.2) .* big.(r[3]))
     for f in 1:5
         E = B.to(zeros(real(T), n, 3))
         errors!(E, L, 1, f)
@@ -533,34 +534,40 @@ end
         @test c.dual == c.rawDual + c.dualCorrection + c.dualRounding
         @test certificates(L, 1; roundingUnits = 0).dual ==
               c.rawDual + c.dualCorrection
-        # The exact D(λ), x⊛, the field and R from the stored parts.
+        # The exact D(λ), x⊛, the field and R from the stored parts, far
+        # below T's rounding (exactly: near the wall κ ≈ 10¹⁰).
         q = quadratic(L, 1)
-        A, rhs = exactSystem(q)
-        constant = real(homogeneousMatrix(bigCopy(q))[1, 1])
-        xExact = A \ rhs
-        D = constant + real(dot(rhs, xExact))
         # μ as stored, squared exactly (0.1² is not 0.01 in Float64).
         μ = big(only(wallSources(L)[2]))
-        ŵunit = big.(ŵ) / norm(big.(ŵ))
-        yExact = μ * (A \ ŵunit)
-        RExact = μ^2 * real(dot(ŵunit, A \ ŵunit))
+        D, xExact, yExact, RExact = exactly(T) do
+            A, rhs = exactSystem(q)
+            constant = real(homogeneousMatrix(bigCopy(q))[1, 1])
+            xExact = A \ rhs
+            ŵunit = big.(ŵ) / norm(big.(ŵ))
+            (constant + real(dot(rhs, xExact)), xExact, μ * (A \ ŵunit),
+             μ^2 * real(dot(ŵunit, A \ ŵunit)))
+        end
         x, Ŷ = moments(L, 1)
-        @test c.rawDual <= D + c.dualRounding && D <= c.dual
+        @test c.rawDual - D <= c.dualRounding && D <= c.dual
         @test norm(big.(Array(x)) - xExact) <= c.displacement
         @test norm(μ * big.(Array(Ŷ)[:, 1]) - yExact) <= c.fieldDisplacement
         @test abs(c.energy - RExact) <=
               c.energyError + 1e3 * eps(RealT) * RExact
         # The gradient's one entry (the family is not folded), exactly.
         g = gradient!(zeros(RealT, 2), L, 1)
-        gExact = real(pair(bigCopy(L.representatives[1]), xExact,
-                           reshape(yExact, :, 1)))
+        gExact = exactly(T) do
+            real(pair(bigCopy(L.representatives[1]), xExact,
+                      reshape(yExact, :, 1)))
+        end
         @test abs(g[1] - gExact) <=
               c.gradientError + 1e3 * eps(RealT) * (abs(gExact) + 1)
         # The rounding allowance covers the raw dual's own rounding, from
         # the parts: q₀(x̃) + λ R(x̃) in BigFloat at the computed x̃.
         xBig = big.(Array(x))
-        exactAtX = evaluate(bigCopy(objective), xBig) +
-                   λ * evaluate(bigCopy(L.representatives[1]), xBig)
+        exactAtX = exactly(T) do
+            evaluate(bigCopy(objective), xBig) +
+            λ * evaluate(bigCopy(L.representatives[1]), xBig)
+        end
         @test abs(c.rawDual - exactAtX) <= c.dualRounding
         # The correction is tight where it matters: when the raw dual is off
         # by much more than rounding, within a factor of 4.

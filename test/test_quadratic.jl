@@ -22,6 +22,13 @@ const BACKENDS = [(name = "CPU", to = identity,
                   (name = "JLArray", to = x -> adapt(JLArray, x),
                    eltypes = (Float64, ComplexF64))]
 
+# Whether a JLArray can hold elements of type T: only types stored inline.
+# BigFloat is not (JLArrays refuses it on Julia 1.10, and from JLArrays 0.5
+# its kernels are compiled through KernelAbstractions' POCL backend, which
+# cannot call MPFR), so the CPU testsets move such data to JLArrays only for
+# the other types.
+jlArraysHold(T::Type)::Bool = isbitstype(T)
+
 # Random data of element type T, drawn in Float64/ComplexF64 and converted.
 rnd(rng, T, dims...) = T.(randn(rng, T <: Complex ? ComplexF64 : Float64,
                                 dims...))
@@ -634,8 +641,8 @@ end
     given = Quadratic{T}(32; c = -2.0^20, b = B.to(T.(2^10 .* ramp)),
                          lowRank = B.to(LowRank{T}([(ramp, ramp)])),
                          completeSquares = false)
-    for built in
-        (weightedSum([1.0], [given]), copy(given), adapt(JLArray, given))
+    for built in (weightedSum([1.0], [given]), copy(given),
+                  (jlArraysHold(T) ? (adapt(JLArray, given),) : ())...)
         @test built.c == given.c &&
               Array(built.b) == Array(given.b) &&
               Array(only(built.lowRank).β) == zeros(T, 1)
@@ -763,7 +770,9 @@ end
           all(Array(p.o) == Array(r.o)
               for (p, r) in zip(scaled.offsets, q.offsets))
     for (moved, there) in
-        ((copy(q), x), (adapt(JLArray, q), adapt(JLArray, Array(x))))
+        ((copy(q), x),
+         (jlArraysHold(T) ? ((adapt(JLArray, q), adapt(JLArray, Array(x))),) :
+                            ())...)
         @test all(Array(p.d) == Array(r.d) && Array(p.o) == Array(r.o)
                   for (p, r) in zip(moved.offsets, q.offsets))
         @test Array(moved.D.diag) == Array(q.D.diag) &&
