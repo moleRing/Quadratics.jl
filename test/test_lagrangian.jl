@@ -869,16 +869,21 @@ end
         q₁, q₂ = quadratic(L, 1), quadratic(L, 2)
         W = wallSources(L)[1]
         # The slot's solve is solve!(x, Y, q, W) bit for bit, and keeps its
-        # setup until the slot's quadratic changes.
+        # setup until the slot's quadratic changes. (On LAPACK the residual,
+        # from products with the slot's views of its storage or with new
+        # arrays, agrees to rounding: one ulp apart on pairs.)
         stationary, fields = solve!(L, 1)
         x, Y = similar(L.evalSlots[1].x), similar(W)
         plain = solve!(x, Y, copy(q₁), W;
                        method = DirectSolve(T; statusCounts = false))
         @test isequal(Array(moments(L, 1)[1]), Array(x)) &&
               isequal(Array(moments(L, 1)[2]), Array(Y))
+        same(name, u, v) = isequal(u, v) ||
+                           !onFaer() && name === :residual &&
+                           abs(u - v) <= eps(RealT)
         for (a, b) in zip((stationary, fields), plain)
-            @test all(name === :x || isequal(getfield(a, name),
-                                             getfield(b, name))
+            @test all(name === :x || same(name, getfield(a, name),
+                                          getfield(b, name))
                       for name in fieldnames(SolveResult))
         end
         @test L.evalSlots[1].setup !== nothing

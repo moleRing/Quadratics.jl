@@ -29,6 +29,14 @@ const BACKENDS = [(name = "CPU", to = identity,
 # the other types.
 jlArraysHold(T::Type)::Bool = isbitstype(T)
 
+# Whether the CPU's dense routines are faer's, the default. OpenBLAS's, behind
+# the LAPACK backend, round by the processor, the operands' alignment and the
+# block's width (developer notes §8), so a test that compares bit for bit
+# across storage (a slot's views against new arrays, a block of columns
+# against each alone), or a cost that rounding steers, claims that on faer,
+# where these instances keep it, and agreement to rounding on LAPACK.
+onFaer()::Bool = cpuBackend() isa FaerBackend
+
 # Random data of element type T, drawn in Float64/ComplexF64 and converted.
 rnd(rng, T, dims...) = T.(randn(rng, T <: Complex ? ComplexF64 : Float64,
                                 dims...))
