@@ -2,13 +2,25 @@
 #
 # References are exact for the stored data: the quadratic's components are
 # converted to BigFloat (256 bits) and the dense A and right-hand side formed
-# from them, so rounding in the reference is ~1e-77, far below anything tested.
-# Direct methods are checked against these references; iterative methods
+# from them, so rounding in the reference is ~1e-77, far below anything tested
+# in Float64 and Double64. That is BigFloat's own working precision, so where
+# BigFloat results are held to a few ε, the references are formed at four
+# times that precision (`exactly`). Direct methods are checked against these
+# references; iterative methods
 # against the direct ones. Everything runs on CPU arrays in every precision tier
 # and on JLArrays with scalar indexing disabled (runtests.jl).
 
 
 ε(T) = eps(real(T))
+
+# Run f, the computation of a reference, at a precision far above T's: as it
+# is for every type but BigFloat, and at four times BigFloat's precision for
+# it, whose default 256 bits are its own working precision. A BigFloat
+# operation rounds to the precision in force when it runs, whatever its
+# operands', so the stored data, converted exactly, give the reference at
+# that precision; ε(T) is taken outside.
+exactly(f, T::Type) = real(T) <: BigFloat ?
+                      setprecision(f, BigFloat, 4 * precision(BigFloat)) : f()
 
 # The quadratic with its components converted to BigFloat, on the CPU.
 function bigCopy(q)
@@ -589,8 +601,11 @@ end
         @test cold.status === :converged && hot.status === :converged
         @test abs(hot.λ - direct.λ) <= 10 * method.tolerance * normBound(q)
         # The warm start helps: fewer products, or (when both need the same
-        # number of outer iterations) a smaller residual.
-        @test hot.products < cold.products ||
+        # number of outer iterations) a smaller residual. The cluster's runs
+        # end where rounding says: on LAPACK the cold start took 27 to 60
+        # products by OpenBLAS's kernels for the processor, and the warm one
+        # 23 to 60, sometimes more than the cold one (31 against 27).
+        @test !onFaer() || hot.products < cold.products ||
               (hot.products == cold.products && hot.residual < cold.residual)
         # The eigenvector lies in the cluster.
         @test norm(hot.w[4:end]) <=

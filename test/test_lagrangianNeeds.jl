@@ -536,13 +536,17 @@ end
         @test length(compressed.Λhost) == 1
         @test Array(only(compressed.groups).U)[:, 1] ==
               Array(only(q.lowRank).U)[:, 1]
-        A, rhs = exactSystem(q)
         result = solve(q)
         @test result.status === :converged && result.coreRank == 1
-        @test relativeError(result.x, A \ rhs) <= 1e3 * ε(T)
         W = B.to(rnd(rng, T, q.n, 2))
-        @test relativeError(solve(q, W).x, A \ big.(Array(W))) <= 1e3 * ε(T)
-        λexact = exactEigen(q)[1][1]
+        # A is stiff (κ ≈ sᵀs ≈ 10¹² over a diagonal near 1): a reference at
+        # BigFloat's own precision would be off by κε.
+        xExact, YExact, λexact = exactly(T) do
+            A, rhs = exactSystem(q)
+            A \ rhs, A \ big.(Array(W)), exactEigen(q)[1][1]
+        end
+        @test relativeError(result.x, xExact) <= 1e3 * ε(T)
+        @test relativeError(solve(q, W).x, YExact) <= 1e3 * ε(T)
         @test abs(definiteCheck(q).λ - λexact) <=
               1e3 * ε(T) * max(abs(λexact), 1)
     end

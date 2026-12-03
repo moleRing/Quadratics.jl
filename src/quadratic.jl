@@ -1462,29 +1462,46 @@ function _completeSquares(c::RealT, b::AbstractVector{T},
     return c, b, groups
 end
 
-# b − U_g w on the rows of the flat b that the group covers (w on the host),
-# column by column with fused multiply-adds: where U_g w cancels b, each entry
-# is rounded once, at the size of what is left.
-function _subtractFactorProduct!(b::AbstractVector, layout::BlockLayout,
-                                 group, w::Vector)::AbstractVector
+# B − U_g W on the rows of the flat B that the group covers (a vector, or a
+# matrix of columns; W on the host, a vector, or a matrix with a row per
+# column of U_g), column by column of U_g with fused multiply-adds: where U_g W
+# cancels B, each entry is rounded once per column, at the size of what is
+# left after it, whatever kernel a backend's products would use.
+function _subtractFactorProduct!(B::AbstractVecOrMat, layout::BlockLayout,
+                                 group, W::AbstractVecOrMat)::AbstractVecOrMat
     U = group.U
+    coefficients = W isa AbstractVector ? W : _onDeviceOf(B, W)
     for (rowsU, rowsB) in _sharedRuns(layout, group.support,
                                       _allBlocks(layout))
-        target = view(b, rowsB)
+        target = _rowView(B, rowsB)
         for k in axes(U, 2)
-            target .= _fusedSubtract.(target, view(U, rowsU, k), w[k])
+            w = W isa AbstractVector ? W[k] : view(coefficients, k:k, :)
+            target .= _fusedSubtract.(target, view(U, rowsU, k), w)
         end
     end
-    return b
+    return B
 end
 
 # b − u·w with one rounding for real numbers, and for complex ones each part
 # from two fused steps.
 _fusedSubtract(b::Real, u::Real, w::Real)::Real = fma(-u, w, b)
-function _fusedSubtract(b::Complex, u::Complex, w::Complex)::Complex
+function _fusedSubtract(b::Complex, u::Number, w::Number)::Complex
     re = fma(-real(u), real(w), fma(imag(u), imag(w), real(b)))
     im = fma(-real(u), imag(w), fma(-imag(u), real(w), imag(b)))
     return complex(re, im)
+end
+
+# B − U_g W for the energy split's g′ (W on the host, a row per column of
+# U_g): with fused multiply-adds where the group has one column, a rank-one
+# update then rounded once at the size of what is left, at the cost of the
+# product; with the product where it has several, for a chain of fused steps
+# would read B once per column and still round each step (developer notes
+# §10).
+function _subtractGroupProduct!(B::AbstractMatrix, layout::BlockLayout, group,
+                                W::AbstractMatrix)::AbstractMatrix
+    size(group.U, 2) == 1 &&
+        return _subtractFactorProduct!(B, layout, group, W)
+    return _addFactorProduct!(B, layout, group, _onDeviceOf(B, W), -1)
 end
 
 # The shift t = C⁻¹(UᴴU)⁻¹Uᴴb of a factor group, on the host: UCt is the

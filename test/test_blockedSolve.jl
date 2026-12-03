@@ -340,9 +340,13 @@ end
           workspaceArray(workspace, :probe, A, T, 5)
     host = workspaceArray(workspace, :probe, view(zeros(T, 4, 3), [1, 3], :),
                           T, 6)
-    device = workspaceArray(workspace, :probe,
-                            view(JLArray(zeros(T, 4, 3)), [1, 3], :), T, 6)
-    @test host isa Vector{T} && device isa JLArray{T}
+    @test host isa Vector{T}
+    if jlArraysHold(T)
+        device = workspaceArray(workspace, :probe,
+                                view(JLArray(zeros(T, 4, 3)), [1, 3], :), T,
+                                6)
+        @test device isa JLArray{T}
+    end
 end
 
 # The LAPACK route on its own: with it selected, every solver path runs

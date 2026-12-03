@@ -22,6 +22,21 @@ const BACKENDS = [(name = "CPU", to = identity,
                   (name = "JLArray", to = x -> adapt(JLArray, x),
                    eltypes = (Float64, ComplexF64))]
 
+# Whether a JLArray can hold elements of type T: only types stored inline.
+# BigFloat is not (JLArrays refuses it on Julia 1.10, and from JLArrays 0.5
+# its kernels are compiled through KernelAbstractions' POCL backend, which
+# cannot call MPFR), so the CPU testsets move such data to JLArrays only for
+# the other types.
+jlArraysHold(T::Type)::Bool = isbitstype(T)
+
+# Whether the CPU's dense routines are faer's, the default. OpenBLAS's, behind
+# the LAPACK backend, round by the processor, the operands' alignment and the
+# block's width (developer notes §8), so a test that compares bit for bit
+# across storage (a slot's views against new arrays, a block of columns
+# against each alone), or a cost that rounding steers, claims that on faer,
+# where these instances keep it, and agreement to rounding on LAPACK.
+onFaer()::Bool = cpuBackend() isa FaerBackend
+
 # Random data of element type T, drawn in Float64/ComplexF64 and converted.
 rnd(rng, T, dims...) = T.(randn(rng, T <: Complex ? ComplexF64 : Float64,
                                 dims...))
@@ -634,12 +649,52 @@ end
     given = Quadratic{T}(32; c = -2.0^20, b = B.to(T.(2^10 .* ramp)),
                          lowRank = B.to(LowRank{T}([(ramp, ramp)])),
                          completeSquares = false)
-    for built in
-        (weightedSum([1.0], [given]), copy(given), adapt(JLArray, given))
+    for built in (weightedSum([1.0], [given]), copy(given),
+                  (jlArraysHold(T) ? (adapt(JLArray, given),) : ())...)
         @test built.c == given.c &&
               Array(built.b) == Array(given.b) &&
               Array(only(built.lowRank).β) == zeros(T, 1)
     end
+end
+
+@testset "precision: the energy split's g′ is rounded at the size of what is \
+          left ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # g′ = G − uηᵀ for a factor group of one column u, with G along u to 10⁻⁹
+    # (developer notes §10): one rounding per entry, so for machine floats
+    # the correctly rounded difference, whatever the backend's products would
+    # do (OpenBLAS's round the product first, an error of ε|uη|). u is real,
+    # as subset sum's s is: a complex u would round each part once more, at
+    # the size of its first step. A group of several columns keeps the
+    # product, bit for bit.
+    rng = Xoshiro(342)
+    n, N = 40, 3
+    RealT = real(T)
+    q = Quadratic{T}(n; lowRank = B.to(LowRank(T.(randn(rng, n)))))
+    u = vec(Array(only(q.lowRank).U))
+    η = rnd(rng, T, 1, N)
+    G = u .* η .+ T(1e-9) .* rnd(rng, T, n, N)
+    P = Quadratics._subtractGroupProduct!(B.to(copy(G)), q.layout,
+                                          only(q.lowRank), η)
+    # exact for every type here, BigFloat's included (its products need twice
+    # its precision)
+    exact = setprecision(BigFloat, 4 * precision(BigFloat)) do
+        big.(G) .- big.(u) .* big.(η)
+    end
+    if RealT <: Base.IEEEFloat
+        @test Array(P) == T.(exact)
+    else
+        @test maximum(abs.(Array(P) .- exact) ./ abs.(exact)) <=
+              4 * eps(RealT)
+    end
+    several = B.to(randomQuadratic(rng, T, n; linear = false,
+                                   diagonal = false, rank = 3))
+    group = only(several.lowRank)
+    W = rnd(rng, T, 3, N)
+    product = Quadratics._addFactorProduct!(B.to(copy(G)), several.layout,
+                                            group, B.to(W), -1)
+    @test Array(Quadratics._subtractGroupProduct!(B.to(copy(G)),
+                                                  several.layout, group,
+                                                  W)) == Array(product)
 end
 
 @testset "diagonal offsets: the expanded quadratic's values, merged \
@@ -763,7 +818,9 @@ end
           all(Array(p.o) == Array(r.o)
               for (p, r) in zip(scaled.offsets, q.offsets))
     for (moved, there) in
-        ((copy(q), x), (adapt(JLArray, q), adapt(JLArray, Array(x))))
+        ((copy(q), x),
+         (jlArraysHold(T) ? ((adapt(JLArray, q), adapt(JLArray, Array(x))),) :
+                            ())...)
         @test all(Array(p.d) == Array(r.d) && Array(p.o) == Array(r.o)
                   for (p, r) in zip(moved.offsets, q.offsets))
         @test Array(moved.D.diag) == Array(q.D.diag) &&

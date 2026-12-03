@@ -138,3 +138,12 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 - **Duplicates**: a battery of `test_blocks.jl` appears twice, and smaller
   ones (helpers with two names, the auxiliary block built four times, a tier
   selected four ways).
+- **Double64's `≈` on scalars** (found 2026-12-03): DoubleFloats defines
+  `isapprox(x, y; rtol)` for two Double64s as `HI(x) === HI(y) || …`, so two
+  numbers whose high parts are equal pass whatever `rtol` asks, and its
+  absolute floor is `1e-32` whatever the scale. A scalar test held to
+  `rtol = 1e3 * eps(Double64)` checks only Float64 agreement whenever the
+  high parts happen to agree (arrays are not affected: `≈` on arrays compares
+  norms). A helper for the tests that compares `abs(x - y)` with the
+  tolerance itself, used wherever a Double64 scalar is compared, would make
+  the claims mean what they say; some may then fail, which is the point.
