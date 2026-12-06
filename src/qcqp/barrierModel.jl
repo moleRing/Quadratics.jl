@@ -33,9 +33,10 @@ notes §10, "The barrier model"). ε and T are the Lagrangian's, resolved when
 the model is built.
 
 - `budget`: the initial R⋆ (required, positive), split in equal shares
-  r = R⋆/Σₖpₖ over the sources, a pack of p constituents taking p. The
-  energy R is the gap term and the stopping test, so budget, schedule
-  (R⋆ ← ωR⋆, [`shrinkWalls!`](@ref)) and stop (R⋆ ≤ ε_gap|D|) are one number.
+  r = R⋆/Σₖpₖ over the sources, a pack of p constituents taking p, and
+  shrunk by the schedule (R⋆ ← ωR⋆, [`shrinkWalls!`](@ref)). R⋆ is the
+  energy where the shares are set; the energy R at an inner optimum, up to
+  R⋆/ω, is the gap term and the stopping test (R ≤ ε_gap|D|).
 - `memoryCapacity`, `reserve`: the columns of the memory of wall directions
   (n × `memoryCapacity` on the host), at least `wallCapacity + reserve`, and
   those kept free for crash directions, at least one (the memory is
@@ -292,7 +293,9 @@ end
     barrierBudget(L)
 
 R⋆, the energy budget of the Lagrangian's barrier model: its shares are
-R⋆/Σₖpₖ.
+R⋆/Σₖpₖ. The schedule's variable, not the stop's: a dual program stops on
+the energy R at an inner optimum (`certificates(L, k).energy`), which
+exceeds R⋆ by up to 1/ω there (developer notes §10).
 """
 barrierBudget(L::Lagrangian)::Real = _barrier(L).budget
 
