@@ -737,7 +737,7 @@ Quad.removeWallSource!(L, 1); size(first(Quad.wallSources(L)), 2)   # 0
 
 A Lagrangian given the option `barrier = BarrierOptions(budget, memoryCapacity = 16, …)` (or `setBarrier!(L, options)` later) holds a barrier model that manages its wall sources for a dual program (developer notes §10, "The barrier model"): a memory of wall directions kept on the host, the sources as combinations of it, and the operations that keep the barrier accurate and of low rank; `barrierModel(L)` returns it.
 It is optional, a Lagrangian works without one, and it decides nothing by itself.
-The barrier's budget is an energy $\mathbf{R}_{\star}$ split in equal shares over the sources, $\mu_{k}^{2} = p_{k}r/\epsilon_{k}$ with $r = \mathbf{R}_{\star}/\sum_{k}p_{k}$ and $\epsilon_{k}$ the unit energy, which is the log barrier's weighting at eigenvector sources; $\mathbf{R}$ is also the gap term and the stopping test, so budget, schedule and stop are one number.
+The barrier's budget is an energy $\mathbf{R}_{\star}$ split in equal shares over the sources, $\mu_{k}^{2} = p_{k}r/\epsilon_{k}$ with $r = \mathbf{R}_{\star}/\sum_{k}p_{k}$ and $\epsilon_{k}$ the unit energy, which is the log barrier's weighting at eigenvector sources. $\mathbf{R}_{\star}$ is the energy where the shares are set; within an inner solve, the shares frozen, the energy $\mathbf{R}$ grows as $\boldsymbol{\lambda}$ approaches the walls, to up to $\mathbf{R}_{\star}/\omega$ at its end (developer notes §10). $\mathbf{R}$, read at the inner optimum, is the gap term and the stopping test; $\mathbf{R}_{\star}$ is the schedule's variable.
 
 **The alert and the update.**
 A solve alerts the program that its slot has stepped past the wall by its label (`definiteness(L, k) === :violated`, from the direct solve's count at zero or conjugate gradients' negative curvature), and a definite check by `:violated` past the wall or `:singular` at it.
@@ -803,10 +803,10 @@ A dual program's loop, in outline (the inner minimization and the restart are th
 #         continue                   # the wall: restart from a verified
 #     end                            # point and Quad.recentreWalls!(L, k;
 #                                    # only = :new) there
+#     c = Quad.certificates(L, k)    # R at the inner optimum, before
+#     c.energy <= εgap * abs(c.rawDual) && break   # re-centring resets it
 #     Quad.consolidateWalls!(L, k)   # truncate, pack; the memory
 #     Quad.recentreWalls!(L, k)      # equal shares, the indicators
-#     Quad.barrierBudget(L) <= εgap * abs(Quad.certificates(L, k).rawDual) &&
-#         break
 #     Quad.shrinkWalls!(L, ω)
 # end
 ```
