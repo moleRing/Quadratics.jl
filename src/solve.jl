@@ -1823,6 +1823,13 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     decompositions = [_balancedDecomposition(group.C, decompositions[g],
                                              scales[rawColumns[g]])
                       for (g, group) in enumerate(groups)]
+    # A balanced value at or below coreTolerance times its component's
+    # largest is beyond what the normwise eigensolve of NCN resolves (it
+    # came out as 0, and −1/Λᵢ = ∞ broke every count): its term, at most
+    # that small in A, is dropped (developer notes §6).
+    keeps = [setdiff(keeps[g], _unresolvedPositions(decompositions[g],
+                                                     coreTolerance))
+             for g in eachindex(groups)]
     compressedGroups = _CompressedGroup{TU, TB}[]
     kept = Int[]                                 # the groups that keep columns
     Λhost = RealT[]
@@ -2030,6 +2037,26 @@ function _balancedDecomposition(core::AbstractMatrix, decomposition::Tuple,
         end
     end
     return values, Q, balanced
+end
+
+# The positions of a group's balanced decomposition (`_balancedDecomposition`)
+# whose values the normwise eigensolve of a rotated component does not
+# resolve: at or below `tolerance` times the largest magnitude among the
+# component's values. A column alone keeps its exact value.
+function _unresolvedPositions(decomposition::Tuple,
+                              tolerance::Real)::Vector{Int}
+    values, Q, pieces = decomposition
+    Q === nothing && return Int[]                  # every column alone
+    rotated = pieces === nothing ? [eachindex(values)] :
+              [positions for (_, V, positions) in pieces if V !== nothing]
+    unresolved = Int[]
+    for positions in rotated
+        largest = maximum(abs, view(values, positions);
+                          init = zero(eltype(values)))
+        append!(unresolved,
+                filter(k -> abs(values[k]) <= tolerance * largest, positions))
+    end
+    return unresolved
 end
 
 # Powers of two within a factor of two of the columns' norms, from the
@@ -2682,7 +2709,8 @@ end
 # contamination by other eigenvectors is about (λ − σ)/(λ₂ − σ), which can be
 # well above ε for close eigenvalues; each further step multiplies it by the
 # same factor. The shift is lowered further if the system is exactly
-# singular. With couplings each step solves in the factor basis at the shift,
+# singular, from ε‖A‖ once the bracket's own scale is spent. With couplings
+# each step solves in the factor basis at the shift,
 # w′ = T⁻ᴴ(bordered solve)(T⁻¹w), and the residual is taken on the raw q.
 function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
                            start = nothing
@@ -2696,8 +2724,16 @@ function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
         start ./= norm(start)
     end
     products = 0
-    for attempt in 0:20
-        σ = lo - gap * RealT(4)^attempt
+    # Shifts 4ᵏ widths of the bracket below it (k ≤ 20); where d_max, which
+    # sets the width, is far below ‖A‖, these can all lie within rounding of
+    # a matrix singular to working precision, so the ladder goes on from
+    # ε‖A‖, where A − σ is distinguishable from singular (developer notes §6).
+    offsets = [gap * RealT(4)^k for k in 0:20]
+    append!(offsets, filter(>(last(offsets)),
+                            [eps(RealT) * systems.normA * RealT(4)^k
+                             for k in 0:10]))
+    for offset in offsets
+        σ = lo - offset
         factor, compressed, σᵦ = _shifted(systems, σ)
         system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
         w = start

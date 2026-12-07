@@ -464,6 +464,53 @@ end
     @test solve(B.to(subsetSumLagrangian(s, 5.0, λ))).status === :singular
 end
 
+@testset "direct methods: a core value the balanced rotation does not \
+          resolve is dropped ($(B.name))" for B in BACKENDS
+    # A group joining a column of ones to one 5·10⁻¹⁰ as long, with the core
+    # of a product family's sides: its balanced core [4 −4.7·10⁻¹⁰;
+    # −4.7·10⁻¹⁰ 0] has the eigenvalue −5.4·10⁻²⁰, beyond what the normwise
+    # eigensolve resolves. It came out as 0, and −1/Λᵢ = ∞ broke every count
+    # (the bracket could not be widened, the solve counted a negative
+    # eigenvalue of a definite A). The term is dropped, moving A by about
+    # 5·10⁻²⁰ (developer notes §6).
+    n = 11
+    short = normalize(randn(Xoshiro(46), n)) .* 4.7e-10
+    for t in (1.0, 1e-4, 1.7e-8)
+        q = B.to(Quadratic(n; D = fill(t, n),
+                           lowRank = LowRank([ones(n) short], zeros(2),
+                                             [1.0 -0.5; -0.5 0.0])))
+        exact = exactEigen(q)[1][1]
+        result = definiteCheck(q)
+        @test result.status === :converged
+        @test abs(result.λ - exact) <= 10 * eps() * t + 1e-18
+        @test result.bracket[1] > 0 && result.negativeCount == 0
+        @test solve(q).status === :converged
+        @test definiteCheck(q; method = InertiaCount()).status === :definite
+    end
+end
+
+@testset "direct definiteCheck: inverse iteration beyond the bracket's \
+          scale ($(B.name))" for B in BACKENDS
+    # Three product families' sides whose written sides are zero, next to
+    # D = 4·10⁻¹⁹ I: A = D, but in the bordered system the rows of each
+    # pair coincide within ~10⁻²² of the bracket, all that the ladder of
+    # shifts scaled by d_max reaches, and every shifted system was singular.
+    # The ladder goes on from ε‖A‖ (developer notes §6). The counts of this
+    # structure are an open finding (§9), so λ is checked normwise only.
+    n = 10
+    a = normalize(randn(Xoshiro(3), n))
+    U = [-ones(n) zeros(n) a -a zeros(n) zeros(n)]
+    core = [0 -0.5 0 0 0 0; -0.5 0 0 0 0 0; 0 0 0 0 -0.5 0;
+            0 0 0 0 0 -0.5; 0 0 -0.5 0 0 0; 0 0 0 -0.5 0 0]
+    q = B.to(Quadratic(n; D = fill(4e-19, n),
+                       lowRank = LowRank(U, [7.5, 0, 0.6, 1.1, 0, 0], core)))
+    result = definiteCheck(q)
+    @test result.status === :converged
+    @test abs(result.λ - 4e-19) <= 1e3 * eps() * normBound(q)
+    @test result.residual <= 1e3 * eps()
+    @test norm(Array(result.w)) ≈ 1 rtol = 10 * eps()
+end
+
 # =============================================================================
 # Conjugate gradients
 # =============================================================================
