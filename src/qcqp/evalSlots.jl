@@ -524,6 +524,95 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
     return Hv
 end
 
+"""
+    hessianColumns!(G, L, evalSlot; workspace = 1, multipliers = nothing)
+
+The columns of the Hessian of [`hessian!`](@ref) at a solved evaluation slot,
+into `G` (n × m(1 + K), element type T, on the Lagrangian's device), for m
+multipliers: column k·m + j holds ĝ_{j,k}, the body of Q̂_j f̂ₖ, for the j-th
+multiplier and k = 0, …, K: half the gradient of q_j at x for k = 0, and
+−μₖA_jŷₖ for source k. They are the right-hand sides of the moment factor's
+derivatives, ∂x⊛/∂λ_j = A_λ⁻¹ĝ_{j,0} and ∂yₖ/∂λ_j = A_λ⁻¹ĝ_{j,k}: with
+Z = A_λ⁻¹G, H_ij = 2 Re Σₖ ĝ_{i,k}ᴴz_{j,k}, and [x Y Z] spans the moment
+factor and its first-order motion in the multipliers (developer notes §10,
+"Products for a dual program"). Rows outside a term's family are zero.
+
+`multipliers`, indices into the 2F layout, each active, chooses the terms and
+their order; by default every active multiplier in the layout's order
+([`activeMultipliers`](@ref)). Needs the evaluation slot solved; a `G` on
+another device receives a copy, with a warning.
+"""
+function hessianColumns!(G::AbstractMatrix, L::Lagrangian{T},
+                         evalSlot::Integer; workspace::Integer = 1,
+                         multipliers::Union{Nothing,
+                                            AbstractVector{<:Integer}} =
+                             nothing)::AbstractMatrix where {T}
+    s = _evalSlot(L, evalSlot)
+    ws = _workspace(L, workspace)
+    F, K, n = length(L.families), length(L.μ), L.objective.n
+    terms = _activeTerms(L)
+    if multipliers !== nothing
+        position = Dict(index => j for (j, (_, _, index)) in enumerate(terms))
+        for i in multipliers
+            haskey(position, i) || throw(ArgumentError(
+                "multiplier $i is not active; the active ones are " *
+                "$(findall(activeMultipliers(L))) of 1:2F = 1:$(2F)"))
+        end
+        terms = terms[[position[i] for i in multipliers]]
+    end
+    m = length(terms)
+    size(G) == (n, m * (1 + K)) || throw(DimensionMismatch(
+        "G has size $(size(G)); the columns of $m multipliers and $K " *
+        "sources are $n × $(m * (1 + K))"))
+    _needStage(L, evalSlot, :solved, "hessianColumns!")
+    _sameDevice(G, s.x) && return _hessianColumns!(G, L, s, terms, ws)
+    _warnDeviceCopy(
+        "hessianColumns!",
+        "G is on $(_deviceName(G)) but the Lagrangian is on " *
+        "$(_deviceName(s.x)), so the columns are formed there and copied")
+    inner = _hessianColumns!(similar(s.x, T, size(G)), L, s, terms, ws)
+    copyto!(G, _copyToDeviceOf(G, inner))
+    return G
+end
+
+"""
+    directionQuadratic!(L, d; workspace = 1)
+
+The quadratic Q(d) = Σ_f (d_f R_f + d_{F+f} Q_f) of a direction `d` in the 2F
+multipliers (on the host; the entries of inactive multipliers are ignored),
+assembled into storage that workspace `workspace` keeps, and returned: the
+derivative of the Lagrangian along d, L(λ + td) = L(λ) + t·Q(d), with the
+objective left out of its structure. Its operator is A_d = Σⱼ dⱼA_j, so
+`applyA(Q, V)` is A_dV at the cost of the families' products alone: what a
+dual program's step to the wall reads, the slope wᴴA_dw of λ_min(A_{λ+td})
+at its unit eigenvector w, or the pencil (A_λ, −A_d) on a subspace
+(developer notes §10, "Products for a dual program"). It reads the
+representatives and compressed constraints as they are at the call; the
+next call with the same workspace overwrites it.
+"""
+function directionQuadratic!(L::Lagrangian{T, RealT},
+                             d::AbstractVector{<:Real};
+                             workspace::Integer = 1
+                             )::Quadratic where {T, RealT}
+    F = length(L.families)
+    length(d) == 2F || throw(DimensionMismatch(
+        "d has length $(length(d)); the layout has 2F = $(2F)"))
+    all(isfinite, d) || throw(ArgumentError("the direction must be finite"))
+    scratch = _directionScratch(L, workspace)
+    α = zeros(RealT, 1 + F)
+    for (f, family) in enumerate(L.families)
+        if _isScalar(family)
+            α[1 + f] = d[f]
+        else
+            family.combine!(scratch.copies[f], d[f], L.representatives[f],
+                            L.folded[f] ? d[F+f] : zero(RealT),
+                            L.compressed[f])
+            α[1 + f] = 1
+        end
+    end
+    return weightedSum!(scratch.quadratic, α, scratch.plan)
+end
+
 # =============================================================================
 # Helpers
 # =============================================================================
@@ -1171,4 +1260,19 @@ function _workspaceScratch(L::Lagrangian, k::Integer)::_WorkspaceScratch
         _evalSlotStructure(L.objective, L.families, L.representatives, L.into,
                            L.objective.layout)
     return L.scratch[k] = _WorkspaceScratch(copies, quadratic, plan)
+end
+
+# Workspace k's structure for directionQuadratic!: the evaluation slots'
+# structure with an empty quadratic in the objective's place, so that the sum
+# has the families' parts only; built at its first use, as above.
+function _directionScratch(L::Lagrangian{T},
+                           k::Integer)::_WorkspaceScratch where {T}
+    _workspace(L, k)
+    scratch = L.directionScratch[k]
+    scratch === nothing || return scratch
+    empty = Quadratic{T}(L.objective.n; blockSizes = L.objective.layout.sizes)
+    copies, plan, quadratic =
+        _evalSlotStructure(empty, L.families, L.representatives, L.into,
+                           L.objective.layout)
+    return L.directionScratch[k] = _WorkspaceScratch(copies, quadratic, plan)
 end

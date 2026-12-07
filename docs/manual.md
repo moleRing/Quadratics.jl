@@ -642,6 +642,10 @@ A solved slot gives:
   A direct method forms the Hessian by the energy split of its bordered system.
   Conjugate gradients (`method = ConjugateGradient()`) solve for its columns only as far as it needs and bracket it by Gauss quadrature to the relative `tolerance` (by default the method's own), $\lvert H_{ij} - H^{\star}_{ij}\rvert\leq\mathtt{tolerance}\cdot\sqrt{H_{ii}H_{jj}}$ for the exact $\mathbf{H}^{\star}$; the bounds rest on a lower bound on the smallest eigenvalue of the preconditioned $\mathbf{A}_{\boldsymbol{\lambda}}$, which an inertia count with the options of a direct `eigenMethod` (by default the Lagrangian's) certifies.
   `hessianReport(L, k)` says how the last `hessian!` formed it: a `HessianReport` with its `form` (`:energy`, `:quadrature`, or `:solve` with rule parts, §7.5), its `status` and its `cancellation` factor (the entries' rounding errors are about $\mathtt{cancellation}\cdot\varepsilon$ on the scale of the diagonal), and for the quadrature the `errorBound` reached, the `bounds` per multiplier, the certified `eigenvalueBound` and the `iterations` (developer notes §10).
+- `hessianColumns!(G, L, k; multipliers)` and `directionQuadratic!(L, d)`: the products a dual program builds its own step rules from (developer notes §10, "Products for a dual program").
+  The first writes the Hessian's columns $\hat{\mathbf{g}}_{j,k}$ into `G` ($n\times m(1 + K)$ on the Lagrangian's device, column $km + j$; by default every active multiplier, or the `multipliers` chosen, in their order), whose solves $\mathbf{Z} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{G}$ are the moment factor's derivatives in the multipliers: $\mathbf{H} = 2\mathrm{Re}\sum_{k}\mathbf{G}_{k}^{\dagger}\mathbf{Z}_{k}$, and $[\mathbf{x}\ \mathbf{Y}\ \mathbf{Z}]$ spans the moment factor and its first-order motion.
+  The second assembles $Q(\mathbf{d}) = \sum_{j}d_{j}q_{j}$ for a direction $\mathbf{d}$ in the $2F$ multipliers (on the host), the objective left out, into storage of workspace `workspace`, and returns it: $\mathcal{L}(\boldsymbol{\lambda} + t\mathbf{d}) = \mathcal{L}(\boldsymbol{\lambda}) + tQ(\mathbf{d})$, and `applyA(Q, V)` is $\mathbf{A}_{\mathbf{d}}\mathbf{V}$ at the families' cost, the slope $\mathbf{w}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{w}$ of $\lambda_{\min}(\mathbf{A}_{\boldsymbol{\lambda} + t\mathbf{d}})$ at its eigenvector, for instance.
+  The quadratic is the workspace's: the next call with that workspace overwrites it.
 
 Every operation takes `workspace = k`; operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
 A direct solve keeps its setup with the slot while it is solved, so that the Hessian and the direct definite checks build none of it again; the slot owns that storage, one setup's worth per slot.
@@ -670,6 +674,14 @@ Quad.assemble!(L, 2)
 near = Quad.definiteCheck!(L, 2; method = Quad.PreconditionedLanczos(),
                            warmStart = w₀)
 near.λ ≈ Quad.definiteCheck(Quad.quadratic(L, 2)).λ   # true
+G = Quad.hessianColumns!(zeros(n, 3), L, 1)   # ĝ_{j,0}: three active λ, K = 0
+Z = zeros(n, 3)
+Quad.solve!(Z, Quad.quadratic(L, 1), G)
+2 .* (G' * Z) ≈ H[1:3, 1:3]           # true
+Qd = Quad.directionQuadratic!(L, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+y = [0.3, -0.2, 0.9]                  # slot 2 is slot 1 moved by e₁:
+Quad.evaluate(Quad.quadratic(L, 2), y) -
+    Quad.evaluate(Quad.quadratic(L, 1), y) ≈ Quad.evaluate(Qd, y)   # true
 ```
 
 - **!** The bound is `dual`, not `rawDual`. For any computed point $\tilde{\mathbf{x}}$, $\mathtt{D}(\boldsymbol{\lambda}) = q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}}) + \mathbf{r}^{\dagger}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{r}$ with $\mathbf{r} = \mathbf{b}_{\boldsymbol{\lambda}} - \mathbf{A}_{\boldsymbol{\lambda}}\tilde{\mathbf{x}}$, so the raw dual lies *below* the dual function, by an amount second order in the solve's residual but divided by $\lambda_{\min}$: near the wall an iterative solve with a normwise residual near $\varepsilon$ can leave it far below (developer notes §1, "Rounding and residuals"). `dual` adds $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$, with $\lambda_{\text{lower}}$ the lower end of the last definite check's bracket, and an allowance for rounding (`dualRounding`), and is `Inf` until a check bounds $\lambda_{\min}$ below. A dual program minimizes `rawDual` (or `penalizedDual`, built from it) and reports `dual`.
@@ -1111,7 +1123,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `sumPlan`, `SumPlan` | §5.3 |
 | `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `ScalarConstraint` | §6.1 |
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallGrams`, `slotCrossGram` | §6.2 |
-| `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
+| `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
 | `BarrierOptions`, `BarrierModel`, `BarrierReport`, `setBarrier!`, `barrierModel`, `updateBarrier!`, `recentreWalls!`, `shrinkWalls!`, `barrierBudget`, `observeWall!`, `consolidateWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |

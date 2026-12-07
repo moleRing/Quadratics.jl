@@ -1572,6 +1572,24 @@ Against an independent dense log-barrier solution of the SDP (34.89625111, its o
 Pataki's $p$ is 4 there, $K = 3$ sources sufficing for some optimum; the off-face source shrinks as $\sqrt{\omega}$ and is not yet droppable at $\varepsilon_{\text{feas}} = 10^{-7}$.
 Read the certificates at the inner optimum: consolidation and re-centring change $\mathbf{S}$ on purpose, and the point errors after them are those of the next inner problem's start.
 
+### Products for a dual program (2026-12-07)
+
+A dual program's own step rules read more than the gradient and the Hessian.
+The inner solve of subSetSum-playground's dual policy (P1 of its wall-control study) caps a Newton step $\mathbf{d}$ at a fraction of the step to the wall estimated on $\mathrm{span}[\mathbf{x}\ \mathbf{Y}\ \mathbf{Z}]$, $\mathbf{Z} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{G}$, from the pencil $(\mathbf{V}^{\dagger}\mathbf{A}_{\boldsymbol{\lambda}}\mathbf{V}, -\mathbf{V}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{V})$, and finds the crossing null vector by Newton on $f(t) = \lambda_{\min}(\mathbf{A}_{\boldsymbol{\lambda} + t\mathbf{d}})$, whose slope is $\mathbf{w}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{w}$ at the unit eigenvector.
+It needs the Hessian's columns $\mathbf{G}$ and products with $\mathbf{A}_{\mathbf{d}} = \sum_{j}d_{j}\mathbf{A}_{j}$.
+Its harness built both from dense copies of the terms (a rule part per term holding the $n\times n$ matrices): $n^{2}$ work per column, on the host, so the policy could not run on a device, nor much beyond a few hundred variables.
+
+Two operations give them from the Lagrangian's own structures, on its device:
+
+- `hessianColumns!(G, L, k; multipliers)` writes the columns that `hessian!` forms, by the same code (`_hessianColumns!`), for every active multiplier or for a subset in the caller's order: a dual program may optimize only some of the active multipliers (subSetSum-playground's unwritten copies of a family stay at zero).
+- `directionQuadratic!(L, d; workspace)` assembles $Q(\mathbf{d}) = \sum_{j}d_{j}q_{j}$ into a structure kept per workspace, built as an evaluation slot's is but with an empty quadratic in the objective's place, and returns it.
+  `hessianTimes!` assembles the same $Q(\mathbf{v})$ into the slots' structure with the objective's weight zero, which keeps the objective's parts with zero values: a factor group with a zero core still costs its products, and for an objective stored by its eigendecomposition (the Max-Cut and box-QP objectives of subSetSum-playground's inner–outer study, an $n\times n$ factor) that is $2n^{2}$ per column for nothing.
+  Without the objective a product costs the families' parts only, $O(n)$ per column for the built-in structures.
+  `hessianTimes!` keeps its own structure, so its results do not move.
+
+No existing operation changes: both are new paths over existing code, so every result stays bit for bit.
+**Tests** (`test/test_lagrangian.jl`, on the CPU in Float64, Double64 and ComplexF64 and on JLArrays with scalar indexing disabled in Float64 and ComplexF64, on the level-one, pairs and chains instances): the columns equal the term-by-term reference exactly, and a chosen subset takes exactly its columns in its order; $Q(\mathbf{d})$ equals the dense sum of the active terms placed on their families' rows, its products equal the dense $\mathbf{A}_{\mathbf{d}}\mathbf{V}$, and two slots assembled $\mathbf{d}$ apart differ by $Q(\mathbf{d})$, all to $10^{3}\varepsilon$.
+
 ## 11. Rule parts
 
 Built 2026-11-26 from the plan "Rule blocks coupled to the package's parts" (discussions of 2026-11-24 and 2026-11-25); what the plan proposed and is not built yet is in `docs/plans/rules.md`.

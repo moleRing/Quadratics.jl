@@ -139,6 +139,7 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                    typeof(solveMethod), typeof(eigenMethod)}(
         q₀, families, representatives, compressed, falses(F), into,
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
+        Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces], Ŵ,
         RealT[], solveMethod, eigenMethod, 0, nothing)
     barrier === nothing || setBarrier!(L, barrier)

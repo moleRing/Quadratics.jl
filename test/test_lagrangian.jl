@@ -12,6 +12,7 @@
 using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
     ScalarConstraint, StaleEvalSlotError, DualCertificates, assemble!,
     certificates, gradient!, errors!, hessian!, hessianTimes!, setMultipliers!,
+    hessianColumns!, directionQuadratic!,
     updateRepresentative!, compress!, addWallSource!, removeWallSource!,
     setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,
     multipliers, activeMultipliers, labels, definiteness, wallDirection,
@@ -856,6 +857,92 @@ end
         solve!(L, 1)
         G, m, K = hessianColumns(L, 1)
         @test G == hessianColumnsByTerm(L, 1, B.to)
+    end
+end
+
+@testset "the Hessian's columns, public: every active multiplier, or those \
+          chosen, in their order ($(B.name), $T)" for B in BACKENDS,
+                                                       T in B.eltypes
+    # Against the columns formed term by term with the public hMul, the
+    # reference of the testset above; a choice of multipliers takes exactly
+    # their columns, in its order.
+    rng = Xoshiro(338)
+    for (_, L) in hessianInstances(rng, T, B.to)
+        assemble!(L, 1)
+        solve!(L, 1)
+        n, K = L.objective.n, length(wallSources(L)[2])
+        active = findall(activeMultipliers(L))
+        m = length(active)
+        reference = hessianColumnsByTerm(L, 1, B.to)
+        G = hessianColumns!(B.to(zeros(T, n, m * (1 + K))), L, 1)
+        @test Array(G) == reference
+        chosen = reverse(active)[1:min(2, m)]
+        p = length(chosen)
+        Gp = Array(hessianColumns!(B.to(zeros(T, n, p * (1 + K))), L, 1;
+                                   multipliers = chosen))
+        for k in 0:K, (j, i) in enumerate(chosen)
+            @test Gp[:, k*p+j] == reference[:, k*m+findfirst(==(i), active)]
+        end
+        inactive = setdiff(1:length(activeMultipliers(L)), active)
+        isempty(inactive) || @test_throws ArgumentError hessianColumns!(
+            B.to(zeros(T, n, 1 + K)), L, 1; multipliers = inactive[1:1])
+        @test_throws DimensionMismatch hessianColumns!(
+            B.to(zeros(T, n, m * (1 + K) + 1)), L, 1)
+        setMultipliers!(L, 1, multipliers(L, 1))
+        @test_throws StaleEvalSlotError hessianColumns!(
+            B.to(zeros(T, n, m * (1 + K))), L, 1)
+    end
+end
+
+# The dense Q̂ of Σⱼ dⱼqⱼ over the active terms, each placed into the rows of
+# its family's blocks: the reference for directionQuadratic!.
+function directionByTerm(L, d)
+    layout, n = L.objective.layout, L.objective.n
+    Q̂ = zeros(eltype(L.objective), n + 1, n + 1)
+    for (f, term, index) in Quadratics._activeTerms(L)
+        rows = [1; 1 .+ reduce(vcat, [collect(blockRange(layout, b))
+                                      for b in L.into[f]])]
+        Q̂[rows, rows] .+= d[index] .* homogeneousMatrix(adapt(Array, term))
+    end
+    return Q̂
+end
+
+@testset "the direction quadratic: Σⱼ dⱼqⱼ without the objective, the \
+          derivative of the slot's quadratic ($(B.name), $T)" for B in BACKENDS,
+                                                                  T in B.eltypes
+    # Against the dense sum of the active terms (the entries of inactive
+    # multipliers are ignored), and against two assembled slots: the slot's
+    # quadratic moves by exactly t·Q(d) along d.
+    rng = Xoshiro(339)
+    RealT = real(T)
+    for (_, L) in hessianInstances(rng, T, B.to)
+        n = L.objective.n
+        F = length(L.families)
+        d = RealT.(randn(rng, 2F))
+        Q = directionQuadratic!(L, d; workspace = 1)
+        Q̂ = homogeneousMatrix(adapt(Array, Q))
+        reference = directionByTerm(L, d)
+        @test isapprox(Q̂, reference; rtol = 1e3 * eps(RealT))
+        V = rnd(rng, T, n, 3)
+        Ad = -reference[2:end, 2:end]
+        @test isapprox(Array(applyA(Q, B.to(V))), Ad * V;
+                       rtol = 1e3 * eps(RealT))
+        # Along d from the slot's multipliers, inactive entries zeroed.
+        m₀ = multipliers(L, 1)
+        step = ifelse.(activeMultipliers(L), d, zero(RealT))
+        setMultipliers!(L, 2, m₀ .+ step)
+        assemble!(L, 1)
+        assemble!(L, 2)
+        x = B.to(rnd(rng, T, n))
+        q₁, q₂ = evaluate(quadratic(L, 1), x), evaluate(quadratic(L, 2), x)
+        scale = abs(q₁) + abs(q₂) + abs(evaluate(Q, x))
+        @test abs(q₂ - q₁ - evaluate(Q, x)) <= 1e3 * eps(RealT) * scale
+        # The objective's parts are not in Q: its operator with d = 0 is
+        # zero, and the workspace's quadratic is reused.
+        @test directionQuadratic!(L, zero(d)) === Q
+        @test iszero(Array(applyA(Q, B.to(V))))
+        @test_throws DimensionMismatch directionQuadratic!(L, d[1:end-1])
+        @test_throws ArgumentError directionQuadratic!(L, fill(RealT(NaN), 2F))
     end
 end
 

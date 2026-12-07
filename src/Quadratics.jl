@@ -149,7 +149,8 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public updateRepresentative!, compress!, addWallSource!,
                removeWallSource!, setWallMagnitudes!, accept!
 @compat public setMultipliers!, assemble!, certificates, DualCertificates,
-               gradient!, errors!, hessian!, hessianTimes!, HessianReport
+               gradient!, errors!, hessian!, hessianTimes!, HessianReport,
+               hessianColumns!, directionQuadratic!
 #   the wall sources recombined without a solve, their Grams and Ritz pairs,
 #   and the fields' cross pairings with the underlying constraints
 #                                                         src/qcqp/walls.jl

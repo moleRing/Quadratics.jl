@@ -1740,7 +1740,8 @@ end
 
 # What a workspace keeps for hessianTimes!: copies of the families'
 # structures and a quadratic of the evaluation slots' structure, into which
-# Q(v) = Σⱼ vⱼqⱼ is assembled.
+# Q(v) = Σⱼ vⱼqⱼ is assembled. directionQuadratic! keeps one of the same
+# shape whose sum leaves the objective out.
 struct _WorkspaceScratch{Q<:Quadratic}
     copies::Vector{Union{Nothing, Quadratic}}
     quadratic::Q
@@ -1752,8 +1753,8 @@ end
 # points. It owns its storage: the objective and the families'
 # representatives and compressed constraints (shared by the evaluation
 # slots), the wall sources, the evaluation slots, and the workspaces the
-# caller asked for, each with its scratch for hessianTimes!. Constructor and
-# documentation: src/qcqp/lagrangian.jl.
+# caller asked for, each with its scratch for hessianTimes! and for
+# directionQuadratic!. Constructor and documentation: src/qcqp/lagrangian.jl.
 mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
                           M<:AbstractMatrix, SM, EM}
     const objective::Q
@@ -1766,6 +1767,7 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     current::Int
     const workspaces::Vector{Workspace}
     const scratch::Vector{Union{Nothing, _WorkspaceScratch}}
+    const directionScratch::Vector{Union{Nothing, _WorkspaceScratch}}
     const Ŵ::M                           # unit directions, n × K_max
     const μ::Vector{RealT}               # magnitudes of the K active sources
     const solveMethod::SM
