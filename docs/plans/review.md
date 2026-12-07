@@ -23,10 +23,6 @@ moves (§9).
   every term (notes §4). One predicate for every part (fresh, then rounded
   once, whenever the destination's type differs from the sum's) moves only
   such sums.
-- **`normBound` and the compression's ‖A‖** compute the factored part's norm
-  by different decompositions (`hermitianEigen` against
-  `_coreDecomposition`), equal only to rounding: 51 of 300 random quadratics
-  differ in the last bits. One helper for both moves results by rounding.
 - **`embed` of a Lagrangian with a Float32 objective** leaves the compressed
   constraints in Float64, and the wall directions are copied across devices
   without conversion (found by the review, not yet reproduced in a test).

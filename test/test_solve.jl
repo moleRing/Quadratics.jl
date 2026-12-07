@@ -464,39 +464,54 @@ end
     @test solve(B.to(subsetSumLagrangian(s, 5.0, λ))).status === :singular
 end
 
-@testset "direct methods: a core value the balanced rotation does not \
-          resolve is dropped ($(B.name))" for B in BACKENDS
+@testset "direct methods: a graded core component's small value decides \
+          λ_min ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # A group joining a column of ones to one 5·10⁻¹⁰ as long, with the core
     # of a product family's sides: its balanced core [4 −4.7·10⁻¹⁰;
-    # −4.7·10⁻¹⁰ 0] has the eigenvalue −5.4·10⁻²⁰, beyond what the normwise
-    # eigensolve resolves. It came out as 0, and −1/Λᵢ = ∞ broke every count
-    # (the bracket could not be widened, the solve counted a negative
-    # eigenvalue of a definite A). The term is dropped, moving A by about
-    # 5·10⁻²⁰ (developer notes §6).
+    # −4.7·10⁻¹⁰ 0] has the value −5.4·10⁻²⁰, far below ε times the other.
+    # A normwise eigensolver returned it as 0, and −1/Λᵢ = ∞ broke every
+    # count; dropping it moved λ_min by 5·10⁻²⁰, which at D = 3·10⁻²⁰ I made
+    # an indefinite A definite. It is kept to a few ε of itself, and with it
+    # three such written sides sharing the fixed side, a star of rank two
+    # (developer notes §6). The exact λ_min is that of the stored data.
+    RealT = real(T)
     n = 11
-    short = normalize(randn(Xoshiro(46), n)) .* 4.7e-10
-    for t in (1.0, 1e-4, 1.7e-8)
-        q = B.to(Quadratic(n; D = fill(t, n),
-                           lowRank = LowRank([ones(n) short], zeros(2),
-                                             [1.0 -0.5; -0.5 0.0])))
-        exact = exactEigen(q)[1][1]
+    rng = Xoshiro(46)
+    short = [T.(normalize(randn(rng, n)) .* scale)
+             for scale in (4.7e-10, 1e-9, 3e-10)]
+    pair = [1.0 -0.5; -0.5 0.0]
+    star = [1.0 -0.5 -0.5 -0.5; -0.5 0 0 0; -0.5 0 0 0; -0.5 0 0 0]
+    for (columns, core) in ((hcat(ones(T, n), short[1]), pair),
+                            (hcat(ones(T, n), short...), star)),
+        t in (1.0, 1e-4, 1.7e-8, 1e-12, 1e-19, 3e-20, 1e-20)
+        offsets = zeros(T, size(core, 1))
+        q = B.to(Quadratic{T}(n; D = fill(RealT(t), n),
+                              lowRank = LowRank(columns, offsets, T.(core))))
+        exact = exactly(T) do
+            exactEigen(q)[1][1]
+        end
+        scale = max(abs(exact), t)
         result = definiteCheck(q)
         @test result.status === :converged
-        @test abs(result.λ - exact) <= 10 * eps() * t + 1e-18
-        @test result.bracket[1] > 0 && result.negativeCount == 0
-        @test solve(q).status === :converged
-        @test definiteCheck(q; method = InertiaCount()).status === :definite
+        @test abs(result.λ - exact) <= 10 * ε(T) * scale
+        lo, hi = result.bracket
+        @test lo - 2 * ε(T) * scale <= exact <= hi + 2 * ε(T) * scale
+        @test result.negativeCount == (exact < 0) &&
+              result.coreRank == 2
+        @test solve(q).status === (exact > 0 ? :converged : :notConcave)
+        @test definiteCheck(q; method = InertiaCount(T)).status ===
+              (exact > 0 ? :definite : :notConcave)
     end
 end
 
 @testset "direct definiteCheck: inverse iteration beyond the bracket's \
           scale ($(B.name))" for B in BACKENDS
-    # Three product families' sides whose written sides are zero, next to
-    # D = 4·10⁻¹⁹ I: A = D, but in the bordered system the rows of each
-    # pair coincide within ~10⁻²² of the bracket, all that the ladder of
-    # shifts scaled by d_max reaches, and every shifted system was singular.
-    # The ladder goes on from ε‖A‖ (developer notes §6). The counts of this
-    # structure are an open finding (§9), so λ is checked normwise only.
+    # The ladder of shifts below the bracket, scaled by d_max, goes on from
+    # ε‖A‖ (developer notes §6). It was reached by three product families'
+    # sides whose written sides are zero, next to D = 4·10⁻¹⁹ I, before the
+    # compression removed such columns: in the bordered system the rows of
+    # each pair coincided within ~10⁻²² of the bracket, and every shifted
+    # system was singular. Now A = D is found exactly.
     n = 10
     a = normalize(randn(Xoshiro(3), n))
     U = [-ones(n) zeros(n) a -a zeros(n) zeros(n)]
@@ -505,8 +520,8 @@ end
     q = B.to(Quadratic(n; D = fill(4e-19, n),
                        lowRank = LowRank(U, [7.5, 0, 0.6, 1.1, 0, 0], core)))
     result = definiteCheck(q)
-    @test result.status === :converged
-    @test abs(result.λ - 4e-19) <= 1e3 * eps() * normBound(q)
+    @test result.status === :converged && result.coreRank == 0
+    @test result.λ == 4e-19 && result.negativeCount == 0
     @test result.residual <= 1e3 * eps()
     @test norm(Array(result.w)) ≈ 1 rtol = 10 * eps()
 end
@@ -582,6 +597,65 @@ end
     result = solve(q; method)
     @test result.status === :converged
     @test solve(q).x ≈ result.x rtol = 1e-40
+end
+
+# A graded quadratic: a stiff column of subset-sum weights of `bits` bits with
+# its large offset −⌊Σs/2⌋, a moderate column with an offset of its own, and
+# a diagonal of order one (developer notes §7).
+function stiffQuadratic(rng, T, n, bits)
+    s = real(T).(rand(rng, 1:2^bits, n))
+    phase = T <: Complex ? cis(real(T)(0.3)) : one(T)
+    v = T(-floor(sum(s) / 2))
+    return Quadratic{T}(n; b = rnd(rng, T, n),
+                        D = Diagonal(real(T).(0.5 .+ rand(rng, n))),
+                        lowRank = [LowRank(T.(s) .* phase, v),
+                                   LowRank(rnd(rng, T, n), T(0.3), 0.7)])
+end
+
+@testset "conjugate gradients deflate the stiff columns: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    rng = Xoshiro(52)
+    n = 40
+    # Products round at ε‖A‖, far above d_max: without deflation CG's solve(q)
+    # was half wrong and its fields stopped on curvature it cannot resolve.
+    # Deflated, its error is that of the complement, about ε²‖A‖/d_max: in
+    # Float64 10⁻¹⁶ at 20 bits and 10⁻⁹ at 30, in Double64 ε at both. The
+    # columns are deflated in every precision (Double64's own stiffness,
+    # 1/√ε, leaves the 20-bit one to the plain iteration).
+    for (bits, tolerance) in ((20, 1e3 * ε(T)),
+                              (30, max(1e3 * ε(T), 1e-9 * (ε(T) / eps())^2)))
+        q = B.to(stiffQuadratic(rng, T, n, bits))
+        A, rhs = exactSystem(q)
+        W = rnd(rng, T, n, 2)
+        method = ConjugateGradient(T; stiffness = inv(sqrt(eps())))
+        x = solve(q; method)
+        fields = solve(q, B.to(W); method)
+        @test x.status === :converged && fields.status === :converged
+        @test relativeError(x.x, A \ rhs) <= tolerance
+        @test relativeError(fields.x, A \ big.(W)) <= tolerance
+        @test x.iterations <= 20 && fields.iterations <= 20
+        @test x.residual <= 10 * method.tolerance
+        @test B.name == "CPU" || (x.x isa JLArray && fields.x isa JLArray)
+        if bits == 30 && real(T) == Float64
+            plain = solve(q, B.to(W);
+                          method = ConjugateGradient(T; stiffness = Inf))
+            @test plain.status === :unresolvedCurvature &&
+                  plain.direction === nothing
+        end
+    end
+end
+
+@testset "conjugate gradients: a curvature's sign, resolved or not \
+          ($(B.name))" for B in BACKENDS
+    # A = diag(1, −1): the first direction is |D|⁻¹b.
+    method = ConjugateGradient()
+    clear = solve(B.to(Quadratic(2; b = [1.0, 2.0], D = [1.0, -1.0])); method)
+    @test clear.status === :negativeCurvature
+    @test Array(clear.direction) ≈ [1, 2] ./ sqrt(5) rtol = 10 * eps()
+    # pᴴAp = 1 − 1 = 0: no proof either way.
+    flat = solve(B.to(Quadratic(2; b = [1.0, 1.0], D = [1.0, -1.0])); method)
+    @test flat.status === :unresolvedCurvature && flat.direction === nothing
 end
 
 # =============================================================================
@@ -949,6 +1023,35 @@ end
 # Methods, results and certificates
 # =============================================================================
 
+@testset "preconditioned Lanczos: the sign by structured counts \
+          ($(B.name))" for B in BACKENDS
+    # A = D + ssᵀ with ‖ssᵀ‖ ≈ 10¹⁴ and d_max = 4·10⁻¹⁹: the confirming shift,
+    # 100ε‖A‖ below λ, certifies nothing about the sign; the counts at
+    # ±singularTolerance·d_max do (developer notes §7).
+    n = 12
+    s = collect(1.0:n) .* 2.0^20
+    for t in (4e-19, -1e-19)
+        d = fill(4e-19, n)
+        d[1] = t
+        q = B.to(Quadratic(n; D = d, lowRank = LowRank(s, 0.0)))
+        λexact = Float64(exactEigen(q)[1][1])
+        counted = definiteCheck(q; method = PreconditionedLanczos())
+        uncounted = definiteCheck(q; method = PreconditionedLanczos(;
+                                                     signCounts = false))
+        window = PreconditionedLanczos().singularTolerance * 4e-19
+        @test counted.status === :converged
+        @test uncounted.negativeCount === nothing &&
+              uncounted.bracket[1] < -window
+        @test counted.bracket[1] <= λexact <= counted.bracket[2]
+        if t > 0
+            @test counted.negativeCount == 0 && counted.bracket[1] == window
+        else
+            @test counted.negativeCount == 1 && counted.bracket[2] == -window
+        end
+        @test counted.coreRank == 1
+    end
+end
+
 @testset "method objects" begin
     # Defaults follow the precision, and every tolerance is a visible field.
     @test DirectSolve(BigFloat).smallDiagonal <
@@ -969,6 +1072,12 @@ end
                                                      krylovDimension = 6)
     @test_throws ArgumentError PreconditionedLanczos(; preconditioner = :ilu)
     @test_throws ArgumentError PreconditionedLanczos(; innerTolerance = -1)
+    @test ConjugateGradient().stiffness ≈ 1 / sqrt(eps()) &&
+          ConjugateGradient(; stiffness = Inf).stiffness == Inf
+    @test_throws ArgumentError ConjugateGradient(; stiffness = -1)
+    @test PreconditionedLanczos().signCounts &&
+          PreconditionedLanczos().singularTolerance ≈ 100 * eps()
+    @test_throws ArgumentError PreconditionedLanczos(; singularTolerance = -1)
 end
 
 @testset "certificates are consistent" begin

@@ -901,15 +901,19 @@ struct ConjugateGradient <: SolveMethod
     curvatureTolerance::Float64
     preconditioner::Symbol
     pointwise::PointwiseFactorization
+    stiffness::Float64
+    coreTolerance::Float64
     function ConjugateGradient(tolerance::Real, maxIterations::Integer,
                                curvatureTolerance::Real,
                                preconditioner::Symbol,
-                               pointwise::PointwiseFactorization
+                               pointwise::PointwiseFactorization,
+                               stiffness::Real, coreTolerance::Real
                                )::ConjugateGradient
-        _checkNonnegative(; tolerance, maxIterations, curvatureTolerance)
+        _checkNonnegative(; tolerance, maxIterations, curvatureTolerance,
+                          stiffness, coreTolerance)
         _checkPreconditioner(preconditioner)
         return new(tolerance, maxIterations, curvatureTolerance,
-                   preconditioner, pointwise)
+                   preconditioner, pointwise, stiffness, coreTolerance)
     end
 end
 
@@ -922,8 +926,9 @@ The result of [`solve`](@ref) and [`solve!`](@ref), with its certificates:
 - `status`: `:converged`; `:notConcave` (direct: A has an eigenvalue below
   −singularTolerance·d_max, so x is a stationary point but not a maximizer);
   `:singular` (direct: an eigenvalue within singularTolerance·d_max of zero,
-  or a breakdown, x then NaN); `:negativeCurvature` or `:maxIterations`
-  (conjugate gradients).
+  or a breakdown, x then NaN); `:negativeCurvature` (a curvature below zero
+  beyond the products' rounding), `:unresolvedCurvature` (one zero to their
+  rounding, which proves nothing) or `:maxIterations` (conjugate gradients).
 - `residual`: the largest over columns of ‖e‖/(‖A‖‖x‖ + ‖rhs‖), the normwise
   backward error of the error e = rhs − Ax, computed from the parts of q (the
   factored form for x⊛), with ‖A‖ = `normBound(q)`.
@@ -936,9 +941,10 @@ The result of [`solve`](@ref) and [`solve!`](@ref), with its certificates:
   otherwise `nothing`.
 - `factorizationError`: with couplings, the largest backward error of the
   factorizations P − σ = T D_T Tᴴ the method used; 0 when it used none.
-- `coreRank`: the numerical rank of the factored part, the core eigenvalues
-  the direct method kept (|Λᵢ| > coreTolerance·‖C‖); `nothing` for the
-  iterative methods.
+- `coreRank`: the numerical rank of the factored part, the number of core
+  values the direct method kept (resolved to coreTolerance in their own
+  components, after the columns that add nothing to A left); `nothing` for
+  the iterative methods.
 """
 struct SolveResult{TX, TD}
     x::TX
@@ -993,23 +999,27 @@ struct PreconditionedLanczos <: EigenMethod
     preconditioner::Symbol
     smallDiagonal::Float64
     pointwise::PointwiseFactorization
+    signCounts::Bool
+    singularTolerance::Float64
     function PreconditionedLanczos(blockSize::Integer, tolerance::Real,
                                    krylovDimension::Integer,
                                    maxIterations::Integer,
                                    innerTolerance::Real,
                                    preconditioner::Symbol,
                                    smallDiagonal::Real,
-                                   pointwise::PointwiseFactorization
+                                   pointwise::PointwiseFactorization,
+                                   signCounts::Bool, singularTolerance::Real
                                    )::PreconditionedLanczos
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         krylovDimension >= 2 * blockSize || throw(ArgumentError(
             "krylovDimension must be at least 2·blockSize = " *
             "$(2 * blockSize)"))
         _checkNonnegative(; tolerance, maxIterations, innerTolerance,
-                          smallDiagonal)
+                          smallDiagonal, singularTolerance)
         _checkPreconditioner(preconditioner)
         return new(blockSize, tolerance, krylovDimension, maxIterations,
-                   innerTolerance, preconditioner, smallDiagonal, pointwise)
+                   innerTolerance, preconditioner, smallDiagonal, pointwise,
+                   signCounts, singularTolerance)
     end
 end
 
@@ -1227,16 +1237,21 @@ struct _CompressedGroup{TU, TB}
     columns::UnitRange{Int}  # the group's columns in the stacked core Λ
 end
 
-struct _Compressed{RealT, TD, TP, TG, TL}
+struct _Compressed{RealT, TD, TP, TG, TL, TR}
     layout::BlockLayout
     d::TD                    # n, real
     prototype::TP            # n × 0, on the device, of the factored eltype
     groups::Vector{TG}       # the groups that keep columns
     Λ::TL                    # p, real, on the device
     Λhost::Vector{RealT}     # the same, on the host
-    normU²::RealT            # ‖U₊‖₂² of the stacked U₊
+    # ‖U₊‖₂² of the stacked U₊, for DirectEigen's bracket; NaN where it is
+    # not formed (the per-shift compressions, `_compress`'s `bracket`).
+    normU²::RealT
     normA::RealT             # normBound(q)
     dMax::RealT              # max|dᵢ| = ‖D‖, or normBound(q) for D = 0
+    # Σ_g E_gU_gρ_g, the linear part of the columns the compression removed,
+    # n, on the device and in the groups' basis; nothing when none.
+    remainder::TR
 end
 
 # The split of the coordinates into the small set S, |dᵢ − center| ≤

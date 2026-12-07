@@ -55,7 +55,8 @@ function _ruleShiftedSystems(q::Quadratic{T}, method,
     pairs = q.pointwise === nothing ? nothing : _pairEigen(q, workspace)
     onPairs = q.pointwise === nothing ? nothing :
               _groupsOnPairs(q, pairs, workspace)
-    normA, scale = normBound(q), _pointwiseNorm(q)
+    scale = _pointwiseNorm(q)
+    normA = _normBound(q, scale)
     like = _typedPrototype(q)
     ruleScale = maximum(term -> RealT(_ruleNormBound(term.rule, term.ϑ,
                                                      like)), q.rules)
@@ -390,6 +391,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
     (; inverseDiagonal, S) = package
     s, p = length(S), length(Λhost)
     k = size(rhs, 2)
+    rhs = _lessRemainder(rhs, compressed, offsets, workspace)
     X .= inverseDiagonal .* rhs                 # D_S̄⁻¹ rhs_S̄, zero elsewhere
     Xpad = _padded(workspace, :ruleSolvePadded, X)
     smallRhs = zeros(promote_type(eltype(rhs), eltype(B)), s + p, k)

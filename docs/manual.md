@@ -310,7 +310,7 @@ They return a `SolveResult`: `x` (the solution), `status`, `residual` (the normw
 The methods are objects whose fields are the tolerances, with defaults scaled to the element type `T` you give them (`Float64` when you give none):
 
 - `DirectSolve(T; smallDiagonal, coreTolerance, singularTolerance, refinementSteps, statusCounts, pointwise)`: through the structure, with the eigenvalue counts that give the status (developer notes §6). The default.
-- `ConjugateGradient(T; tolerance, maxIterations, curvatureTolerance, preconditioner, pointwise)`: products only, preconditioned by $\lvert\mathbf{D}\rvert$ by default.
+- `ConjugateGradient(T; tolerance, maxIterations, curvatureTolerance, preconditioner, pointwise, stiffness, coreTolerance)`: products only, preconditioned by $\lvert\mathbf{D}\rvert$ by default. The factored columns whose share of $\mathbf{A}$, $\lvert\Lambda_{i}\rvert\lVert\mathbf{u}_{i}\rVert^{2}$ in the compression of the direct methods, is at least `stiffness` $=1/\sqrt{\varepsilon}$ times $d_{\max}$ are deflated: the solution along them comes from a small exact system, the iteration runs across them, and `solve(q)` keeps their offsets factored (developer notes §7). `stiffness = Inf` turns this off.
 
 With rule parts `DirectSolve` takes three more options, `ruleTolerance`, `ruleIterations` and `ruleRefinementSteps`, for the rules without a factorization (§7.3).
 
@@ -336,15 +336,18 @@ The status says what `x` is; read it before using `x`:
 | `:converged` | both | `x` solves the system to `residual`; for conjugate gradients this certifies nothing about definiteness |
 | `:notConcave` | direct | $\mathbf{A}$ has a negative eigenvalue below the window: `x` is a stationary point, a saddle, not a maximizer |
 | `:singular` | direct | an eigenvalue within $\mathtt{singularTolerance}\cdot d_{\max}$ of zero, or a breakdown (`x` is then NaN) |
-| `:negativeCurvature` | conjugate gradients | a direction $\mathbf{p}$ with $\mathbf{p}^{\dagger}\mathbf{A}\mathbf{p}\leq 0$ was met, returned in `direction` (a free candidate wall source); `x` is the iterate reached |
+| `:negativeCurvature` | conjugate gradients | a direction $\mathbf{p}$ with $\mathbf{p}^{\dagger}\mathbf{A}\mathbf{p} < 0$ beyond the products' rounding was met, returned in `direction` (a free candidate wall source): $\mathbf{A}$ is not positive definite; `x` is the iterate reached |
+| `:unresolvedCurvature` | conjugate gradients | a direction whose curvature $\mathbf{p}^{\dagger}\mathbf{A}\mathbf{p}$ is zero to the products' rounding (`curvatureTolerance` times the scale, developer notes §7): it proves nothing either way, no `direction` is returned, and `x` is the iterate reached |
 | `:maxIterations` | conjugate gradients | the iterations ran out; `x` is the iterate reached |
 
 ```julia
-saddle = Quad.Quadratic(2; b = [1.0, 1.0], D = [1.0, -1.0])   # A = diag(1, −1)
+saddle = Quad.Quadratic(2; b = [1.0, 2.0], D = [1.0, -1.0])   # A = diag(1, −1)
 r = Quad.solve(saddle)
-r.status, r.x, r.negativeCount                # (:notConcave, [1.0, -1.0], 1)
+r.status, r.x, r.negativeCount                # (:notConcave, [1.0, -2.0], 1)
 rcg = Quad.solve(saddle; method = Quad.ConjugateGradient())
-rcg.status, rcg.direction                     # (:negativeCurvature, [0.7071067811865475, 0.7071067811865475])
+rcg.status, rcg.direction                     # (:negativeCurvature, [0.4472135954999579, 0.8944271909999159])
+flat = Quad.Quadratic(2; b = [1.0, 1.0], D = [1.0, -1.0])     # pᴴAp = 0
+Quad.solve(flat; method = Quad.ConjugateGradient()).status   # :unresolvedCurvature
 Quad.solve(Quad.Quadratic(2)).status          # :singular: A = 0
 ```
 
@@ -358,7 +361,7 @@ Quad.solve(Quad.Quadratic(2)).status          # :singular: A = 0
 It returns an `EigenResult`: `λ`, `w` (a unit eigenvector), `residual` ($\lVert\mathbf{A}\mathbf{w} - \lambda\mathbf{w}\rVert/\lVert\mathbf{A}\rVert$), `status` (`:converged`, `:stagnated` or `:maxIterations`; `InertiaCount`'s below), `iterations`, `products`, `negativeCount`, `factorizationError`, `coreRank` and `bracket`, the bounds on $\lambda_{\min}$ that the method certifies, and `details`, a method's counts of its own work (empty for most).
 
 - `DirectEigen(T; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default.
-- `PreconditionedLanczos(T; blockSize, tolerance, krylovDimension, maxIterations, innerTolerance, preconditioner, smallDiagonal, pointwise)`: products only, with a congruence built from the structure and a confirming run that certifies nothing lies below; `warmStart` (a vector or a block) starts it (developer notes §7).
+- `PreconditionedLanczos(T; blockSize, tolerance, krylovDimension, maxIterations, innerTolerance, preconditioner, smallDiagonal, pointwise, signCounts, singularTolerance)`: products only, with a congruence built from the structure and a confirming run that certifies nothing lies below; `warmStart` (a vector or a block) starts it (developer notes §7). Where its certified bracket meets the window $\pm\mathtt{singularTolerance}\cdot d_{\max}$, which products cannot resolve when $d_{\max}\ll\lVert\mathbf{A}\rVert$, the direct method's structured counts decide the sign (`signCounts = true`), as `InertiaCount` would, and set `negativeCount` and `coreRank`.
 - `InertiaCount(T; singularTolerance, smallDiagonal, coreTolerance, pointwise)`: one or two counts around zero, the status `:definite`, `:singular` or `:notConcave`, and no eigenpair (`λ` and `w` are `nothing`); much cheaper when no wall direction is needed.
 - `TwoPathDavidson(T; …)`: for quadratics with rule parts, from the rules' products and preconditioners (§7.3).
 - `ShiftInvertDavidson(T; …)`: Davidson on full vectors whose directions solve with $\mathbf{A} - \sigma$ through the direct methods' elimination, inexactly (MINRES on a rule block) or exactly (with a rule's factorization, or without rule parts, when its counts close a certified bracket); for quadratics with rule parts above all (§7.3).
@@ -375,7 +378,7 @@ counts = Quad.definiteCheck(indefinite; method = Quad.InertiaCount())
 counts.status, counts.λ                       # (:notConcave, nothing)
 ```
 
-- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies only the lower end of its confirming run (−Inf without one), and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
+- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
 
 ### 3.4 Choosing a method
 
@@ -556,7 +559,7 @@ Quad.evaluate(merged, [0.0, 1.0, 0.0])        # −3·25 = -75.0
 
 - `DirectSolve(T; statusCounts = false)` skips the count behind the status and reports the count at zero only (`negativeCount`), with $\mathbf{x}$ bit for bit; a dual step that checks definiteness separately takes it.
 - `InertiaCount(T)` is the definite check by counts alone (§3.3): much cheaper than `DirectEigen` when no wall direction is needed.
-- `coreRank` (in both results) is the rank of the compressed factored part the direct methods kept; `bracket` (in an `EigenResult`) the certified bounds on $\lambda_{\min}$.
+- `coreRank` (in both results) is the rank of the compressed factored part the direct methods kept: the columns that add nothing to $\mathbf{A}$ (exactly zero ones, equal ones whose cores cancel) leave first, and each component of a core keeps the values that `coreTolerance` resolves in its own terms (developer notes §6); `bracket` (in an `EigenResult`) the certified bounds on $\lambda_{\min}$.
 
 ```julia
 quick = Quad.solve(L0; method = Quad.DirectSolve(Float64; statusCounts = false))

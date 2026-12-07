@@ -1094,7 +1094,8 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
                             workspace::Workspace
                             )::Tuple{Matrix, HessianReport} where {T}
     RealT = real(T)
-    setup = _cgSetup(method, q, workspace)
+    # (Its own iteration: the quadrature deflates nothing, §7.)
+    setup = _cgSetup(method, q, workspace; deflate = false)
     μ = _preconditionedBound(q, setup, eigenMethod, workspace)
     Z = workspaceArray(workspace, (:lagrangian, :hessianZ), G, T, size(G)...)
     groups = [mod1(j, m) for j in axes(G, 2)]
