@@ -1200,13 +1200,12 @@ end
         @test relativeError(result.x, A \ rhs) <= 1e3 * eps() * condition
         @test result.residual <= 1e3 * eps()
         @test result.negativeCount == 0 && result.status === :converged
-        # The counts, through the same systems: with a zero diagonal given,
-        # the bisection's bracket holds λ_min.
-        zeroDiagonal = Quadratic{T}(2; D = zeros(2), lowRank = q.lowRank)
-        check = definiteCheck(zeroDiagonal)
-        λmin = Float64(exactEigen(q)[1][1])
-        @test check.bracket[1] <= λmin <= check.bracket[2] &&
-              check.negativeCount == 0
+        # The counts, through the same systems: below, between and above
+        # the two eigenvalues.
+        λ₁, λ₂ = Float64.(exactEigen(q)[1])
+        systems = Quadratics._ShiftedSystems(q, DirectEigen(T), Workspace())
+        @test [Quadratics._countBelow(systems, σ)
+               for σ in (λ₁ / 2, (λ₁ + λ₂) / 2, 2λ₂)] == [0, 1, 2]
     end
     rng = Xoshiro(701)
     # Without S the scaling is the one of a core alone: the largest entry of
@@ -1257,6 +1256,14 @@ end
         @test result.λ ≈ Float64(exactEigen(q)[1][1]) rtol = 1e-12
         @test result.residual <= 1e-12
     end
+    # A diagonal that is identically zero is no diagonal: on the general
+    # path the bisection's floor was 4ε·normBound(q), 10³⁰ here for
+    # ‖A‖ = 10¹², and the bracket (−1.8 × 10¹⁴, −10¹²).
+    given = Quadratic(n; D = zeros(n), lowRank = cases[1])
+    result, absent = definiteCheck(given),
+                     definiteCheck(Quadratic(n; lowRank = cases[1]))
+    @test result.λ == absent.λ && result.bracket == absent.bracket
+    @test result.λ ≈ -1e12 rtol = 1e-12
     # Positive semidefinite with a null space: λ_min = 0 exactly, the count
     # zero, the vector orthogonal to the columns.
     psd = Quadratic(n; lowRank = LowRank(V, zeros(3),
@@ -1292,6 +1299,37 @@ end
               result.bracket[2] + slack
         @test result.negativeCount == count(<(0), Λ)
     end
+end
+
+@testset "deflated conjugate gradients: a direction that is spent" begin
+    # Where the stiff columns span all that the right-hand side asks for,
+    # the coarse solve leaves a residual of rounding, and the direction, the
+    # preconditioned residual made A-orthogonal to them, cancels to rounding
+    # too. The iteration took it for a direction: 92 and 145 iterations on
+    # noise at these scales, and at 10⁶⁰ a step that overflowed into a
+    # SingularException.
+    rng = Xoshiro(703)
+    U₂, β₂, b₂ = 1e5 .* randn(rng, 2, 2), randn(rng, 2), randn(rng, 2)
+    for scale in (1.0, 1e60)
+        one = Quadratic(1; b = [0.3], D = [scale],
+                        lowRank = LowRank([1e5], 0.3, scale))
+        two = Quadratic(2; b = b₂, D = scale .* [1.0, 2.0],
+                        lowRank = LowRank(U₂, β₂, scale .* [1.0 0; 0 2.0]))
+        for q in (one, two)
+            result = solve(q; method = ConjugateGradient())
+            @test result.status === :converged && result.iterations <= 2
+            A, rhs = exactSystem(q)
+            @test relativeError(result.x, A \ rhs) <= 1e3 * eps()
+            @test result.residual <= 1e3 * eps()
+        end
+    end
+    # Fields in the range of the stiff column, beside one that is not.
+    s = 1e5 .* randn(rng, 4)
+    q = Quadratic(4; D = 1 .+ rand(rng, 4), lowRank = LowRank(s, 0.4, 1.0))
+    W = hcat(applyA(q, s), randn(rng, 4))
+    result = solve(q, W; method = ConjugateGradient())
+    @test result.status === :converged && result.iterations <= 4
+    @test result.residual <= 1e3 * eps()
 end
 
 @testset "what is not finite is never a count or a converged solve" begin

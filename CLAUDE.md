@@ -138,6 +138,14 @@ before changing any solver, and keep both documents in step with the code.
   indexing disabled, against references that are independent of the code under
   test: dense matrices, the pure-Julia pipeline in BigFloat or Double64, and
   closed forms.
+- `test/test_stress.jl` runs randomized campaigns (random quadratics with the
+  hard features at once, subset-sum Lagrangians tuned to the wall, quadratics
+  with rule parts) against the dense homogeneous matrix built from the stored
+  parts by loops, in BigFloat: a few dozen instances of each in the default
+  tier, hundreds in the extended one. A finding prints the seed that
+  reproduces it (`stressProbe(seed, T; …)`); a new feature of a quadratic
+  belongs in its generator (`stressQuadratic`) and its reference
+  (`stressHomogeneous`).
 - `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
   that stops running fails the tests; the values its comments quote are
   checked by hand when the manual changes, with `docs/checkManual.jl`, which

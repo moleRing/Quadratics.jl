@@ -51,7 +51,11 @@ function stressCampaign(probe, seeds)
     return findings
 end
 
-const STRESS_COUNT = EXTENDED ? 300 : 24
+# Instances per campaign, and those whose operations also run on JLArrays:
+# most of a campaign's time is the compilation of its instances' structures,
+# once more on a device.
+const STRESS_COUNT = EXTENDED ? 300 : 20
+const STRESS_DEVICE_COUNT = EXTENDED ? 300 : 5
 
 # =============================================================================
 # Random quadratics
@@ -199,8 +203,10 @@ function foundationProbe!(findings, seed, rng, q, T)
     value, magnitude = column(1)
     paired = value + column(2)[1] + column(3)[1]
     pairedMagnitude = magnitude + column(2)[2] + column(3)[2]
-    for (name, device) in (("the host", identity),
-                           ("JLArrays", z -> adapt(JLArray, z)))
+    devices = seed <= STRESS_DEVICE_COUNT ?
+              (("the host", identity), ("JLArrays", z -> adapt(JLArray, z))) :
+              (("the host", identity),)
+    for (name, device) in devices
         qd, xd, Yd = device(q), device(x), device(Y)
         stressClose(evaluate(qd, xd), value, magnitude, ε) ||
             report("evaluate on $name")
@@ -365,8 +371,7 @@ function stressProbe(seed, T; scale = 1.0, couple = true)
     return findings
 end
 
-# (Most of a campaign's time is the compilation of its instances' structures,
-# so the default tier takes fewer complex ones.)
+# (The default tier takes half as many complex instances.)
 @testset "stress: random quadratics, $label" for (label, T, options) in (
         ("Float64", Float64, (;)),
         ("ComplexF64", ComplexF64, (;)),
@@ -585,7 +590,7 @@ end
 @testset "stress: quadratics with rule parts, $T" for T in (Float64,
                                                            ComplexF64)
     findings = stressCampaign(seed -> ruleStressProbe(seed, T),
-                              1:(EXTENDED ? 120 : 8))
+                              1:(EXTENDED ? 120 : 6))
     printFindings(findings, "rule parts, $T")
     @test isempty(findings)
 end

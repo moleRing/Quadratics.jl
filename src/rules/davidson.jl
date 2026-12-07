@@ -19,8 +19,9 @@
     TwoPathDavidson(T = Float64; tolerance, maxIterations, blockSize,
                     basisSize, restartSize, paths, couplingCorrection,
                     newtonTolerance, newtonSteps, deflatedNewtonSteps,
-                    packageTolerance, poleMargin, ownWeight, smallDiagonal,
-                    coreTolerance, pointwise)
+                    packageTolerance, poleMargin, ownWeight,
+                    marginResolution, smallDiagonal, coreTolerance,
+                    pointwise)
 
 The minimum eigenvalue of A and its eigenvector for a quadratic with rule
 parts, from the rules' products and preconditioners alone (developer notes
@@ -63,12 +64,16 @@ at most `ownWeight`) is an eigenvector of A whatever the basis holds, so its
 residual says nothing of the rule blocks: before the method stops there it
 verifies them. With q₁ deflated, A has an eigenvalue below θ exactly where
 the bordered T̃(θ) over the rule side and q₁ has a negative one; the method
-iterates on that matrix's second eigenpair over V (its first is the Ritz
-vector's), with the same directions, until the pair's residual meets the
-tolerance, or a negative Ritz value appears and the iteration carries on
-below θ. `details` then has `verificationSteps` and `ruleMargin`, the
-eigenvalue the verification ended at: the rule side holds nothing within
-about that much of λ.
+iterates on that matrix's second eigenpair (μ₂, x₂) over V (its first is the
+Ritz vector's), with the same directions, until the pair is resolved, or a
+negative Ritz value appears and the iteration carries on below θ. Resolved
+means a residual at most `marginResolution`·μ₂ through
+1 + ⌈log n_x / (2 log(1/`marginResolution`))⌉ expansions in a row, or at
+most the tolerance: an eigenvector below θ then lies 1/`marginResolution`
+residuals from the pair, each expansion multiplies its weight in the basis
+by about that factor squared, and a random start holds 1/n_x of it
+(developer notes §11). `details` then has `verificationSteps` and
+`ruleMargin` = μ₂: the rule side holds nothing within about that much of λ.
 
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
 ‖Aw − λw‖/‖A‖), `maxIterations = 200` (outer iterations), `blockSize = 2`
@@ -84,7 +89,8 @@ steps of each search, Newton's and the bisection's) and
 of the problem's type) and `poleMargin = 1e-6` (the start lies below that
 bound by its bracket's width or by poleMargin·max(|λ_min(Q)|, the scale of
 A's diagonal), whichever is larger); `ownWeight = tolerance` (a negative
-value never verifies); and the options of the package's direct solves,
+value never verifies) and `marginResolution = 0.1` (0 resolves the pair to
+the tolerance); and the options of the package's direct solves,
 `smallDiagonal = √ε`, `coreTolerance = 100ε` and
 `pointwise = PointwiseFactorization()`.
 """
@@ -95,14 +101,14 @@ TwoPathDavidson(T::Type{<:Number} = Float64;
                 newtonTolerance = 10 * eps(real(T)), newtonSteps = 200,
                 deflatedNewtonSteps = 100, packageTolerance = 1e-8,
                 poleMargin = 1e-6, ownWeight = tolerance,
-                smallDiagonal = sqrt(eps(real(T))),
+                marginResolution = 0.1, smallDiagonal = sqrt(eps(real(T))),
                 coreTolerance = 100 * eps(real(T)),
                 pointwise = PointwiseFactorization())::TwoPathDavidson =
     TwoPathDavidson(tolerance, maxIterations, blockSize, basisSize,
                     restartSize, paths, couplingCorrection, newtonTolerance,
                     newtonSteps, deflatedNewtonSteps, packageTolerance,
-                    poleMargin, ownWeight, smallDiagonal, coreTolerance,
-                    pointwise)
+                    poleMargin, ownWeight, marginResolution, smallDiagonal,
+                    coreTolerance, pointwise)
 
 function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                         rng, workspace::Workspace)::EigenResult where {T}
@@ -144,6 +150,15 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     # rule side's problem at θ.
     verificationSteps = 0
     ruleMargin = nothing
+    # The verification steps in a row whose pair was resolved to
+    # marginResolution of its margin, and how many of them end it (one more
+    # than the expansions between them): an expansion multiplies the weight
+    # of an eigenvector below zero in the basis by about marginResolution⁻²,
+    # and a random start holds 1/n_x of it.
+    resolvedSteps = 0
+    resolvedNeeded = method.marginResolution > 0 ?
+        2 + ceil(Int, log(side.nx) / (2 * log(1 / method.marginResolution))) :
+        typemax(Int)
     status = :maxIterations
     iterations = 0
     while iterations < method.maxIterations
@@ -200,9 +215,11 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         # The rule rows the directions come from: the residual's, or those of
         # the verification pair's.
         rx = nothing
+        verifying = false
         if norm(r) <= target
             verified = true
             if Qy !== nothing && _ruleWeight(u, side) <= method.ownWeight
+                verifying = true
                 # The package's own vector: an eigenvector of A whatever V
                 # holds, so its residual says nothing of the rule side, which
                 # is verified through the deflated problem before it is
@@ -216,7 +233,10 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                 ruleMargin, rx = _verificationPair(q, side, V, AV, H, CV,
                                                    CVr, Zr, θ, deflation)
                 verificationSteps += 1
-                verified = norm(rx) <= target
+                resolvedSteps = norm(rx) <= method.marginResolution *
+                                            ruleMargin ? resolvedSteps + 1 : 0
+                verified = norm(rx) <= target ||
+                           resolvedSteps >= resolvedNeeded
             end
             if verified
                 # Confirmed with a fresh product, which the reported λ uses.
@@ -228,6 +248,7 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                 rx = nothing
             end
         end
+        verifying || (resolvedSteps = 0)
         rx === nothing && (rx = _denseRows(r, side.rules))
         directions = _davidsonDirections(method, q, systems, side, Qsystems,
                                          Qy, rx, θ, own, workspace;

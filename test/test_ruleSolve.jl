@@ -654,8 +654,9 @@ end
             @test blind.products == 4
         end
         # The package's own vector is the bottom eigenvector: verified, with
-        # the rule side's margin above it (exactly λ_min(A_xx) − λ, without
-        # a coupling).
+        # the rule side's margin above it, λ_min(A_xx) − λ without a
+        # coupling: resolved to a tenth of itself from above (a Ritz value)
+        # by default, and exactly when carried to the tolerance.
         qc = ownVectorCase(rng, T; m, κ, δ = -0.6, preconditioner)
         A, values = reference(qc)
         normA = maximum(abs, values)
@@ -667,8 +668,15 @@ end
         @test check.details.verificationSteps >= 1
         ruleBottom = machine ? eigmin(Hermitian(A[1:m, 1:m])) :
                      hermitianEigen(JuliaBackend(), A[1:m, 1:m])[1][1]
-        @test abs(check.details.ruleMargin - (ruleBottom - values[1])) <=
+        margin = ruleBottom - values[1]
+        @test margin * (1 - 1e-6) <= check.details.ruleMargin <= 2 * margin
+        exact = definiteCheck(onBackend(B, qc); method = TwoPathDavidson(
+            T; tolerance, marginResolution = 0))
+        @test exact.status === :converged && exact.λ ≈ check.λ
+        @test abs(exact.details.ruleMargin - margin) <=
               (κ == 0 ? 1e2 * tolerance * normA : 1e-6)
+        @test exact.details.verificationSteps >=
+              check.details.verificationSteps
         # Started by it, shift-and-invert Davidson inherits the answer.
         started = definiteCheck(onBackend(B, qc);
                                 method = ShiftInvertDavidson(T; tolerance))
@@ -681,6 +689,9 @@ end
     @test_throws ArgumentError TwoPathDavidson(; ownWeight = NaN)
     @test TwoPathDavidson(; tolerance = 1e-8).ownWeight == 1e-8
     @test TwoPathDavidson(; ownWeight = -1).ownWeight == -1
+    @test TwoPathDavidson().marginResolution == 0.1
+    @test_throws ArgumentError TwoPathDavidson(; marginResolution = 1)
+    @test_throws ArgumentError TwoPathDavidson(; marginResolution = -0.1)
 end
 
 @testset "the Davidson methods' expansions stay orthonormal: $(B.name)" for

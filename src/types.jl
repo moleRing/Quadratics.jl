@@ -1046,8 +1046,11 @@ struct TwoPathDavidson <: EigenMethod
     poleMargin::Float64
     # The weight ‖u_x‖² of a converged Ritz vector's rule rows at or below
     # which it is the package's own, and the rule side is verified before
-    # the method stops (negative: never).
+    # the method stops (negative: never); and the fraction of its margin
+    # above zero to which the verification resolves its pair (0: to the
+    # tolerance).
     ownWeight::Float64
+    marginResolution::Float64
     smallDiagonal::Float64
     coreTolerance::Float64
     pointwise::PointwiseFactorization
@@ -1058,8 +1061,8 @@ struct TwoPathDavidson <: EigenMethod
                              newtonTolerance::Real, newtonSteps::Integer,
                              deflatedNewtonSteps::Integer,
                              packageTolerance::Real, poleMargin::Real,
-                             ownWeight::Real, smallDiagonal::Real,
-                             coreTolerance::Real,
+                             ownWeight::Real, marginResolution::Real,
+                             smallDiagonal::Real, coreTolerance::Real,
                              pointwise::PointwiseFactorization
                              )::TwoPathDavidson
         _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
@@ -1074,11 +1077,13 @@ struct TwoPathDavidson <: EigenMethod
         paths in (:both, :reduced, :blockwise) || throw(ArgumentError(
             "paths must be :both, :reduced or :blockwise; got :$paths"))
         isnan(ownWeight) && throw(ArgumentError("ownWeight is NaN"))
+        0 <= marginResolution < 1 || throw(ArgumentError(
+            "need 0 ≤ marginResolution < 1; got $marginResolution"))
         return new(tolerance, maxIterations, blockSize, basisSize,
                    restartSize, paths, couplingCorrection, newtonTolerance,
                    newtonSteps, deflatedNewtonSteps, packageTolerance,
-                   poleMargin, ownWeight, smallDiagonal, coreTolerance,
-                   pointwise)
+                   poleMargin, ownWeight, marginResolution, smallDiagonal,
+                   coreTolerance, pointwise)
     end
 end
 
