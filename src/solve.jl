@@ -1128,8 +1128,19 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
         return _nonFiniteSolve(Xout, factor)
     m = size(rhs, 2)
     TZ = _preconditionedEltype(setup, rhs)
-    # The coarse solution E⁻¹Zᴴ·R of residuals R (k × m, on the host).
-    coarse(R)::Matrix = solveLU(E, Array(multiply(Z', R)))
+    # E⁻¹B on the host, and the coarse solution E⁻¹Zᴴ·R of residuals R
+    # (k × m). A B that is not finite (an overflow on the way) gives NaN, so
+    # that the iteration ends by its own tests rather than by an exception.
+    coarseSolve(B)::Matrix = all(isfinite, B) ? solveLU(E, B) :
+                             fill!(similar(B, float(eltype(B))), NaN)
+    coarse(R)::Matrix = coarseSolve(Array(multiply(Z', R)))
+    # A direction is the preconditioned residual V made A-orthogonal to Z.
+    # Where the coarse solve has left nothing outside Z, the two cancel to
+    # rounding, a direction that is no direction (its curvature is the stiff
+    # columns', so the curvature test would pass it, and its step would be
+    # the residual's rounding divided by its own): the column is spent.
+    spent(P, V)::Vector{Bool} =
+        _columnNorms(P) .<= _dependenceThreshold(RealT) .* _columnNorms(V)
 
     R = copyto!(_scratch(workspace, :recurrenceErrors, rhs, eltype(rhs),
                          size(rhs)...), rhs)
@@ -1139,7 +1150,7 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     V = _precondition!(_scratch(workspace, :preconditioned, rhs, TZ,
                                 size(rhs)...), R, setup, q, workspace)
     P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...), V)
-    multiply!(P, Z, _onDeviceOf(Z, solveLU(E, Array(multiply(AZ', V)))), -1,
+    multiply!(P, Z, _onDeviceOf(Z, coarseSolve(Array(multiply(AZ', V)))), -1,
               true)
     AP = _scratch(workspace, :directionProducts, rhs, TZ, size(rhs)...)
     ez = real.(_columnDots(R, V))
@@ -1148,7 +1159,7 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     # stiff arguments along Z, which the coarse solve removes exactly, and
     # measured against it every column would stop at once.
     targetNorms = _columnNorms(R)
-    active = targetNorms .> 0
+    active = (targetNorms .> 0) .& .!spent(P, V)
     status = any(active) ? :maxIterations : :converged
     direction = nothing
     iterations = 0
@@ -1178,9 +1189,15 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
         conjugation = [active[k] ? ezNext[k] / ez[k] : zero(RealT)
                        for k in 1:m]
         P .= V .+ P .* _deviceRow(X, conjugation)
-        multiply!(P, Z, _onDeviceOf(Z, solveLU(E, Array(multiply(AZ', V)))),
-                  -1, true)
+        multiply!(P, Z,
+                  _onDeviceOf(Z, coarseSolve(Array(multiply(AZ', V)))), -1,
+                  true)
         ez = ezNext
+        active .&= .!spent(P, V)
+        if !any(active)
+            status = :converged
+            break
+        end
     end
 
     # Certificates from the true errors of x_p + y, not the recurrence.

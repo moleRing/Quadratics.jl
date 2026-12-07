@@ -317,15 +317,19 @@ function solverProbe!(findings, seed, q, T)
             @sprintf("%.3e", condition))
     end)
     resolvable = max(big(ε)^(2 // 3), 100ε) * bound
+    # Lanczos's λ is a Rayleigh quotient from a product, which rounds at ε
+    # times the magnitude of A's terms: where they cancel (A = 0 from columns
+    # of opposite cores, say), that is far above ε‖A‖.
+    product = 1e2 * ε * bound
     attempt("PreconditionedLanczos", () -> begin
         r = definiteCheck(q; method = PreconditionedLanczos(T))
-        big(r.λ) >= λmin - τ || report(
+        big(r.λ) >= λmin - τ - product || report(
             "Lanczos's λ below λ_min", @sprintf("%.17g < %.17g", r.λ, λmin))
         r.status === :converged && big(r.λ) - λmin > 10 * resolvable &&
             report("Lanczos converged above λ_min",
                    @sprintf("%.10g for %.10g, ‖A‖ %.3e", r.λ, λmin, normA))
         lo, hi = big.(r.bracket)
-        (lo <= λmin + 10 * resolvable && hi >= λmin - τ) || report(
+        (lo <= λmin + 10 * resolvable && hi >= λmin - τ - product) || report(
             "Lanczos's bracket misses λ_min",
             @sprintf("(%.10g, %.10g) for %.10g, :%s", r.bracket[1],
                      r.bracket[2], λmin, r.status))
