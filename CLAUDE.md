@@ -100,17 +100,19 @@ before changing any solver, and keep both documents in step with the code.
   P = D + Ξ and its factorization P − σ = T D_T Tᴴ (Bunch–Kaufman, with every
   2 × 2 pivot diagonalized, so D_T is real diagonal), whose coordinates
   z = Tᴴx are the factor basis.
-- The Lagrangian (`src/qcqp/`): families f = 1, …, F, with representatives R_f,
-  compressed constraints Q_f, global multipliers λ_f and ν_f (laid out λ₁, …,
-  λ_F, ν₁, …, ν_F), and n_f underlying constraints; N workspaces, the number of
-  evaluation slots (`evalSlots`) set separately; wall sources as unit directions
-  Ŵ with magnitudes μ, K active of at most K_max, and their fields Ŷ (K counts
-  sources here, as in §1 of the developer notes; blocks are counted by
-  `blockCount`). The vector an update writes is r, as for the free vectors r₁,
-  …, r₄ of subSetSum-playground's `docs/subsetSum.tex`, and a compressed
-  constraint's vector is r_Q. The point errors are E_f, n_f × (1 + K), with
-  e_f = E_f·1: the discussion's point violations, named errors as residual
-  vectors are here, by `errors!`.
+- The Lagrangian (`src/qcqp/`): families f = 1, …, F, with representatives R_f
+  (R_{f,i} for a family with m_f instances), compressed constraints Q_f, global
+  multipliers λ_f and ν_f (laid out λ family by family and instance by
+  instance, M = Σ_f m_f of them, then ν₁, …, ν_F: λ₁, …, λ_F, ν₁, …, ν_F with
+  one instance each), and n_f underlying constraints; N workspaces, the number
+  of evaluation slots (`evalSlots`) set separately; wall sources as unit
+  directions Ŵ with magnitudes μ, K active of at most K_max, and their fields
+  Ŷ (K counts sources here, as in §1 of the developer notes; blocks are
+  counted by `blockCount`). The vector an update writes is r, as for the free
+  vectors r₁, …, r₄ of subSetSum-playground's `docs/subsetSum.tex`, and a
+  compressed constraint's vector is r_Q. The point errors are E_f,
+  n_f × (1 + K), with e_f = E_f·1: the discussion's point violations, named
+  errors as residual vectors are here, by `errors!`.
 
 ## Style
 

@@ -53,11 +53,13 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   block and sweeps the whole sparse factor per group per shift; `_fillGroup!`
   merges with one launch per merged column and a transfer per member core at
   every `weightedSum!`; `_accumulate!` and `_sumOffsetPart!` copy per block.
-- **The rule's norm is estimated at every call site** that needs a scale:
-  of `solve(q)`'s 141 rule products, 90 are three identical power-iteration
-  estimates; of `TwoPathDavidson`'s 296, 180 (an operator rule of 40 pixels
-  without a norm bound). Estimate once per call, kept with the shifted
-  systems (`davidson.jl` can take `systems.normA`).
+- **The rule's norm is estimated at every call site** that needs a scale.
+  Since 2026-12-07 each solver call estimates once (developer notes §11,
+  "Norms and preconditioners formed once": Lanczos 524 → 254 rule products
+  on an operator rule of 40 pixels without a norm bound, `TwoPathDavidson`
+  164 → 104). Left: `ShiftInvertDavidson`'s three estimates per call and a
+  Lagrangian's per `certificates` and recombination
+  (`docs/plans/experiments.md`, items 13 and 14).
 - **Rule products allocate**: `applyA!` with a two-port `DensePortRule`
   allocates 37 times (34 kB) per call, 67 times (62 kB) with a coupling on a
   port. `_portCouplingGroups` builds a dictionary per call (precompute the
@@ -117,16 +119,21 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   `linearTerm`, the batteries of `test_quadratic.jl` check against
   `homogeneousMatrix` itself, and `bigCopy` and `denseHomogeneous` drop the
   offsets and the rule parts. Build the dense references from the parts by
-  hand, as CLAUDE.md asks.
+  hand, as CLAUDE.md asks. `test_stress.jl` does (2026-12-07,
+  `stressHomogeneous`: the homogeneous matrix from the stored parts by
+  loops, offsets included), and checks every operation of a quadratic and
+  `homogeneousMatrix` itself against it on random instances; the batteries
+  could take that helper.
 - **A helpers file.** The include order of the test files is load-bearing
   (shared helpers live in whichever file runs first; a file run alone lacks
   them); a `test/helpers.jl`, `runtests.jl` taking files as arguments, and a
   testset per file.
-- **The default tier's time** (about 50 minutes on this machine, mostly
-  compilation): the A-only batteries over structures without a linear part
-  only; `traceInner` over 22 pairs instead of 64; (JLArray, ComplexF64) for
-  the ten Lagrangian batteries in the extended tier only; the BigFloat LUs of
-  order 400 repeated per backend.
+- **The default tier's time** (about 50 minutes on this machine on
+  2026-11-27, about 90 on 2026-12-07, mostly compilation): the A-only
+  batteries over structures without a linear part only; `traceInner` over 22
+  pairs instead of 64; (JLArray, ComplexF64) for the ten Lagrangian batteries
+  in the extended tier only; the BigFloat LUs of order 400 repeated per
+  backend.
 - **Coverage gaps**: Jacobi's default preconditioner from `operatorDiagonal`
   never runs; `hermitianInertia` on JLArrays; `liftedFactor` directly;
   `ruleWitnesses` and Davidson's witness start on the CPU only;

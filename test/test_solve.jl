@@ -1168,3 +1168,160 @@ end
         @test result.status === :converged
     end
 end
+
+# =============================================================================
+# Soft spots found by stress tests on small instances
+# =============================================================================
+
+@testset "the bordered system with more stiff columns than coordinates: \
+          the core equilibrated on its own" begin
+    # Six columns on two coordinates without a diagonal, so both coordinates
+    # are in S and the core −Λ⁻¹ alone makes the bordered system nonsingular
+    # once they have pivoted; the core in blocks of orders 1, 2 and 3, scaled
+    # by s (a stress instance, rounded). Scaled by the largest entry of its
+    # whole row, the core stayed far below U_S and the elimination lost it:
+    # from s = 10¹⁶ on the solve of this system of condition 1.7 × 10³ was
+    # wrong by 4 × 10⁻² to 2.2, :converged with a residual of 10⁻⁵.
+    U = [1.5 -1.2e-6 -1530.7 -1.04 1.13 -1.48;
+         -0.166 1.49e-6 793.9 0.19 0.9 -0.256]
+    C = zeros(6, 6)
+    C[1, 1] = -1.2e-7
+    C[2:3, 2:3] = [8.9e-5 9.9e-4; 9.9e-4 1.8e-3]
+    C[4:6, 4:6] = [1.73 -0.72 2.16; -0.72 2.2 1.04; 2.16 1.04 -0.13]
+    β = [-0.41, -0.44, 0.16, 1.32, -1.21, 0.06]
+    for s in (1.0, 1e12, 1e16, 1e50, 1e100), T in (Float64, ComplexF64)
+        q = Quadratic{T}(2; b = T[1.37, 1.05],
+                         lowRank = LowRank(T.(U), T.(β), T.(s .* C)))
+        A, rhs = exactSystem(q)
+        values = Float64.(abs.(exactEigen(q)[1]))
+        condition = maximum(values) / minimum(values)
+        @test condition < 2e3
+        result = solve(q)
+        @test relativeError(result.x, A \ rhs) <= 1e3 * eps() * condition
+        @test result.residual <= 1e3 * eps()
+        @test result.negativeCount == 0 && result.status === :converged
+        # The counts, through the same systems: with a zero diagonal given,
+        # the bisection's bracket holds λ_min.
+        zeroDiagonal = Quadratic{T}(2; D = zeros(2), lowRank = q.lowRank)
+        check = definiteCheck(zeroDiagonal)
+        λmin = Float64(exactEigen(q)[1][1])
+        @test check.bracket[1] <= λmin <= check.bracket[2] &&
+              check.negativeCount == 0
+    end
+    rng = Xoshiro(701)
+    # Without S the scaling is the one of a core alone: the largest entry of
+    # each row, to the last bit.
+    B = randn(rng, 5, 5) .* 10.0 .^ rand(rng, -8:8, 5)
+    B = (B + B') / 2
+    @test Quadratics._equilibration(B, 0) ==
+          [2.0^(-fld(exponent(maximum(abs, B[i, :])), 2)) for i in 1:5]
+    # With S, the core rows by their own block and the rows of S against it.
+    scaling = Quadratics._equilibration(B, 2)
+    @test scaling[3:5] ==
+          [2.0^(-fld(exponent(maximum(abs, B[i, 3:5])), 2)) for i in 3:5]
+    scaled = scaling .* B .* scaling'
+    @test all(i -> 0.5 <= max(sqrt(abs(scaled[i, i])),
+                              maximum(abs, scaled[i, 3:5])) < 2, 1:2)
+end
+
+@testset "DirectEigen without a diagonal: graded columns, an honest \
+          bracket, the count by Sylvester's law" begin
+    # A = UΛUᴴ alone. A short column with a large negative core value was
+    # dropped as dependent (λ_min = −10¹² reported as 0, of zero width); a
+    # graded one came back wrong by a factor of five, again of zero width.
+    n = 5
+    U = zeros(n, 2)
+    U[1, 1], U[2, 2] = 1, 1e-9
+    cases = [LowRank(U, zeros(2), [1.0 0; 0 -1e30])]
+    V = randn(Xoshiro(1), n, 3)
+    V[:, 3] .*= 1e-7
+    push!(cases, LowRank(V, zeros(3), Matrix(Diagonal([1.0, 2.0, -1e20]))))
+    # A small negative eigenvalue under a large positive one, nearly
+    # parallel: below the eigenvalues' rounding, which the bracket says,
+    # while the count is exact.
+    u₁ = normalize(randn(Xoshiro(2), n))
+    u₂ = normalize(u₁ .+ 1e-3 .* randn(Xoshiro(3), n))
+    push!(cases, LowRank(hcat(u₁, u₂), zeros(2), [1e12 0; 0 -1.0]))
+    for lowRank in cases
+        q = Quadratic(n; lowRank)
+        λmin = Float64(exactEigen(q)[1][1])
+        result = definiteCheck(q)
+        lower, upper = result.bracket
+        @test lower <= λmin <= upper && upper - lower > 0
+        @test result.negativeCount == 1 && result.status === :converged
+        @test norm(result.w) ≈ 1
+    end
+    for lowRank in cases[1:2]            # resolved to the eigenvalue's rounding
+        q = Quadratic(n; lowRank)
+        result = definiteCheck(q)
+        @test result.λ ≈ Float64(exactEigen(q)[1][1]) rtol = 1e-12
+        @test result.residual <= 1e-12
+    end
+    # Positive semidefinite with a null space: λ_min = 0 exactly, the count
+    # zero, the vector orthogonal to the columns.
+    psd = Quadratic(n; lowRank = LowRank(V, zeros(3),
+                                         Matrix(Diagonal([1.0, 2.0, 1e20]))))
+    result = definiteCheck(psd)
+    @test result.λ == 0 && result.bracket == (0.0, 0.0) &&
+          result.negativeCount == 0
+    @test norm(V' * result.w) <= 1e-12 * opnorm(V)
+    # Columns whose squares underflow: the matrix is zero to the type's
+    # range (this threw a BoundsError), and one a large core value keeps in
+    # range is resolved.
+    tiny = Quadratic(4; lowRank = LowRank(1e-200 .* [1.0, 2, 3, 4], 0.0, 1.0))
+    result = definiteCheck(tiny)
+    @test result.λ == 0 && result.status === :converged
+    kept = Quadratic(4; lowRank = LowRank(1e-200 .* [1.0, 2, 3, 4], 0.0,
+                                          -1e300))
+    result = definiteCheck(kept)
+    @test result.λ ≈ -30e-100 rtol = 1e-12
+    @test result.negativeCount == 1
+    # Complex columns, against the exact eigenvalues.
+    rng = Xoshiro(702)
+    for _ in 1:20
+        p = rand(rng, 1:4)
+        W = randn(rng, ComplexF64, 6, p) .* 10.0 .^ rand(rng, -6:6, 1, p)
+        Λ = randn(rng, p) .* 10.0 .^ rand(rng, -6:6, p)
+        q = Quadratic{ComplexF64}(6; lowRank = LowRank(
+            W, zeros(ComplexF64, p), Matrix{ComplexF64}(Diagonal(Λ))))
+        values = Float64.(exactEigen(q)[1])
+        result = definiteCheck(q)
+        # (The reference's own zero eigenvalues round at its precision.)
+        slack = 1e-40 * maximum(abs, values)
+        @test result.bracket[1] - slack <= values[1] <=
+              result.bracket[2] + slack
+        @test result.negativeCount == count(<(0), Λ)
+    end
+end
+
+@testset "what is not finite is never a count or a converged solve" begin
+    # Finite parts whose scales overflow in the bordered system (u₁²/d₁ here):
+    # the factorization's pivots are then not numbers, each backend's its own
+    # way, and a count of the negative ones was returned as if it were one.
+    q = Quadratic(2; D = [1e-6, 1.0],
+                  lowRank = LowRank([1e152, 1.0], 0.0, 1e-300))
+    @test isfinite(normBound(q))
+    for method in (InertiaCount(), DirectEigen())
+        err = try
+            definiteCheck(q; method)
+        catch caught
+            caught
+        end
+        @test err isa ArgumentError && occursin("bordered system", err.msg)
+    end
+    @test_throws ArgumentError solve(q)
+    # Conjugate gradients never entered a column whose right-hand side is not
+    # finite, and returned zero as its converged solution.
+    definite = Quadratic(3; D = [1.0, 1.0, 2.0], b = [1.0, NaN, 1.0])
+    for method in (ConjugateGradient(), ConjugateGradient(; stiffness = Inf))
+        result = solve(definite; method)
+        @test result.status === :singular && all(isnan, result.x)
+        fields = solve(Quadratic(3; D = [1.0, 1.0, 2.0]),
+                       [1.0 1.0; Inf 1.0; 1.0 1.0]; method)
+        @test fields.status === :singular && all(isnan, fields.x)
+    end
+    stiff = Quadratic(3; D = [1.0, 1.0, 2.0], b = [1.0, NaN, 1.0],
+                      lowRank = LowRank([1.0, 2.0, 3.0], 0.0, 1e12))
+    result = solve(stiff; method = ConjugateGradient())
+    @test result.status === :singular && all(isnan, result.x)
+end

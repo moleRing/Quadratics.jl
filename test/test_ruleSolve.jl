@@ -594,6 +594,135 @@ Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
     @test violated.λ ≈ eigmin(Symmetric(dense(3.0))) rtol = 1e-10
 end
 
+# A rule block of m pixels (a DenseRule without a factorization, its spectrum
+# of order one) beside two package blocks: block 2 coupled to the rule's
+# first pixels at scale κ (not at all for κ = 0), block 3 coupled to
+# nothing. The package's lowest diagonal entry, on block 3, lies δ above the
+# rule block's own lowest eigenvalue, so that for δ > 0 the bottom
+# eigenvector of A is the rule block's and the package's own bottom
+# eigenvector, e_n, an eigenvector of A above it.
+function ownVectorCase(rng, T; m, κ, δ, preconditioner = :diagonal)
+    RealT = real(T)
+    n₂, n₃ = 4, 3
+    R₀ = randomHermitian(rng, T, m) ./ sqrt(m)
+    d₁ = 0.3 .* randn(rng, m)
+    λrule = eigmin(Hermitian(ComplexF64.(R₀) + Diagonal(d₁)))
+    rule = DenseRule(R₀; factorization = false, preconditioner)
+    d₂ = λrule + δ .+ 0.5 .+ rand(rng, n₂)
+    d₃ = λrule + δ .+ vcat(0.25 .+ rand(rng, n₃ - 1), 0.0)
+    couplings = κ == 0 ? nothing :
+                PointwiseCoupling(2, 1, 1:n₂, 1:n₂, κ .* rnd(rng, T, n₂))
+    n = m + n₂ + n₃
+    return Quadratic{T}(n; b = rnd(rng, T, n), D = RealT.(vcat(d₁, d₂, d₃)),
+                        couplings, blockSizes = [m, n₂, n₃],
+                        rules = RuleTerm(1, rule, DiagonalParameter(
+                            RealT(1), zeros(RealT, m))))
+end
+
+@testset "two-path Davidson: the package's own vector is verified on the \
+          rule side: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # The package side is wholly in the search space, so an eigenvector of A
+    # on the package alone is a Ritz vector with a zero residual whatever the
+    # rule-side basis holds: the method had stopped there at its first step
+    # (4 products), also when the rule block held the minimum.
+    rng = Xoshiro(531)
+    machine = real(T) <: Union{Float32, Float64}
+    tolerance = machine ? 1e-10 : 1e-14
+    reference(qc) = (A = denseRuleA(qc);
+                     (A, machine ? real.(eigvals(Hermitian(A))) :
+                         hermitianEigen(JuliaBackend(), A)[1]))
+    trapped = 0
+    for m in (8, 40), κ in (0.0, 1e-9), preconditioner in (:diagonal, :identity)
+        # The rule block holds the minimum, below the package's own vector.
+        qc = ownVectorCase(rng, T; m, κ, δ = 0.6, preconditioner)
+        A, values = reference(qc)
+        normA = maximum(abs, values)
+        check = definiteCheck(onBackend(B, qc);
+                              method = TwoPathDavidson(T; tolerance))
+        @test check.status === :converged
+        @test abs(check.λ - values[1]) <= 1e2 * tolerance * normA
+        @test check.residual <= tolerance
+        @test sum(abs2, Array(check.w)[1:m]) > 0.99
+        # Without the verification the method stops at the package's vector
+        # wherever the start's two vectors miss the rule's bottom, after 4
+        # products.
+        blind = definiteCheck(onBackend(B, qc); method = TwoPathDavidson(
+            T; tolerance, ownWeight = -1))
+        @test blind.status === :converged && isempty(blind.details)
+        if blind.λ > values[1] + 0.1
+            trapped += 1
+            @test blind.products == 4
+        end
+        # The package's own vector is the bottom eigenvector: verified, with
+        # the rule side's margin above it (exactly λ_min(A_xx) − λ, without
+        # a coupling).
+        qc = ownVectorCase(rng, T; m, κ, δ = -0.6, preconditioner)
+        A, values = reference(qc)
+        normA = maximum(abs, values)
+        check = definiteCheck(onBackend(B, qc);
+                              method = TwoPathDavidson(T; tolerance))
+        @test check.status === :converged
+        @test abs(check.λ - values[1]) <= 1e2 * tolerance * normA
+        @test sum(abs2, Array(check.w)[1:m]) <= 1e-12
+        @test check.details.verificationSteps >= 1
+        ruleBottom = machine ? eigmin(Hermitian(A[1:m, 1:m])) :
+                     hermitianEigen(JuliaBackend(), A[1:m, 1:m])[1][1]
+        @test abs(check.details.ruleMargin - (ruleBottom - values[1])) <=
+              (κ == 0 ? 1e2 * tolerance * normA : 1e-6)
+        # Started by it, shift-and-invert Davidson inherits the answer.
+        started = definiteCheck(onBackend(B, qc);
+                                method = ShiftInvertDavidson(T; tolerance))
+        @test abs(started.λ - values[1]) <= 1e2 * tolerance * normA
+    end
+    @test trapped >= 4                  # of the 8 instances with δ > 0
+end
+
+@testset "two-path Davidson: the verification's options" begin
+    @test_throws ArgumentError TwoPathDavidson(; ownWeight = NaN)
+    @test TwoPathDavidson(; tolerance = 1e-8).ownWeight == 1e-8
+    @test TwoPathDavidson(; ownWeight = -1).ownWeight == -1
+end
+
+@testset "the Davidson methods' expansions stay orthonormal: $(B.name)" for
+        B in BACKENDS
+    # Two nearly parallel directions (the two paths' on a weak coupling):
+    # the normalization keeps their difference, of relative size 10⁻⁶, and
+    # scales the projection's rounding up with it. One pass left the basis
+    # orthonormal to 10⁻¹⁰ only, a floor under every residual after it.
+    rng = Xoshiro(532)
+    host = Matrix(qr(randn(rng, 20, 5)).Q)
+    V = B.to(host)
+    t = randn(rng, 20)
+    pair = B.to(hcat(t, t .+ 1e-6 .* randn(rng, 20)))
+    once = Quadratics._orthonormalize(Quadratics._projectOut(pair, V))
+    @test size(once, 2) == 2 && norm(Array(V)' * Array(once)) > 1e-12
+    new = Quadratics._orthonormalAgainst(V, pair)
+    @test size(new, 2) == 2 && Array(new)' * Array(new) ≈ I
+    @test norm(Array(V)' * Array(new)) <= 100 * eps()
+    # A basis that spans the whole space leaves rounding only, which one
+    # pass normalized into unit vectors (‖VᴴV − I‖ = 2 after two of them,
+    # and Ritz values below λ_min): nothing is added.
+    full = B.to(Matrix(qr(randn(rng, 8, 8)).Q))
+    directions = B.to(randn(rng, 8, 2))
+    noise = Quadratics._orthonormalize(Quadratics._projectOut(directions,
+                                                               full))
+    @test size(noise, 2) == 2 && norm(Array(full)' * Array(noise)) > 0.1
+    @test size(Quadratics._orthonormalAgainst(full, directions), 2) == 0
+    # Where one pass is enough the result is that pass's, bit for bit.
+    fresh = B.to(randn(rng, 20, 2))
+    @test Array(Quadratics._orthonormalAgainst(V, fresh)) ==
+          Array(Quadratics._orthonormalize(Quadratics._projectOut(fresh, V)))
+    # A basis that spans the whole rule side: nothing is added, and the
+    # method converges there (a stress instance: 8 pixels, no preconditioner,
+    # a coupling of 10⁻³).
+    qc = ownVectorCase(Xoshiro(533), Float64; m = 8, κ = 1e-3, δ = 0.6,
+                       preconditioner = :identity)
+    λmin = eigmin(Hermitian(denseRuleA(qc)))
+    check = definiteCheck(onBackend(B, qc); method = TwoPathDavidson())
+    @test check.status === :converged && check.iterations <= 12
+    @test check.λ ≈ λmin rtol = 1e-10
+end
+
 # =============================================================================
 # Shift-and-invert Davidson
 # =============================================================================

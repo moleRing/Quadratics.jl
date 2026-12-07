@@ -11,9 +11,9 @@
 using Quadratics: BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
     barrierModel, updateBarrier!, recombineWallSources!, wallGrams, wallRitz,
     wallRitzVectors, slotCrossGram, crossPairings!, recentreWalls!,
-    shrinkWalls!, barrierBudget, deflationReport, truncateWalls!,
-    packingReport, packWalls!, observeWall!, observeStep!, consolidateWalls!,
-    consolidateMemory!, barrierReport
+    refreshWalls!, shrinkWalls!, barrierBudget, setBarrierBudget!,
+    deflationReport, truncateWalls!, packingReport, packWalls!, observeWall!,
+    observeStep!, consolidateWalls!, consolidateMemory!, barrierReport
 
 # -----------------------------------------------------------------------------
 # Instances and references
@@ -429,7 +429,6 @@ end
     @test L.evalSlots[1].stage === :solved
     # Checks.
     @test_throws ArgumentError shrinkWalls!(L, 0)
-    @test_throws ArgumentError shrinkWalls!(L, 1.5)
     @test_throws ArgumentError recentreWalls!(L, 1; only = :some)
     other, _, _ = wallInstance(rng, T, B.to)
     @test_throws ArgumentError recentreWalls!(other, 1)
@@ -1056,6 +1055,397 @@ end
     @test E * bm.coordinates[1:bm.columns, :] ≈
           Array(wallSources(L)[1]) atol = 1e-12
     @test bm.changes == L.wallChanges
+end
+
+# =============================================================================
+# The refresh and the budget in place
+# =============================================================================
+
+# The largest principal angle, in degrees, between the spans of the columns
+# of X₁ and X₂, from orthonormal bases by QR: a dense reference.
+function principalAngle(X₁, X₂)
+    Q₁ = Matrix(qr(X₁).Q)[:, 1:size(X₁, 2)]
+    Q₂ = Matrix(qr(X₂).Q)[:, 1:size(X₂, 2)]
+    O = Q₁' * Q₂
+    return Float64(acosd(clamp(sqrt(max(eigvals(Hermitian(O' * O))[1], 0)),
+                               0, 1)))
+end
+
+@testset "the refresh: Rayleigh–Ritz over the memory and the fields, the \
+          fields by products, equal shares ($(B.name), $T)" for B in BACKENDS,
+                                                                 T in B.eltypes
+    rng = Xoshiro(530)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    reported = max(tol, 1e-12)             # the report is in Float64
+    n, K = 16, 3
+    L, objective, families = wallInstance(rng, T, B.to; n, K, capacity = 4)
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 12, panelColumns = 2)
+    recentreWalls!(L, 1)
+    # Directions that only the memory holds, and a second solved slot.
+    for _ in 1:3
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, rnd(rng, T, n)),
+                            :crash)
+    end
+    setMultipliers!(L, 2, multipliers(L, 1) .* 1.01)
+    solved!(L, 2)
+    A = denseA(L, 1)
+    E₀ = bm.memory[:, 1:bm.columns]
+    Ŵ₀, Ŷ₀ = Array(wallSources(L)[1]), Array(moments(L, 1)[2])
+    changes, solves = L.wallChanges, L.evalSlots[1].solves
+    @test bm.columns == 6
+    report = refreshWalls!(L, 1)
+
+    # K and the budget are kept; the shares are equal and sum to R⋆.
+    Ŵ, μ = Array(wallSources(L)[1]), wallSources(L)[2]
+    Ŷ = Array(moments(L, 1)[2])
+    G, M, N = wallGrams(L, 1)
+    @test report.sources == K == length(μ) && report.products == 6 + K
+    @test barrierBudget(L) == RealT(1e-2)
+    @test μ .^ 2 .* real.(diag(G)) ≈ fill(RealT(1e-2) / K, K) rtol = tol
+    @test certificates(L, 1).energy ≈ 1e-2 rtol = tol
+    # The fields hold to the products' rounding, without a solve, and are
+    # Ritz vectors: both Grams are diagonal.
+    @test all(k -> norm(Ŵ[:, k]) ≈ 1, 1:K)
+    @test norm(A * Ŷ - Ŵ) <= 1e2 * tol * opnorm(A) * norm(Ŷ)
+    @test norm(M - Diagonal(diag(M))) <= 1e2 * tol * norm(M)
+    @test norm(G - Diagonal(diag(G))) <= 1e2 * tol * norm(G)
+    @test L.evalSlots[1].solves == solves
+    c = certificates(L, 1)
+    @test c.fields.status === :recombined && c.fields.residual < 1e2 * tol
+
+    # Against dense Rayleigh–Ritz on the trial space, the span of the memory
+    # and of the old fields: the K lowest Ritz values, and their vectors'
+    # span.
+    basis = Matrix(qr(hcat(E₀, Ŷ₀)).Q)[:, 1:6+K]
+    θ, U = eigen(Hermitian(basis' * A * basis))
+    @test report.ritzAfter ≈ θ[1:K] rtol = 1e2 * reported
+    bottom = basis * U[:, 1:K]
+    unit = Ŷ ./ sqrt.(real.(diag(M)))'
+    @test norm(unit - bottom * (bottom' * unit)) <= 1e5 * tol
+    @test wallRitz(L, 1).θ ≈ θ[1:K] rtol = 1e2 * tol
+
+    # What moved: the Ritz values on the fields' span before, which can only
+    # fall; the angles between the old and new spans; the memory's own Ritz
+    # values.
+    before = Matrix(qr(Ŷ₀).Q)[:, 1:K]
+    @test report.ritzBefore ≈ eigvals(Hermitian(before' * A * before)) rtol =
+        1e2 * reported
+    @test all(report.ritzAfter .<= report.ritzBefore .* (1 + 1e2 * reported))
+    @test report.ritzAfter[1] < report.ritzBefore[1]
+    @test report.angle ≈ principalAngle(Ŵ₀, Ŵ) rtol = 1e-6
+    @test report.fieldAngle ≈ principalAngle(Ŷ₀, Ŷ) rtol = 1e-6
+    @test report.memoryRitz ≈ eigvals(Hermitian(E₀' * A * E₀)) rtol =
+        1e2 * reported
+
+    # The slot keeps its stage and label; the other solved slot waits for a
+    # solve, as after addWallSource!.
+    @test L.evalSlots[1].stage === :solved && definiteness(L, 1) === :verified
+    @test L.evalSlots[2].stage === :assembled &&
+          L.evalSlots[2].setup === nothing
+    @test L.wallChanges == changes + 1 && bm.changes == L.wallChanges
+
+    # The model: single sources, an orthonormal memory that holds them, the
+    # reserve free.
+    E = bm.memory[:, 1:bm.columns]
+    @test all(st -> st.packSize == 1 && !st.fresh, bm.states) &&
+          length(bm.states) == K
+    @test E' * E ≈ I atol = 1e2 * tol
+    @test norm(E * bm.coordinates[1:bm.columns, :] - Ŵ) <=
+          2 * bm.options.memoryTolerance
+    @test bm.columns <= bm.options.memoryCapacity - bm.options.reserve
+
+    # A fresh Lagrangian with the same sources agrees: certificates, fields
+    # and gradient.
+    fresh = Lagrangian(B.to(objective), families;
+                       multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001],
+                       evalSlots = 1, wallCapacity = 4)
+    foreach(k -> addWallSource!(fresh, B.to(Ŵ[:, k]); μ = μ[k]), 1:K)
+    reference = solved!(fresh, 1)
+    scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors)
+        @test getfield(c, name) ≈ getfield(reference, name) rtol =
+            1e3 * tol atol = 1e3 * tol * scale
+    end
+    @test Ŷ ≈ Array(moments(fresh, 1)[2]) rtol = 1e4 * tol
+    g = gradient!(zeros(RealT, 12), fresh, 1)
+    @test gradient!(zeros(RealT, 12), L, 1) ≈ g rtol = 1e3 * tol atol =
+        1e3 * tol * norm(g)
+
+    # A re-centring after it changes nothing: the fields are already the Ritz
+    # vectors of their span, at equal shares.
+    recentreWalls!(L, 1)
+    @test wallSources(L)[2] ≈ μ rtol = 1e3 * tol
+    again = Array(wallSources(L)[1])
+    @test all(k -> norm(again[:, k] - Ŵ[:, k] * dot(Ŵ[:, k], again[:, k])) <=
+                   1e5 * tol, 1:K)
+    @test certificates(L, 1).energy ≈ 1e-2 rtol = tol
+end
+
+@testset "the refresh reaches a wall direction that only the memory holds; \
+          over the memory alone ($(B.name), $T)" for B in BACKENDS,
+                                                    T in B.eltypes
+    rng = Xoshiro(531)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    reported = max(tol, 1e-12)
+    n, K = 9, 2
+    function build()
+        Lx, _, _ = wallInstance(Xoshiro(531), T, B.to; n, K, capacity = 3)
+        return Lx
+    end
+    L = build()
+    A = denseA(L, 1)
+    λmin, V = eigen(Hermitian(A))
+    v = V[:, 1]
+    # The bottom eigenvector enters the memory as a source, which is then
+    # removed: the memory keeps it, the sources do not.
+    addWallSource!(L, B.to(v); μ = 0.1)
+    solved!(L, 1)
+    definiteCheck!(L, 1)
+    bm = attach!(L; budget = 1e-3, memoryCapacity = 8)
+    removeWallSource!(L, 3)
+    recentreWalls!(L, 1)
+    @test bm.columns == 3 && length(wallSources(L)[2]) == 2
+    E₀ = bm.memory[:, 1:bm.columns]
+    @test norm(v - E₀ * (E₀' * v)) <= 1e2 * tol
+    recentred = wallRitz(L, 1).θ
+    @test recentred[1] > λmin[1] * (1 + 1e-6)     # not within the fields' span
+    report = refreshWalls!(L, 1)
+    @test report.ritzBefore ≈ recentred rtol = 1e2 * reported
+    @test report.ritzAfter[1] ≈ λmin[1] rtol = 1e3 * reported
+    @test report.sources == 2 && barrierBudget(L) == RealT(1e-3)
+    Ŷ = Array(moments(L, 1)[2])
+    @test abs(dot(Ŷ[:, 1], v)) / norm(Ŷ[:, 1]) ≈ 1 rtol = 1e3 * tol
+    # The source of an eigenvector is the eigenvector, and its share the log
+    # barrier's weight rθ.
+    Ŵ, μ = Array(wallSources(L)[1]), wallSources(L)[2]
+    @test abs(dot(Ŵ[:, 1], v)) ≈ 1 rtol = 1e3 * tol
+    @test μ[1]^2 ≈ RealT(1e-3) / 2 * λmin[1] rtol = 1e3 * tol
+
+    # Over the memory alone the fields are the memory's bottom Ritz vectors,
+    # whatever the fields were. A memory that holds the sources' span and
+    # nothing else then raises the bottom Ritz value: its Rayleigh quotients
+    # are those of the sources, and a source's is at least its field's (the
+    # field is a step of inverse iteration from it).
+    L = build()
+    bm = attach!(L; budget = 1e-3, memoryCapacity = 8)
+    recentreWalls!(L, 1)
+    A = denseA(L, 1)
+    for planted in (false, true)
+        planted && Quadratics._absorb!(
+            bm, Quadratics._hostUnit(bm, rnd(rng, T, n)), :crash)
+        E₀ = bm.memory[:, 1:bm.columns]
+        report = refreshWalls!(L, 1; trial = :memory)
+        θ, U = eigen(Hermitian(E₀' * A * E₀))
+        @test report.memoryRitz ≈ θ rtol = 1e2 * reported
+        @test report.ritzAfter ≈ θ[1:2] rtol = 1e2 * reported
+        @test report.products == size(E₀, 2) + 2
+        Ŷ = Array(moments(L, 1)[2])
+        @test norm(Ŷ - E₀ * (E₀' * Ŷ)) <= 1e2 * tol * norm(Ŷ)
+        Ŵ, μ = Array(wallSources(L)[1]), wallSources(L)[2]
+        @test norm(A * Ŷ - Ŵ) <= 1e2 * tol * opnorm(A) * norm(Ŷ)
+        G, _, _ = wallGrams(L, 1)
+        @test μ .^ 2 .* real.(diag(G)) ≈ fill(RealT(1e-3) / 2, 2) rtol = tol
+        planted || @test report.ritzAfter[1] > report.ritzBefore[1]
+    end
+end
+
+@testset "the refresh: room made in a full memory, packs dissolved, a \
+          coarser memory, the indicators, checks" begin
+    rng = Xoshiro(532)
+    n, K = 10, 3
+    # A memory with no room for K more columns keeps its bottom Ritz
+    # directions, as many as leave that room, and takes the new sources.
+    L, _, _ = wallInstance(rng, Float64, identity; n, K, capacity = 3)
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 7, reserve = 2)
+    recentreWalls!(L, 1)
+    for _ in 1:2
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)),
+                            :crash)
+    end
+    A = denseA(L, 1)
+    E₀ = bm.memory[:, 1:bm.columns]
+    θ, U = eigen(Hermitian(E₀' * A * E₀))
+    report = refreshWalls!(L, 1)
+    @test bm.columns == 2 + 3          # 7 − 2 − 3 kept, and the three sources
+    E = bm.memory[:, 1:bm.columns]
+    @test E' * E ≈ I atol = 1e-12
+    @test abs.(E[:, 1:2]' * (E₀ * U[:, 1:2])) ≈ I atol = 1e-10
+    @test bm.origins[1:2] == [:ritz, :ritz] && bm.ritzValues[1:2] ≈ θ[1:2]
+    @test all(==(:source), bm.origins[3:5])
+    @test E * bm.coordinates[1:5, :] ≈ Array(wallSources(L)[1]) atol = 1e-12
+    @test report.sources == 3 && certificates(L, 1).energy ≈ 1e-2
+
+    # A pack is dissolved into the re-formed sources: K is kept, as single
+    # sources at equal shares.
+    m = 4
+    families = [DiagonalFamily(zeros(m), fill(0.5, m), ones(m);
+                               label = :equality, into = [b]) for b in 1:2]
+    objective = Quadratic(2m; D = rand(rng, 2m) .+ 1, b = randn(rng, 2m),
+                          blockSizes = [m, m])
+    P = Lagrangian(objective, families; multipliers = [9.0, 8.0],
+                   evalSlots = 1, wallCapacity = 3)
+    addWallSource!(P, vcat(randn(rng, m), zeros(m)); μ = 0.3)
+    addWallSource!(P, vcat(zeros(m), randn(rng, m)); μ = 0.2)
+    solved!(P, 1)
+    definiteCheck!(P, 1)
+    pm = attach!(P; budget = 1e-2, memoryCapacity = 6)
+    recentreWalls!(P, 1)
+    packWalls!(P, 1)
+    @test barrierReport(P).packSizes == [2]
+    report = refreshWalls!(P, 1)
+    @test report.sources == 1 && barrierReport(P).packSizes == [1]
+    @test certificates(P, 1).energy ≈ 1e-2 && barrierBudget(P) == 1e-2
+    Ap = denseA(P, 1)
+    @test norm(Ap * Array(moments(P, 1)[2]) - Array(wallSources(P)[1])) <=
+          1e-12 * opnorm(Ap)
+
+    # A coarser memory selects the span; the fields still hold in the
+    # Lagrangian's precision.
+    C, _, _ = wallInstance(rng, ComplexF64, identity; n, K = 3, capacity = 3)
+    cm = attach!(C; budget = 1e-2, memoryCapacity = 8,
+                      memoryType = ComplexF32)
+    recentreWalls!(C, 1)
+    Quadratics._absorb!(cm, Quadratics._hostUnit(cm, randn(rng, ComplexF64, n)),
+                        :crash)
+    report = refreshWalls!(C, 1)
+    Ac = denseA(C, 1)
+    Ŷ, Ŵ = Array(moments(C, 1)[2]), Array(wallSources(C)[1])
+    @test norm(Ac * Ŷ - Ŵ) <= 1e-12 * opnorm(Ac) * norm(Ŷ)
+    @test certificates(C, 1).energy ≈ 1e-2 rtol = 1e-12
+    @test all(report.ritzAfter .<= report.ritzBefore .* (1 + 1e-5))
+    @test eltype(cm.memory) === ComplexF32 && report.sources == 3
+
+    # No indicators are formed across a refresh; the next shrink and
+    # re-centring form them against it.
+    shrinkWalls!(L, 0.5)
+    indicators = copy(bm.ritzIndicators)
+    refreshWalls!(L, 1)
+    @test bm.ritzIndicators == indicators && bm.shrinkSince == 1.0
+    shrinkWalls!(L, 0.5)
+    recentreWalls!(L, 1)
+    @test length(bm.ritzIndicators) == 3 && bm.ritzIndicators != indicators
+
+    # Without sources there is nothing to re-form.
+    bare, _, _ = wallInstance(rng, Float64, identity; n, K = 0, capacity = 2)
+    attach!(bare; budget = 1e-2, memoryCapacity = 5)
+    empty = refreshWalls!(bare, 1)
+    @test empty.sources == 0 && isempty(empty.ritzAfter) && empty.angle == 0
+
+    # Checks: the option, a slot that is not solved, one past the wall, and
+    # a Lagrangian without a model.
+    @test_throws ArgumentError refreshWalls!(L, 1; trial = :fields)
+    setMultipliers!(L, 2, multipliers(L, 1))
+    @test_throws StaleEvalSlotError refreshWalls!(L, 2)
+    plain, _, _ = wallInstance(rng, Float64, identity; n, K = 1)
+    @test_throws ArgumentError refreshWalls!(plain, 1)
+    past = multipliers(L, 1)
+    past[1] = -3
+    setMultipliers!(L, 2, past)
+    solved!(L, 2)
+    @test definiteness(L, 2) === :violated
+    @test_throws ArgumentError refreshWalls!(L, 2)
+end
+
+@testset "the refresh at an unverified point past the wall: a negative \
+          Ritz value throws and nothing changes" begin
+    # A_λ = D with one negative entry: conjugate gradients from sources that
+    # miss it see nothing, the memory holds it, and the trial space finds it.
+    n = 6
+    d = [-0.5, 1.0, 2.0, 3.0, 4.0, 5.0]
+    objective = Quadratic(n; D = d)
+    family = DiagonalFamily(zeros(n), zeros(n), ones(n); label = :equality)
+    L = Lagrangian(objective, family; multipliers = [0.0], evalSlots = 1,
+                   wallCapacity = 2,
+                   solveMethod = ConjugateGradient(Float64))
+    addWallSource!(L, Float64.(1:n .== 2) .+ 0.5 .* (1:n .== 3))
+    addWallSource!(L, Float64.(1:n .== 4))
+    solved!(L, 1)
+    @test definiteness(L, 1) === :unverified
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 5)
+    recentreWalls!(L, 1)
+    Quadratics._absorb!(bm, Float64.(1:n .== 1), :crash)
+    Ŵ, μ = copy(Array(wallSources(L)[1])), wallSources(L)[2]
+    Ŷ = copy(Array(moments(L, 1)[2]))
+    E, columns, changes = copy(bm.memory), bm.columns, L.wallChanges
+    @test_throws ArgumentError refreshWalls!(L, 1)
+    @test Array(wallSources(L)[1]) == Ŵ && wallSources(L)[2] == μ
+    @test Array(moments(L, 1)[2]) == Ŷ
+    @test bm.memory == E && bm.columns == columns &&
+          L.wallChanges == changes
+    @test L.evalSlots[1].stage === :solved
+end
+
+@testset "the budget in place: raised by a factor, and set \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(533)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    L, _, _ = wallInstance(rng, T, B.to)
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 6)
+    recentreWalls!(L, 1)
+    s = L.evalSlots[1]
+    μ, solves, changes = wallSources(L)[2], s.solves, L.wallChanges
+    Ŵ, E, columns = copy(Array(wallSources(L)[1])), copy(bm.memory), bm.columns
+    # A factor above one: R⋆ and every μ² scale by it, exactly for a power of
+    # two; no solve, and the sources, the memory, the stage and the label
+    # stay.
+    shrinkWalls!(L, 4)
+    @test barrierBudget(L) == RealT(1e-2) * 4
+    @test wallSources(L)[2] == 2 .* μ
+    @test certificates(L, 1).energy ≈ 4e-2 rtol = tol
+    @test s.stage === :solved && definiteness(L, 1) === :verified &&
+          s.solves == solves && L.wallChanges == changes
+    @test Array(wallSources(L)[1]) == Ŵ && bm.memory == E &&
+          bm.columns == columns && length(bm.states) == 3
+    # One stage undone: R⋆/ω, by exactly the factor 1/ω.
+    ω = RealT(3) / 10
+    shrinkWalls!(L, ω)
+    staged = barrierBudget(L)
+    shrinkWalls!(L, 1 / ω)
+    @test barrierBudget(L) == staged * (1 / ω)
+    @test barrierBudget(L) ≈ RealT(1e-2) * 4 rtol = 8 * eps(RealT)
+    @test certificates(L, 1).energy ≈ 4e-2 rtol = tol
+    # The setter restores a stored budget to the last bit, and scales μ by
+    # the square root of the ratio.
+    before = wallSources(L)[2]
+    old = barrierBudget(L)
+    @test setBarrierBudget!(L, 1e-2) === L
+    @test barrierBudget(L) === RealT(1e-2)
+    @test wallSources(L)[2] ≈ before .* sqrt(RealT(1e-2) / old) rtol = tol
+    @test certificates(L, 1).energy ≈ 1e-2 rtol = tol
+    @test s.stage === :solved && s.solves == solves &&
+          L.wallChanges == changes
+    # A back-off, then the re-centring the program follows it with: equal
+    # shares of the raised budget.
+    setBarrierBudget!(L, 5e-2)
+    recentreWalls!(L, 1)
+    G, _, _ = wallGrams(L, 1)
+    @test wallSources(L)[2] .^ 2 .* real.(diag(G)) ≈
+          fill(RealT(5e-2) / 3, 3) rtol = tol
+    # The indicators are formed only when the budget shrank since the last
+    # re-centring.
+    @test isempty(bm.ritzIndicators)
+    shrinkWalls!(L, 2)
+    recentreWalls!(L, 1)
+    @test isempty(bm.ritzIndicators)
+    shrinkWalls!(L, 2)
+    shrinkWalls!(L, 0.25)                      # net 1/2
+    @test bm.shrinkSince == 0.5
+    recentreWalls!(L, 1)
+    @test length(bm.ritzIndicators) == 3
+    # Checks.
+    @test_throws ArgumentError shrinkWalls!(L, 0)
+    @test_throws ArgumentError shrinkWalls!(L, -1)
+    @test_throws ArgumentError shrinkWalls!(L, Inf)
+    @test_throws ArgumentError shrinkWalls!(L, NaN)
+    @test_throws ArgumentError setBarrierBudget!(L, 0)
+    @test_throws ArgumentError setBarrierBudget!(L, -1e-2)
+    @test_throws ArgumentError setBarrierBudget!(L, Inf)
+    plain, _, _ = wallInstance(rng, T, B.to)
+    @test_throws ArgumentError setBarrierBudget!(plain, 1e-2)
 end
 
 # The cluster test between λ = 0 and λ₂ for A_λ = D + λJ, J coupling the

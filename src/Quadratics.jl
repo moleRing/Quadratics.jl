@@ -134,8 +134,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public TwoPathDavidson, ShiftInvertDavidson
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
-# The Lagrangian L(λ, ν) = q₀ + Σ_f (λ_f R_f + ν_f Q_f) of an objective and
-# constraint families.
+# The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + ν_f Q_f) of an
+# objective and constraint families, each with one or more representatives
+# (its instances) and one compressed constraint.
 #   the families and the built-in structures              src/qcqp/families.jl
 #   the type, its accessors, the operations on its shared state, and embedding
 #   it into a larger layout (embed, above)                src/qcqp/lagrangian.jl
@@ -144,8 +145,8 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                ScalarConstraint
 @compat public Lagrangian, StaleEvalSlotError
 @compat public currentEvalSlot, quadratic, moments, multipliers,
-               activeMultipliers, labels, definiteness, wallDirection,
-               wallSources, hessianReport
+               multiplierIndices, activeMultipliers, labels, definiteness,
+               wallDirection, wallSources, hessianReport
 @compat public updateRepresentative!, compress!, addWallSource!,
                removeWallSource!, setWallMagnitudes!, accept!
 @compat public setMultipliers!, assemble!, certificates, DualCertificates,
@@ -161,10 +162,11 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   rank (barrierModel, the accessor, in src/qcqp/lagrangian.jl)
 #                                                 src/qcqp/barrierModel.jl
 @compat public BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
-               barrierModel, updateBarrier!, recentreWalls!, shrinkWalls!,
-               barrierBudget, deflationReport, truncateWalls!,
-               packingReport, packWalls!, observeWall!, observeStep!,
-               consolidateWalls!, consolidateMemory!, barrierReport
+               barrierModel, updateBarrier!, recentreWalls!, refreshWalls!,
+               shrinkWalls!, barrierBudget, setBarrierBudget!,
+               deflationReport, truncateWalls!, packingReport, packWalls!,
+               observeWall!, observeStep!, consolidateWalls!,
+               consolidateMemory!, barrierReport
 
 # Moving a quadratic, or any array, between host and device: Adapt.adapt,
 # reachable as Quadratics.adapt (the methods for this module's types are in

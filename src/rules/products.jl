@@ -44,16 +44,17 @@ function _ruleEnergy(q::Quadratic, F::AbstractVecOrMat)::Real
     return energy
 end
 
-# A bound on ‖R_q‖₂: each term's (ruleNormBound) and each port coupling's,
-# max|a|·‖Lⱼ‖ (its block [0 B; Bᴴ 0] has the norm of B, a selection of rows
-# of Lⱼ scaled by a). With a rule that gives no bounds, an estimate (on the
-# quadratic's device and in its element type for a parameter of one's own).
-function _rulesNormBound(q::Quadratic{T})::real(T) where {T}
+# A bound on ‖R_q‖₂: each term's (`ruleNorms`, by default `_ruleNorms(q)`)
+# and each port coupling's, max|a|·‖Lⱼ‖ (its block [0 B; Bᴴ 0] has the norm
+# of B, a selection of rows of Lⱼ scaled by a). With a rule that gives no
+# bounds, an estimate (on the quadratic's device and in its element type for
+# a parameter of one's own).
+function _rulesNormBound(q::Quadratic{T},
+                         ruleNorms = _ruleNorms(q))::real(T) where {T}
     RealT = real(T)
     q.rules === nothing && return zero(RealT)
     like = _typedPrototype(q)
-    bound = sum(term -> RealT(_ruleNormBound(term.rule, term.ϑ, like)),
-                q.rules; init = zero(RealT))
+    bound = sum(ruleNorms; init = zero(RealT))
     for (_, (r, j, couplings)) in _portCouplingGroups(q)
         term = q.rules[r]
         normL = RealT(_portNorm(term.rule, term.ϑ, j, like))
@@ -63,6 +64,18 @@ function _rulesNormBound(q::Quadratic{T})::real(T) where {T}
         end
     end
     return bound
+end
+
+# Each rule term's bound on ‖R(ϑ)‖₂ (ruleNormBound), in term order: an
+# estimate from products for a rule that gives no bounds, so a caller that
+# needs them more than once forms them once and passes them on
+# (`_normBound`, `_rulesNormBound`, `_scaleRuleRows!`).
+function _ruleNorms(q::Quadratic{T})::Vector{real(T)} where {T}
+    RealT = real(T)
+    q.rules === nothing && return RealT[]
+    like = _typedPrototype(q)
+    return RealT[RealT(_ruleNormBound(term.rule, term.ϑ, like))
+                 for term in q.rules]
 end
 
 # Q[2:end, 2:end] −= R_q, densely (homogeneousMatrix: tests and small

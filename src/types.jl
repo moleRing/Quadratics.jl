@@ -926,7 +926,8 @@ The result of [`solve`](@ref) and [`solve!`](@ref), with its certificates:
 - `status`: `:converged`; `:notConcave` (direct: A has an eigenvalue below
   −singularTolerance·d_max, so x is a stationary point but not a maximizer);
   `:singular` (direct: an eigenvalue within singularTolerance·d_max of zero,
-  or a breakdown, x then NaN); `:negativeCurvature` (a curvature below zero
+  or a breakdown, x then NaN; conjugate gradients: a right-hand side that is
+  not finite, x then NaN); `:negativeCurvature` (a curvature below zero
   beyond the products' rounding), `:unresolvedCurvature` (one zero to their
   rounding, which proves nothing) or `:maxIterations` (conjugate gradients).
 - `residual`: the largest over columns of ‖e‖/(‖A‖‖x‖ + ‖rhs‖), the normwise
@@ -1043,6 +1044,10 @@ struct TwoPathDavidson <: EigenMethod
     deflatedNewtonSteps::Int
     packageTolerance::Float64
     poleMargin::Float64
+    # The weight ‖u_x‖² of a converged Ritz vector's rule rows at or below
+    # which it is the package's own, and the rule side is verified before
+    # the method stops (negative: never).
+    ownWeight::Float64
     smallDiagonal::Float64
     coreTolerance::Float64
     pointwise::PointwiseFactorization
@@ -1053,7 +1058,8 @@ struct TwoPathDavidson <: EigenMethod
                              newtonTolerance::Real, newtonSteps::Integer,
                              deflatedNewtonSteps::Integer,
                              packageTolerance::Real, poleMargin::Real,
-                             smallDiagonal::Real, coreTolerance::Real,
+                             ownWeight::Real, smallDiagonal::Real,
+                             coreTolerance::Real,
                              pointwise::PointwiseFactorization
                              )::TwoPathDavidson
         _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
@@ -1067,10 +1073,12 @@ struct TwoPathDavidson <: EigenMethod
             "basisSize must be at least blockSize + 2"))
         paths in (:both, :reduced, :blockwise) || throw(ArgumentError(
             "paths must be :both, :reduced or :blockwise; got :$paths"))
+        isnan(ownWeight) && throw(ArgumentError("ownWeight is NaN"))
         return new(tolerance, maxIterations, blockSize, basisSize,
                    restartSize, paths, couplingCorrection, newtonTolerance,
                    newtonSteps, deflatedNewtonSteps, packageTolerance,
-                   poleMargin, smallDiagonal, coreTolerance, pointwise)
+                   poleMargin, ownWeight, smallDiagonal, coreTolerance,
+                   pointwise)
     end
 end
 
@@ -1210,7 +1218,9 @@ certificates:
 - `details`: a method's counts of its own work, which certify nothing (an
   empty NamedTuple for most methods). `ShiftInvertDavidson`: `shifts`,
   `factorizations`, `counts`, `innerIterations`, `borderIterations`,
-  `ruleProducts` and `portProducts`.
+  `ruleProducts` and `portProducts`. `TwoPathDavidson`, where it verified
+  the rule side under a vector of the other blocks alone:
+  `verificationSteps` and `ruleMargin`.
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
@@ -1682,7 +1692,7 @@ what it can say about its accuracy ([`hessianReport`](@ref)):
   was certified; `NaN` for `:energy`. A bound with `:converged` and
   `:maxIterations`; with `:stagnated`, an estimate of the accuracy reached
   (within a factor of three of the errors measured, developer notes §10).
-- `bounds`: the vector β on the 2F multipliers (zero for inactive ones):
+- `bounds`: the vector β on the multipliers' layout (zero for inactive ones):
   |H⋆ᵢⱼ − Hᵢⱼ| ≤ √(βᵢβⱼ), so |H⋆ᵢᵢ − Hᵢᵢ| ≤ βᵢ, in the same sense as
   `errorBound`; H is below H⋆ on the diagonal in exact arithmetic. Empty
   for `:energy`.
@@ -1715,7 +1725,8 @@ end
 # in src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
-    const multipliers::Vector{RealT}     # λ₁, …, λ_F, ν₁, …, ν_F
+    # λ family by family, instance by instance (M entries), then ν₁, …, ν_F.
+    const multipliers::Vector{RealT}
     const copies::Vector{Union{Nothing, Quadratic}}
     const quadratic::Q
     const plan::SumPlan
@@ -1747,18 +1758,23 @@ struct _WorkspaceScratch{Q<:Quadratic}
     plan::SumPlan
 end
 
-# The Lagrangian L(λ, ν) = q₀ + Σ_f (λ_f R_f + ν_f Q_f) of an objective and
-# constraint families, assembled in evaluation slots at several multiplier
-# points. It owns its storage: the objective and the families'
-# representatives and compressed constraints (shared by the evaluation
-# slots), the wall sources, the evaluation slots, and the workspaces the
-# caller asked for, each with its scratch for hessianTimes!. Constructor and
-# documentation: src/qcqp/lagrangian.jl.
+# The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + ν_f Q_f) of an
+# objective and constraint families, assembled in evaluation slots at several
+# multiplier points. It owns its storage: the objective, the families'
+# representatives (m_f instances R_{f,1}, …, R_{f,m_f} of family f, laid out
+# family by family: M = Σ_f m_f of them) and compressed constraints (one Q_f
+# per family, into which every instance of the family folds), shared by the
+# evaluation slots; the wall sources; the evaluation slots; and the workspaces
+# the caller asked for, each with its scratch for hessianTimes!. Constructor
+# and documentation: src/qcqp/lagrangian.jl.
 mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
                           M<:AbstractMatrix, SM, EM}
     const objective::Q
     const families::Vector{ConstraintFamily}
-    const representatives::Vector{Quadratic}
+    const instances::Vector{Int}         # m_f, the representatives of family f
+    const offsets::Vector{Int}           # o_f: R_{f,i} and λ_{f,i} at o_f + i
+    const representatives::Vector{Quadratic}    # R_{f,i}, M of them
+    const written::Vector{Bool}          # λ_{f,i} active: R_{f,i} was given
     const compressed::Vector{Union{Nothing, Quadratic}}
     const folded::Vector{Bool}           # Q_f active: folded at least once
     const into::Vector{Vector{Int}}      # where each family's blocks go
@@ -1813,7 +1829,7 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
 - `dualRounding`: `roundingUnits`·ε·`dualScale`, the allowance for the
   rounding of q_λ(x̃) and of the parts it is assembled from.
 - `dualScale`: the sum of the magnitudes of the terms of q₀(x̃) and of each
-  |λ_f|R_f(x̃) and |ν_f|Q_f(x̃), so that the rounding of the dual's
+  |λ_{f,i}|R_{f,i}(x̃) and |ν_f|Q_f(x̃), so that the rounding of the dual's
   evaluation and assembly is a small multiple of ε·`dualScale`;
   `dualScale/|rawDual|` is the cancellation in the dual.
 - `refined`: whether `dualCorrection`, `displacement`, `energy` and
@@ -1825,7 +1841,8 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   second-order 2Re(ŵₖᴴŷₖ) − ŷₖᴴAŷₖ, below ŵₖᴴA⁻¹ŵₖ by rₖᴴA⁻¹rₖ.
 - `penalizedDual`: D̆ = q_λ(x̃) + R, from the raw dual.
 - `shor`: the Shor value P̆ = pair(q₀, x̃, Y), with Y = Ŷ diag(μ).
-- `gap`: the gap term λᵀe = Σ_f (λ_f g_f + ν_f g_{F+f}), g the gradient.
+- `gap`: the gap term λᵀe, the multipliers' inner product with the gradient
+  ([`gradient!`](@ref)).
 - `pointErrors`: ‖e‖∞, the largest point error of the underlying constraints
   of every family.
 - `defect`: |D̆ − P̆ − λᵀe − 2R|, the defect of the identity
