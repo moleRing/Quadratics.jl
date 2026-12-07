@@ -1572,6 +1572,22 @@ Against an independent dense log-barrier solution of the SDP (34.89625111, its o
 Pataki's $p$ is 4 there, $K = 3$ sources sufficing for some optimum; the off-face source shrinks as $\sqrt{\omega}$ and is not yet droppable at $\varepsilon_{\text{feas}} = 10^{-7}$.
 Read the certificates at the inner optimum: consolidation and re-centring change $\mathbf{S}$ on purpose, and the point errors after them are those of the next inner problem's start.
 
+### Refreshing the barrier, and backing off (2026-12-07)
+
+Two maintenances that subSetSum-playground's dual-solve plan (T9) asks of the model at a stall of its outer loop, where the inner solve has settled and the barrier, not the constraint set, may be what holds the bound.
+
+**Refresh** (`refreshWalls!`): the memory compressed by Rayleigh–Ritz with the current $\mathbf{A}_{\boldsymbol{\lambda}}$ (`consolidateMemory!`, which compresses whenever it is called), then Rayleigh–Ritz on the memory's whole span, the aggregate included ($n_{E}$ products, streamed in panels by `_complementRitz` with the identity for the complement), and the $K$ sources replaced by the bottom $K$ Ritz directions, unpacked and fresh, at magnitude zero: the budget is kept and the program's solve and `recentreWalls!` give them equal shares.
+`recentreWalls!` rotates the sources within their fields' span; a refresh reaches the memory's, where earlier crash directions and Ritz directions outside the sources are kept, which is what a stall whose wall has moved since the sources were formed needs.
+Packs dissolve into the new sources: a refreshed barrier starts unpacked, and the next consolidation packs again what it can.
+The memory's coordinates of the new sources are the Ritz vectors themselves, so the memory holds them exactly ($\mathbf{E}\mathbf{C} = \hat{\mathbf{W}}$ to rounding, tested).
+It reads the slot assembled and refuses one labelled `:violated`.
+
+**Back-off** (`shrinkWalls!(L, 1/ω)`): `shrinkWalls!` accepts any positive factor, and one above 1 undoes shrinks: $\mathbf{R}_{\star}\leftarrow\mathbf{R}_{\star}/\omega$ and the magnitudes by $1/\sqrt{\omega}$, without a solve, the outer analog of an interior-point restart.
+The indicators compare against `shrinkSince`, the product of the factors since the last re-centring, which a back-off raises again.
+
+Both are new paths: no existing result moves (`shrinkWalls!` with a factor in $(0, 1]$ is unchanged).
+**Tests** (`test/test_barrierModel.jl`, CPU in Float64, Double64 and ComplexF64, JLArrays in Float64 and ComplexF64): after a refresh $K$ and the budget are kept, the Ritz values are those of dense Rayleigh–Ritz on the compressed memory, the sources span its bottom $K$ Ritz vectors, the memory holds them, and once solved and re-centred their energies are equal shares of the kept budget; a back-off by 4 after a shrink by ¼ restores the budget and the energy.
+
 ### Products for a dual program (2026-12-07)
 
 A dual program's own step rules read more than the gradient and the Hessian.

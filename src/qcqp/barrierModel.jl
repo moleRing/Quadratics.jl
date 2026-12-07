@@ -391,15 +391,16 @@ end
     shrinkWalls!(L, ω)
 
 Shrink the barrier between inner solves: R⋆ ← ωR⋆, so every share r ← ωr,
-and μ ← √ω μ through [`setWallMagnitudes!`](@ref), for 0 < ω ≤ 1. No solve,
-and no stage or label changes. The indicators are read at the next
-re-centring. Returns `L`.
+and μ ← √ω μ through [`setWallMagnitudes!`](@ref), for 0 < ω ≤ 1; ω > 1
+raises it instead, undoing shrinks (a back-off at a stall, developer notes
+§10). No solve, and no stage or label changes. The indicators are read at
+the next re-centring, against the shrink since the last one. Returns `L`.
 """
 function shrinkWalls!(L::Lagrangian{T, RealT},
                       ω::Real)::Lagrangian where {T, RealT}
     bm = _barrier(L)
-    (isfinite(ω) && 0 < ω <= 1) || throw(ArgumentError(
-        "the shrink factor ω lies in (0, 1]; got $ω"))
+    (isfinite(ω) && 0 < ω) || throw(ArgumentError(
+        "the factor ω is positive and finite; got $ω"))
     _sync!(bm, L)
     ω = RealT(ω)
     bm.budget *= ω
@@ -739,6 +740,56 @@ function consolidateMemory!(L::Lagrangian{T}, evalSlot::Integer;
     bm.outsideRitz = Float64.(θ[1:mkeep])
     return (; kept = rk, ritz = Float64.(θ[1:mkeep]),
             products = room == 0 ? 0 : m)
+end
+
+"""
+    refreshWalls!(L, evalSlot; workspace = 1)
+
+Re-form the barrier around the current wall, between inner solves, at an
+assembled evaluation slot that is not `:violated` (developer notes §10,
+"Refreshing the barrier"):
+
+1. the memory compressed by Rayleigh–Ritz with the slot's A_λ
+   ([`consolidateMemory!`](@ref));
+2. the Ritz pairs of A_λ on the memory's whole span, the sources' span
+   included (n_E products, streamed in panels as there);
+3. the K sources replaced by the bottom K Ritz directions, unpacked, each
+   with magnitude zero (the packs dissolve into them): once a solve has
+   found their fields, [`recentreWalls!`](@ref) gives them equal shares of
+   the budget, which is kept.
+
+[`recentreWalls!`](@ref) rotates within the sources' span; this reaches the
+memory's, where crashes and Ritz directions of earlier walls are kept. The
+solved slots return to `:assembled`. Returns the Ritz values of the new
+sources.
+"""
+function refreshWalls!(L::Lagrangian{T}, evalSlot::Integer;
+                       workspace::Integer = 1)::Vector{Float64} where {T}
+    bm = _barrier(L)
+    s = _evalSlot(L, evalSlot)
+    ws = _workspace(L, workspace)
+    _needStage(L, evalSlot, :assembled, "refreshWalls!")
+    s.definiteness === :violated && throw(ArgumentError(
+        "refreshWalls!: evaluation slot $evalSlot is past the wall; refresh " *
+        "at a point inside"))
+    _sync!(bm, L)
+    K = length(L.μ)
+    K == 0 && return Float64[]
+    consolidateMemory!(L, evalSlot; workspace)
+    MT, nE = eltype(bm.memory), bm.columns
+    θ, U = _complementRitz(bm, L, s, Matrix{MT}(I, nE, nE), ws)
+    for k in K:-1:1
+        _removeSource!(bm, L, k)
+    end
+    for j in 1:min(K, nE)
+        coordinates = zeros(MT, bm.options.memoryCapacity)
+        coordinates[1:nE] .= U[:, j]
+        direction = multiply(view(bm.memory, :, 1:nE), U[:, j])
+        _addSource!(bm, L, _onDeviceOf(L.Ŵ, T.(direction)), coordinates)
+    end
+    bm.comparable = false
+    bm.dimension, bm.angles = 0, Float64[]
+    return θ[1:min(K, nE)]
 end
 
 """

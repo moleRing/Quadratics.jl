@@ -13,7 +13,7 @@ using Quadratics: BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
     wallRitzVectors, slotCrossGram, crossPairings!, recentreWalls!,
     shrinkWalls!, barrierBudget, deflationReport, truncateWalls!,
     packingReport, packWalls!, observeWall!, observeStep!, consolidateWalls!,
-    consolidateMemory!, barrierReport
+    consolidateMemory!, refreshWalls!, barrierReport
 
 # -----------------------------------------------------------------------------
 # Instances and references
@@ -428,8 +428,14 @@ end
     @test barrierBudget(L) ≈ 0.25e-2 && bm.shrinkSince == 0.25
     @test L.evalSlots[1].stage === :solved
     # Checks.
+    # Raising it undoes the shrink: a back-off.
+    shrinkWalls!(L, 4)
+    @test certificates(L, 1).energy ≈ 1e-2 rtol = tol
+    @test barrierBudget(L) ≈ 1e-2 && bm.shrinkSince == 1
+    shrinkWalls!(L, 0.25)
     @test_throws ArgumentError shrinkWalls!(L, 0)
-    @test_throws ArgumentError shrinkWalls!(L, 1.5)
+    @test_throws ArgumentError shrinkWalls!(L, -1)
+    @test_throws ArgumentError shrinkWalls!(L, Inf)
     @test_throws ArgumentError recentreWalls!(L, 1; only = :some)
     other, _, _ = wallInstance(rng, T, B.to)
     @test_throws ArgumentError recentreWalls!(other, 1)
@@ -1024,6 +1030,47 @@ end
     # The kept span contains the bottom Ritz directions.
     bottom = basis * eigen(Hermitian(basis' * A * basis)).vectors[:, 1:3]
     @test norm(bottom - E * (E' * bottom)) < 1e2 * tol
+end
+
+@testset "refreshing: the sources become the memory's bottom Ritz \
+          directions, the budget and K kept ($(B.name), $T)" for B in BACKENDS,
+                                                                T in B.eltypes
+    rng = Xoshiro(511)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    n = 10
+    L, _, _ = wallInstance(rng, T, B.to; n, K = 2, capacity = 3)
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 7, reserve = 2,
+                      panelColumns = 2)
+    recentreWalls!(L, 1)
+    for _ in 1:4
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, rnd(rng, T, n)),
+                            :crash)
+    end
+    budget = barrierBudget(L)
+    θ = refreshWalls!(L, 1)
+    @test length(wallSources(L)[2]) == 2 && barrierBudget(L) == budget
+    @test L.evalSlots[1].stage === :assembled
+    # The new sources span the bottom of A_λ on the compressed memory:
+    # dense Rayleigh–Ritz there.
+    A = denseA(L, 1)
+    E = bm.memory[:, 1:bm.columns]
+    F = eigen(Hermitian(E' * A * E))
+    @test θ ≈ F.values[1:2] rtol = 1e-8
+    Ŵ = Array(wallSources(L)[1])
+    bottom = E * F.vectors[:, 1:2]
+    @test norm(bottom - Ŵ * (Ŵ \ bottom)) <= 1e2 * tol * norm(bottom)
+    @test E * bm.coordinates[1:bm.columns, :] ≈ Ŵ atol = 1e2 * tol
+    # Solved, they take equal shares of the kept budget.
+    solve!(L, 1)
+    recentreWalls!(L, 1)
+    @test certificates(L, 1).energy ≈ budget rtol = 1e2 * tol
+    G, _, _ = wallGrams(L, 1)
+    μ = wallSources(L)[2]
+    @test μ .^ 2 .* real.(diag(G)) ≈ fill(budget / 2, 2) rtol = 1e2 * tol
+    # Checks.
+    setMultipliers!(L, 2, multipliers(L, 1))
+    @test_throws StaleEvalSlotError refreshWalls!(L, 2)
 end
 
 @testset "a coarser memory: ComplexF32 for a ComplexF64 Lagrangian" begin
