@@ -901,15 +901,19 @@ struct ConjugateGradient <: SolveMethod
     curvatureTolerance::Float64
     preconditioner::Symbol
     pointwise::PointwiseFactorization
+    stiffness::Float64
+    coreTolerance::Float64
     function ConjugateGradient(tolerance::Real, maxIterations::Integer,
                                curvatureTolerance::Real,
                                preconditioner::Symbol,
-                               pointwise::PointwiseFactorization
+                               pointwise::PointwiseFactorization,
+                               stiffness::Real, coreTolerance::Real
                                )::ConjugateGradient
-        _checkNonnegative(; tolerance, maxIterations, curvatureTolerance)
+        _checkNonnegative(; tolerance, maxIterations, curvatureTolerance,
+                          stiffness, coreTolerance)
         _checkPreconditioner(preconditioner)
         return new(tolerance, maxIterations, curvatureTolerance,
-                   preconditioner, pointwise)
+                   preconditioner, pointwise, stiffness, coreTolerance)
     end
 end
 
@@ -922,8 +926,9 @@ The result of [`solve`](@ref) and [`solve!`](@ref), with its certificates:
 - `status`: `:converged`; `:notConcave` (direct: A has an eigenvalue below
   −singularTolerance·d_max, so x is a stationary point but not a maximizer);
   `:singular` (direct: an eigenvalue within singularTolerance·d_max of zero,
-  or a breakdown, x then NaN); `:negativeCurvature` or `:maxIterations`
-  (conjugate gradients).
+  or a breakdown, x then NaN); `:negativeCurvature` (a curvature below zero
+  beyond the products' rounding), `:unresolvedCurvature` (one zero to their
+  rounding, which proves nothing) or `:maxIterations` (conjugate gradients).
 - `residual`: the largest over columns of ‖e‖/(‖A‖‖x‖ + ‖rhs‖), the normwise
   backward error of the error e = rhs − Ax, computed from the parts of q (the
   factored form for x⊛), with ‖A‖ = `normBound(q)`.
@@ -994,23 +999,27 @@ struct PreconditionedLanczos <: EigenMethod
     preconditioner::Symbol
     smallDiagonal::Float64
     pointwise::PointwiseFactorization
+    signCounts::Bool
+    singularTolerance::Float64
     function PreconditionedLanczos(blockSize::Integer, tolerance::Real,
                                    krylovDimension::Integer,
                                    maxIterations::Integer,
                                    innerTolerance::Real,
                                    preconditioner::Symbol,
                                    smallDiagonal::Real,
-                                   pointwise::PointwiseFactorization
+                                   pointwise::PointwiseFactorization,
+                                   signCounts::Bool, singularTolerance::Real
                                    )::PreconditionedLanczos
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         krylovDimension >= 2 * blockSize || throw(ArgumentError(
             "krylovDimension must be at least 2·blockSize = " *
             "$(2 * blockSize)"))
         _checkNonnegative(; tolerance, maxIterations, innerTolerance,
-                          smallDiagonal)
+                          smallDiagonal, singularTolerance)
         _checkPreconditioner(preconditioner)
         return new(blockSize, tolerance, krylovDimension, maxIterations,
-                   innerTolerance, preconditioner, smallDiagonal, pointwise)
+                   innerTolerance, preconditioner, smallDiagonal, pointwise,
+                   signCounts, singularTolerance)
     end
 end
 

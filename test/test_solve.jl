@@ -599,6 +599,65 @@ end
     @test solve(q).x ≈ result.x rtol = 1e-40
 end
 
+# A graded quadratic: a stiff column of subset-sum weights of `bits` bits with
+# its large offset −⌊Σs/2⌋, a moderate column with an offset of its own, and
+# a diagonal of order one (developer notes §7).
+function stiffQuadratic(rng, T, n, bits)
+    s = real(T).(rand(rng, 1:2^bits, n))
+    phase = T <: Complex ? cis(real(T)(0.3)) : one(T)
+    v = T(-floor(sum(s) / 2))
+    return Quadratic{T}(n; b = rnd(rng, T, n),
+                        D = Diagonal(real(T).(0.5 .+ rand(rng, n))),
+                        lowRank = [LowRank(T.(s) .* phase, v),
+                                   LowRank(rnd(rng, T, n), T(0.3), 0.7)])
+end
+
+@testset "conjugate gradients deflate the stiff columns: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    rng = Xoshiro(52)
+    n = 40
+    # Products round at ε‖A‖, far above d_max: without deflation CG's solve(q)
+    # was half wrong and its fields stopped on curvature it cannot resolve.
+    # Deflated, its error is that of the complement, about ε²‖A‖/d_max: in
+    # Float64 10⁻¹⁶ at 20 bits and 10⁻⁹ at 30, in Double64 ε at both. The
+    # columns are deflated in every precision (Double64's own stiffness,
+    # 1/√ε, leaves the 20-bit one to the plain iteration).
+    for (bits, tolerance) in ((20, 1e3 * ε(T)),
+                              (30, max(1e3 * ε(T), 1e-9 * (ε(T) / eps())^2)))
+        q = B.to(stiffQuadratic(rng, T, n, bits))
+        A, rhs = exactSystem(q)
+        W = rnd(rng, T, n, 2)
+        method = ConjugateGradient(T; stiffness = inv(sqrt(eps())))
+        x = solve(q; method)
+        fields = solve(q, B.to(W); method)
+        @test x.status === :converged && fields.status === :converged
+        @test relativeError(x.x, A \ rhs) <= tolerance
+        @test relativeError(fields.x, A \ big.(W)) <= tolerance
+        @test x.iterations <= 20 && fields.iterations <= 20
+        @test x.residual <= 10 * method.tolerance
+        @test B.name == "CPU" || (x.x isa JLArray && fields.x isa JLArray)
+        if bits == 30 && real(T) == Float64
+            plain = solve(q, B.to(W);
+                          method = ConjugateGradient(T; stiffness = Inf))
+            @test plain.status === :unresolvedCurvature &&
+                  plain.direction === nothing
+        end
+    end
+end
+
+@testset "conjugate gradients: a curvature's sign, resolved or not \
+          ($(B.name))" for B in BACKENDS
+    # A = diag(1, −1): the first direction is |D|⁻¹b.
+    method = ConjugateGradient()
+    clear = solve(B.to(Quadratic(2; b = [1.0, 2.0], D = [1.0, -1.0])); method)
+    @test clear.status === :negativeCurvature
+    @test Array(clear.direction) ≈ [1, 2] ./ sqrt(5) rtol = 10 * eps()
+    # pᴴAp = 1 − 1 = 0: no proof either way.
+    flat = solve(B.to(Quadratic(2; b = [1.0, 1.0], D = [1.0, -1.0])); method)
+    @test flat.status === :unresolvedCurvature && flat.direction === nothing
+end
+
 # =============================================================================
 # Iterative eigenvalue methods
 # =============================================================================
@@ -964,6 +1023,35 @@ end
 # Methods, results and certificates
 # =============================================================================
 
+@testset "preconditioned Lanczos: the sign by structured counts \
+          ($(B.name))" for B in BACKENDS
+    # A = D + ssᵀ with ‖ssᵀ‖ ≈ 10¹⁴ and d_max = 4·10⁻¹⁹: the confirming shift,
+    # 100ε‖A‖ below λ, certifies nothing about the sign; the counts at
+    # ±singularTolerance·d_max do (developer notes §7).
+    n = 12
+    s = collect(1.0:n) .* 2.0^20
+    for t in (4e-19, -1e-19)
+        d = fill(4e-19, n)
+        d[1] = t
+        q = B.to(Quadratic(n; D = d, lowRank = LowRank(s, 0.0)))
+        λexact = Float64(exactEigen(q)[1][1])
+        counted = definiteCheck(q; method = PreconditionedLanczos())
+        uncounted = definiteCheck(q; method = PreconditionedLanczos(;
+                                                     signCounts = false))
+        window = PreconditionedLanczos().singularTolerance * 4e-19
+        @test counted.status === :converged
+        @test uncounted.negativeCount === nothing &&
+              uncounted.bracket[1] < -window
+        @test counted.bracket[1] <= λexact <= counted.bracket[2]
+        if t > 0
+            @test counted.negativeCount == 0 && counted.bracket[1] == window
+        else
+            @test counted.negativeCount == 1 && counted.bracket[2] == -window
+        end
+        @test counted.coreRank == 1
+    end
+end
+
 @testset "method objects" begin
     # Defaults follow the precision, and every tolerance is a visible field.
     @test DirectSolve(BigFloat).smallDiagonal <
@@ -984,6 +1072,12 @@ end
                                                      krylovDimension = 6)
     @test_throws ArgumentError PreconditionedLanczos(; preconditioner = :ilu)
     @test_throws ArgumentError PreconditionedLanczos(; innerTolerance = -1)
+    @test ConjugateGradient().stiffness ≈ 1 / sqrt(eps()) &&
+          ConjugateGradient(; stiffness = Inf).stiffness == Inf
+    @test_throws ArgumentError ConjugateGradient(; stiffness = -1)
+    @test PreconditionedLanczos().signCounts &&
+          PreconditionedLanczos().singularTolerance ≈ 100 * eps()
+    @test_throws ArgumentError PreconditionedLanczos(; singularTolerance = -1)
 end
 
 @testset "certificates are consistent" begin
