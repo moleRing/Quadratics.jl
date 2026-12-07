@@ -71,13 +71,19 @@ a change keeps the certificates. Related lists: `review.md` (the review of
 ## The Davidson methods
 
 8. **The verification from bounds.** A package's own vector is accepted once
-   the rule side is verified by iteration (§11), at the price of a Davidson
-   run on the rule blocks (8 to 65 products on the audit's instances, where
+   the rule side is verified by iteration (§11): a few expansions where the
+   margin above θ is plain, a Davidson run on the rule blocks where it is
+   not (8 to 50 products on the audit's instances, built to be hard, where
    there had been 4). A rule that bounds its own spectrum below (a new
    optional `ruleLowerBound(rule, ϑ)`, as `ruleNormBound` bounds the norm)
    answers it without a product for a vector the couplings annihilate,
    whenever λ_min(R(ϑ)) + min dᵢ − θ exceeds ‖C P⊥(Q̃ − θ)⁻¹P⊥ Cᴴ‖, the
    last norm from the package's own solves.
+   The rule that ends the verification, `marginResolution` with its count
+   of expansions, rests on an argument about how fast an expansion brings a
+   hidden eigenvector into the basis (§11); on real Green functions,
+   measure it against the verification carried to the tolerance
+   (`marginResolution = 0`), in misses and in products.
 9. **Carrying the verification pair across points.** In a dual loop the
    start is the last point's eigenvector; when that is the package's own,
    the verification starts cold at every point. Returning the verification
