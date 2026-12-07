@@ -304,6 +304,167 @@ function _eigen2(a::RealT, c::RealT,
     return (a - t * h, c + t * h, cs, t * cs, φ)
 end
 
+# A factorization H = QΛQᴴ of a small Hermitian matrix on the host, accurate
+# to the sizes of its entries rather than to ε‖H‖, with only the values it
+# resolves: Bunch and Parlett's symmetric elimination with complete pivoting,
+# H = Σₛ ℓₛδₛℓₛᴴ + S. Each step takes a 1 × 1 pivot, the largest diagonal
+# entry of the Schur complement S, when it is at least α times S's largest
+# off-diagonal entry, and otherwise the 2 × 2 pivot at that entry,
+# diagonalized (`_accurateEigen2`); the last two rows are diagonalized as one
+# 2 × 2 block. Every entry of S carries the magnitude of the terms it was
+# formed from (the entries of H their own), and an entry at or below
+# `tolerance` times its magnitude is zero to its rounding and set to zero:
+# the elimination stops where S is zero, and the last block's smaller value
+# is kept only when its determinant, formed to relative accuracy
+# (`_determinant2`), is resolved the same way. Returns (Λ, Q), the values in
+# nondecreasing order and Q m × p (developer notes §6).
+function _pivotedFactor(H::AbstractMatrix{T},
+                        tolerance::Real)::Tuple{Vector, Matrix{T}} where {T}
+    RealT = real(T)
+    m = size(H, 1)
+    S = Matrix{T}(H)
+    M = Matrix{RealT}(abs.(S))           # the magnitudes of S's terms
+    α = _bunchKaufmanα(RealT)
+    active = collect(1:m)
+    values, columns = RealT[], Vector{T}[]
+    while length(active) > 2
+        _zeroUnresolved!(S, M, active, tolerance)
+        k = active[argmax([abs(S[i, i]) for i in active])]
+        γ, i, j = zero(RealT), 0, 0           # S's largest off-diagonal entry
+        for (position, b) in enumerate(active), a in active[position+1:end]
+            abs(S[a, b]) > γ && ((γ, i, j) = (abs(S[a, b]), a, b))
+        end
+        abs(S[k, k]) == 0 && γ == 0 && break  # S is zero
+        if abs(S[k, k]) >= α * γ
+            pivots, W, μ = [k], ones(T, 1, 1), [real(S[k, k])]
+        else
+            μ₁, μ₂, cs, sn, φ = _accurateEigen2(real(S[i, i]), real(S[j, j]),
+                                                S[i, j])
+            pivots, W, μ = [i, j], [cs sn; -conj(φ)*sn conj(φ)*cs], [μ₁, μ₂]
+        end
+        rest = setdiff(active, pivots)
+        # S = [W; G μ⁻¹] μ [W; G μ⁻¹]ᴴ + S′ on the pivots and the rest, with
+        # G = S_rest,pivots W and S′ = S_rest,rest − G μ⁻¹ Gᴴ, whose entries
+        # add the magnitudes |G_at||G_bt|/|μ_t| of their terms to M.
+        G = multiply(S[rest, pivots], W)
+        for t in eachindex(μ)
+            ℓ = zeros(T, m)
+            ℓ[pivots] .= W[:, t]
+            ℓ[rest] .= G[:, t] ./ μ[t]
+            push!(values, μ[t])
+            push!(columns, ℓ)
+        end
+        for (y, b) in enumerate(rest), x in y:length(rest)
+            a = rest[x]
+            S[a, b] -= sum(G[x, t] * conj(G[y, t]) / μ[t] for t in eachindex(μ))
+            M[a, b] += sum(abs(G[x, t]) * abs(G[y, t]) / abs(μ[t])
+                           for t in eachindex(μ))
+            a == b && (S[a, a] = real(S[a, a]))
+            S[b, a], M[b, a] = conj(S[a, b]), M[a, b]
+        end
+        active = rest
+    end
+    _zeroUnresolved!(S, M, active, tolerance)
+    if length(active) == 2
+        i, j = active
+        a, c, ξ = real(S[i, i]), real(S[j, j]), S[i, j]
+        μ₁, μ₂, cs, sn, φ = _accurateEigen2(a, c, ξ)
+        # The determinant against its error to first order in the entries'
+        # errors, at the scale `_accurateEigen2` forms it at.
+        e = iszero(ξ) ? 0 : _scaleExponent(a, c, ξ)
+        a′, c′, ξ′ = _atScale(a, e), _atScale(c, e), _atScale(ξ, e)
+        if !iszero(ξ) && abs(_determinant2(a′, c′, ξ′)) <=
+           tolerance * (abs(c′) * _atScale(M[i, i], e) +
+                        abs(a′) * _atScale(M[j, j], e) +
+                        2 * abs(ξ′) * _atScale(M[i, j], e))
+            abs(μ₁) < abs(μ₂) ? (μ₁ = zero(RealT)) : (μ₂ = zero(RealT))
+        end
+        for (μ, w) in ((μ₁, (cs, -conj(φ) * sn)), (μ₂, (sn, conj(φ) * cs)))
+            ℓ = zeros(T, m)
+            ℓ[i], ℓ[j] = w
+            push!(values, μ)
+            push!(columns, ℓ)
+        end
+    elseif length(active) == 1
+        ℓ = zeros(T, m)
+        ℓ[only(active)] = one(T)
+        push!(values, real(S[only(active), only(active)]))
+        push!(columns, ℓ)
+    end
+    kept = filter(s -> _invertible(values[s]), eachindex(values))
+    kept = kept[sortperm(values[kept])]
+    Q = zeros(T, m, length(kept))
+    for (column, s) in enumerate(kept)
+        Q[:, column] .= columns[s]
+    end
+    return values[kept], Q
+end
+
+# The eigendecomposition of the Hermitian [a ξ; conj(ξ) c] as `_eigen2`'s,
+# with both values to relative accuracy: the larger in magnitude from the
+# rotation, and the other as det/λ, the determinant ac − |ξ|² formed by
+# Kahan's fused multiply–adds (`_determinant2`) at a power-of-two scale where
+# it neither overflows nor underflows. The rotation's c + t|ξ| is accurate
+# only to ε|c| where it cancels; det/λ, to a few ε of itself.
+function _accurateEigen2(a::RealT, c::RealT,
+                         ξ::T)::Tuple{RealT, RealT, RealT, RealT,
+                                      T} where {RealT<:Real, T<:Number}
+    μ₁, μ₂, cs, sn, φ = _eigen2(a, c, ξ)
+    iszero(ξ) && return (μ₁, μ₂, cs, sn, φ)            # exact
+    e = _scaleExponent(a, c, ξ)
+    det = _determinant2(_atScale(a, e), _atScale(c, e), _atScale(ξ, e))
+    if abs(μ₁) >= abs(μ₂)
+        μ₂ = ldexp(det / _atScale(μ₁, e), e)
+    else
+        μ₁ = ldexp(det / _atScale(μ₂, e), e)
+    end
+    return μ₁, μ₂, cs, sn, φ
+end
+
+# The exponent of the largest entry of [a ξ; conj(ξ) c] (ξ ≠ 0), and x·2⁻ᵉ,
+# exact unless it underflows.
+_scaleExponent(a::Real, c::Real, ξ::Number)::Int =
+    exponent(max(abs(a), abs(c), abs(ξ)))
+_atScale(x::Real, e::Integer)::Real = ldexp(x, -e)
+_atScale(z::Complex, e::Integer)::Complex =
+    complex(ldexp(real(z), -e), ldexp(imag(z), -e))
+
+# The determinant ac − |ξ|² of the Hermitian [a ξ; conj(ξ) c] by Kahan's
+# fused multiply–adds: the rounding error of each square, exact by an fma, is
+# added back after ac − |ξ|² is formed with one rounding, so the result is
+# accurate to a few ε of itself however much ac and |ξ|² cancel.
+function _determinant2(a::RealT, c::RealT, ξ::Real)::RealT where {RealT<:Real}
+    w = ξ * ξ
+    e = fma(-ξ, ξ, w)                                  # w − ξ², exactly
+    return fma(a, c, -w) + e
+end
+
+function _determinant2(a::RealT, c::RealT,
+                       ξ::Complex)::RealT where {RealT<:Real}
+    x, y = real(ξ), imag(ξ)
+    wx, wy = x * x, y * y
+    ex, ey = fma(-x, x, wx), fma(-y, y, wy)            # wx − x², wy − y²
+    large, small = max(wx, wy), min(wx, wy)
+    w = large + small
+    ew = small - (w - large)                           # wx + wy − w, exactly
+    return fma(a, c, -w) + ((ex + ey) - ew)
+end
+
+# Set the entries of S on `active` at or below `tolerance` times their
+# magnitudes M to zero (`_pivotedFactor`).
+function _zeroUnresolved!(S::AbstractMatrix, M::AbstractMatrix,
+                          active::AbstractVector,
+                          tolerance::Real)::AbstractMatrix
+    for b in active, a in active
+        abs(S[a, b]) <= tolerance * M[a, b] && (S[a, b] = zero(eltype(S)))
+    end
+    return S
+end
+
+# Whether a core value can be kept: nonzero, with a finite reciprocal, its
+# entry −1/Λᵢ in the bordered systems.
+_invertible(value::Real)::Bool = !iszero(value) && isfinite(inv(value))
+
 # The Hermitian matrix that the lower triangle of A describes (CPU, Julia).
 function _hermitianFromLower(A::AbstractMatrix)::Matrix
     n = _checkSquare(A)

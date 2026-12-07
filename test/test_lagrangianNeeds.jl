@@ -382,22 +382,22 @@ end
 # Core compression per connected component, and the numerical rank
 # =============================================================================
 
-@testset "core components: the pattern and the decomposition" begin
+@testset "core components: the pattern and the kept factorization" begin
     @test Quadratics._coreComponents([1.0 0 0; 0 2 0; 0 0 3]) == [[1], [2], [3]]
     @test Quadratics._coreComponents([1.0 0 1; 0 2 0; 1 0 3]) == [[1, 3], [2]]
     @test Quadratics._coreComponents([1.0 1 0; 1 2 1; 0 1 3]) == [[1, 2, 3]]
     @test Quadratics._coreComponents([0.0 0 0 0; 0 0 0 1; 0 0 5 0; 0 1 0 0]) ==
           [[1], [2, 4], [3]]
     @test Quadratics._coreComponents(zeros(0, 0)) == Vector{Int}[]
-    # A diagonal core and a connected one decompose as before components.
-    @test Quadratics._coreDecomposition([2.0 0; 0 -1]) ==
-          ([2.0, -1.0], nothing, nothing)
-    M = [1.0 2 0; 2 1 3; 0 3 1]
-    values, Q, pieces = Quadratics._coreDecomposition(M)
-    @test (values, Q) == hermitianEigen(M) && pieces === nothing
-    # Mixed: the columns alone keep their diagonal entries, unrotated.
+    tolerance = 100 * eps()
+    # Every column alone: its diagonal entry, exactly, a zero one dropped.
+    @test Quadratics._keptDecomposition([2.0 0 0; 0 0 0; 0 0 -1], ones(3),
+                                        tolerance) ==
+          ([2.0, -1.0], nothing, [1, 3])
+    # Mixed: the columns alone keep their diagonal entries, unrotated, and a
+    # pair is diagonalized by a rotation.
     M = [4.0 0 0 0; 0 0 -0.5 0; 0 -0.5 0 0; 0 0 0 -2]
-    values, Q, pieces = Quadratics._coreDecomposition(M)
+    values, Q, pieces = Quadratics._keptDecomposition(M, ones(4), tolerance)
     @test values == [4.0, -0.5, 0.5, -2.0]
     @test Q[:, 1] == [1, 0, 0, 0] && Q[:, 4] == [0, 0, 0, 1]
     @test Q' * M * Q ≈ Diagonal(values) atol = 1e-15
@@ -405,27 +405,78 @@ end
           pieces[1][2] === nothing &&
           pieces[3][2] === nothing
     # Balanced, with scales 2⁻¹⁰ and 2¹⁰ on the joined columns: the columns
-    # alone untouched, the component's values in the same positions with
-    # the same signs (Ostrowski), and C = TΛTᴴ for the rotation T = N⁻¹Ṽ.
-    scales = [1.0, 2.0^-10, 2.0^10, 1.0]
-    balancedValues, T, balanced =
-        Quadratics._balancedDecomposition(M, (values, Q, pieces), scales)
-    @test sign.(balancedValues) == sign.(values)
-    @test balancedValues[[1, 4]] == values[[1, 4]] &&
-          T[:, [1, 4]] == Q[:, [1, 4]]
+    # alone untouched, and C = TΛTᴴ for the factor T = N⁻¹Q̃.
+    values, T, _ = Quadratics._keptDecomposition(M, [1.0, 2.0^-10, 2.0^10, 1],
+                                                 tolerance)
+    @test values == [4.0, -0.5, 0.5, -2.0] && T[:, [1, 4]] == Q[:, [1, 4]]
     # T is not orthogonal: TΛTᴴ rounds on the scale ‖T‖²‖Λ‖ (2²⁰ here).
-    @test T * Diagonal(balancedValues) * T' ≈ M atol = 1e3 * eps() *
-          opnorm(T)^2 * maximum(abs, balancedValues)
-    @test [p[1] for p in balanced] == [p[1] for p in pieces] &&
-          [p[3] for p in balanced] == [p[3] for p in pieces]
+    @test T * Diagonal(values) * T' ≈ M atol = 1e3 * eps() *
+          opnorm(T)^2 * maximum(abs, values)
+    # A connected core: its inertia, its values in order, and C = TΛTᴴ.
     M = [1.0 2 0; 2 1 3; 0 3 1]
-    values, Q, _ = Quadratics._coreDecomposition(M)
-    balancedValues, T, _ = Quadratics._balancedDecomposition(
-        M, (values, Q, nothing), [4.0, 0.25, 1.0])
-    @test sign.(balancedValues) == sign.(values)
-    @test T * Diagonal(balancedValues) * T' ≈ M atol = 1e3 * eps() *
-          opnorm(T)^2 * maximum(abs, balancedValues)
+    values, T, pieces = Quadratics._keptDecomposition(M, [4.0, 0.25, 1.0],
+                                                      tolerance)
+    @test count(>(0), values) == count(>(0), eigvals(M)) &&
+          count(<(0), values) == count(<(0), eigvals(M))
+    @test issorted(values) && length(pieces) == 1
+    @test T * Diagonal(values) * T' ≈ M atol = 1e3 * eps() *
+          opnorm(T)^2 * maximum(abs, values)
     @test Quadratics._columnScales([9.0 0; 0 0.0]) == [2.0, 1.0]
+end
+
+@testset "core components are factored to the accuracy of their entries: \
+          $T" for T in (Float64, ComplexF64, Double64)
+    RealT = real(T)
+    tolerance = 100 * eps(RealT)
+    phase = T <: Complex ? cis(RealT(0.7)) : one(T)
+    # A pair: a fixed side with a diagonal entry beside a written side at a
+    # tiny multiplier, H = [4 b; b̄ 0]. Its small eigenvalue,
+    # −2|b|²/(4 + √(16 + 4|b|²)), lies far below ε times the large one, which
+    # a normwise eigensolver returns as rounding noise or zero (developer
+    # notes §6); it is kept to a few ε of itself.
+    # (Double64 holds its low word in Float64's range, so its precision
+    # fades below about 10⁻²⁷⁰: its smallest b is larger.)
+    for b in RealT.((-4.7e-10, 1e-30, precision(RealT) > 53 ? 3e-130 : 3e-150))
+        H = T[4 b * phase; b * conj(phase) 0]
+        values, Q = Quadratics._pivotedFactor(H, tolerance)
+        small = -2 * big(b)^2 / (4 + sqrt(16 + 4 * big(b)^2))
+        @test length(values) == 2
+        @test abs(values[1] - small) <= 4 * eps(RealT) * abs(small)
+        @test abs(values[2] - (4 - small)) <= 4 * eps(RealT) * 4
+        # The pair's rotation is unitary.
+        @test Q' * Q ≈ I atol = 10 * eps(RealT)
+    end
+    # Kahan's determinant where ac and |ξ|² cancel to 2⁻⁸⁰ of their size.
+    a, c, ξ = 1 + RealT(2)^-40, 1 - RealT(2)^-40, one(T)
+    @test Quadratics._determinant2(a, c, ξ) == -RealT(2)^-80
+    μ₁, μ₂ = Quadratics._accurateEigen2(a, c, ξ)
+    @test μ₁ ≈ 2 rtol = 4 * eps(RealT)
+    @test μ₂ ≈ -RealT(2)^-81 rtol = 4 * eps(RealT)
+    # A star: the fixed side joined to three written sides, rank two. The
+    # factorization keeps two values, and the matrix they represent has the
+    # star's small eigenvalue to a few ε of itself and its null space to
+    # its rounding.
+    rng = Xoshiro(211)
+    b = RealT.([4.7e-10, -1e-9, 3e-10]) .* phase
+    H = zeros(T, 4, 4)
+    H[1, 1] = 4
+    H[2:4, 1] .= conj.(b)
+    H[1, 2:4] .= b
+    values, Q = Quadratics._pivotedFactor(H, tolerance)
+    @test length(values) == 2 && count(<(0), values) == 1
+    represented = setprecision(BigFloat, 512) do
+        R = big.(Q) * Diagonal(big.(values)) * big.(Q)'
+        hermitianEigen(JuliaBackend(), (R + R') / 2)[1]
+    end
+    small = -2 * sum(abs2, big.(b)) / (4 + sqrt(16 + 4 * sum(abs2, big.(b))))
+    @test abs(represented[1] - small) <= 10 * eps(RealT) * abs(small)
+    @test maximum(abs, represented[2:3]) <= 10 * eps(RealT) * abs(small)
+    # Leaves comparable to the hub take a 2 × 2 pivot; the factor is exact to
+    # rounding on the scale of the entries.
+    H = T[0 3 2 0.5; 3 0 0 0; 2 0 0 0; 0.5 0 0 0]
+    values, Q = Quadratics._pivotedFactor(H, tolerance)
+    @test length(values) == 2 && count(<(0), values) == 1
+    @test Q * Diagonal(values) * Q' ≈ H atol = 100 * eps(RealT) * 3
 end
 
 @testset "a product core rotates in a balanced basis: its columns stay \
@@ -550,13 +601,89 @@ end
         @test abs(definiteCheck(q).λ - λexact) <=
               1e3 * ε(T) * max(abs(λexact), 1)
     end
-    # A collapsed core that cancels, s(1 − 1)sᴴ, stays as it is: its offsets
-    # would not be a completed square.
-    cancelling = Quadratic{T}(n; D = Diagonal(real(T).(1 .+ rand(rng, n))),
-                              lowRank = LowRank(T.(hcat(s, s)), T[0, 1],
-                                                T[1 0; 0 -1]))
-    @test length(Quadratics._compress(B.to(cancelling), 100 * ε(T)).Λhost) ==
-          2
+    # A collapsed core that cancels, s(1 − 1)sᴴ, adds nothing to A: it
+    # leaves, and its linear part, UCβ = −s, goes into the right-hand side of
+    # solve(q). Kept, the pair reached the bordered system with rows that
+    # differ only through Λ⁻¹, and the counts were wrong. The refinement's
+    # errors come from the raw q, whose UC(Uᴴx + β) is a difference of
+    # s(sᴴx) and s(sᴴx + 1), accurate to ε‖s‖²‖x‖: the first solve is held to
+    # a few ε, the refined one where that is as small (s of small integers,
+    # D near 1).
+    s = Float64.(rand(rng, 1:3, n))
+    d = real(T).(1 .+ rand(rng, n))
+    for scale in (1.0, 1e-8)
+        cancelling = B.to(Quadratic{T}(n; b = rnd(rng, T, n),
+                                       D = Diagonal(real(T).(scale .* d)),
+                                       lowRank = LowRank(T.(hcat(s, s)),
+                                                         T[0, 1],
+                                                         T[1 0; 0 -1])))
+        compressed = Quadratics._compress(cancelling, 100 * ε(T))
+        @test isempty(compressed.Λhost) && compressed.remainder !== nothing
+        A, rhs = exactSystem(cancelling)
+        unrefined = solve(cancelling; method = DirectSolve(T;
+                                                          refinementSteps = 0))
+        @test relativeError(unrefined.x, A \ rhs) <= 10 * ε(T)
+        result = solve(cancelling)
+        @test result.status === :converged && result.coreRank == 0
+        scale == 1 && @test relativeError(result.x, A \ rhs) <= 1e3 * ε(T)
+        eigen = definiteCheck(cancelling)
+        @test eigen.negativeCount == 0 &&
+              eigen.λ == minimum(real(T).(scale .* d))
+        @test definiteCheck(cancelling;
+                            method = InertiaCount(T)).status === :definite
+    end
+end
+
+@testset "columns that add nothing to A leave the compression, their \
+          linear part kept ($(B.name), $T)" for B in BACKENDS,
+                                                 T in B.eltypes
+    # Three product families' sides whose written sides are exactly zero
+    # (with offsets, as a combine rule's λu_R + νu_Q = 0 can leave), next to
+    # D = tI: A = D. The zero columns leave, the fixed sides' cores are then
+    # zero, and the linear part, U_KC_KZβ_Z = 1 + 0.65a, goes into the
+    # right-hand side of solve(q). Kept, each pair rotated into two
+    # columns with cores of opposite signs, cancelling in A, and the counts
+    # were wrong for most a₂ (λ_min −2.8·10⁻⁹ with two negative eigenvalues
+    # counted for a definite A; developer notes §6).
+    for seed in 1:12, t in (4e-19, 1.0)
+        rng = Xoshiro(seed)
+        n = 10
+        a = T.(normalize(randn(rng, n)))
+        U = hcat(-ones(T, n), zeros(T, n), a, -a, zeros(T, n), zeros(T, n))
+        core = T[0 -0.5 0 0 0 0; -0.5 0 0 0 0 0; 0 0 0 0 -0.5 0;
+                 0 0 0 0 0 -0.5; 0 0 -0.5 0 0 0; 0 0 0 -0.5 0 0]
+        q = B.to(Quadratic{T}(n; b = rnd(rng, T, n),
+                              D = fill(real(T)(t), n),
+                              lowRank = LowRank(U,
+                                                T[7.5, 2, 0.6, 1.1, -0.4, 0.9],
+                                                core)))
+        compressed = Quadratics._compress(q, 100 * ε(T))
+        @test isempty(compressed.Λhost) && compressed.remainder !== nothing
+        result = definiteCheck(q)
+        @test result.λ == real(T)(t) && result.negativeCount == 0
+        @test definiteCheck(q; method = InertiaCount(T)).status === :definite
+        A, rhs = exactSystem(q)
+        solved = solve(q)
+        @test solved.status === :converged
+        @test relativeError(solved.x, A \ rhs) <= 10 * ε(T)
+    end
+    # Zero columns beside columns that stay: the rest keep their stored core
+    # and offsets, exactly, and the zero columns' offsets reach solve(q)
+    # through the core, ρ_K = C_KZβ_Z.
+    rng = Xoshiro(212)
+    n = 9
+    U = hcat(rnd(rng, T, n), zeros(T, n), rnd(rng, T, n))
+    M = rnd(rng, T, 3, 3)
+    core = M + M' + 6I
+    q = B.to(Quadratic{T}(n; b = rnd(rng, T, n),
+                          D = Diagonal(real(T).(1 .+ rand(rng, n))),
+                          lowRank = LowRank(U, rnd(rng, T, 3), core)))
+    compressed = Quadratics._compress(q, 100 * ε(T))
+    @test length(compressed.Λhost) == 2 && compressed.remainder !== nothing
+    A, rhs = exactSystem(q)
+    @test relativeError(solve(q).x, A \ rhs) <= 100 * ε(T)
+    @test abs(definiteCheck(q).λ - exactEigen(q)[1][1]) <=
+          100 * ε(T) * max(abs(exactEigen(q)[1][1]), 1)
 end
 
 @testset "coreRank: the core eigenvalues the direct methods keep" begin
@@ -574,8 +701,9 @@ end
     # dropped.
     p = definiteQuadratic(rng, Float64, 10; rank = 3)
     @test solve(weightedSum([1.0, 0.0], [q, p])).coreRank == 2
-    # below coreTolerance·‖C‖
-    @test solve(weightedSum([1.0, 1e-30], [q, p])).coreRank == 2
+    # A tiny weight is still exact data: each component's values are
+    # resolved on its own scale, not the other terms'.
+    @test solve(weightedSum([1.0, 1e-30], [q, p])).coreRank == 5
     @test solve(weightedSum([1.0, 0.5], [q, p])).coreRank == 5
     # The trivial structures, and the coupled paths (shift-invariant and not).
     @test definiteCheck(Quadratic(4; D = [1.0, 2, 3, 4])).coreRank == 0

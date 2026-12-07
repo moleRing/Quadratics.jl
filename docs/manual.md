@@ -556,7 +556,7 @@ Quad.evaluate(merged, [0.0, 1.0, 0.0])        # −3·25 = -75.0
 
 - `DirectSolve(T; statusCounts = false)` skips the count behind the status and reports the count at zero only (`negativeCount`), with $\mathbf{x}$ bit for bit; a dual step that checks definiteness separately takes it.
 - `InertiaCount(T)` is the definite check by counts alone (§3.3): much cheaper than `DirectEigen` when no wall direction is needed.
-- `coreRank` (in both results) is the rank of the compressed factored part the direct methods kept; `bracket` (in an `EigenResult`) the certified bounds on $\lambda_{\min}$.
+- `coreRank` (in both results) is the rank of the compressed factored part the direct methods kept: the columns that add nothing to $\mathbf{A}$ (exactly zero ones, equal ones whose cores cancel) leave first, and each component of a core keeps the values that `coreTolerance` resolves in its own terms (developer notes §6); `bracket` (in an `EigenResult`) the certified bounds on $\lambda_{\min}$.
 
 ```julia
 quick = Quad.solve(L0; method = Quad.DirectSolve(Float64; statusCounts = false))

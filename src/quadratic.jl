@@ -681,10 +681,14 @@ eigendecompositions on the host; and for each rule part
 [`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupling on its port j.
 The solvers use it as the scale ‖A‖ of their tolerances and residuals.
 """
-function normBound(q::Quadratic{T})::real(T) where {T}
+normBound(q::Quadratic)::Real = _normBound(q, _pointwiseNorm(q))
+
+# normBound(q) from the bound on its pointwise part, `_pointwiseNorm(q)`, for
+# the callers that need that bound too.
+function _normBound(q::Quadratic{T}, pointwiseNorm::Real)::real(T) where {T}
     _checkRules(q, "normBound")
     normC, normU² = _factorNorms(q)
-    bound = _pointwiseNorm(q) + normC * normU²
+    bound = pointwiseNorm + normC * normU²
     q.rules === nothing && return bound
     return bound + _rulesNormBound(q)
 end
@@ -1785,9 +1789,20 @@ function _factorNorms(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     RealT = real(T)
     (q.lowRank === nothing || _rank(q.lowRank) == 0) &&
         return zero(RealT), zero(RealT)
-    normC = maximum(group -> RealT(maximum(abs,
-                                           hermitianEigen(Array(group.C))[1])),
-                    q.lowRank)
     gramValues = hermitianEigen(_stackedGram(q.layout, q.lowRank))[1]
-    return normC, max(RealT(last(gramValues)), zero(RealT))
+    return _coreNorm(q.lowRank, RealT), max(RealT(last(gramValues)),
+                                            zero(RealT))
+end
+
+# ‖C‖₂ = max_g ‖C_g‖₂ of factor groups (anything with a field C), from the
+# eigenvalues of each C_g on the host; zero for no columns. normBound(q) and
+# the direct methods' compression share it, so their ‖A‖ agree bit for bit.
+function _coreNorm(groups, ::Type{RealT})::RealT where {RealT}
+    normC = zero(RealT)
+    for group in groups
+        isempty(group.C) && continue
+        normC = max(normC, RealT(maximum(abs,
+                                         hermitianEigen(Array(group.C))[1])))
+    end
+    return normC
 end

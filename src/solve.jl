@@ -201,9 +201,15 @@ system.
   cost is O(n r²) and a dense solve of order |S| + r; `smallDiagonal = Inf`
   keeps every coordinate in the system, the dense bordered solve, as a
   reference.
-- `coreTolerance = 100ε`: core eigenvalues with |Λᵢ| ≤ coreTolerance·‖C‖ are
-  dropped. `weightedSum` keeps the columns of zero-weight terms, so C can be
-  singular; dropping its null space is exact.
+- `coreTolerance = 100ε`: the compression's resolution. Columns of a group
+  that are parallel to within coreTolerance collapse into one, and in each
+  connected component of a group's core a value, or an entry formed while
+  factoring it, at or below coreTolerance times the magnitude of the terms
+  it was formed from is zero to its rounding and dropped. Every decision is
+  relative to the component it is about, never to ‖C‖, since a component's
+  small values decide λ_min when D is as small. `weightedSum` keeps the
+  columns of zero-weight terms, so C can be singular; dropping its null
+  space is exact.
 - `singularTolerance = 100ε`: A counts as singular when it has an eigenvalue
   in [−singularTolerance·d_max, singularTolerance·d_max), decided by inertia
   counts.
@@ -590,10 +596,13 @@ function _directSolve!(Xout::AbstractVecOrMat, setup::_DirectSetup,
     Wmatrix = _columns(q, W)
     if W === nothing                     # rhs b, the offsets β kept apart
         b = _explicitLinear(q)           # b, the diagonal's offsets as D_t o_t
-        rhs = _asMatrix(b === nothing ? _zerosLike(_prototype(q), T, q.n) : b)
+        rhs = _asMatrix(b === nothing ?
+                        fill!(_scratch(workspace, :zeroRhs, _prototype(q), T,
+                                       q.n), 0) : b)
         offsets = true
         rhsNorms = [norm(_stationaryRightHandSide!(
-            _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q))]
+            _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q,
+            b))]
     else
         rhs, offsets, rhsNorms = Wmatrix, false, _columnNorms(Wmatrix)
     end
@@ -825,7 +834,12 @@ function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
             return _factoredEigen(q, compressed, method, rng)
     end
     tolerance = RealT(method.tolerance)
-    below(σ)::Int = _countBelow(systems, σ)
+    # The count at 0, which bisection takes first when the bracket holds 0
+    # and negativeCount reads at the end, is taken once.
+    countAtZero = Ref(-1)
+    below(σ)::Int = !iszero(σ) ? _countBelow(systems, σ) :
+                    countAtZero[] >= 0 ? countAtZero[] :
+                    (countAtZero[] = _countBelow(systems, σ))
     # The bracket is resolved when it is below tolerance·max(|λ|, d_max):
     # relative accuracy for λ, with the diagonal scale as the floor near zero.
     resolved(lo, hi)::Bool =
@@ -1239,10 +1253,11 @@ function _preconditionedBound(q::Quadratic{T}, setup::NamedTuple,
      !(eigenMethod isa Union{DirectEigen, InertiaCount})) && return zero(RealT)
     work = _subWorkspace(workspace, :preconditionedBound)
     compressed = factor === nothing ?
-                 _compress(q, eigenMethod.coreTolerance) :
+                 _compress(q, eigenMethod.coreTolerance; bracket = false) :
                  _compress(q, eigenMethod.coreTolerance, factor, normA,
                            _pointwiseNorm(q),
-                           _groupsOnPairs(q, factor.pairs, work), work)
+                           _groupsOnPairs(q, factor.pairs, work), work;
+                           bracket = false)
     d = compressed.d
     m = ifelse.(iszero.(d), RealT(normA), abs.(d))
     estimate = _preconditionedEstimate(compressed, m, work)
@@ -1302,10 +1317,10 @@ end
 function _generalizedCount(compressed::_Compressed, m::AbstractVector,
                            σ::Real, threshold::Real,
                            workspace::Workspace)::Int
-    (; layout, d, prototype, groups, Λ, Λhost, normU², normA, dMax) =
-        compressed
+    (; layout, d, prototype, groups, Λ, Λhost, normU², normA, dMax,
+       remainder) = compressed
     shifted = _Compressed(layout, d .- σ .* m, prototype, groups, Λ, Λhost,
-                          normU², normA, dMax)
+                          normU², normA, dMax, remainder)
     return _inertiaCount(shifted, 0, threshold, workspace)
 end
 
@@ -1317,7 +1332,8 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
                         warmStart, rng,
                         workspace::Workspace)::EigenResult where {T}
     RealT = real(T)
-    normA = normBound(q)
+    pointwiseNorm = _pointwiseNorm(q)
+    normA = _normBound(q, pointwiseNorm)
     # In the problem's precision: a Float64 target would promote the
     # confirming runs, and the returned vector, of a Float32 problem.
     target = RealT(method.tolerance) * normA
@@ -1333,10 +1349,11 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
     # The floor's scale is d_max (with couplings the row-sum bound on
     # ‖D + Ξ‖), or ‖A‖ for a zero diagonal, or 1 for A = 0 (where a zero
     # floor would make M_σ^(−1/2) infinite).
-    scale = coupled ? (_pointwiseNorm(q) > 0 ? _pointwiseNorm(q) :
+    dMax = d === nothing ? zero(RealT) : _maxAbs(d)
+    scale = coupled ? (pointwiseNorm > 0 ? pointwiseNorm :
                        normA > 0 ? normA : one(RealT)) :
             d === nothing ? zero(RealT) :
-            _maxAbs(d) > 0 ? _maxAbs(d) : normA > 0 ? normA : one(RealT)
+            dMax > 0 ? dMax : normA > 0 ? normA : one(RealT)
     floor = RealT(method.smallDiagonal) * scale
     factorizationError = 0.0
 
@@ -1659,11 +1676,17 @@ function _solveErrors!(E::AbstractMatrix, q::Quadratic, X::AbstractMatrix,
 end
 
 # The right-hand side b − UCβ of solve(q), formed explicitly (for the
-# iterative methods and the scale of the residual only), into `rhs`.
-function _stationaryRightHandSide!(rhs::AbstractVector,
-                                   q::Quadratic)::AbstractVector
-    q.b === nothing ? fill!(rhs, 0) : copyto!(rhs, q.b)
-    foreach(part -> (rhs .+= part.d .* part.o), something(q.offsets, ()))
+# iterative methods and the scale of the residual only), into `rhs`; from
+# `explicit`, b + Σₜ Dₜoₜ as `_explicitLinear(q)` gives it, when the caller
+# has formed that already.
+function _stationaryRightHandSide!(rhs::AbstractVector, q::Quadratic,
+                                   explicit = missing)::AbstractVector
+    if explicit === missing                   # b + Σₜ Dₜoₜ
+        q.b === nothing ? fill!(rhs, 0) : copyto!(rhs, q.b)
+        foreach(part -> (rhs .+= part.d .* part.o), something(q.offsets, ()))
+    else                       # the same, already formed by _explicitLinear
+        explicit === nothing ? fill!(rhs, 0) : copyto!(rhs, explicit)
+    end
     if q.lowRank !== nothing
         for group in q.lowRank
             _addFactorProduct!(rhs, q.layout, group,
@@ -1731,25 +1754,34 @@ end
 
 # The structure the direct methods work with: the diagonal as a real vector
 # (zeros when absent) and the factored part with its core compressed to an
-# invertible diagonal, A = D + U Λ Uᴴ, from C = QΛQᴴ with the negligible
-# eigenvalues dropped: U ← UQ₊, β ← Q₊ᴴβ. This is exact:
-# (Uᴴx + β)ᴴC(Uᴴx + β) = (U₊ᴴx + β₊)ᴴΛ₊(U₊ᴴx + β₊). The core is block diagonal
-# over the factor groups, so each group is compressed on its own and keeps
-# its support; Λ stacks the groups' eigenvalues. Within a group the core is
-# decomposed per connected component of its pattern (`_coreDecomposition`):
-# a column that no off-diagonal entry joins to another needs no rotation, so
-# U keeps its stored entries exactly there, as for a diagonal core (one term,
-# or a weighted sum of rank-one terms) and for an objective's column in a
-# Lagrangian's group. A larger component rotates in the basis of its columns
-# scaled to unit norm (`_balancedDecomposition`).
-function _compress(q::Quadratic{T}, coreTolerance::Real)::_Compressed where {T}
+# invertible diagonal, A = D + UΛUᴴ. The core is block diagonal over the
+# factor groups, so each group is compressed on its own and keeps its
+# support; Λ stacks the groups' values. In each group the columns that add
+# nothing to A leave first, exactly zero columns and parallel columns whose
+# cores cancel, and the other parallel columns collapse into one
+# (`_reduceGroup`); the linear part of what leaves is kept apart, exactly,
+# for the right-hand side of solve(q). Then the core is factored per
+# connected component of its pattern (`_keptDecomposition`), C = QΛQᴴ with
+# the values that are zero to their rounding dropped: U ← UQ₊, β ← Q₊ᴴβ.
+# This is exact: (Uᴴx + β)ᴴC(Uᴴx + β) = (U₊ᴴx + β₊)ᴴΛ₊(U₊ᴴx + β₊). A column
+# that no off-diagonal entry joins to another needs no factoring, so U keeps
+# its stored entries exactly there, as for a diagonal core (one term, or a
+# weighted sum of rank-one terms) and for an objective's column in a
+# Lagrangian's group. A larger component is factored in the basis of its
+# columns scaled to unit norm, to the accuracy of its entries
+# (`_balancedComponent`). Every decision is relative to the scale of what it
+# is about, never to the other groups' or components' (developer notes §6).
+function _compress(q::Quadratic{T}, coreTolerance::Real;
+                   bracket::Bool = true)::_Compressed where {T}
     RealT = real(T)
     d = q.D === nothing ? _zerosLike(_prototype(q), RealT, q.n) :
                           q.D.diag                    # read only
     # The compressed groups live where the factored part does.
     like = q.lowRank === nothing ? _prototype(q) : first(q.lowRank).U
-    return _compress(q.layout, d, q.lowRank, _maxAbs(d), coreTolerance,
-                     _zerosLike(like, T, q.n, 0))
+    dMax = _maxAbs(d)
+    return _compress(q.layout, d, q.lowRank, dMax, coreTolerance,
+                     _zerosLike(like, T, q.n, 0);
+                     dMax = dMax > 0 ? dMax : nothing, bracket)
 end
 
 # The structure of q in the factor basis of P − σ = T D_T Tᴴ: the diagonal is
@@ -1762,7 +1794,8 @@ end
 function _compress(q::Quadratic{T}, coreTolerance::Real,
                    factor::_PointwiseFactor, normA, scale,
                    onPairs = _groupsOnPairs(q, factor.pairs),
-                   workspace::Workspace = Workspace())::_Compressed where {T}
+                   workspace::Workspace = Workspace();
+                   bracket::Bool = true)::_Compressed where {T}
     like = q.lowRank === nothing ? _prototype(q) : first(q.lowRank).U
     groups = q.lowRank === nothing ? nothing :
              [(U = _groupInFactorBasis(factor, closure, rows, workspace, g),
@@ -1771,7 +1804,7 @@ function _compress(q::Quadratic{T}, coreTolerance::Real,
                   enumerate(zip(q.lowRank, q.pointwise.closures, onPairs))]
     return _compress(q.layout, factor.d, groups, scale, coreTolerance,
                      _zerosLike(like, T, q.n, 0); normA,
-                     dMax = scale > 0 ? scale : normA, workspace)
+                     dMax = scale > 0 ? scale : normA, workspace, bracket)
 end
 
 # The compression of the groups (anything with fields U, β, C and support)
@@ -1779,12 +1812,13 @@ end
 # part that enters normBound(q). `normA` and `dMax`, when given, replace the
 # values computed here (in the factor basis the Gram matrix of the
 # transformed groups is not that of the raw ones, and d_max is the scale of
-# D + Ξ).
+# D + Ξ), and are then not computed. ‖U₊‖², which only DirectEigen's bracket
+# reads, is NaN unless `bracket`, and its Gram matrix is then not formed.
 function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
                    coreTolerance::Real, prototype::AbstractMatrix{T};
                    normA = nothing, dMax = nothing,
-                   workspace::Union{Nothing, Workspace} = nothing
-                   )::_Compressed where {T}
+                   workspace::Union{Nothing, Workspace} = nothing,
+                   bracket::Bool = true)::_Compressed where {T}
     RealT = real(T)
     TU = typeof(prototype)
     TB = typeof(_zerosLike(prototype, T, 0))
@@ -1794,81 +1828,79 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
         dMax = something(dMax, normA)
         return _Compressed(layout, d, prototype, _CompressedGroup{TU, TB}[],
                            _zerosLike(prototype, RealT, 0), RealT[],
-                           zero(RealT), normA, dMax)
+                           zero(RealT), normA, dMax, nothing)
     end
-    # The same quantities as normBound(q), with the Gram matrix of the
-    # stacked U formed once.
-    decompositions = [_coreDecomposition(Array(group.C)) for group in groups]
-    normC = maximum(maximum(abs, values; init = zero(RealT))
-                    for (values, _) in decompositions)
     gram = _stackedGram(layout, groups)
-    normA = something(normA, pointwiseNorm + normC *
-                             max(RealT(last(hermitianEigen(gram)[1])),
-                                 zero(RealT)))
-    dMax = something(dMax, _maxAbs(d) > 0 ? _maxAbs(d) : normA)
+    # normBound(q), with the Gram matrix of the stacked U formed once.
+    normA === nothing &&
+        (normA = pointwiseNorm + _coreNorm(groups, RealT) *
+                                 max(RealT(last(hermitianEigen(gram)[1])),
+                                     zero(RealT)))
+    if dMax === nothing
+        largest = _maxAbs(d)
+        dMax = largest > 0 ? largest : normA
+    end
     # A's norm and scale are those of the groups as given; then each group's
-    # parallel (and zero) columns collapse into one.
-    groups, gram, decompositions =
-        _collapseParallelColumns(groups, gram, decompositions, coreTolerance,
-                                 normC)
-
-    keeps = [findall(λ -> abs(λ) > coreTolerance * normC, values)
-             for (values, _, _) in decompositions]
-    rawColumns = _groupColumns(groups)
-    # A component of several columns rotates by the eigenvectors of its core
-    # with its columns scaled to unit norm, so that a small column joined to
-    # a large one does not come out as two nearly parallel columns; the
-    # values kept are those decided above (`_balancedDecomposition`).
+    # columns that add nothing to A leave, and its parallel columns collapse,
+    # into a core over the columns it keeps (`_reduceColumns`).
+    cores, gram, ρs = _reduceColumns(groups, gram, coreTolerance)
+    remainder = _remainder(layout, groups, ρs, prototype, length(d))
+    ends = cumsum([length(core.kept) for core in cores])
+    rawColumns = [end_-length(core.kept)+1:end_
+                  for (core, end_) in zip(cores, ends)]
     scales = _columnScales(gram)
-    decompositions = [_balancedDecomposition(group.C, decompositions[g],
-                                             scales[rawColumns[g]])
-                      for (g, group) in enumerate(groups)]
-    # A balanced value at or below coreTolerance times its component's
-    # largest is beyond what the normwise eigensolve of NCN resolves (it
-    # came out as 0, and −1/Λᵢ = ∞ broke every count): its term, at most
-    # that small in A, is dropped (developer notes §6).
-    keeps = [setdiff(keeps[g], _unresolvedPositions(decompositions[g],
-                                                     coreTolerance))
-             for g in eachindex(groups)]
+    decompositions = [_keptDecomposition(core.C, scales[rawColumns[g]],
+                                         coreTolerance)
+                      for (g, core) in enumerate(cores)]
     compressedGroups = _CompressedGroup{TU, TB}[]
     kept = Int[]                                 # the groups that keep columns
     Λhost = RealT[]
-    for (g, group) in enumerate(groups)
-        (values, Q, pieces), keep = decompositions[g], keeps[g]
-        isempty(keep) && continue
-        if pieces !== nothing                    # several components
-            U, β = _compressByPieces(group, pieces, keep, workspace, g)
-        elseif Q === nothing
-            U = length(keep) == length(values) ? group.U : group.U[:, keep]
-            β = length(keep) == length(values) ? group.β : group.β[keep]
-        else
-            Q₊device = _onDeviceOf(group.U, Q[:, keep])
+    for (g, (group, core)) in enumerate(zip(groups, cores))
+        values, Q, pieces = decompositions[g]
+        isempty(values) && continue
+        r = size(group.U, 2)
+        if Q === nothing                         # every column alone
+            columns = core.kept[pieces]
+            U = columns == 1:r ? group.U : group.U[:, columns]
+            β = length(pieces) == length(core.kept) ? core.β : core.β[pieces]
+        elseif length(pieces) == 1 &&
+               length(first(only(pieces))) == length(core.kept)
+            # One component of every column kept: one product, U₊ = UQ̂, with
+            # zero rows of Q̂ for the columns that left (so they are not
+            # copied out).
+            Q̂ = core.kept == 1:r ? Q :
+                 (Q̂ = zeros(eltype(Q), r, size(Q, 2)); Q̂[core.kept, :] .= Q;
+                  Q̂)
+            Q̂device = _onDeviceOf(group.U, Q̂)
             # Into the caller's storage, per shift, when there is a workspace.
-            U = workspace === nothing ? multiply(group.U, Q₊device) :
+            U = workspace === nothing ? multiply(group.U, Q̂device) :
                 multiply!(_scratch(workspace, (:compressedU, g), group.U,
                                    promote_type(eltype(group.U),
-                                                eltype(Q₊device)),
-                                   size(group.U, 1), length(keep)),
-                          group.U, Q₊device)
-            β = multiply(Q₊device', group.β)
+                                                eltype(Q̂device)),
+                                   size(group.U, 1), length(values)),
+                          group.U, Q̂device)
+            β = multiply(_onDeviceOf(group.U, Q)', core.β)
+        else                                     # several components
+            U, β = _compressByPieces(group, core, pieces, workspace, g)
         end
-        columns = length(Λhost)+1:length(Λhost)+length(keep)
-        append!(Λhost, RealT.(values[keep]))
+        columns = length(Λhost)+1:length(Λhost)+length(values)
+        append!(Λhost, values)
         push!(compressedGroups, _CompressedGroup(group.support, U, β, columns))
         push!(kept, g)
     end
+    p = length(Λhost)
+    bracket || return _Compressed(layout, d, prototype, compressedGroups,
+                                  _onDeviceOf(prototype, Λhost), Λhost,
+                                  RealT(NaN), normA, dMax, remainder)
     # The Gram matrix of the stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block (Q₊ is
     # block diagonal: a selection of columns for a diagonal core).
-    p = length(Λhost)
     gram₊ = zeros(eltype(gram), p, p)
     for (g, gk) in enumerate(kept), (h, hk) in enumerate(kept)
         block = gram[rawColumns[gk], rawColumns[hk]]
-        Qh = decompositions[hk][2]
-        block = Qh === nothing ? block[:, keeps[hk]] :
-                                 multiply(block, Qh[:, keeps[hk]])
-        Qg = decompositions[gk][2]
-        block = Qg === nothing ? block[keeps[gk], :] :
-                                 multiply(Qg[:, keeps[gk]]', block)
+        _, Qh, keepH = decompositions[hk]
+        block = Qh === nothing ? block[:, keepH] : multiply(block, Qh)
+        _, Qg, keepG = decompositions[gk]
+        block = Qg === nothing ? block[keepG, :] : multiply(Qg', block)
         gram₊[compressedGroups[g].columns, compressedGroups[h].columns] .=
             block
     end
@@ -1877,65 +1909,99 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
                  zero(RealT))
     return _Compressed(layout, d, prototype, compressedGroups,
                        _onDeviceOf(prototype, Λhost), Λhost, normU², normA,
-                       dMax)
+                       dMax, remainder)
 end
 
-# The groups with each one's parallel columns collapsed (`_collapseGroup`),
-# with the stacked Gram matrix and the core decompositions of what remains;
-# the arguments themselves when nothing collapses.
-function _collapseParallelColumns(groups, gram::AbstractMatrix,
-                                  decompositions, tolerance::Real,
-                                  normC::Real)::Tuple
+# Each group's core over the columns it keeps (`_reduceGroup`), as
+# (kept, β, C): the columns of U that remain, their offsets and their core,
+# which are the group's own (kept = 1:r) when nothing is reduced; the stacked
+# Gram matrix of the columns that remain; and for each group the coefficients
+# ρ_g of the linear part of what left it (nothing for none).
+function _reduceColumns(groups, gram::AbstractMatrix,
+                        tolerance::Real)::Tuple
     columns = _groupColumns(groups)
-    collapsed = [_collapseGroup(group, gram[columns[g], columns[g]], tolerance,
-                                normC) for (g, group) in enumerate(groups)]
-    all(isnothing, collapsed) && return groups, gram, decompositions
-    newGroups, newDecompositions, rows = Any[], Any[], Int[]
-    for (g, group) in enumerate(groups)
-        if collapsed[g] === nothing
-            push!(newGroups, group)
-            push!(newDecompositions, decompositions[g])
-            append!(rows, columns[g])
-        else
-            reduced, kept = collapsed[g]
-            push!(newGroups, reduced)
-            push!(newDecompositions, _coreDecomposition(reduced.C))
-            append!(rows, columns[g][kept])
-        end
-    end
-    return newGroups, gram[rows, rows], newDecompositions
+    reductions = [_reduceGroup(group, gram[columns[g], columns[g]], tolerance)
+                  for (g, group) in enumerate(groups)]
+    cores = [reduction === nothing ?
+             (kept = 1:size(group.U, 2), β = group.β, C = group.C) :
+             first(reduction)
+             for (group, reduction) in zip(groups, reductions)]
+    ρs = [reduction === nothing ? nothing : last(reduction)
+          for reduction in reductions]
+    all(isnothing, reductions) && return cores, gram, ρs
+    rows = reduce(vcat, [collect(columns[g][core.kept])
+                         for (g, core) in enumerate(cores)])
+    return cores, gram[rows, rows], ρs
 end
 
-# One group with its parallel columns collapsed into one, or nothing when
-# none are. Columns u_c = α_c u_k (to within `tolerance`, coreTolerance, of
-# ‖u_c‖, by the residual), and zero columns (α_c = 0), give U = U′P with U′
-# the columns kept and P (r′ × r) their coefficients, so that
+# The linear part of what left the groups, Σ_g E_gU_gρ_g over the groups as
+# given, on their device and in their basis (in a factor basis T⁻¹ applies to
+# it as to the right-hand side); nothing when nothing left.
+function _remainder(layout::BlockLayout, groups, ρs, prototype::AbstractMatrix,
+                    n::Integer)::Union{Nothing, AbstractVector}
+    all(isnothing, ρs) && return nothing
+    T = promote_type(eltype(prototype),
+                     mapreduce(eltype, promote_type, filter(!isnothing, ρs)))
+    remainder = fill!(similar(prototype, T, n), 0)
+    for (group, ρ) in zip(groups, ρs)
+        ρ === nothing ||
+            _addFactorProduct!(remainder, layout, group,
+                               _onDeviceOf(group.U, ρ), true)
+    end
+    return remainder
+end
+
+# One group with the columns that add nothing to A removed and its parallel
+# columns collapsed into one, as ((kept, β′, C′), ρ): the columns of U it
+# keeps, their offsets and core; or nothing when it has neither. ρ (nothing
+# when zero) gives the linear part Uρ that the reduced group no longer
+# carries, which solve(q) takes into its right-hand side
+# (`_borderedSolve!`). Columns u_c = α_c u_k (to within
+# `tolerance`, coreTolerance, of ‖u_c‖, by the residual), and exactly zero
+# columns (α_c = 0), give U = U′P with U′ the columns kept and P (r′ × r)
+# their coefficients, so that
 #
-#     (Uᴴx + β)ᴴC(Uᴴx + β) = (U′ᴴx + β′)ᴴC′(U′ᴴx + β′) + constant,
-#     C′ = PCPᴴ,   C′β′ = PCβ:
+#     UCUᴴ = U′C′U′ᴴ,   C′ = PCPᴴ,   UCβ = U′c,   c = PCβ,
 #
-# A sees U′C′U′ᴴ, the stationary equation the same linear part UCβ, and only
-# the constant changes, which no solve sees. The columns kept are copies, so
-# U′ is exact. A group whose collapsed core has an eigenvalue at or below
-# tolerance·‖C‖ stays as it is: its offsets would then not be a completed
-# square. Without the collapse, the compression rotates the columns of a
-# core component together, so an interval's sides u and −u leave a column
-# of rounding noise with a large offset, and columns in different components
-# (a column the objective and a constraint share with different offsets)
-# both reach the bordered system: singular to within its condition number,
-# about uᴴD⁻¹u (developer notes §6).
-function _collapseGroup(group, G::AbstractMatrix, tolerance::Real,
-                        normC::Real)::Union{Nothing, Tuple}
+# with the entries of C′ that cancel to their rounding (at or below
+# `tolerance` times the magnitude of their terms) set to zero: the cores of
+# equal columns with opposite signs, which add nothing to A, leave a zero
+# row. C′ is block diagonal over its connected components, so the offsets β′
+# are chosen component by component, for the columns K of each:
+#
+# - nothing folded into K: the stored core C_KK and offsets β_K, exactly,
+#   and ρ_K = Σ_{j∉K} C_Kj β_j, the coupling to the columns that left or
+#   that cancel against K's;
+# - folded columns, and no eigenvalue of C′_KK at or below `tolerance` times
+#   its largest: β′_K = C′_KK⁻¹c_K completes the square, so A sees U′C′U′ᴴ,
+#   the stationary equation the same linear part, and only the constant
+#   changes, which no solve sees;
+# - otherwise β′_K = 0 and ρ_K = c_K, the component's whole linear part.
+#
+# The columns kept are copies, so U′ is exact, and a component that keeps
+# its offsets (an objective's column) keeps the factored form that protects
+# x⊛ when they are large. Without the reduction, an interval's sides u and −u
+# rotate together into a column of rounding noise with a large offset,
+# columns in different components (a column the objective and a constraint
+# share with different offsets) both reach the bordered system, singular to
+# within its condition number, about uᴴD⁻¹u, and columns that cancel in A, or
+# that span less than their number (two product stars on the sides u and
+# −u), reach it with rows that differ only through Λ⁻¹, which it loses once
+# ‖u‖²/(d − σ) exceeds 1/ε: the counts were wrong (developer notes §6).
+function _reduceGroup(group, G::AbstractMatrix,
+                      tolerance::Real)::Union{Nothing, Tuple}
     r = size(group.U, 2)
-    r <= 1 && return nothing
+    r == 0 && return nothing
     norms² = real.(diag(G))
-    first₊ = findfirst(>(0), norms²)
-    first₊ === nothing && return nothing
+    # A zero column has a zero Gram entry; so does a column whose squares
+    # underflow, so those are checked entry by entry.
+    zeroColumn = falses(r)
+    possible = findall(iszero, norms²)
+    isempty(possible) ||
+        (zeroColumn[possible] .=
+             vec(Array(_columnMaxima(abs, group.U[:, possible]))) .== 0)
     into = collect(1:r)                     # u_c = α_c u_(into c)
     α = ones(eltype(G), r)
-    for c in 1:r
-        norms²[c] == 0 && ((into[c], α[c]) = (first₊, zero(eltype(G))))
-    end
     # Parallel columns have cos² = |gᵢⱼ|²/(gᵢᵢgⱼⱼ) within the Gram matrix's
     # rounding of 1, about nε, so only pairs above 1 − 5nε (or 1/2) are tried
     # by the residual itself: a filter that saves work and decides nothing.
@@ -1950,113 +2016,111 @@ function _collapseGroup(group, G::AbstractMatrix, tolerance::Real,
         residual² <= tolerance^2 * norms²[b] || continue
         into[b], α[b] = a, ratio
     end
-    kept = findall(c -> into[c] == c, 1:r)
+    kept = findall(c -> into[c] == c && !zeroColumn[c], 1:r)
     length(kept) == r && return nothing
     C, β = Array(group.C), Array(group.β)
     P = zeros(promote_type(eltype(G), eltype(C)), length(kept), r)
     for c in 1:r
-        P[findfirst(==(into[c]), kept), c] = α[c]
+        zeroColumn[c] || (P[searchsortedfirst(kept, into[c]), c] = α[c])
     end
-    collapsed = P * C * P'
+    collapsed = multiply(multiply(P, C), P')
     collapsed = (collapsed + collapsed') / 2
-    minimum(abs, hermitianEigen(collapsed)[1]) > tolerance * normC ||
-        return nothing
-    offsets = collapsed \ (P * (C * β))
-    return (U = group.U[:, kept], β = _onDeviceOf(group.β, offsets),
-            C = collapsed, support = group.support), kept
+    # (Both triangles by one threshold: the products associate differently.)
+    magnitudes = multiply(multiply(abs.(P), abs.(C)), abs.(P'))
+    magnitudes = max.(magnitudes, magnitudes')
+    collapsed[abs.(collapsed) .<= tolerance .* magnitudes] .= 0
+    linear = multiply(P, multiply(C, β))
+    offsets = zeros(eltype(linear), length(kept))
+    ρ = zeros(eltype(linear), r)
+    for component in _coreComponents(collapsed)
+        K = kept[component]
+        if !any(c -> into[c] != c && insorted(into[c], K), 1:r)
+            collapsed[component, component] .= C[K, K]
+            offsets[component] .= β[K]
+            outside = setdiff(1:r, K)
+            ρ[K] .= multiply(C[K, outside], β[outside])
+        else
+            block = collapsed[component, component]
+            values = hermitianEigen(block)[1]
+            if minimum(abs, values) > tolerance * maximum(abs, values)
+                offsets[component] .= solveLU(block, linear[component])
+            else
+                ρ[K] .= linear[component]
+            end
+        end
+    end
+    return (kept = kept, β = _onDeviceOf(group.β, offsets), C = collapsed),
+           _nonzero(ρ)
 end
 
-# The eigendecomposition of a group's core per connected component of its
-# pattern (two columns are joined by a nonzero off-diagonal entry), as
-# (values, Q, pieces). A diagonal core, every column alone, gives (its
-# diagonal, nothing, nothing), and a connected one hermitianEigen's
-# (values, Q, nothing). Otherwise the values follow the components in order
-# of their first columns: the diagonal entry of a column alone, the
-# eigenvalues of a larger component in nondecreasing order. Q is then the
-# block-structured eigenvector matrix (unit columns for the columns alone),
-# and `pieces` lists, for each component, its columns, its eigenvectors
-# (nothing for a column alone) and the positions of its values.
-function _coreDecomposition(core::AbstractMatrix)::Tuple
+# A vector, or nothing when it is zero.
+_nonzero(v::AbstractVector)::Union{Nothing, AbstractVector} =
+    all(iszero, v) ? nothing : v
+
+# The kept part of a group's core, per connected component of its pattern
+# (two columns are joined by a nonzero off-diagonal entry), as
+# (values, Q, pieces), the group's columns rotating by Q (r × p). A column
+# alone keeps its diagonal entry, exactly, unless that is zero or its
+# reciprocal overflows (`_invertible`); a component of several columns keeps
+# the values its factorization resolves (`_balancedComponent`). A core whose
+# columns are all alone gives (the values kept, nothing, their columns).
+# Otherwise the values follow the components in order of their first
+# columns, a component's in nondecreasing order, Q is block structured (unit
+# columns for the columns alone), and `pieces` lists, for each component
+# that keeps a value, its columns, its factor (nothing for a column alone)
+# and the positions of its values.
+function _keptDecomposition(core::AbstractMatrix, scales::AbstractVector,
+                            tolerance::Real)::Tuple
+    core = Array(core)
     RealT = real(eltype(core))
     components = _coreComponents(core)
-    length(components) == size(core, 1) &&
-        return (real.(diag(core)), nothing, nothing)
-    length(components) == 1 && return (hermitianEigen(core)..., nothing)
+    if length(components) == size(core, 1)           # every column alone
+        values = RealT[real(core[j, j]) for j in axes(core, 1)]
+        keep = findall(_invertible, values)
+        return values[keep], nothing, keep
+    end
     values = RealT[]
-    Q = zeros(eltype(core), size(core)...)
-    pieces = Tuple{Vector{Int}, Union{Nothing, Matrix}, UnitRange{Int}}[]
+    pieces = Tuple{Vector{Int}, Union{Nothing, Matrix{eltype(core)}},
+                   UnitRange{Int}}[]
     for columns in components
-        positions = length(values)+1:length(values)+length(columns)
         if length(columns) == 1
-            j = only(columns)
-            push!(values, real(core[j, j]))
-            Q[j, first(positions)] = 1
-            push!(pieces, (columns, nothing, positions))
+            value = real(core[only(columns), only(columns)])
+            _invertible(value) || continue
+            λ, V = [value], nothing
         else
-            λ, V = hermitianEigen(core[columns, columns])
-            append!(values, RealT.(λ))
-            Q[columns, positions] .= V
-            push!(pieces, (columns, Matrix(V), positions))
+            λ, V = _balancedComponent(core[columns, columns],
+                                      scales[columns], tolerance)
+            isempty(λ) && continue
         end
+        positions = length(values)+1:length(values)+length(λ)
+        append!(values, λ)
+        push!(pieces, (columns, V, positions))
+    end
+    Q = zeros(eltype(core), size(core, 1), length(values))
+    for (columns, V, positions) in pieces
+        V === nothing ? (Q[only(columns), only(positions)] = 1) :
+                        (Q[columns, positions] .= V)
     end
     return values, Q, pieces
 end
 
-# A group's core decomposition (`_coreDecomposition`) with every component
-# of several columns decomposed again with its columns scaled to unit norm,
-# by the powers of two N = `scales` (so exactly): NCN = ṼΛ̃Ṽᴴ, and C =
-# (N⁻¹Ṽ)Λ̃(N⁻¹Ṽ)ᴴ on the component, whose columns then rotate by N⁻¹Ṽ, no
-# longer orthogonal. The core's own eigenvectors mix columns of any scale: a
-# product family's core [0 ½; ½ 0] on its written side (of norm about 10⁻³
-# at level one) and its fixed side 1 (of norm √n) gives (u ± 1)/√2, two
-# nearly parallel columns that made the bordered system's condition number
-# grow like n² (developer notes §6). By Ostrowski's theorem the k-th
-# eigenvalue of NCN is the k-th of C times a positive factor, so values in
-# the same positions have the same signs, and a compression keeps the same
-# positions of either decomposition.
-function _balancedDecomposition(core::AbstractMatrix, decomposition::Tuple,
-                                scales::AbstractVector)::Tuple
-    values, Q, pieces = decomposition
-    Q === nothing && return decomposition          # every column alone
-    core = Array(core)
-    function rotation(columns)::Tuple
-        N = scales[columns]
-        λ, V = hermitianEigen(N .* core[columns, columns] .* transpose(N))
-        return λ, V ./ N
-    end
-    pieces === nothing && return (rotation(axes(core, 1))..., nothing)
-    values, Q, balanced = copy(values), copy(Q), similar(pieces)
-    for (k, (columns, V, positions)) in enumerate(pieces)
-        if V === nothing
-            balanced[k] = (columns, V, positions)
-        else
-            λ, W = rotation(columns)
-            values[positions] .= λ
-            Q[columns, positions] .= W
-            balanced[k] = (columns, Matrix(W), positions)
-        end
-    end
-    return values, Q, balanced
-end
-
-# The positions of a group's balanced decomposition (`_balancedDecomposition`)
-# whose values the normwise eigensolve of a rotated component does not
-# resolve: at or below `tolerance` times the largest magnitude among the
-# component's values. A column alone keeps its exact value.
-function _unresolvedPositions(decomposition::Tuple,
-                              tolerance::Real)::Vector{Int}
-    values, Q, pieces = decomposition
-    Q === nothing && return Int[]                  # every column alone
-    rotated = pieces === nothing ? [eachindex(values)] :
-              [positions for (_, V, positions) in pieces if V !== nothing]
-    unresolved = Int[]
-    for positions in rotated
-        largest = maximum(abs, view(values, positions);
-                          init = zero(eltype(values)))
-        append!(unresolved,
-                filter(k -> abs(values[k]) <= tolerance * largest, positions))
-    end
-    return unresolved
+# The kept values and factor of a core component of several columns,
+# factored with its columns scaled to unit norm by the powers of two N (so
+# exactly): NCN = Q̃Λ̃Q̃ᴴ (`_pivotedFactor`), and C = (N⁻¹Q̃)Λ̃(N⁻¹Q̃)ᴴ, whose
+# columns N⁻¹Q̃ rotate the component's. Returns (Λ̃₊, N⁻¹Q̃₊). The core's own
+# eigenvectors mix columns of any scale: a product family's core [0 ½; ½ 0]
+# on its written side (of norm about 10⁻³ at level one) and its fixed side 1
+# (of norm √n) gives (u ± 1)/√2, two nearly parallel columns that made the
+# bordered system's condition number grow like n². The factorization is
+# accurate to the sizes of NCN's entries rather than to ε‖NCN‖: a product's
+# written side at a tiny multiplier beside a fixed side with a diagonal entry
+# has a small value far below ε times the large one that still decides
+# λ_min, which a normwise eigensolver returns as rounding noise or zero
+# (developer notes §6).
+function _balancedComponent(core::AbstractMatrix, N::AbstractVector,
+                            tolerance::Real)::Tuple{Vector, Matrix}
+    values, Q = _pivotedFactor(N .* core .* transpose(N), tolerance)
+    return values, Q ./ N
 end
 
 # Powers of two within a factor of two of the columns' norms, from the
@@ -2083,33 +2147,31 @@ function _coreComponents(core::AbstractMatrix)::Vector{Vector{Int}}
     return [findall(==(k), roots) for k in unique(roots)]
 end
 
-# U₊ and β₊ of a group whose core has several components
-# (`_coreDecomposition`), for the kept values `keep`: the column of a
-# component of one column is copied, exactly, and a larger component's
-# columns are rotated by its kept eigenvectors. U₊ goes into the caller's
+# U₊ and β₊ of a group whose core (over the columns `core.kept` of U, with
+# the offsets `core.β`) has several components (`_keptDecomposition`): the
+# column of a component of one column is copied, exactly, and a larger
+# component's columns are rotated by its factor. U₊ goes into the caller's
 # storage when there is a workspace.
-function _compressByPieces(group, pieces, keep, workspace,
+function _compressByPieces(group, core, pieces, workspace,
                            g)::Tuple{AbstractMatrix, AbstractVector}
-    T = promote_type(eltype(group.U), eltype(group.C))
+    T = promote_type(eltype(group.U), eltype(core.C))
     rows = size(group.U, 1)
-    U = workspace === nothing ? similar(group.U, T, rows, length(keep)) :
-        _scratch(workspace, (:compressedU, g), group.U, T, rows, length(keep))
-    β = similar(group.β, T, length(keep))
-    kept = 0
+    p = last(last(last(pieces)))
+    U = workspace === nothing ? similar(group.U, T, rows, p) :
+        _scratch(workspace, (:compressedU, g), group.U, T, rows, p)
+    β = similar(group.β, T, p)
     for (columns, V, positions) in pieces
-        here = [i - first(positions) + 1 for i in keep if i in positions]
-        isempty(here) && continue
-        out = kept+1:kept+length(here)
         if V === nothing
             j = only(columns)
-            view(U, :, out) .= view(group.U, :, j:j)
-            view(β, out) .= view(group.β, j:j)
+            k = core.kept[j]
+            view(U, :, positions) .= view(group.U, :, k:k)
+            view(β, positions) .= view(core.β, j:j)
         else
-            V₊ = _onDeviceOf(group.U, V[:, here])
-            multiply!(view(U, :, out), group.U[:, columns], V₊)
-            view(β, out) .= multiply(V₊', group.β[columns])
+            V₊ = _onDeviceOf(group.U, V)
+            multiply!(view(U, :, positions), group.U[:, core.kept[columns]],
+                      V₊)
+            view(β, positions) .= multiply(V₊', core.β[columns])
         end
-        kept += length(here)
     end
     return U, β
 end
@@ -2260,8 +2322,8 @@ function _borderedSystem(compressed::_Compressed{RealT}, σ::Real,
                                length(d)) : nothing
     forSolving && (inverseDiagonal .= ifelse.(part.small, zero(RealT),
                                               inv.(d .- σ)))
-    negativeRest = mapreduce((dᵢ, inS) -> !inS & (dᵢ < σ), +, d, part.small;
-                             init = 0)
+    # #{i ∈ S̄: dᵢ < σ}, as the count over all i less the count over S.
+    negativeRest = count(<(σ), d) - count(<(σ), part.dS)
     m, p = length(part.S), length(Λhost)
     B = zeros(T, m + p, m + p)
     for i in 1:m
@@ -2342,6 +2404,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
     (; layout, groups, Λhost) = compressed
     (; inverseDiagonal, S, B, equilibration) = system
     m, p = length(S), length(Λhost)
+    rhs = _lessRemainder(rhs, compressed, offsets, workspace)
     X .= inverseDiagonal .* rhs              # (D_S̄ − σ)⁻¹ rhs_S̄, zero on S
     m + p == 0 && return X
     smallRhs = zeros(promote_type(eltype(rhs), eltype(B)), m + p, size(rhs, 2))
@@ -2361,6 +2424,19 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
     end
     m > 0 && (view(X, S, :) .+= _onDeviceOf(rhs, solution[1:m, :]))
     return X
+end
+
+# The right-hand side of the stationarity system (`offsets`): rhs less the
+# linear part of the columns the compression removed (`_reduceGroup`), in
+# workspace storage; rhs itself otherwise.
+function _lessRemainder(rhs::AbstractMatrix, compressed::_Compressed,
+                        offsets::Bool, workspace::Workspace)::AbstractMatrix
+    (offsets && compressed.remainder !== nothing) || return rhs
+    out = _scratch(workspace, :lessRemainder, rhs,
+                   promote_type(eltype(rhs), eltype(compressed.remainder)),
+                   size(rhs)...)
+    out .= rhs .- compressed.remainder
+    return out
 end
 
 # T⁻ᴴX, TX and TᴴX of the factor basis of P − σ = T D_T Tᴴ, into new
@@ -2422,7 +2498,8 @@ function _ShiftedSystems(q::Quadratic{T}, method,
     end
     pairs = _pairEigen(q, workspace)
     onPairs = _groupsOnPairs(q, pairs, workspace)
-    normA, scale = normBound(q), _pointwiseNorm(q)
+    scale = _pointwiseNorm(q)
+    normA = _normBound(q, scale)
     _checkFinite(normA)
     factorizationError = Ref(0.0)
     fixed = nothing
@@ -2494,7 +2571,8 @@ function _shifted(systems::_ShiftedSystems, σ,
     systems.factorizationError[] = max(systems.factorizationError[],
                                        factor.backwardError)
     compressed = _compress(q, method.coreTolerance, factor, systems.normA,
-                           systems.scale, systems.onPairs, workspace)
+                           systems.scale, systems.onPairs, workspace;
+                           bracket = false)
     systems.coreRank[] = length(compressed.Λhost)
     return factor, compressed, zero(σ)
 end

@@ -464,39 +464,54 @@ end
     @test solve(B.to(subsetSumLagrangian(s, 5.0, λ))).status === :singular
 end
 
-@testset "direct methods: a core value the balanced rotation does not \
-          resolve is dropped ($(B.name))" for B in BACKENDS
+@testset "direct methods: a graded core component's small value decides \
+          λ_min ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # A group joining a column of ones to one 5·10⁻¹⁰ as long, with the core
     # of a product family's sides: its balanced core [4 −4.7·10⁻¹⁰;
-    # −4.7·10⁻¹⁰ 0] has the eigenvalue −5.4·10⁻²⁰, beyond what the normwise
-    # eigensolve resolves. It came out as 0, and −1/Λᵢ = ∞ broke every count
-    # (the bracket could not be widened, the solve counted a negative
-    # eigenvalue of a definite A). The term is dropped, moving A by about
-    # 5·10⁻²⁰ (developer notes §6).
+    # −4.7·10⁻¹⁰ 0] has the value −5.4·10⁻²⁰, far below ε times the other.
+    # A normwise eigensolver returned it as 0, and −1/Λᵢ = ∞ broke every
+    # count; dropping it moved λ_min by 5·10⁻²⁰, which at D = 3·10⁻²⁰ I made
+    # an indefinite A definite. It is kept to a few ε of itself, and with it
+    # three such written sides sharing the fixed side, a star of rank two
+    # (developer notes §6). The exact λ_min is that of the stored data.
+    RealT = real(T)
     n = 11
-    short = normalize(randn(Xoshiro(46), n)) .* 4.7e-10
-    for t in (1.0, 1e-4, 1.7e-8)
-        q = B.to(Quadratic(n; D = fill(t, n),
-                           lowRank = LowRank([ones(n) short], zeros(2),
-                                             [1.0 -0.5; -0.5 0.0])))
-        exact = exactEigen(q)[1][1]
+    rng = Xoshiro(46)
+    short = [T.(normalize(randn(rng, n)) .* scale)
+             for scale in (4.7e-10, 1e-9, 3e-10)]
+    pair = [1.0 -0.5; -0.5 0.0]
+    star = [1.0 -0.5 -0.5 -0.5; -0.5 0 0 0; -0.5 0 0 0; -0.5 0 0 0]
+    for (columns, core) in ((hcat(ones(T, n), short[1]), pair),
+                            (hcat(ones(T, n), short...), star)),
+        t in (1.0, 1e-4, 1.7e-8, 1e-12, 1e-19, 3e-20, 1e-20)
+        offsets = zeros(T, size(core, 1))
+        q = B.to(Quadratic{T}(n; D = fill(RealT(t), n),
+                              lowRank = LowRank(columns, offsets, T.(core))))
+        exact = exactly(T) do
+            exactEigen(q)[1][1]
+        end
+        scale = max(abs(exact), t)
         result = definiteCheck(q)
         @test result.status === :converged
-        @test abs(result.λ - exact) <= 10 * eps() * t + 1e-18
-        @test result.bracket[1] > 0 && result.negativeCount == 0
-        @test solve(q).status === :converged
-        @test definiteCheck(q; method = InertiaCount()).status === :definite
+        @test abs(result.λ - exact) <= 10 * ε(T) * scale
+        lo, hi = result.bracket
+        @test lo - 2 * ε(T) * scale <= exact <= hi + 2 * ε(T) * scale
+        @test result.negativeCount == (exact < 0) &&
+              result.coreRank == 2
+        @test solve(q).status === (exact > 0 ? :converged : :notConcave)
+        @test definiteCheck(q; method = InertiaCount(T)).status ===
+              (exact > 0 ? :definite : :notConcave)
     end
 end
 
 @testset "direct definiteCheck: inverse iteration beyond the bracket's \
           scale ($(B.name))" for B in BACKENDS
-    # Three product families' sides whose written sides are zero, next to
-    # D = 4·10⁻¹⁹ I: A = D, but in the bordered system the rows of each
-    # pair coincide within ~10⁻²² of the bracket, all that the ladder of
-    # shifts scaled by d_max reaches, and every shifted system was singular.
-    # The ladder goes on from ε‖A‖ (developer notes §6). The counts of this
-    # structure are an open finding (§9), so λ is checked normwise only.
+    # The ladder of shifts below the bracket, scaled by d_max, goes on from
+    # ε‖A‖ (developer notes §6). It was reached by three product families'
+    # sides whose written sides are zero, next to D = 4·10⁻¹⁹ I, before the
+    # compression removed such columns: in the bordered system the rows of
+    # each pair coincided within ~10⁻²² of the bracket, and every shifted
+    # system was singular. Now A = D is found exactly.
     n = 10
     a = normalize(randn(Xoshiro(3), n))
     U = [-ones(n) zeros(n) a -a zeros(n) zeros(n)]
@@ -505,8 +520,8 @@ end
     q = B.to(Quadratic(n; D = fill(4e-19, n),
                        lowRank = LowRank(U, [7.5, 0, 0.6, 1.1, 0, 0], core)))
     result = definiteCheck(q)
-    @test result.status === :converged
-    @test abs(result.λ - 4e-19) <= 1e3 * eps() * normBound(q)
+    @test result.status === :converged && result.coreRank == 0
+    @test result.λ == 4e-19 && result.negativeCount == 0
     @test result.residual <= 1e3 * eps()
     @test norm(Array(result.w)) ≈ 1 rtol = 10 * eps()
 end
