@@ -943,6 +943,13 @@ end
         fresh = B.to(zeros(T, n, m * (1 + K)))
         @test solve!(fresh, L, 2, G).status === :converged
         @test isapprox(Array(fresh), Array(Z); rtol = 1e4 * eps(RealT))
+        # One right-hand side, as vectors: the column's solution.
+        z = B.to(zeros(T, n))
+        single = solve!(z, L, 1, G[:, 1])
+        @test single.x === z && single.status === :converged
+        @test single.products == 1
+        @test isapprox(Array(z), Array(Z)[:, 1]; rtol = 1e4 * eps(RealT))
+        @test_throws DimensionMismatch solve!(z, L, 1, G[1:end-1, 1])
         @test_throws DimensionMismatch solve!(Z, L, 1, G[:, 1:end-1])
         @test_throws DimensionMismatch solve!(Z, L, 1, G[1:end-1, :])
         @test_throws ArgumentError solve!(G, L, 1, G)

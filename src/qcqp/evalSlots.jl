@@ -150,9 +150,9 @@ end
     solve!(Z, L, evalSlot, G; workspace = 1, method = L.solveMethod)
 
 Solve A_λ Z = G at an evaluation slot, for right-hand sides of the caller's
-(`G` and `Z` n × N, on the Lagrangian's device): the Hessian's columns of
-[`hessianColumns!`](@ref), for instance, whose solves are the moment
-factor's derivatives in the multipliers.
+(`G` and `Z` n × N, or vectors for one right-hand side, on the Lagrangian's
+device): the Hessian's columns of [`hessianColumns!`](@ref), for instance,
+whose solves are the moment factor's derivatives in the multipliers.
 
 A direct method on a quadratic without rule parts solves with the slot's
 setup, the one its own solve kept when there is one (then nothing is
@@ -200,6 +200,15 @@ function solve!(Z::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer,
                        setup.factor === nothing ? 0.0 :
                                                   setup.factor.backwardError,
                        nothing)
+end
+
+# One right-hand side, as vectors: the same solve on n × 1 views.
+function solve!(z::AbstractVector, L::Lagrangian, evalSlot::Integer,
+                g::AbstractVector; options...)::SolveResult
+    r = solve!(reshape(z, :, 1), L, evalSlot, reshape(g, :, 1); options...)
+    return SolveResult(z, r.status, r.residual, r.iterations, r.products,
+                       r.direction, r.negativeCount, r.factorizationError,
+                       r.coreRank)
 end
 
 """
