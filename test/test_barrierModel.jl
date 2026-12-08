@@ -97,9 +97,15 @@ end
 # step backtracks; once the line search ends, the barrier model updates at
 # the last trial past the wall, deciding and solving again at the current
 # point (accepted or not). A wall the barrier saw already (`covered`) changes
-# nothing: the step overshot. Returns the slot of the last point accepted
-# and the number of updates that added sources.
-function newtonInner!(L, k; iterations = 60, tolerance = 1e-10)
+# nothing: the step overshot. The sufficient-decrease test allows the
+# rounding of the two values it compares, `valueRounding` of the dual:
+# without it the search stalls where a step's decrease falls under one ulp
+# of the dual, at a gradient of about its square root (2.5 × 10⁻⁶ in point
+# errors on the Max-Cut loop below, or 10⁻¹⁰, by the last bits). Returns the
+# slot of the last point accepted and the number of updates that added
+# sources.
+function newtonInner!(L, k; iterations = 60, tolerance = 1e-10,
+                      valueRounding = 4 * eps())
     m2 = length(multipliers(L, k))
     updates = 0
     for _ in 1:iterations
@@ -125,7 +131,8 @@ function newtonInner!(L, k; iterations = 60, tolerance = 1e-10)
                 continue
             end
             if certificates(L, trial).penalizedDual <=
-               c.penalizedDual + 1e-4 * α * dot(g, step)
+               c.penalizedDual + 1e-4 * α * dot(g, step) +
+               valueRounding * abs(c.penalizedDual)
                 accepted = true
                 break
             end
