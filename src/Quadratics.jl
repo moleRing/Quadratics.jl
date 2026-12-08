@@ -134,9 +134,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public TwoPathDavidson, ShiftInvertDavidson
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
-# The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + ν_f Q_f) of an
-# objective and constraint families, each with one or more representatives
-# (its instances) and one compressed constraint.
+# The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
+# of an objective and constraint families, each with one or more
+# representatives (its instances) and one or more compressed constraints (its
+# stores).
 #   the families and the built-in structures              src/qcqp/families.jl
 #   the type, its accessors, the operations on its shared state, and embedding
 #   it into a larger layout (embed, above)                src/qcqp/lagrangian.jl
@@ -150,7 +151,8 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public updateRepresentative!, compress!, addWallSource!,
                removeWallSource!, setWallMagnitudes!, accept!
 @compat public setMultipliers!, assemble!, certificates, DualCertificates,
-               gradient!, errors!, hessian!, hessianTimes!, HessianReport
+               gradient!, errors!, hessian!, hessianTimes!, HessianReport,
+               hessianColumns!, directionQuadratic!
 #   the wall sources recombined without a solve, their Grams and Ritz pairs,
 #   and the fields' cross pairings with the underlying constraints
 #                                                         src/qcqp/walls.jl

@@ -5,30 +5,33 @@
 #
 # With the objective q₀ and F constraint families, each with m_f
 # representatives R_{f,1}, …, R_{f,m_f} (its instances; one by default) and
-# one compressed constraint Q_f,
+# s_f compressed constraints Q_{f,1}, …, Q_{f,s_f} (its stores; one by
+# default),
 #
-#     L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + ν_f Q_f),
+#     L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j}),
 #
 # in the maximization convention: constraints are q(x) ≥ 0 or q(x) = 0, the
 # primal is maximized and the dual minimized. q₀ has weight one and is never
 # folded or rescaled, so its offset form stays exact (developer notes §2).
-# Every instance of a family folds into the family's one Q_f; distinct
-# families never share one (developer notes §10, "Instances").
+# A family's instances fold into its stores, each fold into one store;
+# distinct families never share one (developer notes §10, "Instances and
+# stores").
 #
 # The type holds the storage and the operations; the policy (which multipliers
 # to try, when to check definiteness, when to fold, which representatives to
 # choose) belongs to the dual programs. The types are in src/types.jl.
 
 """
-    Lagrangian(objective, families; multipliers, instances = 1,
+    Lagrangian(objective, families; multipliers, instances = 1, stores = 1,
                evalSlots = 2, workspaces = 1, wallCapacity = 0,
                solveMethod = DirectSolve(T; statusCounts = false),
                eigenMethod = DirectEigen(T), barrier = nothing)
 
-The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + ν_f Q_f) of the
-objective q₀ and the [`ConstraintFamily`](@ref)s `families` (a vector or a
-tuple of them, or a single family), with storage for assembling, solving and
-checking it at several multiplier points at once (developer notes §10).
+The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
+of the objective q₀ and the [`ConstraintFamily`](@ref)s `families` (a vector
+or a tuple of them, or a single family), with storage for assembling,
+solving and checking it at several multiplier points at once (developer
+notes §10).
 
 - **Layout, precision, device.** The layout is the objective's and T its
   element type; every array lives on the objective's device (the families are
@@ -38,24 +41,30 @@ checking it at several multiplier points at once (developer notes §10).
   data to real(T); a caller's own functions keep theirs), and placed by its
   `into`; the family terms stay on their own blocks. The multipliers are
   converted to real(T).
-- **Instances.** Family f has m_f representatives R_{f,1}, …, R_{f,m_f},
-  its instances, each of the family's structure with a multiplier λ_{f,i} of
-  its own, and all of them fold into the family's one compressed constraint
-  Q_f ([`compress!`](@ref)). `instances` gives m_f: one number for every
-  family that is not a scalar constraint, or one per family (a scalar
-  constraint has one). The first instance is the family's representative;
-  the others start as copies of it, inactive until
-  [`updateRepresentative!`](@ref) writes them. An evaluation slot holds one
-  term per family whatever m_f, so instances add no rank to its quadratic.
-- **Multipliers.** The layout is fixed: M + F entries with M = Σ_f m_f, the
-  λ_{f,i} family by family and instance by instance, then ν₁, …, ν_F (see
-  [`multipliers`](@ref) and [`multiplierIndices`](@ref)); with one instance
-  per family that is λ₁, …, λ_F, ν₁, …, ν_F. `multipliers` holds the F
-  initial λ_{f,1}, a dual-feasible start that the caller provides; every
-  other multiplier starts at zero. An instance's λ_{f,i} is inactive until
-  its representative is written, and a compressed multiplier ν_f until its
-  family's first fold (always, for a scalar constraint): zero in gradients
-  and Hessians, and left out by [`activeMultipliers`](@ref).
+- **Instances and stores.** Family f has m_f representatives R_{f,1}, …,
+  R_{f,m_f}, its instances, and s_f compressed constraints Q_{f,1}, …,
+  Q_{f,s_f}, its stores, each of the family's structure with a multiplier of
+  its own, λ_{f,i} and ν_{f,j}. An instance folds into one store at a time,
+  by default instance i into store ((i − 1) mod s_f) + 1
+  ([`compress!`](@ref)): with one store every instance feeds it, with
+  m_f stores each instance has its own. `instances` and `stores` give m_f and
+  s_f: one number for every family that is not a scalar constraint, or one
+  per family (a scalar constraint has one of each, and its store is never
+  active). The first instance is the family's representative; the others
+  start as copies of it, inactive until [`updateRepresentative!`](@ref)
+  writes them, and the stores as copies of it, inactive until their first
+  fold. An evaluation slot holds one term per family whatever m_f and s_f,
+  so instances and stores add no rank to its quadratic.
+- **Multipliers.** The layout is fixed: M + M_ν entries with M = Σ_f m_f and
+  M_ν = Σ_f s_f, the λ_{f,i} family by family and instance by instance, then
+  the ν_{f,j} family by family and store by store (see [`multipliers`](@ref)
+  and [`multiplierIndices`](@ref)); with one instance and one store per
+  family that is λ₁, …, λ_F, ν₁, …, ν_F. `multipliers` holds the F initial
+  λ_{f,1}, a dual-feasible start that the caller provides; every other
+  multiplier starts at zero. An instance's λ_{f,i} is inactive until its
+  representative is written, and a store's ν_{f,j} until its first fold
+  (always, for a scalar constraint): zero in gradients and Hessians, and left
+  out by [`activeMultipliers`](@ref).
 - **Evaluation slots.** `evalSlots` identical evaluation slots hold the
   multipliers, their copies of the families' structures, the assembled
   quadratic with the plan of its sum (built once: updates and folds change
@@ -94,6 +103,7 @@ representatives, inactive, and there are no wall sources.
 function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                     multipliers::AbstractVector{<:Real},
                     instances::Union{Integer, AbstractVector{<:Integer}} = 1,
+                    stores::Union{Integer, AbstractVector{<:Integer}} = 1,
                     evalSlots::Integer = 2, workspaces::Integer = 1,
                     wallCapacity::Integer = 0,
                     solveMethod::SolveMethod =
@@ -111,7 +121,8 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
         "(one λ_f each)"))
     all(isfinite, multipliers) || throw(ArgumentError(
         "the multipliers must be finite"))
-    counts = _instanceCounts(instances, families)
+    counts = _familyCounts(instances, families, "instance")
+    storeCounts = _familyCounts(stores, families, "store")
     evalSlots >= 1 || throw(ArgumentError(
         "a Lagrangian needs at least one evaluation slot"))
     workspaces >= 1 || throw(ArgumentError(
@@ -124,8 +135,8 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
         "the objective holds no arrays, so it fixes no device"))
 
     # The families on the objective's device, their representatives in T, the
-    # placements checked, and the further instances and the compressed
-    # constraints as copies.
+    # placements checked, and the further instances and the stores as
+    # copies.
     families = ConstraintFamily[_familyOnDeviceOf(like, family)
                                 for family in families]
     into = Vector{Int}[]
@@ -149,11 +160,14 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     representatives = Quadratic[i == 1 ? firsts[f] : copy(firsts[f])
                                 for f in 1:F for i in 1:counts[f]]
     written = Bool[i == 1 for f in 1:F for i in 1:counts[f]]
-    compressed = _structureCopies(families, firsts)
+    storeOffsets = cumsum(storeCounts) .- storeCounts
+    compressed = Union{Nothing, Quadratic}[
+        _isScalar(families[f]) ? nothing : copy(firsts[f])
+        for f in 1:F for _ in 1:storeCounts[f]]
     q₀ = copy(objective)                           # owned, and never rescaled
 
     # λ_{f,1} from `multipliers`; every other multiplier zero.
-    start = zeros(RealT, sum(counts) + F)
+    start = zeros(RealT, sum(counts) + sum(storeCounts))
     start[offsets .+ 1] .= multipliers
     evalSlotList = [_newEvalSlot(q₀, families, firsts, into, layout,
                                  copy(start), wallCapacity, like)
@@ -161,9 +175,10 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     Ŵ = fill!(similar(like, T, objective.n, wallCapacity), 0)
     L = Lagrangian{T, RealT, typeof(q₀), eltype(evalSlotList), typeof(Ŵ),
                    typeof(solveMethod), typeof(eigenMethod)}(
-        q₀, families, counts, offsets, representatives, written, compressed,
-        falses(F), into,
+        q₀, families, counts, offsets, representatives, written, storeCounts,
+        storeOffsets, compressed, falses(length(compressed)), into,
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
+        Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces], Ŵ,
         RealT[], solveMethod, eigenMethod, 0, nothing)
     barrier === nothing || setBarrier!(L, barrier)
@@ -179,9 +194,11 @@ Lagrangian(objective::Quadratic, families::Tuple; options...)::Lagrangian =
 function Base.show(io::IO, L::Lagrangian{T})::Nothing where {T}
     F, slots, workspaces =
         length(L.families), length(L.evalSlots), length(L.workspaces)
-    M = length(L.representatives)
+    M, Mν = length(L.representatives), length(L.compressed)
     print(io, "Lagrangian{", T, "}(n = ", L.objective.n, ", ", F, " famil",
           F == 1 ? "y" : "ies", M == F ? "" : " with $M representatives",
+          Mν == F ? "" : (M == F ? " with " : " and ") *
+                         "$Mν compressed constraints",
           ", ", slots, " evaluation slot",
           slots == 1 ? "" : "s", ", ", workspaces, " workspace",
           workspaces == 1 ? "" : "s", ", ", length(L.μ), " of ",
@@ -262,9 +279,10 @@ end
 """
     multipliers(L, evalSlot)
 
-A copy of the evaluation slot's multipliers, M + F entries: the λ_{f,i}
-family by family and instance by instance (M = Σ_f m_f of them), then
-ν₁, …, ν_F. With one instance per family that is λ₁, …, λ_F, ν₁, …, ν_F;
+A copy of the evaluation slot's multipliers, M + M_ν entries: the λ_{f,i}
+family by family and instance by instance (M = Σ_f m_f of them), then the
+ν_{f,j} family by family and store by store (M_ν = Σ_f s_f of them). With one
+instance and one store per family that is λ₁, …, λ_F, ν₁, …, ν_F;
 [`multiplierIndices`](@ref) gives a family's positions.
 """
 multipliers(L::Lagrangian, evalSlot::Integer)::Vector =
@@ -274,13 +292,14 @@ multipliers(L::Lagrangian, evalSlot::Integer)::Vector =
     multiplierIndices(L, f)
 
 Where family f's multipliers are in the layout of [`multipliers`](@ref): the
-named tuple `(λ, ν)` of the range of its instances' λ_{f,1}, …, λ_{f,m_f}
-and the index of its compressed multiplier ν_f.
+named tuple `(λ, ν)` of the ranges of its instances' λ_{f,1}, …, λ_{f,m_f}
+and of its stores' ν_{f,1}, …, ν_{f,s_f}.
 """
 function multiplierIndices(L::Lagrangian, f::Integer)::NamedTuple
     _family(L, f)
+    p = length(L.representatives) + L.storeOffsets[f]
     return (; λ = L.offsets[f]+1:L.offsets[f]+L.instances[f],
-            ν = length(L.representatives) + f)
+            ν = p+1:p+L.stores[f])
 end
 
 """
@@ -288,9 +307,9 @@ end
 
 The mask of the active multipliers, in the layout of [`multipliers`](@ref):
 λ_{f,i} once instance i of family f holds a representative (the first always
-does; the others from their first [`updateRepresentative!`](@ref)), and ν_f
-once family f has been folded ([`compress!`](@ref)); a scalar constraint's
-ν_f never is.
+does; the others from their first [`updateRepresentative!`](@ref)), and
+ν_{f,j} once store j of family f has been folded into ([`compress!`](@ref));
+a scalar constraint's ν never is.
 """
 activeMultipliers(L::Lagrangian)::Vector{Bool} = vcat(L.written, L.folded)
 
@@ -298,13 +317,15 @@ activeMultipliers(L::Lagrangian)::Vector{Bool} = vcat(L.written, L.folded)
     labels(L)
 
 The label of every multiplier, in the layout of [`multipliers`](@ref): each
-family's `:equality` or `:inequality`, shared by its λ_{f,i} and ν_f. An
+family's `:equality` or `:inequality`, shared by its λ_{f,i} and ν_{f,j}. An
 inequality multiplier must be nonnegative for D(λ) to be a bound.
 """
 function labels(L::Lagrangian)::Vector{Symbol}
     familyLabels = [family.label for family in L.families]
     return vcat([familyLabels[f] for f in eachindex(L.families)
-                 for _ in 1:L.instances[f]], familyLabels)
+                 for _ in 1:L.instances[f]],
+                [familyLabels[f] for f in eachindex(L.families)
+                 for _ in 1:L.stores[f]])
 end
 
 """
@@ -392,35 +413,40 @@ end
     compress!(L; families = 1:F)
     compress!(L; instances)
 
-Fold into their compressed constraints, at the current evaluation slot's
-multipliers, every instance of the selected families, or the instances
-listed: `instances` holds pairs `f => i` (or `f => [i, j, …]`), instance i
-of family f, and takes the place of `families`. For each family,
+Fold instances into their family's stores, at the current evaluation slot's
+multipliers: every instance of the selected families, each into its default
+store (instance i of family f into store ((i − 1) mod s_f) + 1: with one
+store, all into it; with one store per instance, each into its own), or the
+instances listed. `instances` takes the place of `families` and holds pairs
+`f => i`, instance i of family f into its default store, `f => (i => j)`,
+into store j, or `f => […]` with several of either. For each store j that
+receives instances,
 
-    Q_f ← ν_f Q_f + Σᵢ λ_{f,i} R_{f,i}   over the instances i folded,
+    Q_{f,j} ← ν_{f,j} Q_{f,j} + Σᵢ λ_{f,i} R_{f,i}   over the instances i,
 
-by the family's combine rule, one instance after the other, then ν_f ← 1 and
-those λ_{f,i} ← 0, so the dual value is unchanged (to rounding) and Q_f is
-active from its first fold. The instances not folded keep their multipliers:
-several instances feed one Q_f, each folded when its representative is about
-to be written again. Scalar constraints are skipped, and so are families
-whose folded λ_{f,i} are all zero and whose Q_f is inactive. Then, as for
-[`updateRepresentative!`](@ref), the current multipliers are copied into the
-other evaluation slots and every evaluation slot goes back to `:multipliers`
-and `:unverified`; the plans and the evaluation slots' quadratics keep their
-structure. Serial.
+by the family's combine rule, one instance after the other, then ν_{f,j} ← 1
+and those λ_{f,i} ← 0, so the dual value is unchanged (to rounding) and
+Q_{f,j} is active from its first fold. The instances not folded and the
+stores that receive none keep their multipliers: a dual program folds an
+instance when its representative is about to be written again. Scalar
+constraints are skipped, and so are stores that are inactive and receive
+only zero λ_{f,i}. Then, as for [`updateRepresentative!`](@ref), the current
+multipliers are copied into the other evaluation slots and every evaluation
+slot goes back to `:multipliers` and `:unverified`; the plans and the
+evaluation slots' quadratics keep their structure. Serial.
 """
 function compress!(L::Lagrangian; families = nothing,
                    instances = nothing)::Lagrangian
     M = length(L.representatives)
     m = _evalSlot(L, L.current).multipliers
-    for (f, chosen) in _foldSelection(L, families, instances)
+    for (f, j, chosen) in _foldSelection(L, families, instances)
         family = L.families[f]
         _isScalar(family) && continue
-        o = L.offsets[f]
-        (all(i -> iszero(m[o+i]), chosen) && !L.folded[f]) && continue
-        Q, ν = L.compressed[f], m[M+f]
-        # ν_f Q_f enters with the first instance; the others add to Q_f.
+        o, k = L.offsets[f], L.storeOffsets[f] + j
+        (all(i -> iszero(m[o+i]), chosen) && !L.folded[k]) && continue
+        Q, ν = L.compressed[k], m[M+k]
+        # ν_{f,j} Q_{f,j} enters with the first instance; the others add to
+        # the store.
         scaled = false
         for i in chosen
             λ = m[o+i]
@@ -430,8 +456,8 @@ function compress!(L::Lagrangian; families = nothing,
             scaled = true
             m[o+i] = 0
         end
-        m[M+f] = 1
-        L.folded[f] = true
+        m[M+k] = 1
+        L.folded[k] = true
     end
     _resetEvalSlots!(L)
     return L
@@ -526,8 +552,8 @@ end
 
 """
     embed(L, blockSizes, into; objective, families = [], multipliers = [],
-          instances = 1, evalSlots = all, wallSources = all, wallCapacity,
-          workspaces, solveMethod, eigenMethod, barrier)
+          instances = 1, stores = 1, evalSlots = all, wallSources = all,
+          wallCapacity, workspaces, solveMethod, eigenMethod, barrier)
 
 The Lagrangian `L` in a larger layout, as when new moments enter as auxiliary
 variables: block k of L becomes block `into[k]` of the layout `blockSizes`, as
@@ -536,7 +562,7 @@ for a quadratic ([`embed`](@ref)`(q, blockSizes, into)`). Carried over:
 - the objective, placed; or `objective`, a quadratic on the new layout, in
   its stead;
 - every family, its placement mapped through `into`, with its instances'
-  current representatives, its compressed constraint and its fold;
+  current representatives, its stores and their folds;
 - the multipliers of the evaluation slots `evalSlots`, indices of L's in the
   order of the new evaluation slots (repeats allowed, so one slot can seed
   several); L's current evaluation slot stays current when it is among them;
@@ -550,9 +576,9 @@ for a quadratic ([`embed`](@ref)`(q, blockSizes, into)`). Carried over:
   which adopts the carried sources), unless `barrier` is given.
 
 `families` are added after L's, placed by their own `into` on the new layout,
-with `instances` instances each (as for [`Lagrangian`](@ref)) and
-`multipliers` their λ_{f,1} in every evaluation slot (their other multipliers
-inactive).
+with `instances` instances and `stores` stores each (as for
+[`Lagrangian`](@ref)) and `multipliers` their λ_{f,1} in every evaluation
+slot (their other multipliers inactive).
 The new evaluation slots start at their multipliers (stage `:multipliers`,
 label `:unverified`): the quadratic is new, so nothing is assembled, solved
 or checked, and the fields of the wall sources come with the first solve.
@@ -564,6 +590,7 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                families::AbstractVector = ConstraintFamily[],
                multipliers::AbstractVector{<:Real} = RealT[],
                instances::Union{Integer, AbstractVector{<:Integer}} = 1,
+               stores::Union{Integer, AbstractVector{<:Integer}} = 1,
                evalSlots::AbstractVector{<:Integer} = eachindex(L.evalSlots),
                wallSources::AbstractVector{<:Integer} = eachindex(L.μ),
                wallCapacity::Integer = max(size(L.Ŵ, 2), length(wallSources)),
@@ -606,32 +633,36 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                                 family.fixedColumns, family.crossPairings!)
                for (f, family) in enumerate(L.families)]
     λ = RealT.(multipliers)
-    M = length(L.representatives)
+    M, Mν = length(L.representatives), length(L.compressed)
     seed = L.evalSlots[first(evalSlots)].multipliers
     E = Lagrangian(objective, vcat(carried, collect(families));
                    multipliers = vcat(seed[L.offsets .+ 1], λ),
                    instances = vcat(L.instances,
-                                    _instanceCounts(instances, families)),
+                                    _familyCounts(instances, families,
+                                                  "instance")),
+                   stores = vcat(L.stores,
+                                 _familyCounts(stores, families, "store")),
                    evalSlots = length(evalSlots), workspaces, wallCapacity,
                    solveMethod, eigenMethod)
-    # The other instances and the folds, before the multipliers that use
-    # them.
+    # The other instances, the stores and their folds, before the
+    # multipliers that use them; L's families come first in E, at the same
+    # positions.
     for f in 1:F, i in 2:L.instances[f]
         j = L.offsets[f] + i
         E.representatives[j] = copy(L.representatives[j])
         E.written[j] = L.written[j]
     end
-    for f in 1:F
-        L.compressed[f] === nothing || (E.compressed[f] = copy(L.compressed[f]))
-        E.folded[f] = L.folded[f]
+    for k in 1:Mν
+        L.compressed[k] === nothing || (E.compressed[k] = copy(L.compressed[k]))
+        E.folded[k] = L.folded[k]
     end
     # The new families' λ_{g,1} at their places among the new multipliers.
     added = zeros(RealT, length(E.representatives) - M)
     added[E.offsets[F+1:end] .- M .+ 1] .= λ
     for (j, k) in enumerate(evalSlots)
         m = L.evalSlots[k].multipliers
-        setMultipliers!(E, j, vcat(m[1:M], added, m[M+1:M+F],
-                                   zeros(RealT, Fnew)))
+        setMultipliers!(E, j, vcat(m[1:M], added, m[M+1:M+Mν],
+                                   zeros(RealT, length(E.compressed) - Mν)))
     end
     E.current = something(findfirst(==(L.current), evalSlots), 1)
     # The unit directions, padded, not renormalized.
@@ -663,7 +694,7 @@ function _family(L::Lagrangian, f::Integer)::ConstraintFamily
 end
 
 # The representative of family f's first instance: the family's own, whose
-# structure every instance, the compressed constraint and the copies share.
+# structure every instance, the stores and the copies share.
 _representative(L::Lagrangian, f::Integer)::Quadratic =
     L.representatives[L.offsets[f]+1]
 
@@ -676,52 +707,79 @@ function _instanceIndex(L::Lagrangian, f::Integer, i::Integer)::Int
     return L.offsets[f] + i
 end
 
-# m_f for every family, from the option `instances`: one number for every
-# family that is not a scalar constraint, or one per family; a scalar
-# constraint has one instance.
-function _instanceCounts(instances::Integer, families)::Vector{Int}
-    instances >= 1 || throw(ArgumentError(
-        "a family has at least one instance; got instances = $instances"))
-    return Int[_isScalar(family) ? 1 : instances for family in families]
+# Where store j of family f is among the compressed constraints (its ν is M
+# places further among the multipliers).
+function _storeIndex(L::Lagrangian, f::Integer, j::Integer)::Int
+    1 <= j <= L.stores[f] || throw(ArgumentError(
+        "family $f has $(L.stores[f]) store" *
+        "$(L.stores[f] == 1 ? "" : "s"); got store $j"))
+    return L.storeOffsets[f] + j
 end
 
-function _instanceCounts(instances::AbstractVector{<:Integer},
-                         families)::Vector{Int}
-    length(instances) == length(families) || throw(DimensionMismatch(
-        "instances holds $(length(instances)) counts for " *
+# The store that instance i of family f folds into unless compress! is told
+# otherwise: ((i − 1) mod s_f) + 1, all into one with one store, each into
+# its own with one per instance.
+_defaultStore(L::Lagrangian, f::Integer, i::Integer)::Int =
+    mod1(i, L.stores[f])
+
+# m_f or s_f for every family, from the option `instances` or `stores`
+# (`name` says which): one number for every family that is not a scalar
+# constraint, or one per family; a scalar constraint has one of each.
+function _familyCounts(counts::Integer, families, name::String)::Vector{Int}
+    counts >= 1 || throw(ArgumentError(
+        "a family has at least one $name; got $(name)s = $counts"))
+    return Int[_isScalar(family) ? 1 : counts for family in families]
+end
+
+function _familyCounts(counts::AbstractVector{<:Integer}, families,
+                       name::String)::Vector{Int}
+    length(counts) == length(families) || throw(DimensionMismatch(
+        "$(name)s holds $(length(counts)) counts for " *
         "$(length(families)) families"))
     for (f, family) in enumerate(families)
-        instances[f] >= 1 || throw(ArgumentError(
-            "family $f has at least one instance; got $(instances[f])"))
-        _isScalar(family) && instances[f] != 1 && throw(ArgumentError(
-            "family $f is a scalar constraint, which has one instance; got " *
-            "$(instances[f])"))
+        counts[f] >= 1 || throw(ArgumentError(
+            "family $f has at least one $name; got $(counts[f])"))
+        _isScalar(family) && counts[f] != 1 && throw(ArgumentError(
+            "family $f is a scalar constraint, which has one $name; got " *
+            "$(counts[f])"))
     end
-    return collect(Int, instances)
+    return collect(Int, counts)
 end
 
-# What compress! folds: (family, its instances to fold) in order. Every
-# instance of `families` (all of them by default), or the pairs of
-# `instances`, f => i or f => several, gathered by family.
+# What compress! folds: (family, store, the instances it receives) in order.
+# Every instance of `families` (all of them by default) into its default
+# store, store by store; or the entries of `instances`, f => i, f => (i => j)
+# or f => several of either, gathered by family and store in the order they
+# first appear. An instance folds at most once per call.
 function _foldSelection(L::Lagrangian, families,
-                        instances)::Vector{Pair{Int, Vector{Int}}}
+                        instances)::Vector{Tuple{Int, Int, Vector{Int}}}
     if instances === nothing
         chosen = families === nothing ? eachindex(L.families) : families
         foreach(f -> _family(L, f), chosen)
-        return [Int(f) => collect(1:L.instances[f]) for f in chosen]
+        return [(Int(f), j, [i for i in 1:L.instances[f]
+                             if _defaultStore(L, f, i) == j])
+                for f in chosen for j in 1:min(L.stores[f], L.instances[f])]
     end
     families === nothing || throw(ArgumentError(
         "compress! takes families or instances, not both"))
-    selection = Pair{Int, Vector{Int}}[]
+    selection = Tuple{Int, Int, Vector{Int}}[]
+    seen = Set{Tuple{Int, Int}}()
     for (f, which) in instances
         _family(L, f)
-        foreach(i -> _instanceIndex(L, f, i), which)
-        k = findfirst(entry -> first(entry) == f, selection)
-        k === nothing ? push!(selection, Int(f) => Int[which...]) :
-                        append!(last(selection[k]), which)
+        for entry in (which isa Union{Integer, Pair} ? (which,) : which)
+            i, j = entry isa Pair ? (first(entry), last(entry)) :
+                                    (entry, _defaultStore(L, f, entry))
+            _instanceIndex(L, f, i)
+            _storeIndex(L, f, j)
+            (Int(f), Int(i)) in seen && throw(ArgumentError(
+                "compress! folds an instance once; got instances = " *
+                "$instances"))
+            push!(seen, (Int(f), Int(i)))
+            k = findfirst(e -> e[1] == f && e[2] == j, selection)
+            k === nothing ? push!(selection, (Int(f), Int(j), [Int(i)])) :
+                            push!(selection[k][3], Int(i))
+        end
     end
-    all(entry -> allunique(last(entry)), selection) || throw(ArgumentError(
-        "compress! folds an instance once; got instances = $instances"))
     return selection
 end
 
