@@ -1150,7 +1150,7 @@ warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 | exception | when | what to do |
 |---|---|---|
 | `DimensionMismatch` | an argument's size does not match the quadratic (`x` of length $n$, `Y` with $n$ rows), or a placed block's size its target's | check the layout (`blockRange`) |
-| `ArgumentError` | an invalid option or argument: negative tolerances, outputs that alias inputs, a support beyond the blocks, an inactive $\nu_{f}\neq 0$, too many wall sources, a non-finite quadratic in the direct methods | the message names it |
+| `ArgumentError` | an invalid option or argument: negative tolerances, outputs that alias inputs, a support beyond the blocks, an inactive multiplier that is not zero, too many wall sources, a non-finite quadratic in the direct methods | the message names it |
 | `RuleUndefinedError` | an operation on a quadratic with a `:rule` label but no rule term for it (§4.3) | give the rule as `rules = RuleTerm(…)`, or couple other blocks to its ports |
 | `RuleCouplingError` | the parts of a quadratic with rule parts do not compose for the direct methods (§7.2) | change the couplings, or use products-only methods |
 | `RuleUnsupportedError` | a method needs what a rule does not provide: counts without a factorization, `traceInner` with rules (§7.3) | the message names the route that works |

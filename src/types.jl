@@ -1755,10 +1755,10 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     solves::Int                          # solves so far: which fields it holds
 end
 
-# What a workspace keeps for hessianTimes!: copies of the families'
-# structures and a quadratic of the evaluation slots' structure, into which
-# Q(v) = Σⱼ vⱼqⱼ is assembled. directionQuadratic! keeps one of the same
-# shape whose sum leaves the objective out.
+# What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:
+# copies of the families' structures and a quadratic of the evaluation
+# slots' structure without the objective, into which the sum is assembled.
+# hessianTimes! keeps one and directionQuadratic! another, which it returns.
 struct _WorkspaceScratch{Q<:Quadratic}
     copies::Vector{Union{Nothing, Quadratic}}
     quadratic::Q

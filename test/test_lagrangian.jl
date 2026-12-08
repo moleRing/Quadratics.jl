@@ -889,6 +889,10 @@ end
             B.to(zeros(T, n, 1 + K)), L, 1; multipliers = inactive[1:1])
         @test_throws DimensionMismatch hessianColumns!(
             B.to(zeros(T, n, m * (1 + K) + 1)), L, 1)
+        # A real G cannot hold complex columns (it failed with an
+        # InexactError from the first product).
+        T <: Complex && @test_throws ArgumentError hessianColumns!(
+            B.to(zeros(real(T), n, m * (1 + K))), L, 1)
         setMultipliers!(L, 1, multipliers(L, 1))
         @test_throws StaleEvalSlotError hessianColumns!(
             B.to(zeros(T, n, m * (1 + K))), L, 1)
@@ -942,10 +946,59 @@ end
         # zero, and the workspace's quadratic is reused.
         @test directionQuadratic!(L, zero(d)) === Q
         @test iszero(Array(applyA(Q, B.to(V))))
+        # The weights are taken in the Lagrangian's precision, whatever
+        # their type: the same quadratic, bit for bit.
+        whole = round.(4 .* d)
+        byPrecision = homogeneousMatrix(adapt(Array,
+                                              directionQuadratic!(L, whole)))
+        for other in (Int.(whole), big.(whole), Float32.(whole))
+            @test homogeneousMatrix(adapt(Array, directionQuadratic!(
+                L, other))) == byPrecision
+        end
+        # hessianTimes! sums its Q(v) by the same code into storage of its
+        # own, of the same structure: the quadratic returned outlives it.
+        solve!(L, 1)
+        layout = length(d)
+        hessianTimes!(zeros(RealT, layout), L, 1, d)
+        @test homogeneousMatrix(adapt(Array, Q)) == byPrecision
+        own = L.scratch[1].quadratic
+        @test own !== Q
+        @test homogeneousMatrix(adapt(Array, own)) ≈
+              directionByTerm(L, d) rtol = 1e3 * eps(RealT)
+        @test Quadratics._rank(own.lowRank) == Quadratics._rank(Q.lowRank)
         @test_throws DimensionMismatch directionQuadratic!(L, d[1:end-1])
         @test_throws ArgumentError directionQuadratic!(L, fill(RealT(NaN),
                                                                length(d)))
     end
+end
+
+@testset "the Hessian's product leaves the objective out of its sum" begin
+    # An objective stored by its eigendecomposition, an n × n factor, with
+    # one diagonal family. Q(v) holds the family's parts alone: no factor
+    # group (the slots' structure with the objective at weight zero kept
+    # the n × n factor, its products and an n × n array per sum), and the
+    # product is the Hessian's.
+    rng = Xoshiro(340)
+    n = 12
+    W = randn(rng, n, n)
+    λ, V = eigen(Symmetric(W + W'))
+    objective = Quadratic(n; lowRank = LowRank(V, Matrix(Diagonal(-λ))))
+    family = DiagonalFamily(ones(n), zeros(n), ones(n); label = :equality,
+                            weights = 1 .+ rand(rng, n))
+    L = Lagrangian(objective, [family]; multipliers = [maximum(λ) + 1.0],
+                   instances = 2, wallCapacity = 2)
+    updateRepresentative!(L, 1, 1 .+ rand(rng, n); instance = 2)
+    setMultipliers!(L, 1, [maximum(λ) + 1.0, 0.4, 0.0])
+    foreach(_ -> addWallSource!(L, randn(rng, n); μ = 0.1), 1:2)
+    assemble!(L, 1)
+    solve!(L, 1)
+    v = [0.7, -1.2, 0.0]
+    Hv = hessianTimes!(zeros(3), L, 1, v)
+    @test L.scratch[1].quadratic.lowRank === nothing
+    @test Quadratics._rank(quadratic(L, 1).lowRank) == n
+    H = hessian!(zeros(3, 3), L, 1)
+    @test Hv ≈ H * v rtol = 1e-10
+    @test directionQuadratic!(L, v).lowRank === nothing
 end
 
 @testset "the kept setup: the Hessian and the direct checks start from the \
