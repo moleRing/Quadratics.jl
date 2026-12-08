@@ -9,7 +9,9 @@
 # representative R_f is one quadratic of the family's structure on the
 # family's own blocks; in the Lagrangian it carries one global multiplier
 # λ_f, and its compressed constraint Q_f, of the same structure, another,
-# ν_f. The functions follow any rule within the structure, unchecked, and
+# ν_f (a family may hold several of each, its instances and stores: the
+# Lagrangian's option, src/qcqp/lagrangian.jl). The functions follow any rule
+# within the structure, unchecked, and
 # never change the structure (supports, ranks, coupling patterns), so the
 # Lagrangian's structure is fixed once it is built.
 

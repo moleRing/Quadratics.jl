@@ -576,13 +576,13 @@ Quad.solve(L0).coreRank                       # 1
 The Lagrangian of an objective $q_{0}$ and $F$ constraint families,
 
 ```math
-  \mathcal{L}(\boldsymbol{\lambda}, \boldsymbol{\nu}) = q_{0} + \sum_{f}\Bigl(\sum_{i = 1}^{m_{f}}\lambda_{f,i}R_{f,i} + \nu_{f}Q_{f}\Bigr),
+  \mathcal{L}(\boldsymbol{\lambda}, \boldsymbol{\nu}) = q_{0} + \sum_{f}\Bigl(\sum_{i = 1}^{m_{f}}\lambda_{f,i}R_{f,i} + \sum_{j = 1}^{s_{f}}\nu_{f,j}Q_{f,j}\Bigr),
 ```
 
 holds the storage for assembling, solving and checking it at several multiplier points at once, with the certificates of the dual (developer notes §10).
 A family holds many underlying constraints of one structure, stood in for by a representative quadratic $R_{f}$ with a global multiplier $\lambda_{f}$; folds accumulate past representatives into a compressed constraint $Q_{f}$ with its own multiplier $\nu_{f}$.
-A family may keep several representatives at once, its *instances* $R_{f,1}, \dots, R_{f,m_{f}}$, each with a multiplier of its own and all folding into the family's one $Q_{f}$; by default it has one, and the formulas below drop the index $i$.
-The multipliers are laid out family by family and instance by instance, $\lambda_{1,1}, \dots, \lambda_{F,m_{F}}$, then $\nu_{1}, \dots, \nu_{F}$: with one instance per family, $\lambda_{1}, \dots, \lambda_{F}, \nu_{1}, \dots, \nu_{F}$.
+A family may keep several representatives at once, its *instances* $R_{f,1}, \dots, R_{f,m_{f}}$, and several compressed constraints, its *stores* $Q_{f,1}, \dots, Q_{f,s_{f}}$, each with a multiplier of its own: the instances are what a dual program writes and optimizes, the stores what it keeps of the past, and each fold takes an instance into one store. By default a family has one of each, and the formulas below drop the indices $i$ and $j$.
+The multipliers are laid out family by family and instance by instance, $\lambda_{1,1}, \dots, \lambda_{F,m_{F}}$, then family by family and store by store, $\nu_{1,1}, \dots, \nu_{F,s_{F}}$: $M + M_{\nu}$ of them, $M = \sum_{f}m_{f}$ and $M_{\nu} = \sum_{f}s_{f}$, and with one of each per family $\lambda_{1}, \dots, \lambda_{F}, \nu_{1}, \dots, \nu_{F}$.
 
 ### 6.1 Constraint families
 
@@ -609,13 +609,13 @@ binary isa Quad.DiagonalFamily, binary.count         # (true, 3)
 
 ### 6.2 `Lagrangian` and its accessors
 
-`Lagrangian(objective, families; multipliers, instances = 1, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod, eigenMethod, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
+`Lagrangian(objective, families; multipliers, instances = 1, stores = 1, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod, eigenMethod, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
 The element type and device are the objective's: the families are converted and moved to them.
 
-`instances` gives each family's number of representatives, $m_{f}$: one number for every family that is not a scalar constraint, or one per family (a scalar constraint has one).
-The first instance is the family's own representative, with `multipliers`' $\lambda_{f}$; the others start as copies of it at multiplier zero, inactive until `updateRepresentative!(L, f, r; instance = i)` writes them (§6.5).
-A slot keeps one term per family whatever $m_{f}$, the sum of its instances and its compressed constraint, so instances add multipliers but neither columns nor a compressed constraint: the same representatives as families of their own would each bring both.
-`multiplierIndices(L, f)` gives family $f$'s places in the layout, the range of its $\lambda_{f,i}$ and the index of its $\nu_{f}$.
+`instances` and `stores` give each family's numbers of representatives and compressed constraints, $m_{f}$ and $s_{f}$: one number for every family that is not a scalar constraint, or one per family (a scalar constraint has one of each, and its store is never active).
+The first instance is the family's own representative, with `multipliers`' $\lambda_{f}$; the others start as copies of it at multiplier zero, inactive until `updateRepresentative!(L, f, r; instance = i)` writes them, and each store is inactive until its first fold (§6.5).
+A slot keeps one term per family whatever $m_{f}$ and $s_{f}$, the sum of its instances and its stores, so instances and stores add multipliers but no columns: the same representatives as families of their own would each bring theirs.
+`multiplierIndices(L, f)` gives family $f$'s places in the layout, the ranges of its $\lambda_{f,i}$ and of its $\nu_{f,j}$.
 
 The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `multiplierIndices(L, f)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$; `barrierModel(L)`, the barrier model or `nothing` (§6.6); and `hessianReport(L, k)` (§6.3).
 At a solved slot, `wallGrams(L, k)` gives the $K\times K$ Grams $(\hat{\mathbf{W}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{Y}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{W}}^{\dagger}\hat{\mathbf{W}})$ on the host, the first the matrix of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the fields' span, and `slotCrossGram(L, k₁, k₂)` the overlaps $\hat{\mathbf{Y}}_{k_{1}}^{\dagger}\hat{\mathbf{Y}}_{k_{2}}$ of two solved slots' fields: reductions on the device, from which the barrier model works (§6.6).
@@ -644,7 +644,7 @@ When the method starts from that one vector (`blockSize = 1`), the start gains `
 A solved slot gives:
 
 - `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$ (within `energyError`), the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
-- `gradient!(g, L, k)`: the gradient of the penalized dual in the multipliers, in their layout ($2F$ entries with one instance per family);
+- `gradient!(g, L, k)`: the gradient of the penalized dual in the multipliers, in their layout ($M + M_{\nu}$ entries, $2F$ with one instance and one store per family);
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$; with `fields = Y′` ($n\times K'$), those of other fields in place of the slot's $\mathbf{Y}$, such as a recombination of the sources would give;
 - `crossPairings!(P, L, k, f)`: the $K\times K$ largest cross pairings $\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert$ of the fields with family $f$'s underlying constraints, half of what superposing sources $k$ and $l$ would move its point errors by;
 - `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
@@ -653,7 +653,7 @@ A solved slot gives:
   `hessianReport(L, k)` says how the last `hessian!` formed it: a `HessianReport` with its `form` (`:energy`, `:quadrature`, or `:solve` with rule parts, §7.5), its `status` and its `cancellation` factor (the entries' rounding errors are about $\mathtt{cancellation}\cdot\varepsilon$ on the scale of the diagonal), and for the quadrature the `errorBound` reached, the `bounds` per multiplier, the certified `eigenvalueBound` and the `iterations` (developer notes §10).
 - `hessianColumns!(G, L, k; multipliers)` and `directionQuadratic!(L, d)`: the products a dual program builds its own step rules from (developer notes §10, "Products for a dual program").
   The first writes the Hessian's columns $\hat{\mathbf{g}}_{j,k}$ into `G` ($n\times m(1 + K)$ on the Lagrangian's device, column $km + j$; by default every active multiplier, or the `multipliers` chosen, in their order), whose solves $\mathbf{Z} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{G}$ are the moment factor's derivatives in the multipliers: $\mathbf{H} = 2\mathrm{Re}\sum_{k}\mathbf{G}_{k}^{\dagger}\mathbf{Z}_{k}$, and $[\mathbf{x}\ \mathbf{Y}\ \mathbf{Z}]$ spans the moment factor and its first-order motion.
-  The second assembles $Q(\mathbf{d}) = \sum_{j}d_{j}q_{j}$ for a direction $\mathbf{d}$ in the multipliers ($M + F$ entries in their layout, on the host), the objective left out, into storage of workspace `workspace`, and returns it: $\mathcal{L}(\boldsymbol{\lambda} + t\mathbf{d}) = \mathcal{L}(\boldsymbol{\lambda}) + tQ(\mathbf{d})$, and `applyA(Q, V)` is $\mathbf{A}_{\mathbf{d}}\mathbf{V}$ at the families' cost, the slope $\mathbf{w}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{w}$ of $\lambda_{\min}(\mathbf{A}_{\boldsymbol{\lambda} + t\mathbf{d}})$ at its eigenvector, for instance.
+  The second assembles $Q(\mathbf{d}) = \sum_{j}d_{j}q_{j}$ for a direction $\mathbf{d}$ in the multipliers ($M + M_{\nu}$ entries in their layout, on the host), the objective left out, into storage of workspace `workspace`, and returns it: $\mathcal{L}(\boldsymbol{\lambda} + t\mathbf{d}) = \mathcal{L}(\boldsymbol{\lambda}) + tQ(\mathbf{d})$, and `applyA(Q, V)` is $\mathbf{A}_{\mathbf{d}}\mathbf{V}$ at the families' cost, the slope $\mathbf{w}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{w}$ of $\lambda_{\min}(\mathbf{A}_{\boldsymbol{\lambda} + t\mathbf{d}})$ at its eigenvector, for instance.
   The quadratic is the workspace's: the next call with that workspace overwrites it.
 
 Every operation takes `workspace = k`; operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
@@ -695,7 +695,7 @@ Quad.evaluate(Quad.quadratic(L, 2), y) -
 
 - **!** The bound is `dual`, not `rawDual`. For any computed point $\tilde{\mathbf{x}}$, $\mathtt{D}(\boldsymbol{\lambda}) = q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}}) + \mathbf{r}^{\dagger}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{r}$ with $\mathbf{r} = \mathbf{b}_{\boldsymbol{\lambda}} - \mathbf{A}_{\boldsymbol{\lambda}}\tilde{\mathbf{x}}$, so the raw dual lies *below* the dual function, by an amount second order in the solve's residual but divided by $\lambda_{\min}$: near the wall an iterative solve with a normwise residual near $\varepsilon$ can leave it far below (developer notes §1, "Rounding and residuals"). `dual` adds $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$, with $\lambda_{\text{lower}}$ the lower end of the last definite check's bracket, and an allowance for rounding (`dualRounding`), and is `Inf` until a check bounds $\lambda_{\min}$ below. A dual program minimizes `rawDual` (or `penalizedDual`, built from it) and reports `dual`.
 - **!** $\mathtt{D}(\boldsymbol{\lambda})$ is a bound on the primal only where $\mathbf{A}_{\boldsymbol{\lambda}}\succ 0$ and the inequality multipliers are nonnegative; read `certified`, which also needs valid representatives and folds (nothing checks those).
-- **!** `setMultipliers!` takes every multiplier of the layout ($2F$ of them with one instance per family), and an inactive one must be zero: a $\nu_{f}$ before its family's first fold, the $\lambda_{f,i}$ of an instance not yet written.
+- **!** `setMultipliers!` takes every multiplier of the layout ($M + M_{\nu}$ of them, $2F$ with one instance and one store per family), and an inactive one must be zero: a store's $\nu_{f,j}$ before its first fold, the $\lambda_{f,i}$ of an instance not yet written.
 - **!** The gradient and Hessian are those of the *penalized* dual $\breve{\mathtt{D}} = \mathtt{D} + \mathbf{R}$, with zero rows for inactive multipliers; at $K = 0$ wall sources they are $\mathtt{D}$'s.
 
 ```julia
@@ -726,7 +726,7 @@ These run serially (no operation on a slot may run meanwhile).
 The wall sources change only right-hand sides, never $\mathbf{A}_{\boldsymbol{\lambda}}$, so labels stand: `addWallSource!` sends solved slots back to `:assembled` (they need `solve!` again), and `removeWallSource!` and `setWallMagnitudes!` need no new solve.
 
 - `updateRepresentative!(L, f, r; instance = 1)`: write a new vector into the representative of family $f$'s instance (by the family's update function); the instance's multiplier is active from its first write;
-- `compress!(L; families)`: fold the representatives into the compressed constraints, $Q_{f}\leftarrow\nu_{f}Q_{f} + \sum_{i}\lambda_{f,i}R_{f,i}$, $\nu_{f}\leftarrow 1$, $\lambda_{f,i}\leftarrow 0$, which leaves the dual value unchanged; `compress!(L; instances = [f => i, …])` folds the listed instances only, and the others keep their multipliers;
+- `compress!(L; families)`: fold the representatives into the compressed constraints, $Q_{f,j}\leftarrow\nu_{f,j}Q_{f,j} + \sum_{i}\lambda_{f,i}R_{f,i}$ over the instances $i$ that store $j$ receives, $\nu_{f,j}\leftarrow 1$, $\lambda_{f,i}\leftarrow 0$, which leaves the dual value unchanged; instance $i$ goes into store $((i - 1)\bmod s_{f}) + 1$, so with one store every instance feeds it and with one store per instance each has its own. `compress!(L; instances = [f => i, …])` folds the listed instances only, each into its default store or, as `f => (i => j)`, into store $j$ (`f => […]` lists several of either); the others keep their multipliers, and so do the stores that receive nothing;
 - `addWallSource!(L, w; μ)`, `removeWallSource!(L, k)` and `setWallMagnitudes!(L, μ)`: the wall sources, kept as unit directions with magnitudes, so that shrinking the magnitudes needs no new solve;
 - `recombineWallSources!(L, T)`: the sources $\mathbf{W} = \hat{\mathbf{W}}\mathrm{diag}(\boldsymbol{\mu})$ become $\mathbf{W}\mathbf{T}$ ($K\times K'$), and every solved slot's fields follow without a solve, since $\mathbf{A}_{\boldsymbol{\lambda}}(\hat{\mathbf{Y}}\mathbf{T}) = \hat{\mathbf{W}}\mathbf{T}$: the slots keep their stages and labels, a unitary $\mathbf{T}$ changes no certificate beyond rounding, and a general one gives what a solve with $\mathbf{W}\mathbf{T}$ gives;
 - `setBarrier!(L, options)`: give the Lagrangian a barrier model, or remove it (`nothing`), §6.6;
@@ -753,13 +753,13 @@ Quad.multipliers(bigger, 1) == Quad.multipliers(L, 1)    # true
 Quad.removeWallSource!(L, 1); size(first(Quad.wallSources(L)), 2)   # 0
 ```
 
-Several instances of a family feed its one compressed constraint.
+Several instances of a family feed its compressed constraint.
 A dual program that keeps the newest representatives of a family alive beside its stored past gives the family that many instances, and at each update folds the instance it is about to overwrite, alone:
 
 ```julia
 Li = Quad.Lagrangian(objective, (binary, lower, between);
                      multipliers = [20.0, 1.0, 1.0], instances = [1, 2, 1])
-Quad.multiplierIndices(Li, 2)                  # (λ = 2:3, ν = 6)
+Quad.multiplierIndices(Li, 2)                  # (λ = 2:3, ν = 6:6)
 Quad.activeMultipliers(Li)[3]                  # false: instance 2 is not written
 Quad.updateRepresentative!(Li, 2, [0.5, 1.0, 2.0]; instance = 2)
 Quad.setMultipliers!(Li, 1, [20.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0])
@@ -772,7 +772,29 @@ Quad.certificates(Li, 1).rawDual ≈ value       # true
 Quad.updateRepresentative!(Li, 2, [2.0, 1.0, 0.5])   # instance 1, written again
 ```
 
-- **!** Instances of one family share its compressed constraint; distinct families never share one. Fold an instance before you overwrite its representative, or its multiplier's share of the dual is lost with the old vector.
+With several stores, the past is kept in parts, each with its own $\nu_{f,j}$: one store per instance keeps each instance's own past (the instances then act as families of their own, at the storage of one), and fewer stores than instances share them out.
+The default fold sends instance $i$ to store $((i - 1)\bmod s_{f}) + 1$, and a fold may name its store:
+
+```julia
+Ls = Quad.Lagrangian(objective, (binary, lower, between);
+                     multipliers = [20.0, 1.0, 1.0], instances = [1, 2, 1],
+                     stores = [1, 2, 1])
+Quad.multiplierIndices(Ls, 2)                  # (λ = 2:3, ν = 6:7)
+Quad.updateRepresentative!(Ls, 2, [0.5, 1.0, 2.0]; instance = 2)
+Quad.setMultipliers!(Ls, 1, [20.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0])
+Quad.assemble!(Ls, 1); Quad.solve!(Ls, 1)
+value = Quad.certificates(Ls, 1).rawDual
+Quad.compress!(Ls; families = [2])             # instance i into store i
+Quad.multipliers(Ls, 1)                        # [20.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+Quad.assemble!(Ls, 1); Quad.solve!(Ls, 1)
+Quad.certificates(Ls, 1).rawDual ≈ value       # true
+Quad.updateRepresentative!(Ls, 2, [2.0, 1.0, 0.5])   # instance 1, written again
+Quad.setMultipliers!(Ls, 1, [20.0, 0.3, 0.0, 1.0, 0.0, 1.0, 0.8, 0.0])
+Quad.compress!(Ls; instances = [2 => (1 => 2)])     # into store 2 this time
+Quad.multipliers(Ls, 1)                        # [20.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+```
+
+- **!** A family's instances fold into its stores, each fold into one store; distinct families never share one. Fold an instance before you overwrite its representative, or its multiplier's share of the dual is lost with the old vector.
 - **!** `addWallSource!` normalizes the direction: `w` and `μ` enter as $\mu\thinspace\mathbf{w}/\lVert\mathbf{w}\rVert$, and `moments` returns the fields of the unit directions; the pairings scale them by $\boldsymbol{\mu}$.
 - **!** `wallCapacity` fixes the number of wall sources a Lagrangian can hold (the fields' storage is allocated for it): `addWallSource!` beyond it throws; remove one first.
 - **!** After `recombineWallSources!` the fields' `SolveResult` has the status `:recombined`, its residual computed afresh, so `certificates(L, k).status` reads `:recombined` until the next solve: the fields come from a recombination, and the certificates' bounds (`fieldDisplacement`, `energyError`) say how accurate they are. A column of $\mathbf{W}\mathbf{T}$ that cancels to rounding throws: drop it from $\mathbf{T}$.

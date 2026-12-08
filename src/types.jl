@@ -1730,7 +1730,8 @@ end
 # in src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
-    # λ family by family, instance by instance (M entries), then ν₁, …, ν_F.
+    # λ family by family, instance by instance (M entries), then ν family by
+    # family, store by store (M_ν entries).
     const multipliers::Vector{RealT}
     const copies::Vector{Union{Nothing, Quadratic}}
     const quadratic::Q
@@ -1764,14 +1765,15 @@ struct _WorkspaceScratch{Q<:Quadratic}
     plan::SumPlan
 end
 
-# The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + ν_f Q_f) of an
-# objective and constraint families, assembled in evaluation slots at several
-# multiplier points. It owns its storage: the objective, the families'
-# representatives (m_f instances R_{f,1}, …, R_{f,m_f} of family f, laid out
-# family by family: M = Σ_f m_f of them) and compressed constraints (one Q_f
-# per family, into which every instance of the family folds), shared by the
-# evaluation slots; the wall sources; the evaluation slots; and the workspaces
-# the caller asked for, each with its scratch for hessianTimes! and for
+# The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
+# of an objective and constraint families, assembled in evaluation slots at
+# several multiplier points. It owns its storage: the objective, the
+# families' representatives (m_f instances R_{f,1}, …, R_{f,m_f} of family f,
+# laid out family by family: M = Σ_f m_f of them) and compressed constraints
+# (s_f stores Q_{f,1}, …, Q_{f,s_f} of family f, into which its instances
+# fold, laid out alike: M_ν = Σ_f s_f of them), shared by the evaluation
+# slots; the wall sources; the evaluation slots; and the workspaces the caller
+# asked for, each with its scratch for hessianTimes! and for
 # directionQuadratic!. Constructor and documentation: src/qcqp/lagrangian.jl.
 mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
                           M<:AbstractMatrix, SM, EM}
@@ -1781,8 +1783,13 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const offsets::Vector{Int}           # o_f: R_{f,i} and λ_{f,i} at o_f + i
     const representatives::Vector{Quadratic}    # R_{f,i}, M of them
     const written::Vector{Bool}          # λ_{f,i} active: R_{f,i} was given
+    const stores::Vector{Int}            # s_f, the compressed constraints of f
+    # p_f: Q_{f,j} at p_f + j among the compressed constraints, ν_{f,j} at
+    # M + p_f + j among the multipliers.
+    const storeOffsets::Vector{Int}
+    # Q_{f,j}, M_ν of them; nothing for a scalar constraint's one store.
     const compressed::Vector{Union{Nothing, Quadratic}}
-    const folded::Vector{Bool}           # Q_f active: folded at least once
+    const folded::Vector{Bool}           # ν_{f,j} active: Q_{f,j} folded into
     const into::Vector{Vector{Int}}      # where each family's blocks go
     const evalSlots::Vector{S}
     current::Int
@@ -1836,8 +1843,8 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
 - `dualRounding`: `roundingUnits`·ε·`dualScale`, the allowance for the
   rounding of q_λ(x̃) and of the parts it is assembled from.
 - `dualScale`: the sum of the magnitudes of the terms of q₀(x̃) and of each
-  |λ_{f,i}|R_{f,i}(x̃) and |ν_f|Q_f(x̃), so that the rounding of the dual's
-  evaluation and assembly is a small multiple of ε·`dualScale`;
+  |λ_{f,i}|R_{f,i}(x̃) and |ν_{f,j}|Q_{f,j}(x̃), so that the rounding of the
+  dual's evaluation and assembly is a small multiple of ε·`dualScale`;
   `dualScale/|rawDual|` is the cancellation in the dual.
 - `refined`: whether `dualCorrection`, `displacement`, `energy` and
   `energyError` come from the refinement (`certificates(…; refine =
