@@ -653,6 +653,7 @@ A solved slot gives:
   `hessianReport(L, k)` says how the last `hessian!` formed it: a `HessianReport` with its `form` (`:energy`, `:quadrature`, or `:solve` with rule parts, §7.5), its `status` and its `cancellation` factor (the entries' rounding errors are about $\mathtt{cancellation}\cdot\varepsilon$ on the scale of the diagonal), and for the quadrature the `errorBound` reached, the `bounds` per multiplier, the certified `eigenvalueBound` and the `iterations` (developer notes §10).
 - `hessianColumns!(G, L, k; multipliers)` and `directionQuadratic!(L, d)`: the products a dual program builds its own step rules from (developer notes §10, "Products for a dual program").
   The first writes the Hessian's columns $\hat{\mathbf{g}}_{j,k}$ into `G` ($n\times m(1 + K)$ on the Lagrangian's device, column $km + j$; by default every active multiplier, or the `multipliers` chosen, in their order), whose solves $\mathbf{Z} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{G}$ are the moment factor's derivatives in the multipliers: $\mathbf{H} = 2\mathrm{Re}\sum_{k}\mathbf{G}_{k}^{\dagger}\mathbf{Z}_{k}$, and $[\mathbf{x}\ \mathbf{Y}\ \mathbf{Z}]$ spans the moment factor and its first-order motion.
+  `solve!(Z, L, k, G)` solves for them, or for any right-hand sides, with the setup that the slot's own solve kept, and returns the `SolveResult`; `solve!(Z, quadratic(L, k), G)` gives the same solutions from a setup of its own, several times slower.
   The second assembles $Q(\mathbf{d}) = \sum_{j}d_{j}q_{j}$ for a direction $\mathbf{d}$ in the multipliers ($M + M_{\nu}$ entries in their layout, on the host), the objective left out, into storage of workspace `workspace`, and returns it: $\mathcal{L}(\boldsymbol{\lambda} + t\mathbf{d}) = \mathcal{L}(\boldsymbol{\lambda}) + tQ(\mathbf{d})$, and `applyA(Q, V)` is $\mathbf{A}_{\mathbf{d}}\mathbf{V}$ at the families' cost, the slope $\mathbf{w}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{w}$ of $\lambda_{\min}(\mathbf{A}_{\boldsymbol{\lambda} + t\mathbf{d}})$ at its eigenvector, for instance.
   The quadratic is the workspace's: the next call with that workspace overwrites it.
 
@@ -685,7 +686,7 @@ near = Quad.definiteCheck!(L, 2; method = Quad.PreconditionedLanczos(),
 near.λ ≈ Quad.definiteCheck(Quad.quadratic(L, 2)).λ   # true
 G = Quad.hessianColumns!(zeros(n, 3), L, 1)   # ĝ_{j,0}: three active λ, K = 0
 Z = zeros(n, 3)
-Quad.solve!(Z, Quad.quadratic(L, 1), G)
+Quad.solve!(Z, L, 1, G).status        # :converged, by slot 1's kept setup
 2 .* (G' * Z) ≈ H[1:3, 1:3]           # true
 Qd = Quad.directionQuadratic!(L, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 y = [0.3, -0.2, 0.9]                  # slot 2 is slot 1 moved by e₁:
@@ -1150,7 +1151,7 @@ warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 | exception | when | what to do |
 |---|---|---|
 | `DimensionMismatch` | an argument's size does not match the quadratic (`x` of length $n$, `Y` with $n$ rows), or a placed block's size its target's | check the layout (`blockRange`) |
-| `ArgumentError` | an invalid option or argument: negative tolerances, outputs that alias inputs, a support beyond the blocks, an inactive $\nu_{f}\neq 0$, too many wall sources, a non-finite quadratic in the direct methods | the message names it |
+| `ArgumentError` | an invalid option or argument: negative tolerances, outputs that alias inputs, a support beyond the blocks, an inactive multiplier that is not zero, too many wall sources, a non-finite quadratic in the direct methods | the message names it |
 | `RuleUndefinedError` | an operation on a quadratic with a `:rule` label but no rule term for it (§4.3) | give the rule as `rules = RuleTerm(…)`, or couple other blocks to its ports |
 | `RuleCouplingError` | the parts of a quadratic with rule parts do not compose for the direct methods (§7.2) | change the couplings, or use products-only methods |
 | `RuleUnsupportedError` | a method needs what a rule does not provide: counts without a factorization, `traceInner` with rules (§7.3) | the message names the route that works |
@@ -1184,7 +1185,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `sumPlan`, `SumPlan` | §5.3 |
 | `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `ScalarConstraint` | §6.1 |
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallGrams`, `slotCrossGram` | §6.2 |
-| `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
+| `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `solve!` for a slot's right-hand sides, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
 | `BarrierOptions`, `BarrierModel`, `BarrierReport`, `setBarrier!`, `barrierModel`, `updateBarrier!`, `recentreWalls!`, `refreshWalls!`, `shrinkWalls!`, `barrierBudget`, `setBarrierBudget!`, `observeWall!`, `consolidateWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |

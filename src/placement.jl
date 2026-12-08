@@ -831,13 +831,19 @@ function _fillGroup!(U, β, C, α, plan::SumPlan, members, ::Nothing = nothing
 end
 
 # The same, into the groups of dest (whose structure the caller has checked).
-# The new cores are built first, as a core of dest may be one of the terms';
-# when dest is itself a term, U and β are built fresh too.
+# A core of dest that may be one of the terms' is built first, in an array
+# of its own, and when dest is itself a term U and β are built fresh too;
+# otherwise the sum is written where it goes (an evaluation slot's
+# quadratic shares nothing with its terms, and a core is r × r: n × n for
+# an objective stored by its eigendecomposition).
 function _sumGroups!(groups, α, plan::SumPlan,
                      aliased::Bool)::Union{Nothing, Vector{<:LowRank}}
     groups === nothing && return nothing
     for (group, (_, members), merge) in zip(groups, plan.groups, plan.merges)
-        C = similar(group.C)
+        shared = aliased || any(members) do (t, g, _)
+            Base.mightalias(group.C, plan.terms[t].lowRank[g].C)
+        end
+        C = shared ? similar(group.C) : group.C
         if aliased
             U, β = similar(group.U), similar(group.β)
             _fillGroup!(U, β, C, α, plan, members, merge)
@@ -846,7 +852,7 @@ function _sumGroups!(groups, α, plan::SumPlan,
         else
             _fillGroup!(group.U, group.β, C, α, plan, members, merge)
         end
-        copyto!(group.C, C)
+        shared && copyto!(group.C, C)
     end
     return groups
 end

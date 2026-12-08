@@ -889,9 +889,72 @@ end
             B.to(zeros(T, n, 1 + K)), L, 1; multipliers = inactive[1:1])
         @test_throws DimensionMismatch hessianColumns!(
             B.to(zeros(T, n, m * (1 + K) + 1)), L, 1)
+        # A real G cannot hold complex columns (it failed with an
+        # InexactError from the first product).
+        T <: Complex && @test_throws ArgumentError hessianColumns!(
+            B.to(zeros(real(T), n, m * (1 + K))), L, 1)
         setMultipliers!(L, 1, multipliers(L, 1))
         @test_throws StaleEvalSlotError hessianColumns!(
             B.to(zeros(T, n, m * (1 + K))), L, 1)
+    end
+end
+
+@testset "a slot's solve for the caller's right-hand sides: the kept \
+          setup, against the solve of the slot's quadratic ($(B.name), $T)" for
+        B in BACKENDS, T in B.eltypes
+    # Z = A_λ⁻¹G for the Hessian's columns: with the slot's kept setup, the
+    # solutions of solve!(Z, q, G), which builds a setup of its own (on a
+    # level-one instance of 10⁵ variables, 247 ms against 47), and the
+    # Hessian is 2 Re Σₖ GₖᴴZₖ.
+    rng = Xoshiro(341)
+    RealT = real(T)
+    for (_, L) in hessianInstances(rng, T, B.to)
+        assemble!(L, 1)
+        solve!(L, 1)
+        n, K = L.objective.n, length(wallSources(L)[2])
+        active = findall(activeMultipliers(L))
+        m = length(active)
+        G = hessianColumns!(B.to(zeros(T, n, m * (1 + K))), L, 1)
+        given = Array(G)
+        Z = B.to(zeros(T, n, m * (1 + K)))
+        result = solve!(Z, L, 1, G)
+        @test result isa SolveResult && result.x === Z
+        @test result.status === :converged
+        @test result.residual <= 1e3 * eps(RealT)
+        @test result.products == m * (1 + K)
+        @test Array(G) == given
+        @test B.name == "CPU" || Z isa JLArray
+        reference = B.to(zeros(T, n, m * (1 + K)))
+        byQuadratic = solve!(reference, quadratic(L, 1), G)
+        @test isapprox(Array(Z), Array(reference);
+                       rtol = max(1e4 * eps(RealT),
+                                  100 * byQuadratic.residual))
+        H = hessian!(zeros(RealT, length(activeMultipliers(L)),
+                           length(activeMultipliers(L))), L, 1)
+        byColumns = 2 .* real.(sum(
+            Array(G)[:, k*m+1:(k+1)*m]' * Array(Z)[:, k*m+1:(k+1)*m]
+            for k in 0:K))
+        @test isapprox((byColumns .+ byColumns') ./ 2, H[active, active];
+                       rtol = sqrt(eps(RealT)))
+        # A slot that is assembled and not solved has no setup to offer: the
+        # same solutions, from one built for the call.
+        setMultipliers!(L, 2, multipliers(L, 1))
+        assemble!(L, 2)
+        fresh = B.to(zeros(T, n, m * (1 + K)))
+        @test solve!(fresh, L, 2, G).status === :converged
+        @test isapprox(Array(fresh), Array(Z); rtol = 1e4 * eps(RealT))
+        # One right-hand side, as vectors: the column's solution.
+        z = B.to(zeros(T, n))
+        single = solve!(z, L, 1, G[:, 1])
+        @test single.x === z && single.status === :converged
+        @test single.products == 1
+        @test isapprox(Array(z), Array(Z)[:, 1]; rtol = 1e4 * eps(RealT))
+        @test_throws DimensionMismatch solve!(z, L, 1, G[1:end-1, 1])
+        @test_throws DimensionMismatch solve!(Z, L, 1, G[:, 1:end-1])
+        @test_throws DimensionMismatch solve!(Z, L, 1, G[1:end-1, :])
+        @test_throws ArgumentError solve!(G, L, 1, G)
+        setMultipliers!(L, 1, multipliers(L, 1))
+        @test_throws StaleEvalSlotError solve!(Z, L, 1, G)
     end
 end
 
@@ -942,10 +1005,59 @@ end
         # zero, and the workspace's quadratic is reused.
         @test directionQuadratic!(L, zero(d)) === Q
         @test iszero(Array(applyA(Q, B.to(V))))
+        # The weights are taken in the Lagrangian's precision, whatever
+        # their type: the same quadratic, bit for bit.
+        whole = round.(4 .* d)
+        byPrecision = homogeneousMatrix(adapt(Array,
+                                              directionQuadratic!(L, whole)))
+        for other in (Int.(whole), big.(whole), Float32.(whole))
+            @test homogeneousMatrix(adapt(Array, directionQuadratic!(
+                L, other))) == byPrecision
+        end
+        # hessianTimes! sums its Q(v) by the same code into storage of its
+        # own, of the same structure: the quadratic returned outlives it.
+        solve!(L, 1)
+        layout = length(d)
+        hessianTimes!(zeros(RealT, layout), L, 1, d)
+        @test homogeneousMatrix(adapt(Array, Q)) == byPrecision
+        own = L.scratch[1].quadratic
+        @test own !== Q
+        @test homogeneousMatrix(adapt(Array, own)) ≈
+              directionByTerm(L, d) rtol = 1e3 * eps(RealT)
+        @test Quadratics._rank(own.lowRank) == Quadratics._rank(Q.lowRank)
         @test_throws DimensionMismatch directionQuadratic!(L, d[1:end-1])
         @test_throws ArgumentError directionQuadratic!(L, fill(RealT(NaN),
                                                                length(d)))
     end
+end
+
+@testset "the Hessian's product leaves the objective out of its sum" begin
+    # An objective stored by its eigendecomposition, an n × n factor, with
+    # one diagonal family. Q(v) holds the family's parts alone: no factor
+    # group (the slots' structure with the objective at weight zero kept
+    # the n × n factor, its products and an n × n array per sum), and the
+    # product is the Hessian's.
+    rng = Xoshiro(340)
+    n = 12
+    W = randn(rng, n, n)
+    λ, V = eigen(Symmetric(W + W'))
+    objective = Quadratic(n; lowRank = LowRank(V, Matrix(Diagonal(-λ))))
+    family = DiagonalFamily(ones(n), zeros(n), ones(n); label = :equality,
+                            weights = 1 .+ rand(rng, n))
+    L = Lagrangian(objective, [family]; multipliers = [maximum(λ) + 1.0],
+                   instances = 2, wallCapacity = 2)
+    updateRepresentative!(L, 1, 1 .+ rand(rng, n); instance = 2)
+    setMultipliers!(L, 1, [maximum(λ) + 1.0, 0.4, 0.0])
+    foreach(_ -> addWallSource!(L, randn(rng, n); μ = 0.1), 1:2)
+    assemble!(L, 1)
+    solve!(L, 1)
+    v = [0.7, -1.2, 0.0]
+    Hv = hessianTimes!(zeros(3), L, 1, v)
+    @test L.scratch[1].quadratic.lowRank === nothing
+    @test Quadratics._rank(quadratic(L, 1).lowRank) == n
+    H = hessian!(zeros(3, 3), L, 1)
+    @test Hv ≈ H * v rtol = 1e-10
+    @test directionQuadratic!(L, v).lowRank === nothing
 end
 
 @testset "the kept setup: the Hessian and the direct checks start from the \

@@ -111,9 +111,9 @@ before changing any solver, and keep both documents in step with the code.
   their fields Ŷ (K counts sources here, as in §1 of the developer notes;
   blocks are counted by `blockCount`). The vector an update writes is r, as
   for the free vectors r₁, …, r₄ of subSetSum-playground's
-  `docs/subsetSum.tex`, and a compressed constraint's vector is r_Q. The point errors are E_f,
-  n_f × (1 + K), with e_f = E_f·1: the discussion's point violations, named
-  errors as residual vectors are here, by `errors!`.
+  `docs/subsetSum.tex`, and a compressed constraint's vector is r_Q. The
+  point errors are E_f, n_f × (1 + K), with e_f = E_f·1: the discussion's
+  point violations, named errors as residual vectors are here, by `errors!`.
 
 ## Style
 

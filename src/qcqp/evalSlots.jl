@@ -17,9 +17,8 @@
 Set the evaluation slot's multipliers (λ, ν) to `m`, M + M_ν entries in the
 layout of [`multipliers`](@ref); an inactive multiplier must be zero (the λ
 of an instance not yet written, the ν of a store not yet folded into). The
-stage
-becomes `:multipliers`, the label `:unverified`, and the wall direction is
-dropped as the current point's (it stays the Davidson methods' default
+stage becomes `:multipliers`, the label `:unverified`, and the wall direction
+is dropped as the current point's (it stays the Davidson methods' default
 start, [`definiteCheck!`](@ref)).
 """
 function setMultipliers!(L::Lagrangian, evalSlot::Integer,
@@ -39,10 +38,11 @@ function setMultipliers!(L::Lagrangian, evalSlot::Integer,
     end
     for f in 1:F, j in 1:L.stores[f]
         k = L.storeOffsets[f] + j
+        (L.folded[k] || iszero(m[M+k])) && continue
         why = _isScalar(L.families[f]) ?
               "family $f is a scalar constraint" :
               "store $j of family $f has not been folded into"
-        L.folded[k] || iszero(m[M+k]) || throw(ArgumentError(
+        throw(ArgumentError(
             "ν of store $j of family $f is inactive ($why), so it must be " *
             "zero"))
     end
@@ -59,10 +59,10 @@ combine rule writes Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j} into the
 evaluation slot's copy of its structure, and the evaluation slot's plan sums
 q₀ and those terms with weight one, and each scalar constraint with weight
 λ_f. The multipliers enter the written components, which are rounded once
-per instance and store; fixed
-columns, their offsets and the structures' cores are copied, never rounded,
-and equal fixed columns are merged by the plan. The stage becomes
-`:assembled`; the label stays, since the multipliers do.
+per instance and store; fixed columns, their offsets and the structures'
+cores are copied, never rounded, and equal fixed columns are merged by the
+plan. The stage becomes `:assembled`; the label stays, since the multipliers
+do.
 """
 function assemble!(L::Lagrangian{T, RealT},
                    evalSlot::Integer)::Lagrangian where {T, RealT}
@@ -74,7 +74,7 @@ function assemble!(L::Lagrangian{T, RealT},
         if _isScalar(family)
             α[1 + f] = m[L.offsets[f]+1]
         else
-            _combineInstances!(s.copies[f], L, f, m)
+            _familyTerm!(s.copies[f], L, f, m)
         end
     end
     weightedSum!(s.quadratic, α, s.plan)
@@ -104,8 +104,9 @@ direction, a candidate wall source. A solve never sets `:verified`.
 The direct solve keeps its setup with the evaluation slot while it is solved
 (the compression, the factorization of the pointwise part, the partition and
 the bordered system), in storage the slot owns, so that [`hessian!`](@ref),
-[`hessianTimes!`](@ref) and the direct definite checks build none of it
-again; their results are those of a fresh setup.
+[`hessianTimes!`](@ref), the solve for a caller's right-hand sides
+(`solve!(Z, L, evalSlot, G)`) and the direct definite checks build none of
+it again; their results are those of a fresh setup.
 """
 function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
                 method::SolveMethod = L.solveMethod
@@ -143,6 +144,71 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
         break
     end
     return stationary, fields
+end
+
+"""
+    solve!(Z, L, evalSlot, G; workspace = 1, method = L.solveMethod)
+
+Solve A_λ Z = G at an evaluation slot, for right-hand sides of the caller's
+(`G` and `Z` n × N, or vectors for one right-hand side, on the Lagrangian's
+device): the Hessian's columns of [`hessianColumns!`](@ref), for instance,
+whose solves are the moment factor's derivatives in the multipliers.
+
+A direct method on a quadratic without rule parts solves with the slot's
+setup, the one its own solve kept when there is one (then nothing is
+compressed, partitioned or factored again but the bordered matrix), by the
+bordered system of the energy split with one step of refinement of the
+split, as [`hessianTimes!`](@ref) does: the products gᴴz with columns along
+the factored directions keep their accuracy (developer notes §10). The
+status is `:converged`, or `:singular` where the solution is not finite, and
+the residual the largest ‖gⱼ − A_λzⱼ‖/(‖A_λ‖‖zⱼ‖ + ‖gⱼ‖), from one product
+per column. An iterative method, and any method with rule parts or with `Z`
+or `G` on another device, is `solve!(Z, q, G)` on the slot's quadratic, with
+a setup of its own. Returns the `SolveResult`; `G` is not changed. Needs the
+evaluation slot assembled.
+"""
+function solve!(Z::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer,
+                G::AbstractMatrix; workspace::Integer = 1,
+                method::SolveMethod = L.solveMethod
+                )::SolveResult where {T}
+    s = _evalSlot(L, evalSlot)
+    ws = _workspace(L, workspace)
+    n = L.objective.n
+    (size(G, 1) == n && size(Z) == size(G)) || throw(DimensionMismatch(
+        "G and Z have sizes $(size(G)) and $(size(Z)); both are $n × N"))
+    Base.mightalias(Z, G) && throw(ArgumentError("Z must not alias G"))
+    _needStage(L, evalSlot, :assembled, "solve!")
+    q = s.quadratic
+    (method isa DirectSolve && q.rules === nothing &&
+     _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
+        return solve!(Z, q, G; method, workspace = ws)
+    setup = _slotSetup(s, method, ws)
+    try
+        _splitSolve!(Z, setup, q, G, ws)
+    catch err
+        err isa SingularException || rethrow()
+        fill!(Z, NaN)                # A_λ is singular: so is the solve's Z
+    end
+    E = _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
+                                     promote_type(T, eltype(Z)), size(Z)...),
+                      q, Z, G)
+    residuals = _residuals(E, Z, setup.systems.normA, _columnNorms(G))
+    finite = all(isfinite, residuals)
+    return SolveResult(Z, finite ? :converged : :singular,
+                       finite ? Float64(maximum(residuals; init = 0.0)) : Inf,
+                       0, size(G, 2), nothing, nothing,
+                       setup.factor === nothing ? 0.0 :
+                                                  setup.factor.backwardError,
+                       nothing)
+end
+
+# One right-hand side, as vectors: the same solve on n × 1 views.
+function solve!(z::AbstractVector, L::Lagrangian, evalSlot::Integer,
+                g::AbstractVector; options...)::SolveResult
+    r = solve!(reshape(z, :, 1), L, evalSlot, reshape(g, :, 1); options...)
+    return SolveResult(z, r.status, r.residual, r.iterations, r.products,
+                       r.direction, r.negativeCount, r.factorizationError,
+                       r.coreRank)
 end
 
 """
@@ -312,8 +378,7 @@ end
 The gradient of the penalized dual D̆ with respect to the M + M_ν global
 multipliers, into `g` (on the host, in the layout of [`multipliers`](@ref)):
 pair(R_{f,i}, x, Y) for λ_{f,i} and pair(Q_{f,j}, x, Y) for ν_{f,j}, on the
-family's
-rows, with Y = Ŷ diag(μ), and zero where the multiplier is inactive
+family's rows, with Y = Ŷ diag(μ), and zero where the multiplier is inactive
 (developer notes §1: the derivatives of D̆ are the point errors of the moment
 matrix). Needs the evaluation slot solved.
 """
@@ -465,10 +530,10 @@ end
 
 The product of the Hessian of [`hessian!`](@ref) with the vector `v` (M + M_ν
 entries, on the host), matrix-free, for many global multipliers: Σⱼ vⱼĝ_{j,k}
-is the body
-of Q̂(v)f̂ₖ, with Q(v) = Σⱼ vⱼqⱼ assembled like an evaluation slot (the
-objective's weight zero) into storage kept per workspace; one solve with
-1 + K columns gives the zₖ = A_λ⁻¹Σⱼ vⱼĝ_{j,k}, and
+is the body of Q̂(v)f̂ₖ, with Q(v) = Σⱼ vⱼqⱼ assembled as an evaluation slot
+is, the objective left out, into storage kept per workspace (the sum
+[`directionQuadratic!`](@ref) returns, in storage of its own); one solve
+with 1 + K columns gives the zₖ = A_λ⁻¹Σⱼ vⱼĝ_{j,k}, and
 (Hv)ᵢ = 2 Re Σₖ ĝ_{i,k}ᴴzₖ. A direct method solves by the bordered system of
 the energy split with one step of refinement of the split, which keeps the
 products ĝ_{i,k}ᴴzₖ accurate for columns along the factored directions
@@ -476,37 +541,27 @@ products ĝ_{i,k}ᴴzₖ accurate for columns along the factored directions
 parts (developer notes §11), by `solve!`. Entries of inactive multipliers are
 ignored in `v` and zero in `Hv`. Needs the evaluation slot solved.
 """
-function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
+function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T},
                        evalSlot::Integer, v::AbstractVector{<:Real};
                        workspace::Integer = 1,
                        method::SolveMethod = L.solveMethod
-                       )::AbstractVector where {T, RealT}
+                       )::AbstractVector where {T}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    F, K, n = length(L.families), length(L.μ), L.objective.n
+    K, n = length(L.μ), L.objective.n
     layout = _layoutLength(L)
     length(v) == length(Hv) == layout || throw(DimensionMismatch(
         "v and Hv have lengths $(length(v)) and $(length(Hv)); the layout " *
         "has $layout multipliers"))
     _needStage(L, evalSlot, :solved, "hessianTimes!")
-    # Q(v) in the workspace's copy of the evaluation slots' structure.
-    scratch = _workspaceScratch(L, workspace)
-    α = zeros(RealT, 1 + F)
-    for (f, family) in enumerate(L.families)
-        if _isScalar(family)
-            α[1 + f] = v[L.offsets[f]+1]
-        else
-            _combineInstances!(scratch.copies[f], L, f, v)
-            α[1 + f] = 1
-        end
-    end
-    weightedSum!(scratch.quadratic, α, scratch.plan)
-    # Σⱼ vⱼĝ_{j,k} for every k at once, then one solve.
+    # Q(v) in the workspace's structure for it, then Σⱼ vⱼĝ_{j,k} for every k
+    # at once and one solve.
+    Q = _termSum!(_termStructure!(L.scratch, L, workspace), L, v)
     lifted = _liftedMoments!(L, s, ws)
     Ĝ = hMul!(Lifted(workspaceArray(ws, (:lagrangian, :directionTop), s.x, T,
                                     1 + K),
                      workspaceArray(ws, (:lagrangian, :direction), s.x, T, n,
-                                    1 + K)), scratch.quadratic, lifted)
+                                    1 + K)), Q, lifted)
     Z = workspaceArray(ws, (:lagrangian, :hessianTimesZ), s.x, T, n, 1 + K)
     if method isa DirectSolve && s.quadratic.rules === nothing
         try
@@ -545,7 +600,8 @@ end
     hessianColumns!(G, L, evalSlot; workspace = 1, multipliers = nothing)
 
 The columns of the Hessian of [`hessian!`](@ref) at a solved evaluation slot,
-into `G` (n × m(1 + K), element type T, on the Lagrangian's device), for m
+into `G` (n × m(1 + K), on the Lagrangian's device, of the Lagrangian's
+element type T or one that holds it: complex for a complex Lagrangian), for m
 multipliers: column k·m + j holds ĝ_{j,k}, the body of Q̂_j f̂ₖ, for the j-th
 multiplier and k = 0, …, K: half the gradient of q_j at x for k = 0, and
 −μₖA_jŷₖ for source k. They are the right-hand sides of the moment factor's
@@ -559,11 +615,11 @@ active, chooses the terms and their order; by default every active multiplier
 in the layout's order ([`activeMultipliers`](@ref)). Needs the evaluation
 slot solved; a `G` on another device receives a copy, with a warning.
 """
-function hessianColumns!(G::AbstractMatrix, L::Lagrangian{T},
-                         evalSlot::Integer; workspace::Integer = 1,
-                         multipliers::Union{Nothing,
-                                            AbstractVector{<:Integer}} =
-                             nothing)::AbstractMatrix where {T}
+function hessianColumns!(
+    G::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer;
+    workspace::Integer = 1,
+    multipliers::Union{Nothing, AbstractVector{<:Integer}} = nothing
+)::AbstractMatrix where {T}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     K, n = length(L.μ), L.objective.n
@@ -582,6 +638,9 @@ function hessianColumns!(G::AbstractMatrix, L::Lagrangian{T},
     size(G) == (n, m * (1 + K)) || throw(DimensionMismatch(
         "G has size $(size(G)); the columns of $m multipliers and $K " *
         "sources are $n × $(m * (1 + K))"))
+    T <: Complex && !(eltype(G) <: Complex) && throw(ArgumentError(
+        "G is real ($(eltype(G))), but the Lagrangian is complex, and so " *
+        "are its Hessian's columns; use a complex G"))
     _needStage(L, evalSlot, :solved, "hessianColumns!")
     _sameDevice(G, s.x) && return _hessianColumns!(G, L, s, terms, ws)
     _warnDeviceCopy(
@@ -599,36 +658,25 @@ end
 The quadratic Q(d) = Σ_f (Σᵢ d_{f,i} R_{f,i} + Σⱼ d_{ν_{f,j}} Q_{f,j}) of
 a direction `d` in the multipliers (M + M_ν entries in the layout of
 [`multipliers`](@ref), on the host; the entries of inactive multipliers are
-ignored),
-assembled into storage that workspace `workspace` keeps, and returned: the
-derivative of the Lagrangian along d, L(λ + td) = L(λ) + t·Q(d), with the
-objective left out of its structure. Its operator is A_d = Σⱼ dⱼA_j, so
-`applyA(Q, V)` is A_dV at the cost of the families' products alone: what a
-dual program's step to the wall reads, the slope wᴴA_dw of λ_min(A_{λ+td})
-at its unit eigenvector w, or the pencil (A_λ, −A_d) on a subspace
-(developer notes §10, "Products for a dual program"). It reads the
-representatives and compressed constraints as they are at the call; the
-next call with the same workspace overwrites it.
+ignored), assembled into storage that workspace `workspace` keeps, and
+returned: the derivative of the Lagrangian along d, L(λ + td) = L(λ) + t·Q(d),
+with the objective left out of its structure. Its operator is
+A_d = Σⱼ dⱼA_j, so `applyA(Q, V)` is A_dV at the cost of the families'
+products alone: what a dual program's step to the wall reads, the slope
+wᴴA_dw of λ_min(A_{λ+td}) at its unit eigenvector w, or the pencil
+(A_λ, −A_d) on a subspace (developer notes §10, "Products for a dual
+program"). It reads the representatives and compressed constraints as they
+are at the call; the next `directionQuadratic!` with the same workspace
+overwrites it, and no other operation does.
 """
-function directionQuadratic!(L::Lagrangian{T, RealT},
-                             d::AbstractVector{<:Real};
-                             workspace::Integer = 1
-                             )::Quadratic where {T, RealT}
-    F, layout = length(L.families), _layoutLength(L)
+function directionQuadratic!(L::Lagrangian, d::AbstractVector{<:Real};
+                             workspace::Integer = 1)::Quadratic
+    layout = _layoutLength(L)
     length(d) == layout || throw(DimensionMismatch(
         "d has length $(length(d)); the layout has $layout multipliers"))
     all(isfinite, d) || throw(ArgumentError("the direction must be finite"))
-    scratch = _directionScratch(L, workspace)
-    α = zeros(RealT, 1 + F)
-    for (f, family) in enumerate(L.families)
-        if _isScalar(family)
-            α[1 + f] = d[L.offsets[f]+1]
-        else
-            _combineInstances!(scratch.copies[f], L, f, d)
-            α[1 + f] = 1
-        end
-    end
-    return weightedSum!(scratch.quadratic, α, scratch.plan)
+    return _termSum!(_termStructure!(L.directionScratch, L, workspace), L,
+                     d)
 end
 
 # =============================================================================
@@ -715,7 +763,7 @@ _layoutLength(L::Lagrangian)::Int =
 # (a rule reads its last argument before it writes it, families.jl). The
 # weights w are laid out as the multipliers, and those of inactive
 # multipliers are not read (the first store's enters as zero).
-function _combineInstances!(T::Quadratic, L::Lagrangian, f::Integer,
+function _familyTerm!(T::Quadratic, L::Lagrangian, f::Integer,
                             w::AbstractVector)::Quadratic
     family, o = L.families[f], L.offsets[f]
     p = length(L.representatives) + L.storeOffsets[f]
@@ -1314,32 +1362,44 @@ function _solvedHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
                              Float64[], NaN, result.iterations)
 end
 
-# Workspace k's copy of the evaluation slots' structure for hessianTimes!,
-# built at its first use (by the task using workspace k only, so concurrent
-# tasks in distinct workspaces do not race).
-function _workspaceScratch(L::Lagrangian, k::Integer)::_WorkspaceScratch
+# Workspace k's structure for the sums Q(w) = Σⱼ wⱼqⱼ of the Lagrangian's
+# terms (`_termSum!`), kept in `store` (the Lagrangian's `scratch` for
+# hessianTimes!, its `directionScratch` for directionQuadratic!, so that the
+# quadratic one returns outlives the other's calls): the evaluation slots'
+# structure with an empty quadratic in the objective's place, so that the
+# sum holds the families' parts only. Built at its first use, by the task
+# using workspace k only, so concurrent tasks in distinct workspaces do not
+# race.
+function _termStructure!(store::Vector, L::Lagrangian{T},
+                         k::Integer)::_WorkspaceScratch where {T}
     _workspace(L, k)
-    scratch = L.scratch[k]
-    scratch === nothing || return scratch
-    firsts = [_representative(L, f) for f in eachindex(L.families)]
-    copies, plan, quadratic =
-        _evalSlotStructure(L.objective, L.families, firsts, L.into,
-                           L.objective.layout)
-    return L.scratch[k] = _WorkspaceScratch(copies, quadratic, plan)
-end
-
-# Workspace k's structure for directionQuadratic!: the evaluation slots'
-# structure with an empty quadratic in the objective's place, so that the sum
-# has the families' parts only; built at its first use, as above.
-function _directionScratch(L::Lagrangian{T},
-                           k::Integer)::_WorkspaceScratch where {T}
-    _workspace(L, k)
-    scratch = L.directionScratch[k]
+    scratch = store[k]
     scratch === nothing || return scratch
     empty = Quadratic{T}(L.objective.n; blockSizes = L.objective.layout.sizes)
     firsts = [_representative(L, f) for f in eachindex(L.families)]
     copies, plan, quadratic =
         _evalSlotStructure(empty, L.families, firsts, L.into,
                            L.objective.layout)
-    return L.directionScratch[k] = _WorkspaceScratch(copies, quadratic, plan)
+    return store[k] = _WorkspaceScratch(copies, quadratic, plan)
+end
+
+# Q(w) = Σⱼ wⱼqⱼ over the active terms, assembled into a workspace's
+# structure for it as an evaluation slot is, the objective left out: each
+# family's term by its combine rule, each scalar constraint by its weight in
+# the sum. The weights are laid out as the multipliers, taken in the
+# Lagrangian's precision (as the multipliers are, so that no rule's
+# broadcast runs in another), and those of inactive multipliers are not read.
+function _termSum!(scratch::_WorkspaceScratch, L::Lagrangian{T, RealT},
+                   w::AbstractVector{<:Real})::Quadratic where {T, RealT}
+    weights = convert(Vector{RealT}, w)
+    α = zeros(RealT, 1 + length(L.families))
+    for (f, family) in enumerate(L.families)
+        if _isScalar(family)
+            α[1 + f] = weights[L.offsets[f]+1]
+        else
+            _familyTerm!(scratch.copies[f], L, f, weights)
+            α[1 + f] = 1
+        end
+    end
+    return weightedSum!(scratch.quadratic, α, scratch.plan)
 end

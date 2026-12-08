@@ -34,6 +34,14 @@ a change keeps the certificates. Related lists: `review.md` (the review of
 2. **A factor–solve pair for the LU** is the smaller step, already in the
    notes' open list (§9): B is factored again for every right-hand side.
    Bit for bit.
+   For a dual program's matrix-free Newton step it is the cost that is
+   left. On Max-Cut's form at n = 800 (an n × n factor for the objective)
+   `hessianTimes!` takes 18 ms, nearly all of it the bordered matrix
+   factored twice, for the split and for its refinement, where `hessian!`,
+   which factors it once, takes 10 ms for the whole Hessian; and
+   `solve!(Z, L, k, G)` pays the same two factorizations (21 ms for 12
+   columns). A factorization kept with the slot's setup would leave each
+   of them a pair of triangular solves.
 3. **Rook pivoting for the counts.** The counts trust the signs of
    Bunch–Kaufman's pivots; on the audit's 1500 random and 520 near-wall
    instances none was wrong beyond 10³ε·d_max once the equilibration scaled
@@ -140,9 +148,20 @@ a change keeps the certificates. Related lists: `review.md` (the review of
 16. **The back-off.** After `setBarrierBudget!` raises the budget: equal
     shares again by `recentreWalls!`, a `refreshWalls!`, or the old shares
     scaled. Which recovers in the fewest solves is the harness's question.
-17. **How many instances pay.** With m_f instances a family costs m_f
-    pairings per gradient and the Hessian (M + F)² entries, against the
-    outer iterations they save. The policy tests decide m_f.
+17. **How many instances and stores pay.** With m_f instances and s_f
+    stores a family costs m_f + s_f pairings per gradient and the Hessian
+    (M + M_ν)² entries, against the outer iterations they save. The policy
+    tests decide m_f and s_f.
+
+19. **The cross Grams by one product.** `_termCrossGrams` forms
+    Hλ = Σⱼ mⱼ YᴴA_jY with one product per active term and field (the
+    deflation and packing reports, `slotCrossGram`), and the terms multiply
+    with instances and stores, m_f + s_f per family. Their sum Q(m) without
+    the objective is assembled cheaply since 2026-12-08 (`_termSum!`, as
+    for `hessianTimes!`), and YᴴA_{Q(m)}Y is one product per field; the
+    objective stays apart, which is what forming the terms apart is for
+    (§10). It moves Hλ by rounding: measure the reports' entries, and the
+    time at level one with two instances and two stores (21 active terms).
 
 ## Compile time
 
