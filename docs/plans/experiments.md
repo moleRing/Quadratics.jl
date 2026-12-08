@@ -142,9 +142,10 @@ a change keeps the certificates. Related lists: `review.md` (the review of
 16. **The back-off.** After `setBarrierBudget!` raises the budget: equal
     shares again by `recentreWalls!`, a `refreshWalls!`, or the old shares
     scaled. Which recovers in the fewest solves is the harness's question.
-17. **How many instances pay.** With m_f instances a family costs m_f
-    pairings per gradient and the Hessian (M + F)² entries, against the
-    outer iterations they save. The policy tests decide m_f.
+17. **How many instances and stores pay.** With m_f instances and s_f
+    stores a family costs m_f + s_f pairings per gradient and the Hessian
+    (M + M_ν)² entries, against the outer iterations they save. The policy
+    tests decide m_f and s_f.
 
 19. **The cross Grams by one product.** `_termCrossGrams` forms
     Hλ = Σⱼ mⱼ YᴴA_jY with one product per active term and field (the
