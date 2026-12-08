@@ -423,6 +423,10 @@ vectors. Why this is reliable:
   eigenvalue below +window raises the bracket's lower end to it, one below
   −window lowers its upper end there, and otherwise the bracket closes on
   the window; `negativeCount` and `coreRank` then come from those counts.
+  An end the products gave that contradicts a count (λ below a certified
+  lower end, say: it is right to its product's rounding only) gives way to
+  the direct methods' bound from the structure, so λ can lie outside the
+  bracket by that rounding.
 
 The structure enters through the preconditioner. With `:diagonal`,
 M_σ = |D − σ|, so N_σ = sign(D − σ) + (rank r) has at most 2r + 2 distinct
@@ -1784,14 +1788,26 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
     counter = InertiaCount(RealT; singularTolerance = method.singularTolerance,
                            pointwise = method.pointwise)
     systems = _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
-    if _countBelow(systems, window) == 0
+    # The counts certify their side of the window. The ends they leave are
+    # the products': the confirming shift below and λ, a Rayleigh quotient,
+    # above, each right to a product's rounding only, which in this regime
+    # (d_max ≪ ‖A‖) exceeds the window. An end that contradicts a count is
+    # that rounding, and the direct methods' bound from the structure
+    # (`_bracket`) takes its place.
+    if _countBelow(systems, window) == 0             # λ_min ≥ +window
         lo, negativeCount = max(lo, window), 0
+        hi < lo && (hi = max(lo, RealT(last(_bracket(systems)))))
     else
         negativeCount = _countBelow(systems, -window)
-        negativeCount > 0 ? (hi = min(hi, -window)) :
-                            ((lo, hi) = (max(lo, -window), min(hi, window)))
+        if negativeCount > 0                         # λ_min < −window
+            hi = min(hi, -window)
+            lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
+        else                                         # in the window
+            lo, hi = max(lo, -window), min(hi, window)
+            lo > hi && ((lo, hi) = (-window, window))
+        end
     end
-    return (lo, max(hi, lo)), negativeCount, systems.coreRank[]
+    return (lo, hi), negativeCount, systems.coreRank[]
 end
 
 # =============================================================================

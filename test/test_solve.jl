@@ -1052,6 +1052,38 @@ end
     end
 end
 
+@testset "preconditioned Lanczos: an end of its bracket that contradicts \
+          the counts" begin
+    # The ends the counts leave are the products': the confirming shift and
+    # λ, a Rayleigh quotient, each right to a product's rounding, which here
+    # (d_max = 4·10⁻¹⁹ under ‖A‖ ≈ 10¹⁴) is far above the window. Julia
+    # 1.10's random start gave the quotient 0.0 for λ_min = 4·10⁻¹⁹, and the
+    # bracket, clamped to the count's lower end, became
+    # (window, window), which excludes λ_min. The structure's bound takes
+    # the place of an end that contradicts a count.
+    n = 12
+    s = collect(1.0:n) .* 2.0^20
+    method = PreconditionedLanczos()
+    sign(q, bracket) = Quadratics._lanczosSign(method, q, bracket, 4e-19,
+                                               Workspace())
+    window = method.singularTolerance * 4e-19
+    definite = Quadratic(n; D = fill(4e-19, n), lowRank = LowRank(s, 0.0))
+    bracket, negativeCount, _ = sign(definite, (-1.0, 0.0))
+    @test bracket == (window, 4e-19) && negativeCount == 0
+    @test sign(definite, (-1.0, 1e-17))[1] == (window, 1e-17)   # no conflict
+    d = fill(4e-19, n)
+    d[1] = -1e-19
+    violated = Quadratic(n; D = d, lowRank = LowRank(s, 0.0))
+    λexact = Float64(exactEigen(violated)[1][1])
+    bracket, negativeCount, _ = sign(violated, (window / 2, 1e-17))
+    @test negativeCount == 1 && bracket[2] == -window
+    @test bracket[1] <= λexact <= bracket[2]
+    d[1] = d[2] = 0                  # λ_min = 0 exactly, by interlacing
+    atWall = Quadratic(n; D = d, lowRank = LowRank(s, 0.0))
+    bracket, negativeCount, _ = sign(atWall, (window / 2, window / 4))
+    @test bracket == (-window, window) && negativeCount == 0
+end
+
 @testset "method objects" begin
     # Defaults follow the precision, and every tolerance is a visible field.
     @test DirectSolve(BigFloat).smallDiagonal <
