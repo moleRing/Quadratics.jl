@@ -570,6 +570,10 @@ end
 # −x_bᴴR(ϑ)x_b on its block, with the structure of how they meet the other
 # parts (`nothing` without rules). Constructors and documentation:
 # src/quadratic.jl.
+# Internal: marks the inner constructor of Quadratic that takes the keyword
+# constructor's arguments by position (below).
+struct _GivenParts end
+
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
@@ -595,6 +599,19 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
                           lowRank = nothing, blockSizes = nothing,
                           couplings = nothing, labels = nothing,
                           rules = nothing, completeSquares::Bool = true
+                          )::Quadratic{T} where {T<:Number}
+        # The work is the next constructor's, called through an inference
+        # barrier, so that it is compiled for the arguments that arrive and
+        # never inferred for a caller's: where a caller's T or parts are not
+        # known to the compiler, Julia 1.10 took 70 s to infer the type built
+        # there, for every such caller (developer notes §9, "Compile time").
+        build = Base.inferencebarrier(Quadratic{T})
+        return build(_GivenParts(), n, c, b, D, lowRank, blockSizes,
+                     couplings, labels, rules, completeSquares)
+    end
+    function Quadratic{T}(::_GivenParts, n::Integer, c::Real, b, D, lowRank,
+                          blockSizes, couplings, labels, rules,
+                          completeSquares::Bool
                           )::Quadratic{T} where {T<:Number}
         RealT = real(T)
         # Checked and copied as T, on one device (src/quadratic.jl).
