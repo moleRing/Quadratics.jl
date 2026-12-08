@@ -104,8 +104,9 @@ direction, a candidate wall source. A solve never sets `:verified`.
 The direct solve keeps its setup with the evaluation slot while it is solved
 (the compression, the factorization of the pointwise part, the partition and
 the bordered system), in storage the slot owns, so that [`hessian!`](@ref),
-[`hessianTimes!`](@ref) and the direct definite checks build none of it
-again; their results are those of a fresh setup.
+[`hessianTimes!`](@ref), the solve for a caller's right-hand sides
+(`solve!(Z, L, evalSlot, G)`) and the direct definite checks build none of
+it again; their results are those of a fresh setup.
 """
 function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
                 method::SolveMethod = L.solveMethod
@@ -143,6 +144,62 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
         break
     end
     return stationary, fields
+end
+
+"""
+    solve!(Z, L, evalSlot, G; workspace = 1, method = L.solveMethod)
+
+Solve A_λ Z = G at an evaluation slot, for right-hand sides of the caller's
+(`G` and `Z` n × N, on the Lagrangian's device): the Hessian's columns of
+[`hessianColumns!`](@ref), for instance, whose solves are the moment
+factor's derivatives in the multipliers.
+
+A direct method on a quadratic without rule parts solves with the slot's
+setup, the one its own solve kept when there is one (then nothing is
+compressed, partitioned or factored again but the bordered matrix), by the
+bordered system of the energy split with one step of refinement of the
+split, as [`hessianTimes!`](@ref) does: the products gᴴz with columns along
+the factored directions keep their accuracy (developer notes §10). The
+status is `:converged`, or `:singular` where the solution is not finite, and
+the residual the largest ‖gⱼ − A_λzⱼ‖/(‖A_λ‖‖zⱼ‖ + ‖gⱼ‖), from one product
+per column. An iterative method, and any method with rule parts or with `Z`
+or `G` on another device, is `solve!(Z, q, G)` on the slot's quadratic, with
+a setup of its own. Returns the `SolveResult`; `G` is not changed. Needs the
+evaluation slot assembled.
+"""
+function solve!(Z::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer,
+                G::AbstractMatrix; workspace::Integer = 1,
+                method::SolveMethod = L.solveMethod
+                )::SolveResult where {T}
+    s = _evalSlot(L, evalSlot)
+    ws = _workspace(L, workspace)
+    n = L.objective.n
+    (size(G, 1) == n && size(Z) == size(G)) || throw(DimensionMismatch(
+        "G and Z have sizes $(size(G)) and $(size(Z)); both are $n × N"))
+    Base.mightalias(Z, G) && throw(ArgumentError("Z must not alias G"))
+    _needStage(L, evalSlot, :assembled, "solve!")
+    q = s.quadratic
+    (method isa DirectSolve && q.rules === nothing &&
+     _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
+        return solve!(Z, q, G; method, workspace = ws)
+    setup = _slotSetup(s, method, ws)
+    try
+        _splitSolve!(Z, setup, q, G, ws)
+    catch err
+        err isa SingularException || rethrow()
+        fill!(Z, NaN)                # A_λ is singular: so is the solve's Z
+    end
+    E = _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
+                                     promote_type(T, eltype(Z)), size(Z)...),
+                      q, Z, G)
+    residuals = _residuals(E, Z, setup.systems.normA, _columnNorms(G))
+    finite = all(isfinite, residuals)
+    return SolveResult(Z, finite ? :converged : :singular,
+                       finite ? Float64(maximum(residuals; init = 0.0)) : Inf,
+                       0, size(G, 2), nothing, nothing,
+                       setup.factor === nothing ? 0.0 :
+                                                  setup.factor.backwardError,
+                       nothing)
 end
 
 """

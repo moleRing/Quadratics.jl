@@ -899,6 +899,58 @@ end
     end
 end
 
+@testset "a slot's solve for the caller's right-hand sides: the kept \
+          setup, against the solve of the slot's quadratic ($(B.name), $T)" for
+        B in BACKENDS, T in B.eltypes
+    # Z = A_λ⁻¹G for the Hessian's columns: with the slot's kept setup, the
+    # solutions of solve!(Z, q, G), which builds a setup of its own (on a
+    # level-one instance of 10⁵ variables, 247 ms against 47), and the
+    # Hessian is 2 Re Σₖ GₖᴴZₖ.
+    rng = Xoshiro(341)
+    RealT = real(T)
+    for (_, L) in hessianInstances(rng, T, B.to)
+        assemble!(L, 1)
+        solve!(L, 1)
+        n, K = L.objective.n, length(wallSources(L)[2])
+        active = findall(activeMultipliers(L))
+        m = length(active)
+        G = hessianColumns!(B.to(zeros(T, n, m * (1 + K))), L, 1)
+        given = Array(G)
+        Z = B.to(zeros(T, n, m * (1 + K)))
+        result = solve!(Z, L, 1, G)
+        @test result isa SolveResult && result.x === Z
+        @test result.status === :converged
+        @test result.residual <= 1e3 * eps(RealT)
+        @test result.products == m * (1 + K)
+        @test Array(G) == given
+        @test B.name == "CPU" || Z isa JLArray
+        reference = B.to(zeros(T, n, m * (1 + K)))
+        byQuadratic = solve!(reference, quadratic(L, 1), G)
+        @test isapprox(Array(Z), Array(reference);
+                       rtol = max(1e4 * eps(RealT),
+                                  100 * byQuadratic.residual))
+        H = hessian!(zeros(RealT, length(activeMultipliers(L)),
+                           length(activeMultipliers(L))), L, 1)
+        byColumns = 2 .* real.(sum(
+            Array(G)[:, k*m+1:(k+1)*m]' * Array(Z)[:, k*m+1:(k+1)*m]
+            for k in 0:K))
+        @test isapprox((byColumns .+ byColumns') ./ 2, H[active, active];
+                       rtol = sqrt(eps(RealT)))
+        # A slot that is assembled and not solved has no setup to offer: the
+        # same solutions, from one built for the call.
+        setMultipliers!(L, 2, multipliers(L, 1))
+        assemble!(L, 2)
+        fresh = B.to(zeros(T, n, m * (1 + K)))
+        @test solve!(fresh, L, 2, G).status === :converged
+        @test isapprox(Array(fresh), Array(Z); rtol = 1e4 * eps(RealT))
+        @test_throws DimensionMismatch solve!(Z, L, 1, G[:, 1:end-1])
+        @test_throws DimensionMismatch solve!(Z, L, 1, G[1:end-1, :])
+        @test_throws ArgumentError solve!(G, L, 1, G)
+        setMultipliers!(L, 1, multipliers(L, 1))
+        @test_throws StaleEvalSlotError solve!(Z, L, 1, G)
+    end
+end
+
 # The dense Q̂ of Σⱼ dⱼqⱼ over the active terms, each placed into the rows of
 # its family's blocks: the reference for directionQuadratic!.
 function directionByTerm(L, d)
