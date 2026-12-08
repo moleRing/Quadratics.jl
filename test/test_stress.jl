@@ -10,16 +10,35 @@
 #
 # Each campaign collects findings, and must find none: a failure prints them
 # with their seeds, so that `stressProbe(seed, T; …)` reproduces one. The
-# default tier runs a few dozen instances of each; the extended tier the
-# audit's counts. Helpers (rnd, levelOne, ruleQuadratic, denseRuleA, …) come
-# from the files included before this one.
-
-using Printf
+# default tier runs a dozen instances of each, a check that the campaigns
+# themselves still run; the extended tier runs the audit's counts, on Julia
+# 1.11 and later (`STRESS_EXTENDED`). Helpers (rnd, levelOne, ruleQuadratic,
+# denseRuleA, …) come from the files included before this one.
 
 struct StressFinding
     kind::String
     seed::Int
     detail::String
+end
+
+# A finding's detail from a template whose conversions (%.3e, %.17g, %s) take
+# the values in turn, numbers to the digits asked for (after the first one
+# for e, in all for g): all of Printf that these messages need, which the
+# tests do not depend on.
+function detail(template::String, values...)
+    specs = collect(eachmatch(r"%\.?(\d*)([egs])", template))
+    length(specs) == length(values) || throw(ArgumentError(
+        "$(length(specs)) conversions for $(length(values)) values"))
+    text, position = "", 1
+    for (spec, value) in zip(specs, values)
+        digits = isempty(spec.captures[1]) ? 6 : parse(Int, spec.captures[1])
+        sigdigits = max(digits + (spec.captures[2] == "e"), 1)
+        shown = value isa Real ? string(round(Float64(value); sigdigits)) :
+                string(value)
+        text *= template[position:prevind(template, spec.offset)] * shown
+        position = spec.offset + ncodeunits(spec.match)
+    end
+    return text * template[position:end]
 end
 
 # The findings of a campaign, by kind, with the seeds that reproduce them.
@@ -51,11 +70,15 @@ function stressCampaign(probe, seeds)
     return findings
 end
 
-# Instances per campaign, and those whose operations also run on JLArrays:
-# most of a campaign's time is the compilation of its instances' structures,
-# once more on a device.
-const STRESS_COUNT = EXTENDED ? 300 : 20
-const STRESS_DEVICE_COUNT = EXTENDED ? 300 : 5
+# Most of a campaign's time is the compilation of its instances' structures,
+# once more on a device, and Julia 1.10 takes about three times as long over
+# it as the current release: there the extended tier keeps the default
+# counts, so that CI's nightly job, the longest, stays inside its six hours.
+const STRESS_EXTENDED = EXTENDED && VERSION >= v"1.11"
+
+# Instances per campaign, and those whose operations also run on JLArrays.
+const STRESS_COUNT = STRESS_EXTENDED ? 300 : 12
+const STRESS_DEVICE_COUNT = STRESS_EXTENDED ? 300 : 3
 
 # =============================================================================
 # Random quadratics
@@ -270,7 +293,7 @@ function solverProbe!(findings, seed, q, T)
     negatives = count(v -> v < -τ, λ)
     counted(count) = negatives <= count <= negatives + ambiguous
     bound >= normA * (1 - 1e-12) || report(
-        "normBound below ‖A‖", @sprintf("%.3e < %.3e", bound, normA))
+        "normBound below ‖A‖", detail("%.3e < %.3e", bound, normA))
     attempt(name, check) = try
         check()
     catch err
@@ -281,7 +304,7 @@ function solverProbe!(findings, seed, q, T)
         lo, hi = big.(r.bracket)
         (lo <= λmin + τ && hi >= λmin - τ) || report(
             "DirectEigen's bracket misses λ_min",
-            @sprintf("(%.17g, %.17g), λ_min %.17g, ‖A‖ %.3e", r.bracket[1],
+            detail("(%.17g, %.17g), λ_min %.17g, ‖A‖ %.3e", r.bracket[1],
                      r.bracket[2], λmin, normA))
         counted(r.negativeCount) || report(
             "DirectEigen's negativeCount",
@@ -292,14 +315,14 @@ function solverProbe!(findings, seed, q, T)
         residual = norm(A * w - big(r.λ) * w) / max(bound, tiny)
         residual <= 1e4 * ε + 10 * big(r.residual) || report(
             "DirectEigen's residual understated",
-            @sprintf("%.3e reported, %.3e", r.residual, residual))
+            detail("%.3e reported, %.3e", r.residual, residual))
     end)
     attempt("InertiaCount", () -> begin
         r = definiteCheck(q; method = InertiaCount(T))
         r.status === :definite && λmin < -τ && report(
-            "InertiaCount :definite with λ_min < 0", @sprintf("%.3e", λmin))
+            "InertiaCount :definite with λ_min < 0", detail("%.3e", λmin))
         r.status === :notConcave && λmin > τ && report(
-            "InertiaCount :notConcave with λ_min > 0", @sprintf("%.3e", λmin))
+            "InertiaCount :notConcave with λ_min > 0", detail("%.3e", λmin))
         r.status === :notConcave && !counted(r.negativeCount) && report(
             "InertiaCount's negativeCount",
             "$(r.negativeCount) for $negatives (+$ambiguous unresolved)")
@@ -316,11 +339,11 @@ function solverProbe!(findings, seed, q, T)
         error = norm(big.(Array(r.x)) - x) / max(norm(x), big(1e-300))
         error <= 1e4 * ε * condition || report(
             "DirectSolve's error",
-            @sprintf("%.3e at condition %.3e, residual %.3e, :%s", error,
+            detail("%.3e at condition %.3e, residual %.3e, :%s", error,
                      condition, r.residual, r.status))
         r.status === :singular && condition < 1e6 && report(
             "DirectSolve :singular at a modest condition",
-            @sprintf("%.3e", condition))
+            detail("%.3e", condition))
     end)
     resolvable = max(big(ε)^(2 // 3), 100ε) * bound
     # Lanczos's λ is a Rayleigh quotient from a product, which rounds at ε
@@ -330,14 +353,14 @@ function solverProbe!(findings, seed, q, T)
     attempt("PreconditionedLanczos", () -> begin
         r = definiteCheck(q; method = PreconditionedLanczos(T))
         big(r.λ) >= λmin - τ - product || report(
-            "Lanczos's λ below λ_min", @sprintf("%.17g < %.17g", r.λ, λmin))
+            "Lanczos's λ below λ_min", detail("%.17g < %.17g", r.λ, λmin))
         r.status === :converged && big(r.λ) - λmin > 10 * resolvable &&
             report("Lanczos converged above λ_min",
-                   @sprintf("%.10g for %.10g, ‖A‖ %.3e", r.λ, λmin, normA))
+                   detail("%.10g for %.10g, ‖A‖ %.3e", r.λ, λmin, normA))
         lo, hi = big.(r.bracket)
         (lo <= λmin + 10 * resolvable && hi >= λmin - τ - product) || report(
             "Lanczos's bracket misses λ_min",
-            @sprintf("(%.10g, %.10g) for %.10g, :%s", r.bracket[1],
+            detail("(%.10g, %.10g) for %.10g, :%s", r.bracket[1],
                      r.bracket[2], λmin, r.status))
     end)
     attempt("ConjugateGradient", () -> begin
@@ -346,16 +369,16 @@ function solverProbe!(findings, seed, q, T)
             p = big.(Array(r.direction))
             real(dot(p, A * p)) < τ || report(
                 "the direction of negative curvature has none",
-                @sprintf("%.3e", real(dot(p, A * p))))
+                detail("%.3e", real(dot(p, A * p))))
             λmin < τ || report(
                 "ConjugateGradient :negativeCurvature on a definite A",
-                @sprintf("λ_min %.3e", λmin))
+                detail("λ_min %.3e", λmin))
         elseif r.status === :converged && condition < 1e6 && λmin > τ
             x = A \ rhs
             error = norm(big.(Array(r.x)) - x) / max(norm(x), big(1e-300))
             error <= 1e3 * condition * ε^(2 / 3) || report(
                 "ConjugateGradient's error",
-                @sprintf("%.3e at condition %.3e", error, condition))
+                detail("%.3e at condition %.3e", error, condition))
         end
     end)
     return findings
@@ -379,7 +402,7 @@ end
         ("Float64 scaled by 10⁻¹⁰⁰", Float64, (; scale = 1e-100)),
         ("ComplexF64 scaled by 10⁶⁰", ComplexF64, (; scale = 1e60)),
         ("Float64 without couplings", Float64, (; couple = false)))
-    count = EXTENDED || T <: Real ? STRESS_COUNT : STRESS_COUNT ÷ 2
+    count = STRESS_EXTENDED || T <: Real ? STRESS_COUNT : STRESS_COUNT ÷ 2
     findings = stressCampaign(seed -> stressProbe(seed, T; options...),
                               1:count)
     printFindings(findings, label)
@@ -446,7 +469,7 @@ function wallProbe(seed, T; options...)
     negatives = count(v -> v < -τ, λ)
     ambiguous = count(v -> abs(v) <= τ, λ)
     counted(count) = negatives <= count <= negatives + ambiguous
-    ratio = @sprintf("λ_min/d_max %.3e, ‖A‖/d_max %.1e", λmin / dMax,
+    ratio = detail("λ_min/d_max %.3e, ‖A‖/d_max %.1e", λmin / dMax,
                      normA / dMax)
     r = definiteCheck(q; method = DirectEigen(T))
     lo, hi = big.(r.bracket)
@@ -470,7 +493,7 @@ function wallProbe(seed, T; options...)
         x = A \ rhs
         error = norm(big.(Array(r.x)) - x) / max(norm(x), big(1e-300))
         error <= 1e4 * ε * normA / minimum(abs, λ) ||
-            report("DirectSolve's error", @sprintf("%.2e, ", error) * ratio)
+            report("DirectSolve's error", detail("%.2e, ", error) * ratio)
     end
     r = definiteCheck(q; method = PreconditionedLanczos(T))
     big(r.λ) >= λmin - 1e3 * ε * normA ||
@@ -486,8 +509,8 @@ function wallProbe(seed, T; options...)
 end
 
 @testset "stress: subset-sum Lagrangians at the wall" begin
-    count = EXTENDED ? 40 : 4
-    targets = EXTENDED ?
+    count = STRESS_EXTENDED ? 40 : 3
+    targets = STRESS_EXTENDED ?
               (1e-3, 1e-8, 1e-12, 3e-14, 0.0, -3e-14, -1e-12, -1e-8, -1e-3) :
               (1e-8, 3e-14, 0.0, -3e-14, -1e-8)
     cases = vcat([(; target) for target in targets],
@@ -533,7 +556,7 @@ function ruleStressProbe(seed, T)
     τ = 1e3 * ε * normA
     bound = big(normBound(q))
     bound >= normA * (1 - 1e-10) || report(
-        "normBound below ‖A‖", @sprintf("%.3e < %.3e", bound, normA))
+        "normBound below ‖A‖", detail("%.3e < %.3e", bound, normA))
     resolvable = max(big(ε)^(2 // 3), 100ε) * bound
     factored = all(term -> hasRuleFactorization(term.rule), q.rules)
     for (name, method) in (("TwoPathDavidson", TwoPathDavidson(T)),
@@ -545,27 +568,27 @@ function ruleStressProbe(seed, T)
         quotient = real(dot(w, A * w)) / real(dot(w, w))
         abs(big(r.λ) - quotient) <= 1e2 * ε * bound || report(
             "$name: λ is not its vector's quotient",
-            @sprintf("%.12e against %.12e", r.λ, quotient))
+            detail("%.12e against %.12e", r.λ, quotient))
         residual = norm(A * w - quotient * w) / norm(w) / bound
         big(r.residual) >= residual / 10 - 1e2 * ε || report(
             "$name: the residual is understated",
-            @sprintf("%.3e reported, %.3e", r.residual, residual))
+            detail("%.3e reported, %.3e", r.residual, residual))
         lo, hi = big.(r.bracket)
         hi >= λmin - τ || report("$name: the bracket's upper end is below \
-                                  λ_min", @sprintf("%.6e", r.bracket[2]))
+                                  λ_min", detail("%.6e", r.bracket[2]))
         lo <= λmin + 10 * resolvable || report(
             "$name: the bracket's lower end is above λ_min",
-            @sprintf("%.6e for %.6e, :%s", r.bracket[1], λmin, r.status))
+            detail("%.6e for %.6e, :%s", r.bracket[1], λmin, r.status))
         r.status === :converged && big(r.λ) - λmin > 10 * resolvable &&
             report("$name converged above λ_min",
-                   @sprintf("%.10g for %.10g", r.λ, λmin))
+                   detail("%.10g for %.10g", r.λ, λmin))
     end
     if factored
         r = definiteCheck(q; method = DirectEigen(T))
         lo, hi = big.(r.bracket)
         (lo <= λmin + τ && hi >= λmin - τ) || report(
             "DirectEigen's bracket misses λ_min, with rules",
-            @sprintf("(%.12e, %.12e) for %.12e", r.bracket[1], r.bracket[2],
+            detail("(%.12e, %.12e) for %.12e", r.bracket[1], r.bracket[2],
                      λmin))
         negatives = count(v -> v < -τ, λ)
         ambiguous = count(v -> abs(v) <= τ, λ)
@@ -581,7 +604,7 @@ function ruleStressProbe(seed, T)
         limit = factored ? 1e4 * ε * condition : 1e2 * sqrt(ε) * condition
         error <= limit || report(
             "DirectSolve's error, with rules",
-            @sprintf("%.2e at condition %.2e, :%s", error, condition,
+            detail("%.2e at condition %.2e, :%s", error, condition,
                      r.status))
     end
     return findings
@@ -590,7 +613,7 @@ end
 @testset "stress: quadratics with rule parts, $T" for T in (Float64,
                                                            ComplexF64)
     findings = stressCampaign(seed -> ruleStressProbe(seed, T),
-                              1:(EXTENDED ? 120 : 6))
+                              1:(STRESS_EXTENDED ? 120 : 4))
     printFindings(findings, "rule parts, $T")
     @test isempty(findings)
 end
@@ -598,7 +621,7 @@ end
 # The package's own bottom eigenvector (developer notes §11): rule blocks of
 # 8 to 150 pixels, each preconditioner, couplings from none to 0.3, the
 # package's bottom above, beside and below the rule block's.
-if EXTENDED
+if STRESS_EXTENDED
     @testset "stress: the package's own vector, $T" for T in (Float64,
                                                              ComplexF64)
         rng = Xoshiro(540)

@@ -141,8 +141,9 @@ before changing any solver, and keep both documents in step with the code.
 - `test/test_stress.jl` runs randomized campaigns (random quadratics with the
   hard features at once, subset-sum Lagrangians tuned to the wall, quadratics
   with rule parts) against the dense homogeneous matrix built from the stored
-  parts by loops, in BigFloat: a few dozen instances of each in the default
-  tier, hundreds in the extended one. A finding prints the seed that
+  parts by loops, in BigFloat: a dozen instances of each in the default
+  tier, hundreds in the extended one (on Julia 1.11 and later: Julia 1.10
+  takes three times as long to compile them). A finding prints the seed that
   reproduces it (`stressProbe(seed, T; …)`); a new feature of a quadratic
   belongs in its generator (`stressQuadratic`) and its reference
   (`stressHomogeneous`).
