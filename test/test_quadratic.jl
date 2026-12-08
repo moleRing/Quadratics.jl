@@ -5,12 +5,15 @@
 
 # The test tiers. Test time is almost all compilation, one specialization per
 # element type, backend and structure, so the tiers split by element type. The
-# default tier runs every battery in Float64, ComplexF64 and Double64 on the
-# CPU (Double64 standing in for the pure-Julia pipeline) and in Float64 and
-# ComplexF64 on JLArrays; compact testsets cover the other high-precision types.
-# The extended tier (QUADRATICS_EXTENDED=true, run nightly in CI) adds BigFloat,
-# Complex{Double64} and Complex{BigFloat} to every battery, and the full grids
-# of the precision measurements behind the developer notes.
+# default tier runs every battery twice: in Float64 on the CPU and in
+# ComplexF64 on JLArrays, so real and complex arithmetic, the host and a
+# device each run once. Outside src/linalg/ the package is one code path for
+# both kinds of array, the backends' own routines are tested in every element
+# type (test_linalg.jl), and compact testsets run every operation once in the
+# high-precision types. The extended tier (QUADRATICS_EXTENDED=true, run
+# nightly in CI) runs every battery in every element type, on both kinds of
+# array where the type allows, with the full grids of the precision
+# measurements behind the developer notes.
 const EXTENDED = get(ENV, "QUADRATICS_EXTENDED", "false") == "true"
 
 # Backends: a name, an adaptor, and the element types to test there.
@@ -18,9 +21,23 @@ const BACKENDS = [(name = "CPU", to = identity,
                    eltypes = EXTENDED ?
                              (Float64, Double64, BigFloat, ComplexF64,
                               Complex{Double64}, Complex{BigFloat}) :
-                             (Float64, Double64, ComplexF64)),
+                             (Float64,)),
                   (name = "JLArray", to = x -> adapt(JLArray, x),
-                   eltypes = (Float64, ComplexF64))]
+                   eltypes = EXTENDED ? (Float64, ComplexF64) :
+                                        (ComplexF64,))]
+
+# A backend's double-precision machine floats, for the batteries that leave
+# the high-precision types to their own testsets, and the single-precision
+# counterparts, for the batteries about Float32.
+machineTypes(B) = filter(T -> T in (Float64, ComplexF64), B.eltypes)
+singleTypes(B) = map(T -> T <: Complex ? ComplexF32 : Float32, machineTypes(B))
+
+# The backends of a testset written in one real element type. On JLArrays it
+# is a specialization that no battery of the default tier shares, so there
+# it runs on the CPU; and the backend of the testsets about Float32, for the
+# same reason one in the default tier, the device's.
+const REAL_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[1:1]
+const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:2]
 
 # Whether a JLArray can hold elements of type T: only types stored inline.
 # BigFloat is not (JLArrays refuses it on Julia 1.10, and from JLArrays 0.5

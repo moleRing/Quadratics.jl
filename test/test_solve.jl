@@ -255,7 +255,8 @@ end
     @test solve(q, W).residual <= 1e-15
 end
 
-@testset "direct solve: subset sum, level zero ($(B.name))" for B in BACKENDS
+@testset "direct solve: subset sum, level zero ($(B.name))" for
+        B in REAL_BACKENDS
     # The closed form of subsetSum.tex: x⊛ = ½ + (v − h)/(1 + v_λ)·[λ]⁻¹s and
     # D = a_λ/4 − (v − h)²/(1 + v_λ), evaluated in BigFloat.
     rng = Xoshiro(35)
@@ -439,7 +440,7 @@ end
 end
 
 @testset "direct definiteCheck: the wall (1 + v_λ⁽ᵏ⁾)λₖ \
-          + sₖ² = 0 ($(B.name))" for B in BACKENDS
+          + sₖ² = 0 ($(B.name))" for B in REAL_BACKENDS
     # On the negative branch the wall is at λ₁ = −s₁²/(1 + v_λ⁽¹⁾), with v_λ⁽¹⁾
     # the sum Σⱼ sⱼ²/λⱼ without its first term (subsetSum.tex). The count
     # changes exactly there, and λ_min changes sign.
@@ -505,7 +506,7 @@ end
 end
 
 @testset "direct definiteCheck: inverse iteration beyond the bracket's \
-          scale ($(B.name))" for B in BACKENDS
+          scale ($(B.name))" for B in REAL_BACKENDS
     # The ladder of shifts below the bracket, scaled by d_max, goes on from
     # ε‖A‖ (developer notes §6). It was reached by three product families'
     # sides whose written sides are zero, next to D = 4·10⁻¹⁹ I, before the
@@ -647,7 +648,7 @@ end
 end
 
 @testset "conjugate gradients: a curvature's sign, resolved or not \
-          ($(B.name))" for B in BACKENDS
+          ($(B.name))" for B in REAL_BACKENDS
     # A = diag(1, −1): the first direction is |D|⁻¹b.
     method = ConjugateGradient()
     clear = solve(B.to(Quadratic(2; b = [1.0, 2.0], D = [1.0, -1.0])); method)
@@ -1024,7 +1025,7 @@ end
 # =============================================================================
 
 @testset "preconditioned Lanczos: the sign by structured counts \
-          ($(B.name))" for B in BACKENDS
+          ($(B.name))" for B in REAL_BACKENDS
     # A = D + ssᵀ with ‖ssᵀ‖ ≈ 10¹⁴ and d_max = 4·10⁻¹⁹: the confirming shift,
     # 100ε‖A‖ below λ, certifies nothing about the sign; the counts at
     # ±singularTolerance·d_max do (developer notes §7).
@@ -1143,11 +1144,12 @@ end
 end
 
 @testset "high-precision tiers: every operation once \
-          ($T)" for T in (EXTENDED ? () : (BigFloat, Complex{BigFloat}))
-    # The default tier runs the batteries above in Float64, ComplexF64 and
-    # Double64; this covers BigFloat once per operation (Complex{Double64} meets
-    # the new code in test_pointwise.jl; the extended tier runs the batteries in
-    # all of them).
+          ($T)" for T in (EXTENDED ? () :
+                          (Double64, BigFloat, Complex{BigFloat}))
+    # The default tier runs the batteries above in Float64 and ComplexF64;
+    # this covers Double64 and BigFloat once per operation (Complex{Double64}
+    # meets the new code in test_pointwise.jl; the extended tier runs the
+    # batteries in all of them).
     rng = Xoshiro(90)
     n = 6
     q = randomQuadratic(rng, T, n)

@@ -288,7 +288,7 @@ end
           BigFloat: $(B.name), $T" for B in BACKENDS,
                                        T in (B.name == "CPU" && EXTENDED ?
                                              (Float64, ComplexF64, Double64) :
-                                             (Float64, ComplexF64))
+                                             machineTypes(B))
     rng = Xoshiro(6)
     tol = tolerance(T)
     for (sizes, supports) in GROUP_CASES,
@@ -444,7 +444,7 @@ end
 
 @testset "one block or two: bit-identical ($(B.name), \
           $T)" for B in (EXTENDED ? BACKENDS : BACKENDS[1:1]),
-                   T in (Float64, ComplexF64)
+                   T in machineTypes(B)
     # Splitting [n] into [n₁, n₂] without couplings, with the factored part on
     # every block, changes no operation, solve or definiteCheck by a single bit.
     rng = Xoshiro(10)
@@ -601,7 +601,7 @@ end
           BigFloat: $(B.name), $T" for B in BACKENDS,
                                        T in (B.name == "CPU" && EXTENDED ?
                                              (Float64, ComplexF64, Double64) :
-                                             (Float64, ComplexF64))
+                                             machineTypes(B))
     rng = Xoshiro(11)
     tol = tolerance(T)
     for case in COUPLING_CASES,
@@ -705,9 +705,7 @@ end
 
 @testset "placement: place, embed and weightedSum against \
           dense embeddings: $(B.name), $T" for B in BACKENDS,
-                                               T in (B.name == "CPU" ?
-                                                     (Float64, ComplexF64) :
-                                                     (Float64, ComplexF64))
+                                               T in machineTypes(B)
     rng = Xoshiro(13)
     tol = tolerance(T)
     container = BlockLayout([2, 3, 4, 2, 3])

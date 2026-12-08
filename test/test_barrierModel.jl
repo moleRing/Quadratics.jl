@@ -771,7 +771,7 @@ end
 end
 
 @testset "a pack dissolved at its blind spot, its constituents returned \
-          ($(B.name))" for B in BACKENDS
+          ($(B.name))" for B in REAL_BACKENDS
     rng = Xoshiro(513)
     m = 4
     families = [DiagonalFamily(zeros(m), fill(0.5, m), ones(m);
@@ -825,7 +825,7 @@ end
 end
 
 @testset "a memory full of the packs' constituents: the largest pack \
-          frozen ($(B.name))" for B in BACKENDS
+          frozen ($(B.name))" for B in REAL_BACKENDS
     rng = Xoshiro(522)
     m = 3
     families = [DiagonalFamily(zeros(m), fill(0.5, m), ones(m);
