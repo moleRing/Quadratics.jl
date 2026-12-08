@@ -101,13 +101,15 @@ The first line should print `Quadratics.FaerBackend()`.
 julia --project=. -e 'using Pkg; Pkg.test()'
 ```
 
-runs the default tier: every operation on plain arrays and on JLArrays (a
-CPU-hosted GPU array, with scalar indexing disabled), in Float64, ComplexF64
-and Double64, against dense, closed-form and high-precision references, and
-every example of the manual. It takes about 80 minutes with two
-threads, mostly compilation. `QUADRATICS_EXTENDED=true` adds the extended
-tier (every element type in every battery, and the full precision grids),
-which CI runs nightly. Where the Julia package server is unreachable,
+runs the default tier: every operation on plain arrays in Float64 and on
+JLArrays (a CPU-hosted GPU array, with scalar indexing disabled) in
+ComplexF64, against dense, closed-form and high-precision references; the
+linear algebra routines in every element type; each operation once in
+Double64 and BigFloat; and every example of the manual. It takes about an
+hour with two threads, mostly compilation.
+`QUADRATICS_EXTENDED=true` runs the extended tier (every battery in every
+element type on both kinds of array, and the full precision grids), which CI
+runs nightly. Where the Julia package server is unreachable,
 `JULIA_PKG_SERVER=""` makes Pkg use the git registry instead.
 
 ## Layout
