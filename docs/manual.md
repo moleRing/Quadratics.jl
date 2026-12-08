@@ -117,6 +117,7 @@ Quad.gradient!(zeros(2), L, best)             # ∂D̆/∂(λ, ν), for the next
 - **Stages.** A slot's multipliers are set, then it is assembled, then solved; an operation on a slot that has not reached the stage it needs throws `StaleEvalSlotError` (§6.3).
 - **Workspaces** serve one call at a time: give concurrent tasks one each; `workspaceArray` returns uninitialized storage (§5.1).
 - **Devices.** An argument on another device than the quadratic's is copied over on every call, with a warning the first time (§2.7).
+- **Scales.** The solvers multiply entries by entries (Gram matrices, energies, squared norms): keep the parts' magnitudes well inside the type's range, in Float64 between about $10^{-100}$ and $10^{100}$, so that such products neither overflow nor underflow. Past it nothing is silently wrong, but little is computed: a count on a bordered system that overflowed throws, and a solve that overflowed is `:singular` (§3.2).
 - **Rules.** Terms on one block must share their rule, and a new rule should pass `checkRule` before it enters a quadratic (§7).
 
 ## 2. Quadratics
@@ -335,7 +336,7 @@ The status says what `x` is; read it before using `x`:
 |---|---|---|
 | `:converged` | both | `x` solves the system to `residual`; for conjugate gradients this certifies nothing about definiteness |
 | `:notConcave` | direct | $\mathbf{A}$ has a negative eigenvalue below the window: `x` is a stationary point, a saddle, not a maximizer |
-| `:singular` | direct | an eigenvalue within $\mathtt{singularTolerance}\cdot d_{\max}$ of zero, or a breakdown (`x` is then NaN) |
+| `:singular` | both | direct: an eigenvalue within $\mathtt{singularTolerance}\cdot d_{\max}$ of zero, or a breakdown (`x` is then NaN); conjugate gradients: a right-hand side that is not finite (`x` is NaN), or a solution that is not (an overflow on the way) |
 | `:negativeCurvature` | conjugate gradients | a direction $\mathbf{p}$ with $\mathbf{p}^{\dagger}\mathbf{A}\mathbf{p} < 0$ beyond the products' rounding was met, returned in `direction` (a free candidate wall source): $\mathbf{A}$ is not positive definite; `x` is the iterate reached |
 | `:unresolvedCurvature` | conjugate gradients | a direction whose curvature $\mathbf{p}^{\dagger}\mathbf{A}\mathbf{p}$ is zero to the products' rounding (`curvatureTolerance` times the scale, developer notes §7): it proves nothing either way, no `direction` is returned, and `x` is the iterate reached |
 | `:maxIterations` | conjugate gradients | the iterations ran out; `x` is the iterate reached |
@@ -378,7 +379,8 @@ counts = Quad.definiteCheck(indefinite; method = Quad.InertiaCount())
 counts.status, counts.λ                       # (:notConcave, nothing)
 ```
 
-- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
+- **!** Without a diagonal (or with one that is identically zero) and without couplings, $\mathbf{A} = \mathbf{U}\mathbf{C}\mathbf{U}^{\dagger}$ alone, `DirectEigen` reads the nonzero eigenvalues off a small eigenproblem of the order of the columns instead of bisecting: they round at $\varepsilon\lVert\mathbf{A}\rVert$, so its `bracket` is `λ` $\mp 100\varepsilon\lVert\mathbf{A}\rVert$ (of zero width only for $\lambda_{\min} = 0$ exactly), and a small eigenvalue beside a large one of the other sign may be unresolved in value. Its `negativeCount` is exact all the same when the columns are independent: by Sylvester's law $\mathbf{A}$ then has the core's inertia (developer notes §6).
+- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better, so that where the counts ran it can lie outside the bracket they certify (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
 
 ### 3.4 Choosing a method
 
@@ -429,6 +431,7 @@ Quad.solve(q64).x                             # [0.5, 0.0, -1.0] in Double64
 
 - **!** `hermitianEigen`, `choleskySolve` and `isPositiveDefinite` read only the lower triangle; eigenvalues come in nondecreasing order.
 - **!** `solveLU` throws `SingularException` only on an exactly zero pivot or a non-finite solution: it does not estimate the condition number.
+- **!** `hermitianInertia` of a matrix with an entry that is not finite is whatever each backend's pivots give, three different answers for one matrix: check that the matrix is finite first, as the solvers' counts do.
 - **!** The reference pipeline is slow by design (written for clarity): a Double64 eigendecomposition of order 100 takes about 0.3 s.
 
 ## 4. Blocks, couplings and placement
@@ -573,12 +576,13 @@ Quad.solve(L0).coreRank                       # 1
 The Lagrangian of an objective $q_{0}$ and $F$ constraint families,
 
 ```math
-  \mathcal{L}(\boldsymbol{\lambda}, \boldsymbol{\nu}) = q_{0} + \sum_{f}\left(\lambda_{f}R_{f} + \nu_{f}Q_{f}\right),
+  \mathcal{L}(\boldsymbol{\lambda}, \boldsymbol{\nu}) = q_{0} + \sum_{f}\Bigl(\sum_{i = 1}^{m_{f}}\lambda_{f,i}R_{f,i} + \nu_{f}Q_{f}\Bigr),
 ```
 
 holds the storage for assembling, solving and checking it at several multiplier points at once, with the certificates of the dual (developer notes §10).
-A family holds many underlying constraints of one structure, stood in for by one representative quadratic $R_{f}$ with one global multiplier $\lambda_{f}$; folds accumulate past representatives into a compressed constraint $Q_{f}$ with its own multiplier $\nu_{f}$.
-The multipliers are laid out $\lambda_{1}, \dots, \lambda_{F}, \nu_{1}, \dots, \nu_{F}$.
+A family holds many underlying constraints of one structure, stood in for by a representative quadratic $R_{f}$ with a global multiplier $\lambda_{f}$; folds accumulate past representatives into a compressed constraint $Q_{f}$ with its own multiplier $\nu_{f}$.
+A family may keep several representatives at once, its *instances* $R_{f,1}, \dots, R_{f,m_{f}}$, each with a multiplier of its own and all folding into the family's one $Q_{f}$; by default it has one, and the formulas below drop the index $i$.
+The multipliers are laid out family by family and instance by instance, $\lambda_{1,1}, \dots, \lambda_{F,m_{F}}$, then $\nu_{1}, \dots, \nu_{F}$: with one instance per family, $\lambda_{1}, \dots, \lambda_{F}, \nu_{1}, \dots, \nu_{F}$.
 
 ### 6.1 Constraint families
 
@@ -605,10 +609,15 @@ binary isa Quad.DiagonalFamily, binary.count         # (true, 3)
 
 ### 6.2 `Lagrangian` and its accessors
 
-`Lagrangian(objective, families; multipliers, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod, eigenMethod, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
+`Lagrangian(objective, families; multipliers, instances = 1, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod, eigenMethod, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
 The element type and device are the objective's: the families are converted and moved to them.
 
-The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$; `barrierModel(L)`, the barrier model or `nothing` (§6.6); and `hessianReport(L, k)` (§6.3).
+`instances` gives each family's number of representatives, $m_{f}$: one number for every family that is not a scalar constraint, or one per family (a scalar constraint has one).
+The first instance is the family's own representative, with `multipliers`' $\lambda_{f}$; the others start as copies of it at multiplier zero, inactive until `updateRepresentative!(L, f, r; instance = i)` writes them (§6.5).
+A slot keeps one term per family whatever $m_{f}$, the sum of its instances and its compressed constraint, so instances add multipliers but neither columns nor a compressed constraint: the same representatives as families of their own would each bring both.
+`multiplierIndices(L, f)` gives family $f$'s places in the layout, the range of its $\lambda_{f,i}$ and the index of its $\nu_{f}$.
+
+The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `multiplierIndices(L, f)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$; `barrierModel(L)`, the barrier model or `nothing` (§6.6); and `hessianReport(L, k)` (§6.3).
 At a solved slot, `wallGrams(L, k)` gives the $K\times K$ Grams $(\hat{\mathbf{W}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{Y}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{W}}^{\dagger}\hat{\mathbf{W}})$ on the host, the first the matrix of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the fields' span, and `slotCrossGram(L, k₁, k₂)` the overlaps $\hat{\mathbf{Y}}_{k_{1}}^{\dagger}\hat{\mathbf{Y}}_{k_{2}}$ of two solved slots' fields: reductions on the device, from which the barrier model works (§6.6).
 
 ```julia
@@ -635,7 +644,7 @@ When the method starts from that one vector (`blockSize = 1`), the start gains `
 A solved slot gives:
 
 - `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$ (within `energyError`), the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's and the check's certificates;
-- `gradient!(g, L, k)`: the gradient of the penalized dual in the $2F$ multipliers;
+- `gradient!(g, L, k)`: the gradient of the penalized dual in the multipliers, in their layout ($2F$ entries with one instance per family);
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$; with `fields = Y′` ($n\times K'$), those of other fields in place of the slot's $\mathbf{Y}$, such as a recombination of the sources would give;
 - `crossPairings!(P, L, k, f)`: the $K\times K$ largest cross pairings $\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert$ of the fields with family $f$'s underlying constraints, half of what superposing sources $k$ and $l$ would move its point errors by;
 - `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
@@ -644,7 +653,7 @@ A solved slot gives:
   `hessianReport(L, k)` says how the last `hessian!` formed it: a `HessianReport` with its `form` (`:energy`, `:quadrature`, or `:solve` with rule parts, §7.5), its `status` and its `cancellation` factor (the entries' rounding errors are about $\mathtt{cancellation}\cdot\varepsilon$ on the scale of the diagonal), and for the quadrature the `errorBound` reached, the `bounds` per multiplier, the certified `eigenvalueBound` and the `iterations` (developer notes §10).
 - `hessianColumns!(G, L, k; multipliers)` and `directionQuadratic!(L, d)`: the products a dual program builds its own step rules from (developer notes §10, "Products for a dual program").
   The first writes the Hessian's columns $\hat{\mathbf{g}}_{j,k}$ into `G` ($n\times m(1 + K)$ on the Lagrangian's device, column $km + j$; by default every active multiplier, or the `multipliers` chosen, in their order), whose solves $\mathbf{Z} = \mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{G}$ are the moment factor's derivatives in the multipliers: $\mathbf{H} = 2\mathrm{Re}\sum_{k}\mathbf{G}_{k}^{\dagger}\mathbf{Z}_{k}$, and $[\mathbf{x}\ \mathbf{Y}\ \mathbf{Z}]$ spans the moment factor and its first-order motion.
-  The second assembles $Q(\mathbf{d}) = \sum_{j}d_{j}q_{j}$ for a direction $\mathbf{d}$ in the $2F$ multipliers (on the host), the objective left out, into storage of workspace `workspace`, and returns it: $\mathcal{L}(\boldsymbol{\lambda} + t\mathbf{d}) = \mathcal{L}(\boldsymbol{\lambda}) + tQ(\mathbf{d})$, and `applyA(Q, V)` is $\mathbf{A}_{\mathbf{d}}\mathbf{V}$ at the families' cost, the slope $\mathbf{w}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{w}$ of $\lambda_{\min}(\mathbf{A}_{\boldsymbol{\lambda} + t\mathbf{d}})$ at its eigenvector, for instance.
+  The second assembles $Q(\mathbf{d}) = \sum_{j}d_{j}q_{j}$ for a direction $\mathbf{d}$ in the multipliers ($M + F$ entries in their layout, on the host), the objective left out, into storage of workspace `workspace`, and returns it: $\mathcal{L}(\boldsymbol{\lambda} + t\mathbf{d}) = \mathcal{L}(\boldsymbol{\lambda}) + tQ(\mathbf{d})$, and `applyA(Q, V)` is $\mathbf{A}_{\mathbf{d}}\mathbf{V}$ at the families' cost, the slope $\mathbf{w}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{w}$ of $\lambda_{\min}(\mathbf{A}_{\boldsymbol{\lambda} + t\mathbf{d}})$ at its eigenvector, for instance.
   The quadratic is the workspace's: the next call with that workspace overwrites it.
 
 Every operation takes `workspace = k`; operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
@@ -658,7 +667,7 @@ Quad.certificates(L, 1).certified     # false: nothing verified yet
 Quad.definiteCheck!(L, 1).λ > 0       # true
 Quad.definiteness(L, 1)               # :verified
 c = Quad.certificates(L, 1)
-c.rawDual, c.dual, c.certified        # (15.555339805825245, 15.555339805825875, true)
+c.rawDual, c.dual, c.certified        # (15.555339805825241, 15.555339805825872, true)
 g = Quad.gradient!(zeros(6), L, 1)    # zero for the inactive ν
 E = Quad.errors!(zeros(n, 1), L, 1, 1)        # xᵢ(1 − xᵢ) at x⊛
 H = Quad.hessian!(zeros(6, 6), L, 1)
@@ -686,7 +695,7 @@ Quad.evaluate(Quad.quadratic(L, 2), y) -
 
 - **!** The bound is `dual`, not `rawDual`. For any computed point $\tilde{\mathbf{x}}$, $\mathtt{D}(\boldsymbol{\lambda}) = q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}}) + \mathbf{r}^{\dagger}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{r}$ with $\mathbf{r} = \mathbf{b}_{\boldsymbol{\lambda}} - \mathbf{A}_{\boldsymbol{\lambda}}\tilde{\mathbf{x}}$, so the raw dual lies *below* the dual function, by an amount second order in the solve's residual but divided by $\lambda_{\min}$: near the wall an iterative solve with a normwise residual near $\varepsilon$ can leave it far below (developer notes §1, "Rounding and residuals"). `dual` adds $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$, with $\lambda_{\text{lower}}$ the lower end of the last definite check's bracket, and an allowance for rounding (`dualRounding`), and is `Inf` until a check bounds $\lambda_{\min}$ below. A dual program minimizes `rawDual` (or `penalizedDual`, built from it) and reports `dual`.
 - **!** $\mathtt{D}(\boldsymbol{\lambda})$ is a bound on the primal only where $\mathbf{A}_{\boldsymbol{\lambda}}\succ 0$ and the inequality multipliers are nonnegative; read `certified`, which also needs valid representatives and folds (nothing checks those).
-- **!** `setMultipliers!` takes all $2F$ multipliers, and an inactive $\nu_{f}$ (before its family's first fold) must be zero.
+- **!** `setMultipliers!` takes every multiplier of the layout ($2F$ of them with one instance per family), and an inactive one must be zero: a $\nu_{f}$ before its family's first fold, the $\lambda_{f,i}$ of an instance not yet written.
 - **!** The gradient and Hessian are those of the *penalized* dual $\breve{\mathtt{D}} = \mathtt{D} + \mathbf{R}$, with zero rows for inactive multipliers; at $K = 0$ wall sources they are $\mathtt{D}$'s.
 
 ```julia
@@ -716,8 +725,8 @@ These run serially (no operation on a slot may run meanwhile).
 `updateRepresentative!` and `compress!` change the Lagrangian's quadratics: they copy the current slot's multipliers into the others and send every slot back to `:multipliers` and `:unverified`.
 The wall sources change only right-hand sides, never $\mathbf{A}_{\boldsymbol{\lambda}}$, so labels stand: `addWallSource!` sends solved slots back to `:assembled` (they need `solve!` again), and `removeWallSource!` and `setWallMagnitudes!` need no new solve.
 
-- `updateRepresentative!(L, f, r)`: write a new vector into family $f$'s representative (by its update function);
-- `compress!(L; families)`: fold the representatives into the compressed constraints, $Q_{f}\leftarrow\nu_{f}Q_{f} + \lambda_{f}R_{f}$, $\nu_{f}\leftarrow 1$, $\lambda_{f}\leftarrow 0$, which leaves the dual value unchanged;
+- `updateRepresentative!(L, f, r; instance = 1)`: write a new vector into the representative of family $f$'s instance (by the family's update function); the instance's multiplier is active from its first write;
+- `compress!(L; families)`: fold the representatives into the compressed constraints, $Q_{f}\leftarrow\nu_{f}Q_{f} + \sum_{i}\lambda_{f,i}R_{f,i}$, $\nu_{f}\leftarrow 1$, $\lambda_{f,i}\leftarrow 0$, which leaves the dual value unchanged; `compress!(L; instances = [f => i, …])` folds the listed instances only, and the others keep their multipliers;
 - `addWallSource!(L, w; μ)`, `removeWallSource!(L, k)` and `setWallMagnitudes!(L, μ)`: the wall sources, kept as unit directions with magnitudes, so that shrinking the magnitudes needs no new solve;
 - `recombineWallSources!(L, T)`: the sources $\mathbf{W} = \hat{\mathbf{W}}\mathrm{diag}(\boldsymbol{\mu})$ become $\mathbf{W}\mathbf{T}$ ($K\times K'$), and every solved slot's fields follow without a solve, since $\mathbf{A}_{\boldsymbol{\lambda}}(\hat{\mathbf{Y}}\mathbf{T}) = \hat{\mathbf{W}}\mathbf{T}$: the slots keep their stages and labels, a unitary $\mathbf{T}$ changes no certificate beyond rounding, and a general one gives what a solve with $\mathbf{W}\mathbf{T}$ gives;
 - `setBarrier!(L, options)`: give the Lagrangian a barrier model, or remove it (`nothing`), §6.6;
@@ -744,6 +753,26 @@ Quad.multipliers(bigger, 1) == Quad.multipliers(L, 1)    # true
 Quad.removeWallSource!(L, 1); size(first(Quad.wallSources(L)), 2)   # 0
 ```
 
+Several instances of a family feed its one compressed constraint.
+A dual program that keeps the newest representatives of a family alive beside its stored past gives the family that many instances, and at each update folds the instance it is about to overwrite, alone:
+
+```julia
+Li = Quad.Lagrangian(objective, (binary, lower, between);
+                     multipliers = [20.0, 1.0, 1.0], instances = [1, 2, 1])
+Quad.multiplierIndices(Li, 2)                  # (λ = 2:3, ν = 6)
+Quad.activeMultipliers(Li)[3]                  # false: instance 2 is not written
+Quad.updateRepresentative!(Li, 2, [0.5, 1.0, 2.0]; instance = 2)
+Quad.setMultipliers!(Li, 1, [20.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0])
+Quad.assemble!(Li, 1); Quad.solve!(Li, 1)
+value = Quad.certificates(Li, 1).rawDual
+Quad.compress!(Li; instances = [2 => 1])       # instance 1 of family 2, alone
+Quad.multipliers(Li, 1)                        # [20.0, 0.0, 0.5, 1.0, 0.0, 1.0, 0.0]
+Quad.assemble!(Li, 1); Quad.solve!(Li, 1)
+Quad.certificates(Li, 1).rawDual ≈ value       # true
+Quad.updateRepresentative!(Li, 2, [2.0, 1.0, 0.5])   # instance 1, written again
+```
+
+- **!** Instances of one family share its compressed constraint; distinct families never share one. Fold an instance before you overwrite its representative, or its multiplier's share of the dual is lost with the old vector.
 - **!** `addWallSource!` normalizes the direction: `w` and `μ` enter as $\mu\thinspace\mathbf{w}/\lVert\mathbf{w}\rVert$, and `moments` returns the fields of the unit directions; the pairings scale them by $\boldsymbol{\mu}$.
 - **!** `wallCapacity` fixes the number of wall sources a Lagrangian can hold (the fields' storage is allocated for it): `addWallSource!` beyond it throws; remove one first.
 - **!** After `recombineWallSources!` the fields' `SolveResult` has the status `:recombined`, its residual computed afresh, so `certificates(L, k).status` reads `:recombined` until the next solve: the fields come from a recombination, and the certificates' bounds (`fieldDisplacement`, `energyError`) say how accurate they are. A column of $\mathbf{W}\mathbf{T}$ that cancels to rounding throws: drop it from $\mathbf{T}$.
@@ -764,8 +793,8 @@ Nothing happens by itself: on an alert, the program may call `updateBarrier!(L, 
 
 The program's other operations:
 
-- `recentreWalls!(L, k)` re-anchors the sources to the Ritz vectors of their fields and gives each its share of the budget; `shrinkWalls!(L, ω)` multiplies the budget by `ω` (`ω > 1` raises it, undoing shrinks: a back-off), and `barrierBudget(L)` returns it. Neither solves.
-- `refreshWalls!(L, k)` re-forms the barrier around the current wall: the memory compressed by Rayleigh–Ritz (`consolidateMemory!`), then the $K$ sources replaced by the bottom $K$ Ritz directions of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the memory's span, at magnitude zero, the budget kept; solve the slot and `recentreWalls!` gives them equal shares. `recentreWalls!` rotates within the sources' span, this within the memory's (a dual program's maintenance at a stall).
+- `recentreWalls!(L, k)` re-anchors the sources to the Ritz vectors of their fields and gives each its share of the budget; `shrinkWalls!(L, ω)` multiplies the budget by `ω` (the schedule's $\omega < 1$; above one it raises the budget in place), `setBarrierBudget!(L, R⋆)` sets it, and `barrierBudget(L)` returns it. None of them solves.
+- `refreshWalls!(L, k)` re-forms the sources around the current wall from everything the model holds: Rayleigh–Ritz of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the span of the memory together with the slot's fields, at a product per memory column; the $K$ lowest Ritz vectors become the fields and their images the sources ($K$ more products, no solve), as single sources at equal shares, the budget and $K$ kept. Where `recentreWalls!` rotates the sources within their own span, this reaches a wall direction that only the memory holds. It returns what moved: the Ritz values on the fields' span before and after (`ritzBefore`, `ritzAfter`), the largest angles between the old and new sources' spans and fields' spans (`angle`, `fieldAngle`, in degrees), the memory's own Ritz values (`memoryRitz`), and the `sources` and `products`.
 - `consolidateWalls!(L, k)` removes fields whose removal moves no point error past `feasTolerance` and neither the gap term nor $\mathbf{R}$ past `gapTolerance`·$\lvert\mathtt{D}\rvert$ (`truncateWalls!`), superposes sources whose fields no constraint can tell apart (`packWalls!`), and compresses a full memory by Rayleigh–Ritz (`consolidateMemory!`); `deflationReport` and `packingReport` say what the first two would do.
 - `observeWall!(L, k; direction)` is the update's second step alone, for a direction of the program's choosing; `observeStep!(L, kPrev, k)` measures the cluster dimension between accepted points; `barrierReport(L)` gathers the diagnostics, and a warning with a diagnosis is raised as the sources approach the memory's size.
 - `wallRitz(L, k)` and `wallRitzVectors(L, k)` give the Ritz pairs of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the span of the fields from inner products alone, and the warm start of the next definite check.
@@ -797,6 +826,11 @@ Quad.barrierReport(Lw).diagnosis             # :ok
 θ                                            # [1.0]: the field is an eigenvector
 Quad.recombineWallSources!(Lw, fill(-1.0, 1, 1))   # W ← −W: S unchanged
 Quad.certificates(Lw, 1).energy ≈ 0.005      # true
+refresh = Quad.refreshWalls!(Lw, 1)          # the sources, from the memory too
+refresh.sources, Quad.barrierBudget(Lw)      # (1, 0.005): K and R⋆ kept
+refresh.ritzAfter[1] <= refresh.ritzBefore[1] * (1 + 1e-12)   # true: never worse
+Quad.setBarrierBudget!(Lw, 1e-2)             # a back-off: R⋆ raised in place
+Quad.certificates(Lw, 1).energy ≈ 1e-2       # true
 ```
 
 A dual program's loop, in outline (the inner minimization and the restart are the program's; developer notes §10):
@@ -827,10 +861,13 @@ A dual program's loop, in outline (the inner minimization and the restart are th
 # end
 ```
 
+A program that stalls may maintain the barrier where it would have shrunk it: `refreshWalls!` in the place of `recentreWalls!`, or a back-off, one stage of the schedule undone by `setBarrierBudget!` (or `shrinkWalls!(L, 1/ω)`) and followed by `recentreWalls!`.
+
 - **!** The alert is a label, and the update is the program's call: no solve or check updates the barrier by itself. `updateBarrier!` solves the current slot again when it adds a source (`update.anchor`): an optimizer reads that point's certificates, gradient and Hessian again then, and restarts its step there.
 - **!** Update at the last trial past the wall, once the line search has ended, not at the full step: a full Newton step far from the wall lands far past it, where the bottom eigenvector says little about the wall the step crossed, and updating there replaces sources without progress (developer notes §10, "The default loop").
 - **!** Re-centre and shrink between inner solves only. Weights that follow the multipliers are no barrier (equal shares make it the constant $rK$) or no longer convex (shares proportional to energy).
 - **!** `recentreWalls!`, `truncateWalls!` and `packWalls!` change the barrier without a solve: the slot stays solved, but its certificates change (and read `:recombined`, §6.5); compute them again. Read the bracket of an inner optimum before them, not after.
+- **!** `refreshWalls!` moves the sources' span: the other solved slots return to `:assembled`, as after `addWallSource!`, packs are dissolved into the re-formed sources, and no indicators are formed across it. With the fields in its trial space the Ritz values can only fall. Over the memory alone (`trial = :memory`) they can rise, because the memory holds the sources' span, not the fields': a source is $\mathbf{A}_{\boldsymbol{\lambda}}$ times its field, so the memory's Rayleigh quotients are those of a power step from the fields.
 - **!** Do not merge sources by adding them. Two sources with parallel fields double the moment along their common direction when added; `truncateWalls!` merges those, and `packWalls!` adds only sources whose fields no constraint sees together.
 - **!** A pack is exact to first order on coupled problems, and exactly on decoupled blocks; packs are re-examined at every consolidation and dissolved at their blind spot, a crash direction in the span of their constituents but orthogonal to the pack, which brings the constituents back as sources whose fields the next solve takes.
 - **!** The cluster dimension depends on the steps: near an inner optimum it reads 1. Read it at barrier reductions, representative updates and crashes.
@@ -910,9 +947,10 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
 - `solve(q)` with `DirectSolve` eliminates the other blocks exactly into the rule's parameter and solves the rule block with its factorization when it has one: exact solves, and exact eigenvalue counts for the status and `negativeCount`.
   A rule without a factorization is solved instead by MINRES preconditioned with its `rulePreconditioner`, to `ruleTolerance` ($\sqrt{\varepsilon}$) within `ruleIterations` (1000), inside up to `ruleRefinementSteps` (10) steps of refinement on the true residual; such a solve has no counts (`negativeCount === nothing`).
 - `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations (a `RuleUnsupportedError` names the route that works otherwise).
-  `TwoPathDavidson(T; tolerance, maxIterations, blockSize, basisSize, restartSize, paths, couplingCorrection, newtonTolerance, newtonSteps, deflatedNewtonSteps, packageTolerance, poleMargin, smallDiagonal, coreTolerance, pointwise)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`), at its own (`:blockwise`) or both (`:both`, the default).
+  `TwoPathDavidson(T; tolerance, maxIterations, blockSize, basisSize, restartSize, paths, couplingCorrection, newtonTolerance, newtonSteps, deflatedNewtonSteps, packageTolerance, poleMargin, ownWeight, marginResolution, smallDiagonal, coreTolerance, pointwise)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`), at its own (`:blockwise`) or both (`:both`, the default).
   Its bracket is $(-\infty, \lambda)$: from products it certifies a negative eigenvalue, never definiteness.
   The options after `couplingCorrection` steer the search for the Rayleigh functional's root near the other blocks' spectrum (developer notes §11): `newtonSteps` (200) and `deflatedNewtonSteps` (100) cap its steps, and `packageTolerance` ($10^{-8}$) and `poleMargin` ($10^{-6}$) set the lower bound on the other blocks' $\lambda_{\min}$ that Newton starts from.
+  When the vector it converges to lives on the other blocks alone (the weight of its rule rows at most `ownWeight`, by default the tolerance), its residual says nothing about the rule blocks, and the method verifies them before it stops: it iterates on the rule side until the lowest eigenpair there, at the shift $\lambda$, is resolved above zero (its residual at most `marginResolution`, a tenth, of its eigenvalue through a few expansions, or at most the tolerance), or finds the lower eigenvalue. `details` then holds `verificationSteps` and `ruleMargin`, about how far above $\lambda$ the rule side's lowest eigenvalue lies; a negative `ownWeight` turns the verification off, and `marginResolution = 0` carries it to the tolerance.
 - `ShiftInvertDavidson(T; tolerance, innerIterations, startMethod, …)` is Davidson on full vectors whose new direction solves $(\mathbf{A} - \sigma)\mathbf{t} = \mathbf{r}$ for the Ritz residual at a shift below the estimate, through `DirectSolve`'s elimination: the other blocks eliminated exactly into the rule's reduced parameter, and the rule block solved by `innerIterations` (2) of MINRES with `rulePreconditioner` there (the preconditioner of `TwoPathDavidson`'s `:reduced` path), or exactly by the rule's factorization.
   By default `TwoPathDavidson` at $10^{-6}$ finds the neighbourhood first (`startMethod`; `nothing` starts cold), and one or two shifts lock in.
   With a factorization of every rule (or without rule parts, the exact shift-and-invert of `DirectEigen`'s systems) each shift counts, and a closing count at $\lambda - \delta$ certifies the bracket $(\lambda - \delta, \lambda)$: on the photonic toy in two factorizations where `DirectEigen` took 4 to 25 (developer notes §11).
@@ -1123,10 +1161,10 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `solve!`, `definiteCheck!` | §5.2 |
 | `sumPlan`, `SumPlan` | §5.3 |
 | `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `ScalarConstraint` | §6.1 |
-| `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallGrams`, `slotCrossGram` | §6.2 |
+| `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallGrams`, `slotCrossGram` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
-| `BarrierOptions`, `BarrierModel`, `BarrierReport`, `setBarrier!`, `barrierModel`, `updateBarrier!`, `recentreWalls!`, `shrinkWalls!`, `barrierBudget`, `observeWall!`, `consolidateWalls!`, `refreshWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
+| `BarrierOptions`, `BarrierModel`, `BarrierReport`, `setBarrier!`, `barrierModel`, `updateBarrier!`, `recentreWalls!`, `refreshWalls!`, `shrinkWalls!`, `barrierBudget`, `setBarrierBudget!`, `observeWall!`, `consolidateWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
 | `TwoPathDavidson`, `ShiftInvertDavidson`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |

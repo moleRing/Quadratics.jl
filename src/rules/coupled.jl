@@ -56,10 +56,9 @@ function _ruleShiftedSystems(q::Quadratic{T}, method,
     onPairs = q.pointwise === nothing ? nothing :
               _groupsOnPairs(q, pairs, workspace)
     scale = _pointwiseNorm(q)
-    normA = _normBound(q, scale)
-    like = _typedPrototype(q)
-    ruleScale = maximum(term -> RealT(_ruleNormBound(term.rule, term.ϑ,
-                                                     like)), q.rules)
+    ruleNorms = _ruleNorms(q)              # once, for ‖A‖ and for the scale
+    normA = _normBound(q, scale, ruleNorms)
+    ruleScale = maximum(ruleNorms)
     dMax = max(scale, ruleScale)
     dMax > 0 || (dMax = normA)
     factorizationError = Ref(0.0)
@@ -243,7 +242,7 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
         correction = Array(multiply(block.W', block.Z))
         B .-= (correction .+ correction') ./ 2
     end
-    equilibration = _equilibration(B)
+    equilibration = _equilibration(B, s)
     B .= equilibration .* B .* transpose(equilibration)
     counted = !any(block -> block.factorization isa _KrylovRuleSolve,
                    blocks)
@@ -372,7 +371,7 @@ function _inertiaCount(compressed::_Compressed,
         "counts", "a rule's factorization perturbed $(system.perturbed) " *
         "pivots, so its inertia is that of a nearby matrix and certifies " *
         "nothing; the solves still hold"))
-    negativeB = isempty(system.B) ? 0 : hermitianInertia(system.B)[2]
+    negativeB = isempty(system.B) ? 0 : _negativeInertia(system.B)
     return system.package.negativeRest + system.negativeRules + negativeB -
            count(>(0), compressed.Λhost)
 end

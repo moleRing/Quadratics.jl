@@ -279,10 +279,13 @@ end
 
 # The record of fields that a recombination formed: the normwise residual
 # ‖ŵₖ − A_λŷₖ‖/(‖A_λ‖‖ŷₖ‖ + 1), its largest over the sources, computed afresh;
-# the status `:recombined`, unless the solve's was not `:converged`; the
-# solve's counts and factorization error, which belong to A_λ.
+# the status `:recombined`, unless the solve's was not `:converged` (with
+# `inherit = false` whatever the solve's was: fields that products formed,
+# refreshWalls!, owe it nothing); the solve's counts and factorization
+# error, which belong to A_λ.
 function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
-                           workspace::Workspace)::SolveResult where {T}
+                           workspace::Workspace;
+                           inherit::Bool = true)::SolveResult where {T}
     K = length(L.μ)
     Ŷ, Ŵ = view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K)
     errors = workspaceArray(workspace, (:walls, :errors), L.Ŵ, T,
@@ -291,8 +294,8 @@ function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
     residual = Float64(maximum(_residuals(errors, Ŷ, normBound(s.quadratic),
                                           ones(real(T), K))))
     old = s.fields
-    status = old === nothing || old.status === :converged ? :recombined :
-                                                            old.status
+    status = !inherit || old === nothing || old.status === :converged ?
+             :recombined : old.status
     return SolveResult(Ŷ, status, residual, 0, K, nothing,
                        old === nothing ? nothing : old.negativeCount,
                        old === nothing ? 0.0 : old.factorizationError,
@@ -311,10 +314,9 @@ function _wallGrams(L::Lagrangian{T},
            hermitian(Array(multiply(Ŵ', Ŵ)))
 end
 
-# The pencil G c = θ M c on M's numerical range: M scaled to unit diagonal,
-# its eigenvalues at most `tolerance` times the largest dropped, and the
-# pencil reduced on the rest, C = D⁻¹ V Λ^{-1/2} Z with CᴴMC = I. Returns
-# (θ ascending, C, the number dropped). On the host.
+# The pencil G c = θ M c on M's numerical range (`_gramRange`), reduced
+# there: C = D⁻¹ V Λ^{-1/2} Z with CᴴMC = I. Returns (θ ascending, C, the
+# number dropped). On the host.
 function _ritzPencil(G::AbstractMatrix{T}, M::AbstractMatrix{T},
                      tolerance::Real)::Tuple where {T}
     RealT = real(T)
@@ -323,17 +325,26 @@ function _ritzPencil(G::AbstractMatrix{T}, M::AbstractMatrix{T},
     (all(isfinite, G) && all(isfinite, M)) || throw(ArgumentError(
         "the fields are not finite; solve the slot at multipliers where " *
         "A_λ is nonsingular"))
-    norms = sqrt.(max.(real.([M[i, i] for i in 1:K]), zero(RealT)))
+    scale, B = _gramRange(M, tolerance)
+    Gs = scale .* G .* transpose(scale)
+    H = multiply(B', multiply(Gs, B))
+    θ, Z = hermitianEigen((H .+ H') ./ 2)
+    return collect(RealT, θ), scale .* multiply(B, Z), K - size(B, 2)
+end
+
+# The numerical range of a Gram M = XᴴX (K ≥ 1 columns): M scaled to unit
+# diagonal, D⁻¹MD⁻¹ = VΛVᴴ, and its eigenvalues at most `tolerance` times the
+# largest dropped. Returns (the scale D⁻¹'s diagonal, B = VΛ^{-1/2} on the
+# rest): the columns of X D⁻¹B are orthonormal and span X's numerical range.
+function _gramRange(M::AbstractMatrix{T}, tolerance::Real)::Tuple where {T}
+    RealT = real(T)
+    norms = sqrt.(max.(real.([M[i, i] for i in axes(M, 1)]), zero(RealT)))
     scale = [d > 0 ? inv(d) : zero(RealT) for d in norms]
     Ms = scale .* M .* transpose(scale)
-    Gs = scale .* G .* transpose(scale)
     λ, V = hermitianEigen(Ms)
     largest = maximum(λ)
     keep = largest > 0 ? findall(>(tolerance * largest), λ) : Int[]
-    B = V[:, keep] ./ transpose(sqrt.(λ[keep]))
-    H = multiply(B', multiply(Gs, B))
-    θ, Z = hermitianEigen((H .+ H') ./ 2)
-    return collect(RealT, θ), scale .* multiply(B, Z), K - length(keep)
+    return scale, V[:, keep] ./ transpose(sqrt.(λ[keep]))
 end
 
 # The Ritz pairs of A_λ on the span of the fields of `sources`, in two

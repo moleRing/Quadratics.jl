@@ -34,9 +34,10 @@ the model is built.
 
 - `budget`: the initial R⋆ (required, positive), split in equal shares
   r = R⋆/Σₖpₖ over the sources, a pack of p constituents taking p, and
-  shrunk by the schedule (R⋆ ← ωR⋆, [`shrinkWalls!`](@ref)). R⋆ is the
-  energy where the shares are set; the energy R at an inner optimum, up to
-  R⋆/ω, is the gap term and the stopping test (R ≤ ε_gap|D|).
+  shrunk by the schedule (R⋆ ← ωR⋆, [`shrinkWalls!`](@ref)) or set in place
+  ([`setBarrierBudget!`](@ref)). R⋆ is the energy where the shares are set;
+  the energy R at an inner optimum, up to R⋆/ω, is the gap term and the
+  stopping test (R ≤ ε_gap|D|).
 - `memoryCapacity`, `reserve`: the columns of the memory of wall directions
   (n × `memoryCapacity` on the host), at least `wallCapacity + reserve`, and
   those kept free for crash directions, at least one (the memory is
@@ -192,8 +193,9 @@ to the memory's precision); the packs; the budget R⋆, split in equal shares;
 and the diagnostics of the cluster test, the indicators and the report.
 Its operations take the Lagrangian: the update at a wall
 ([`updateBarrier!`](@ref)), [`recentreWalls!`](@ref),
-[`shrinkWalls!`](@ref), [`consolidateWalls!`](@ref) and the reports (manual
-§6.6); when to call each is the program's decision.
+[`refreshWalls!`](@ref), [`shrinkWalls!`](@ref) and
+[`setBarrierBudget!`](@ref), [`consolidateWalls!`](@ref) and the reports
+(manual §6.6); when to call each is the program's decision.
 
 The model sees changes the program makes to the sources without it
 (`addWallSource!`, `removeWallSource!`, `recombineWallSources!`): at its next
@@ -388,22 +390,197 @@ function recentreWalls!(L::Lagrangian{T, RealT}, evalSlot::Integer;
 end
 
 """
+    refreshWalls!(L, evalSlot; trial = :memoryAndFields, workspace = 1)
+
+Re-form the wall sources around the current wall from everything the model
+holds, between inner solves, at a solved evaluation slot that is not
+`:violated` (developer notes §10, "The refresh"). Where
+[`recentreWalls!`](@ref) rotates the sources within their own span, this
+reaches the memory's:
+
+1. Rayleigh–Ritz of A_λ on the trial space: the span of the memory E
+   together with the span of the slot's fields Ŷ (`trial = :memoryAndFields`),
+   or of the memory alone (`trial = :memory`). It costs n_E products, in
+   panels of `panelColumns` columns as [`consolidateMemory!`](@ref)'s; the
+   fields add none, since A_λŶ = Ŵ.
+2. The K lowest Ritz vectors qᵢ become the fields and A_λqᵢ, by K more
+   products, the sources: single sources, the packs dissolved into them, and
+   their fields hold to the products' rounding without a solve. A_λ must be
+   positive on them (their Ritz values, formed again from the vectors in the
+   Lagrangian's type, are all positive), else nothing changes and the call
+   throws.
+3. Equal shares, μᵢ² = r/εᵢ with r = R⋆/K: the budget and K are kept (K
+   falls only when the trial space holds fewer than K independent
+   directions).
+4. The model follows: the memory keeps its bottom Ritz directions where room
+   must be made, takes in the new sources, and the re-centring is recorded as
+   `recentreWalls!` records one (no indicators are formed across a refresh).
+
+With the fields in the trial space, the Ritz values can only fall: by Cauchy
+interlacing each is at most its counterpart on the fields' span, the one
+`recentreWalls!` would reach. On the memory alone they can rise, because the
+memory holds the sources' span, not the fields': the sources A_λqᵢ are a
+step of the power iteration from it. The evaluation slot stays solved, with
+its label; the other solved slots return to `:assembled`, as with
+[`addWallSource!`](@ref).
+
+Returns a named tuple of what moved: `ritzBefore` and `ritzAfter`, the Ritz
+values of A_λ on the fields' span before and after; `angle` and
+`fieldAngle`, the largest principal angles (degrees) between the old and new
+sources' spans and between the old and new fields' spans, which read as
+rounding below about √ε radians; `memoryRitz`, the Ritz values of A_λ on the
+memory alone; the number of `sources`; and the `products`. Serial.
+"""
+function refreshWalls!(L::Lagrangian{T, RealT}, evalSlot::Integer;
+                       trial::Symbol = :memoryAndFields,
+                       workspace::Integer = 1)::NamedTuple where {T, RealT}
+    bm = _barrier(L)
+    trial in (:memoryAndFields, :memory) || throw(ArgumentError(
+        "trial is :memoryAndFields or :memory; got :$trial"))
+    s = _evalSlot(L, evalSlot)
+    ws = _workspace(L, workspace)
+    _needStage(L, evalSlot, :solved, "refreshWalls!")
+    s.definiteness === :violated && throw(ArgumentError(
+        "evaluation slot $evalSlot is :violated: A_λ has a negative " *
+        "direction there, where no share is defined; refresh at a point " *
+        "inside the wall"))
+    _sync!(bm, L)
+    K, n = length(L.μ), L.objective.n
+    if K == 0
+        _recordRecentring!(bm, Float64[], Float64[])
+        return (; ritzBefore = Float64[], ritzAfter = Float64[], angle = 0.0,
+                fieldAngle = 0.0, memoryRitz = Float64[], sources = 0,
+                products = 0)
+    end
+    options = bm.options
+    tolerance = options.dependenceTolerance
+    Ŵ, Ŷ = view(L.Ŵ, :, 1:K), view(s.Ŷ, :, 1:K)
+    grams = _wallGrams(L, s)
+    G, M, N = grams
+    ritzBefore, _, _, _ = _wallRitz(L, s, 1:K, tolerance, ws; grams,
+                                    residuals = false)
+
+    # The trial space's pencil and its K lowest Ritz vectors Q, on the
+    # device, with their images P = A_λQ by fresh products.
+    nE = bm.columns
+    H, EW, EY = _memoryGrams(bm, L, s, ws; fields = trial === :memoryAndFields)
+    θ₁, C₁ = _trialRitz(bm, H, EW, EY, G, M, trial === :memoryAndFields)
+    K′ = min(K, length(θ₁))
+    Q = workspaceArray(ws, (:barrier, :refreshVectors), L.Ŵ, T, n, K′)
+    P = workspaceArray(ws, (:barrier, :refreshImages), L.Ŵ, T, n, K′)
+    _trialVectors!(Q, bm, L, Ŷ, C₁[:, 1:K′])
+    applyA!(P, s.quadratic, Q)
+    hermitian(X) = (X .+ X') ./ 2
+    θ, Z, _ = _ritzPencil(hermitian(Array(multiply(Q', P))),
+                          hermitian(Array(multiply(Q', Q))), tolerance)
+    isempty(θ) || minimum(θ) > 0 || throw(ArgumentError(
+        "a Ritz value of the trial space is $(minimum(θ)) ≤ 0: A_λ is not " *
+        "positive definite there; refresh at a verified point"))
+    K″ = length(θ)
+    K″ > 0 || throw(ArgumentError(
+        "the trial space holds no direction: the memory and the fields are " *
+        "zero to the dependence tolerance"))
+
+    # The new sources PZ and fields QZ, and what moved, before anything is
+    # written.
+    device = _onDeviceOf(L.Ŵ, Matrix{T}(Z))
+    W = workspaceArray(ws, (:barrier, :refreshSources), L.Ŵ, T, n, K″)
+    Y = workspaceArray(ws, (:barrier, :refreshFields), L.Ŵ, T, n, K″)
+    multiply!(W, P, device)
+    multiply!(Y, Q, device)
+    ν = RealT.(_columnNorms(W))
+    all(x -> isfinite(x) && x > 0, ν) || throw(ArgumentError(
+        "a re-formed source is zero or not finite"))
+    Nnew = hermitian(Array(multiply(W', W)))
+    Mnew = hermitian(Array(multiply(Y', Y)))
+    angle = _spanAngle(N, Nnew, Array(multiply(Ŵ', W)), tolerance)
+    fieldAngle = _spanAngle(M, Mnew, Array(multiply(Ŷ', Y)), tolerance)
+
+    # The Lagrangian: the unit sources, the slot's fields, equal shares.
+    inverse = _deviceRow(L.Ŵ, inv.(ν))
+    view(L.Ŵ, :, 1:K″) .= W .* inverse
+    view(s.Ŷ, :, 1:K″) .= Y .* inverse
+    if K″ < K
+        fill!(view(L.Ŵ, :, K″+1:K), 0)
+        foreach(slot -> fill!(view(slot.Ŷ, :, K″+1:K), 0), L.evalSlots)
+    end
+    resize!(L.μ, K″)
+    ε = RealT.(θ) ./ ν .^ 2
+    copyto!(L.μ, sqrt.(bm.budget ./ K″ ./ ε))
+    L.wallChanges += 1
+    for slot in L.evalSlots
+        (slot === s || slot.stage !== :solved) && continue
+        slot.stage = :assembled
+        slot.setup = nothing
+    end
+    s.fields = _recombinedFields(L, s, ws; inherit = false)
+
+    # The model: room for the new sources among the memory's bottom Ritz
+    # directions, the sources adopted as single ones, and the record.
+    θE, U = hermitianEigen(hermitian(H))
+    room = options.memoryCapacity - options.reserve - K″
+    if nE > room
+        _transformMemory!(bm, U[:, 1:room])
+        bm.origins[1:room] .= :ritz
+        bm.entered[1:room] .= bm.iteration
+        bm.ritzValues[1:room] .= real.(θE[1:room])
+    end
+    _adoptSources!(bm, L)
+    bm.comparable = false
+    bm.dimension, bm.angles = 0, Float64[]
+    μ = L.μ
+    σ = _singularValues(μ .* (Mnew ./ (ν .* transpose(ν))) .* transpose(μ))
+    options.slack && (bm.slack = _majorizerSlack(bm, L, s, ws))
+    _recordRecentring!(bm, Float64.(θ), σ)
+    return (; ritzBefore = Float64.(ritzBefore), ritzAfter = Float64.(θ),
+            angle, fieldAngle, memoryRitz = Float64.(real.(θE)),
+            sources = K″, products = nE + K′)
+end
+
+"""
     shrinkWalls!(L, ω)
 
-Shrink the barrier between inner solves: R⋆ ← ωR⋆, so every share r ← ωr,
-and μ ← √ω μ through [`setWallMagnitudes!`](@ref), for 0 < ω ≤ 1; ω > 1
-raises it instead, undoing shrinks (a back-off at a stall, developer notes
-§10). No solve, and no stage or label changes. The indicators are read at
-the next re-centring, against the shrink since the last one. Returns `L`.
+Scale the barrier's budget between inner solves: R⋆ ← ωR⋆, so every share
+r ← ωr, and μ ← √ω μ through [`setWallMagnitudes!`](@ref), for a finite
+ω > 0. The schedule shrinks it, ω < 1; ω > 1 raises it in place, the sources
+and the memory kept, as a back-off does (`shrinkWalls!(L, 1/ω)` undoes one
+stage to rounding; [`setBarrierBudget!`](@ref) restores a budget exactly).
+No solve, and no stage or label changes. The indicators are read at the next
+re-centring, when the budget shrank since the last. Returns `L`.
 """
 function shrinkWalls!(L::Lagrangian{T, RealT},
                       ω::Real)::Lagrangian where {T, RealT}
     bm = _barrier(L)
-    (isfinite(ω) && 0 < ω) || throw(ArgumentError(
-        "the factor ω is positive and finite; got $ω"))
+    (isfinite(ω) && ω > 0) || throw(ArgumentError(
+        "the budget's factor ω is finite and positive; got $ω"))
     _sync!(bm, L)
     ω = RealT(ω)
     bm.budget *= ω
+    setWallMagnitudes!(L, sqrt(ω) .* L.μ)
+    bm.shrinkSince *= ω
+    return L
+end
+
+"""
+    setBarrierBudget!(L, R⋆)
+
+Set the barrier's budget in place, between inner solves: every share becomes
+R⋆/Σₖpₖ, and μ ← √(R⋆/R⋆_old) μ through [`setWallMagnitudes!`](@ref), the
+sources and the memory kept. [`barrierBudget`](@ref) then returns `R⋆`
+exactly, so a program that stored a stage's budget restores that stage to
+the last bit. No solve, and no stage or label changes; as with
+[`shrinkWalls!`](@ref), the indicators are read at the next re-centring when
+the budget shrank since the last. Returns `L`.
+"""
+function setBarrierBudget!(L::Lagrangian{T, RealT},
+                           budget::Real)::Lagrangian where {T, RealT}
+    bm = _barrier(L)
+    (isfinite(budget) && budget > 0) || throw(ArgumentError(
+        "the budget R⋆ is finite and positive; got $budget"))
+    _sync!(bm, L)
+    raised = RealT(budget)
+    ω = raised / bm.budget
+    bm.budget = raised
     setWallMagnitudes!(L, sqrt(ω) .* L.μ)
     bm.shrinkSince *= ω
     return L
@@ -740,56 +917,6 @@ function consolidateMemory!(L::Lagrangian{T}, evalSlot::Integer;
     bm.outsideRitz = Float64.(θ[1:mkeep])
     return (; kept = rk, ritz = Float64.(θ[1:mkeep]),
             products = room == 0 ? 0 : m)
-end
-
-"""
-    refreshWalls!(L, evalSlot; workspace = 1)
-
-Re-form the barrier around the current wall, between inner solves, at an
-assembled evaluation slot that is not `:violated` (developer notes §10,
-"Refreshing the barrier"):
-
-1. the memory compressed by Rayleigh–Ritz with the slot's A_λ
-   ([`consolidateMemory!`](@ref));
-2. the Ritz pairs of A_λ on the memory's whole span, the sources' span
-   included (n_E products, streamed in panels as there);
-3. the K sources replaced by the bottom K Ritz directions, unpacked, each
-   with magnitude zero (the packs dissolve into them): once a solve has
-   found their fields, [`recentreWalls!`](@ref) gives them equal shares of
-   the budget, which is kept.
-
-[`recentreWalls!`](@ref) rotates within the sources' span; this reaches the
-memory's, where crashes and Ritz directions of earlier walls are kept. The
-solved slots return to `:assembled`. Returns the Ritz values of the new
-sources.
-"""
-function refreshWalls!(L::Lagrangian{T}, evalSlot::Integer;
-                       workspace::Integer = 1)::Vector{Float64} where {T}
-    bm = _barrier(L)
-    s = _evalSlot(L, evalSlot)
-    ws = _workspace(L, workspace)
-    _needStage(L, evalSlot, :assembled, "refreshWalls!")
-    s.definiteness === :violated && throw(ArgumentError(
-        "refreshWalls!: evaluation slot $evalSlot is past the wall; refresh " *
-        "at a point inside"))
-    _sync!(bm, L)
-    K = length(L.μ)
-    K == 0 && return Float64[]
-    consolidateMemory!(L, evalSlot; workspace)
-    MT, nE = eltype(bm.memory), bm.columns
-    θ, U = _complementRitz(bm, L, s, Matrix{MT}(I, nE, nE), ws)
-    for k in K:-1:1
-        _removeSource!(bm, L, k)
-    end
-    for j in 1:min(K, nE)
-        coordinates = zeros(MT, bm.options.memoryCapacity)
-        coordinates[1:nE] .= U[:, j]
-        direction = multiply(view(bm.memory, :, 1:nE), U[:, j])
-        _addSource!(bm, L, _onDeviceOf(L.Ŵ, T.(direction)), coordinates)
-    end
-    bm.comparable = false
-    bm.dimension, bm.angles = 0, Float64[]
-    return θ[1:min(K, nE)]
 end
 
 """
@@ -1267,28 +1394,126 @@ function _aggregateSplit(bm::BarrierModel{MT})::Tuple where {MT}
 end
 
 # Rayleigh–Ritz of A_λ (the slot's quadratic) on E⊥ = E·complement, in
-# panels: each panel formed on the host, moved to the device in the
-# Lagrangian's element type, multiplied there and brought back, and
-# E⊥ᴴA_λE⊥ accumulated on the host. Returns the Ritz values (ascending) and
-# the eigenvectors in the complement's coordinates.
+# panels (`_memoryPanels`): each product is brought back, and E⊥ᴴA_λE⊥
+# accumulated on the host. Returns the Ritz values (ascending) and the
+# eigenvectors in the complement's coordinates.
 function _complementRitz(bm::BarrierModel{MT}, L::Lagrangian{T},
                          s::_EvalSlot, complement::AbstractMatrix,
                          workspace::Workspace)::Tuple where {MT, T}
     nE, m = bm.columns, size(complement, 2)
     E = view(bm.memory, :, 1:nE)
     H = zeros(MT, m, m)
-    for first in 1:bm.options.panelColumns:m
-        columns = first:min(first + bm.options.panelColumns - 1, m)
-        panel = multiply(E, complement[:, columns])         # host, n × p
-        device = _onDeviceOf(L.Ŵ, T.(panel))
-        product = workspaceArray(workspace, (:barrier, :panel), L.Ŵ, T,
-                                 size(device)...)
-        applyA!(product, s.quadratic, device)
+    _memoryPanels(bm, L, s, complement, workspace) do columns, _, product
         H[:, columns] .= multiply(complement',
                                   multiply(E', MT.(_onHost(product))))
     end
     θ, U = hermitianEigen((H .+ H') ./ 2)
     return Float64.(real.(θ)), U
+end
+
+# A_λ (the slot's quadratic) applied to the memory's directions EX, or to
+# the memory's own columns (X = nothing), in panels of `panelColumns`
+# columns: each panel is formed on the host, moved to the device in the
+# Lagrangian's element type and multiplied there, and `visit` is called with
+# the panel's columns, the panel and its product (both on the device, the
+# product in storage the next panel reuses).
+function _memoryPanels(visit, bm::BarrierModel, L::Lagrangian{T},
+                       s::_EvalSlot, X::Union{Nothing, AbstractMatrix},
+                       workspace::Workspace)::Nothing where {T}
+    nE = bm.columns
+    E = view(bm.memory, :, 1:nE)
+    m = X === nothing ? nE : size(X, 2)
+    for first in 1:bm.options.panelColumns:m
+        columns = first:min(first + bm.options.panelColumns - 1, m)
+        # host, n × p
+        panel = X === nothing ? E[:, columns] : multiply(E, X[:, columns])
+        device = _onDeviceOf(L.Ŵ, T.(panel))
+        product = workspaceArray(workspace, (:barrier, :panel), L.Ŵ, T,
+                                 size(device)...)
+        applyA!(product, s.quadratic, device)
+        visit(columns, device, product)
+    end
+    return nothing
+end
+
+# The Grams the refresh's trial space takes from the memory E, by n_E
+# products in panels: H = EᴴA_λE (on the host, in the memory's type) and,
+# with `fields`, EᴴŴ = EᴴA_λŶ and EᴴŶ for the slot's fields (n_E × K, formed
+# on the device in the Lagrangian's type; zero without them).
+function _memoryGrams(bm::BarrierModel{MT}, L::Lagrangian{T}, s::_EvalSlot,
+                      workspace::Workspace;
+                      fields::Bool)::Tuple where {MT, T}
+    nE, K = bm.columns, length(L.μ)
+    E = view(bm.memory, :, 1:nE)
+    Ŵ, Ŷ = view(L.Ŵ, :, 1:K), view(s.Ŷ, :, 1:K)
+    H, EW, EY = zeros(MT, nE, nE), zeros(T, nE, K), zeros(T, nE, K)
+    _memoryPanels(bm, L, s, nothing, workspace) do columns, panel, product
+        H[:, columns] .= multiply(E', MT.(_onHost(product)))
+        fields || return
+        EW[columns, :] .= Array(multiply(panel', Ŵ))
+        EY[columns, :] .= Array(multiply(panel', Ŷ))
+    end
+    return H, EW, EY
+end
+
+# The Ritz pairs of A_λ on the refresh's trial space, from its Grams: the
+# eigenpairs of H = EᴴA_λE for the memory alone (E is orthonormal), or with
+# `fields` the pencil of the basis [E, Ŷ], whose Grams are
+#
+#     [H  EᴴŴ; ŴᴴE  G]   and   [I  EᴴŶ; ŶᴴE  M],
+#
+# since A_λŶ = Ŵ (G = ŴᴴŶ, M = ŶᴴŶ). Its directions below the dependence
+# tolerance are dropped, and those below memoryTolerance², the Gram's scale
+# of a part outside the memory of at most memoryTolerance: a field the
+# memory holds to its precision adds nothing. Returns (θ ascending, the
+# coefficients on E, or on [E, Ŷ]). On the host, in the wider of the two
+# types.
+function _trialRitz(bm::BarrierModel{MT}, H::AbstractMatrix,
+                    EW::AbstractMatrix{T}, EY::AbstractMatrix{T},
+                    G::AbstractMatrix, M::AbstractMatrix,
+                    fields::Bool)::Tuple where {MT, T}
+    PT = promote_type(MT, T)
+    nE = size(H, 1)
+    hermitian(X) = (X .+ X') ./ 2
+    Hp = Matrix{PT}(hermitian(H))
+    if !fields
+        θ, U = hermitianEigen(Hp)
+        return real.(θ), U
+    end
+    Gp = hermitian([Hp PT.(EW); PT.(EW)' PT.(G)])
+    Mp = hermitian([Matrix{PT}(I, nE, nE) PT.(EY); PT.(EY)' PT.(M)])
+    tolerance = max(bm.options.dependenceTolerance,
+                    bm.options.memoryTolerance^2)
+    θ, C, _ = _ritzPencil(Gp, Mp, tolerance)
+    return θ, C
+end
+
+# The trial space's vectors Q = E c_E + Ŷ c_Y on the device, for the
+# coefficients C on [E, Ŷ] (n_E + K rows), or on E alone (n_E rows): the
+# memory's part is formed on the host in the memory's type and moved, the
+# fields' on the device.
+function _trialVectors!(Q::AbstractMatrix, bm::BarrierModel{MT},
+                        L::Lagrangian{T}, Ŷ::AbstractMatrix,
+                        C::AbstractMatrix)::AbstractMatrix where {MT, T}
+    nE = bm.columns
+    E = view(bm.memory, :, 1:nE)
+    Q .= _onDeviceOf(L.Ŵ, T.(multiply(E, Matrix{MT}(C[1:nE, :]))))
+    size(C, 1) > nE &&
+        (Q .+= multiply(Ŷ, _onDeviceOf(L.Ŵ, Matrix{T}(C[nE+1:end, :]))))
+    return Q
+end
+
+# The largest principal angle, in degrees, between the spans of two sets of
+# columns X₁ and X₂, from their Grams X₁ᴴX₁, X₂ᴴX₂ and X₁ᴴX₂: each set
+# orthonormalized on its numerical range (`_gramRange`), and the smaller
+# span measured against the larger.
+function _spanAngle(gram₁::AbstractMatrix, gram₂::AbstractMatrix,
+                    cross::AbstractMatrix, tolerance::Real)::Float64
+    scale₁, B₁ = _gramRange(gram₁, tolerance)
+    scale₂, B₂ = _gramRange(gram₂, tolerance)
+    O = multiply((scale₁ .* B₁)', multiply(cross, scale₂ .* B₂))
+    isempty(O) && return 0.0
+    return _largestAngle(size(O, 2) <= size(O, 1) ? O : Matrix(O'))
 end
 
 # The memory transformed in place, E[:, 1:n_E′] ← E[:, 1:n_E] X (X with

@@ -15,8 +15,9 @@ using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
     hessianColumns!, directionQuadratic!,
     updateRepresentative!, compress!, addWallSource!, removeWallSource!,
     setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,
-    multipliers, activeMultipliers, labels, definiteness, wallDirection,
-    wallSources, hessianReport, HessianReport, SolveResult, EigenResult
+    multipliers, multiplierIndices, activeMultipliers, labels, definiteness,
+    wallDirection, wallSources, hessianReport, HessianReport, SolveResult,
+    EigenResult
 
 # -----------------------------------------------------------------------------
 # Instances
@@ -918,7 +919,7 @@ end
     for (_, L) in hessianInstances(rng, T, B.to)
         n = L.objective.n
         F = length(L.families)
-        d = RealT.(randn(rng, 2F))
+        d = RealT.(randn(rng, length(activeMultipliers(L))))
         Q = directionQuadratic!(L, d; workspace = 1)
         Q̂ = homogeneousMatrix(adapt(Array, Q))
         reference = directionByTerm(L, d)
@@ -942,7 +943,8 @@ end
         @test directionQuadratic!(L, zero(d)) === Q
         @test iszero(Array(applyA(Q, B.to(V))))
         @test_throws DimensionMismatch directionQuadratic!(L, d[1:end-1])
-        @test_throws ArgumentError directionQuadratic!(L, fill(RealT(NaN), 2F))
+        @test_throws ArgumentError directionQuadratic!(L, fill(RealT(NaN),
+                                                               length(d)))
     end
 end
 
@@ -1901,6 +1903,364 @@ end
     @test_throws BoundsError embed(L, [3, n], [2]; evalSlots = [4])
     @test_throws BoundsError embed(L, [3, n], [2]; wallSources = [4])
     @test_throws ArgumentError embed(L, [3, n], [2]; wallCapacity = 1)
+end
+
+# =============================================================================
+# Instances: several representatives of a family, one compressed constraint
+# =============================================================================
+
+# Level one's five families with the vectors `vectors[f]` as their first
+# representatives, and its scalar interval constraint.
+function levelOneWith(T, n, l, u, vectors)
+    allOnes, zero = ones(T, n), zeros(T, n)
+    product(side, t, a, α, r) = ProductFamily(side, t, a, α;
+                                              label = :inequality, weights = r)
+    return [binaryFamily(T, n; weights = vectors[1]),
+            product(allOnes, zero, allOnes, T(-l), vectors[2]),
+            product(allOnes, zero, -allOnes, T(u), vectors[3]),
+            product(-allOnes, allOnes, allOnes, T(-l), vectors[4]),
+            product(-allOnes, allOnes, -allOnes, T(u), vectors[5]),
+            ScalarConstraint(
+                Quadratic{T}(n; lowRank = LowRank([((allOnes, T(-l)),
+                                                    (-allOnes, T(u)))];
+                                                  weights = [-1]));
+                label = :inequality)]
+end
+
+# Level one with m instances of each of its five families, instance i of
+# family f written with the vector r[f][i], and the reference in which every
+# instance is a family of its own, with a compressed constraint of its own:
+# family (f − 1)m + i of the reference is instance i of family f, so the
+# multipliers λ of the two are laid out alike.
+function instancePair(rng, T, to, m; n = 7, l = 2.0, u = 5.0, options...)
+    s = Float64.(rand(rng, 1:40, n))
+    objective = subsetSumObjective(T, s, floor(sum(s) / 2) + 1)
+    r = [[0.25 .+ rand(rng, n) for _ in 1:m] for _ in 1:5]
+    λ = [1.0, 0.3, 0.2, 0.4, 0.1, 0.6]
+    L = Lagrangian(to(objective), levelOneWith(T, n, l, u, first.(r));
+                   multipliers = λ, instances = m, options...)
+    for f in 1:5, i in 2:m
+        updateRepresentative!(L, f, r[f][i]; instance = i)
+    end
+    separate = ConstraintFamily[]
+    for f in 1:5, i in 1:m
+        push!(separate, levelOneWith(T, n, l, u,
+                                     [r[g][g == f ? i : 1] for g in 1:5])[f])
+    end
+    push!(separate, levelOneWith(T, n, l, u, first.(r))[6])
+    start = zeros(5m + 1)
+    start[1:m:5m] .= λ[1:5]
+    start[end] = λ[6]
+    S = Lagrangian(to(objective), separate; multipliers = start, options...)
+    return L, S, r
+end
+
+# The dense Q̂ of a quadratic, on the host.
+denseForm(q) = Array(homogeneousMatrix(adapt(Array, q)))
+
+@testset "instances: the layout, and one term per family in a slot \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(380)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    m, n = 3, 7
+    L, S, r = instancePair(rng, T, B.to, m; evalSlots = 2, wallCapacity = 2)
+    F, M = 6, 5m + 1
+    # The layout: λ family by family and instance by instance, then ν.
+    @test L.instances == [3, 3, 3, 3, 3, 1] && length(L.representatives) == M
+    @test length(multipliers(L, 1)) == M + F
+    @test multiplierIndices(L, 2) == (λ = 4:6, ν = M + 2) &&
+          multiplierIndices(L, 6) == (λ = 16:16, ν = M + 6)
+    @test_throws BoundsError multiplierIndices(L, 7)
+    @test multipliers(L, 1)[1:M] == multipliers(S, 1)[1:M]
+    @test activeMultipliers(L) == vcat(trues(M), falses(F))
+    @test labels(L) == vcat(fill(:equality, 3), fill(:inequality, 13),
+                            [:equality], fill(:inequality, 5))
+    @test occursin("6 families with 16 representatives", sprint(show, L))
+    # Every instance's λ at once, against the families apart: the same
+    # quadratic, with one term per family where the families apart have one
+    # per instance (7 columns against 1 + 4m + 2).
+    λ = 0.05 .+ rand(rng, M)
+    setMultipliers!(L, 1, vcat(λ, zeros(F)))
+    setMultipliers!(S, 1, vcat(λ, zeros(M)))
+    foreach(k -> addWallSource!(L, B.to(rnd(Xoshiro(k), T, n)); μ = 0.2), 1:2)
+    foreach(k -> addWallSource!(S, B.to(rnd(Xoshiro(k), T, n)); μ = 0.2), 1:2)
+    c, reference = solved!(L, 1), solved!(S, 1)
+    q, apart = quadratic(L, 1), quadratic(S, 1)
+    @test size(only(q.lowRank).U, 2) == 7 &&
+          size(only(apart.lowRank).U, 2) == 1 + 4m + 2
+    @test norm(denseForm(q) - denseForm(apart)) <=
+          tol * norm(denseForm(apart))
+    scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors, :dualScale)
+        @test getfield(c, name) ≈ getfield(reference, name) rtol =
+            1e2 * tol atol = 1e2 * tol * scale
+    end
+    @test c.inCone && reference.inCone
+    # The gradient and the Hessian on the λ, and the Hessian's product.
+    g = gradient!(zeros(RealT, M + F), L, 1)
+    gs = gradient!(zeros(RealT, 2M), S, 1)
+    @test g[1:M] ≈ gs[1:M] rtol = 1e2 * tol atol = 1e2 * tol * norm(gs)
+    @test all(iszero, g[M+1:end])
+    H = hessian!(zeros(RealT, M + F, M + F), L, 1)
+    Hs = hessian!(zeros(RealT, 2M, 2M), S, 1)
+    @test H[1:M, 1:M] ≈ Hs[1:M, 1:M] rtol = 1e4 * tol atol =
+        1e4 * tol * norm(Hs)
+    @test all(iszero, H[M+1:end, :]) && H == H'
+    v = rnd(rng, RealT, M + F)
+    Hv = hessianTimes!(zeros(RealT, M + F), L, 1, v)
+    @test Hv ≈ H * vcat(v[1:M], zeros(F)) rtol = 1e4 * tol atol =
+        1e4 * tol * norm(H) * norm(v)
+    # An inequality instance's negative multiplier leaves the cone.
+    outside = vcat(λ, zeros(F))
+    outside[5] = -0.01
+    setMultipliers!(L, 2, outside)
+    @test !solved!(L, 2).inCone
+end
+
+@testset "instances: folds into the family's one compressed constraint \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(381)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    m, n = 3, 7
+    L, S, r = instancePair(rng, T, B.to, m; evalSlots = 2, wallCapacity = 1)
+    F, M = 6, 5m + 1
+    w = B.to(rnd(rng, T, n))
+    addWallSource!(L, w; μ = 0.25)
+    addWallSource!(S, w; μ = 0.25)
+    λ = 0.05 .+ rand(rng, M)
+    setMultipliers!(L, 1, vcat(λ, zeros(F)))
+    setMultipliers!(S, 1, vcat(λ, zeros(M)))
+    before = solved!(L, 1)
+    x = Array(moments(L, 1)[1])
+    value(Lx) = (assemble!(Lx, 1);
+                 evaluate(adapt(Array, quadratic(Lx, 1)), x))
+    reference = value(L)
+    scale = before.dualScale
+    parts = [denseForm(R) for R in L.representatives]
+    others = [denseForm(L.compressed[f]) for f in (1, 3, 4, 5)]
+
+    # Two instances of family 2 and one of family 4 fold; the rest keep
+    # their multipliers, and no other family's compressed constraint moves.
+    compress!(L; instances = [2 => 1, 2 => 3, 4 => 2])
+    j = [4, 6, 11]
+    after = multipliers(L, 1)
+    @test after[j] == zeros(3) && after[M .+ [2, 4]] == [1, 1]
+    @test after[setdiff(1:M, j)] == RealT.(λ[setdiff(1:M, j)])
+    @test after[M .+ [1, 3, 5, 6]] == zeros(4)
+    @test activeMultipliers(L) ==
+          vcat(trues(M), [false, true, false, true, false, false])
+    @test multipliers(L, 2) == after
+    @test all(slot -> slot.stage === :multipliers &&
+                      slot.definiteness === :unverified, L.evalSlots)
+    @test denseForm(L.compressed[2]) ≈
+          λ[4] .* parts[4] .+ λ[6] .* parts[6] rtol = tol
+    @test denseForm(L.compressed[4]) ≈ λ[11] .* parts[11] rtol = tol
+    @test [denseForm(L.compressed[f]) for f in (1, 3, 4, 5)][[1, 2, 4]] ==
+          others[[1, 2, 4]]
+    @test abs(value(L) - reference) <= tol * scale
+    folded = solved!(L, 1)
+    @test abs(folded.penalizedDual - before.penalizedDual) <= 1e2 * tol * scale
+
+    # The families apart fold each into a compressed constraint of its own;
+    # the one compressed constraint is their sum, so the two duals agree
+    # wherever the reference's ν of a family's instances are equal: with J
+    # copying ν_f to them, D̆(m) = D̆ₛ(Jm), so g = Jᵀgₛ and H = JᵀHₛJ.
+    compress!(S; families = j)
+    J = zeros(RealT, 2M, M + F)
+    foreach(i -> J[i, i] = 1, 1:M)
+    J[M + 4, M + 2] = J[M + 6, M + 2] = J[M + 11, M + 4] = 1
+    point = multipliers(L, 1)
+    point[1:M] .= 0.05 .+ rand(rng, M)
+    point[M .+ [2, 4]] .= [0.7, 1.3]
+    setMultipliers!(L, 1, point)
+    setMultipliers!(S, 1, J * point)
+    c, cs = solved!(L, 1), solved!(S, 1)
+    @test norm(denseForm(quadratic(L, 1)) - denseForm(quadratic(S, 1))) <=
+          tol * norm(denseForm(quadratic(S, 1)))
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors)
+        @test getfield(c, name) ≈ getfield(cs, name) rtol = 1e2 * tol atol =
+            1e2 * tol * cs.dualScale
+    end
+    g = gradient!(zeros(RealT, M + F), L, 1)
+    gs = gradient!(zeros(RealT, 2M), S, 1)
+    @test g ≈ J' * gs rtol = 1e2 * tol atol = 1e2 * tol * norm(gs)
+    H = hessian!(zeros(RealT, M + F, M + F), L, 1)
+    Hs = hessian!(zeros(RealT, 2M, 2M), S, 1)
+    @test H ≈ J' * Hs * J rtol = 1e4 * tol atol = 1e4 * tol * norm(Hs)
+    v = rnd(rng, RealT, M + F)
+    active = activeMultipliers(L)
+    @test hessianTimes!(zeros(RealT, M + F), L, 1, v) ≈
+          H * ifelse.(active, v, zero(RealT)) rtol = 1e4 * tol atol =
+        1e4 * tol * norm(H) * norm(v)
+
+    # A second round, the way a dual program rolls: the folded instance is
+    # written again and folded again later, at ν ≠ 1, into what the family
+    # has stored: Q ← νQ + λR, densely.
+    updateRepresentative!(L, 2, 0.25 .+ rand(rng, n); instance = 1)
+    stored = denseForm(L.compressed[2])
+    again = denseForm(L.representatives[4])
+    point = multipliers(L, 1)
+    point[4], point[M + 2] = 0.35, 0.6
+    setMultipliers!(L, 1, point)
+    reference = value(L)
+    compress!(L; instances = [2 => 1])
+    @test denseForm(L.compressed[2]) ≈ 0.6 .* stored .+ 0.35 .* again rtol =
+        tol
+    @test multipliers(L, 1)[[4, M + 2]] == [0, 1]
+    @test abs(value(L) - reference) <= tol * scale
+    # A zero λ folds nothing in, and still takes ν into Q.
+    stored = denseForm(L.compressed[2])
+    point = multipliers(L, 1)
+    point[M + 2] = 0.5
+    setMultipliers!(L, 1, point)
+    compress!(L; instances = [2 => 1])
+    @test denseForm(L.compressed[2]) ≈ 0.5 .* stored rtol = tol
+    @test multipliers(L, 1)[M + 2] == 1
+    # Every instance of every family, the default; an inactive family with
+    # zero multipliers is skipped, and a scalar constraint always.
+    point = multipliers(L, 1)
+    point[13:15] .= 0
+    setMultipliers!(L, 1, point)
+    reference = value(L)
+    compress!(L)
+    final = multipliers(L, 1)
+    @test all(iszero, final[1:15]) && final[16] == RealT(point[16])
+    @test final[M+1:end] == [1, 1, 1, 1, 0, 0]
+    @test abs(value(L) - reference) <= tol * scale
+end
+
+@testset "instances: derivatives against central differences \
+          (Double64)" begin
+    rng = Xoshiro(382)
+    T = Double64
+    m, n = 2, 6
+    L, _, _ = instancePair(rng, T, identity, m; n, evalSlots = 3,
+                           wallCapacity = 2)
+    F, M = 6, 5m + 1
+    point = vcat(T.(0.05 .+ rand(rng, M)), zeros(T, F))
+    setMultipliers!(L, 1, point)
+    compress!(L; instances = [1 => 2, 3 => 1])
+    point = multipliers(L, 1)
+    point[[2, 5]] .= T[0.3, 0.15]
+    point[M .+ [1, 3]] .= T[0.8, 1.1]
+    setMultipliers!(L, 1, point)
+    addWallSource!(L, rnd(rng, T, n); μ = T(0.2))
+    addWallSource!(L, rnd(rng, T, n); μ = T(0.1))
+    c = solved!(L, 1)
+    @test definiteCheck!(L, 1).status === :converged &&
+          definiteness(L, 1) === :verified
+    g = gradient!(zeros(T, M + F), L, 1)
+    H = hessian!(zeros(T, M + F, M + F), L, 1)
+    D̆(mm) = (setMultipliers!(L, 2, mm); solved!(L, 2).penalizedDual)
+    gradientAt(mm) = (setMultipliers!(L, 3, mm); solved!(L, 3);
+                      gradient!(zeros(T, M + F), L, 3))
+    h, tolerance = T(1e-12), T(1e-16)
+    active = findall(activeMultipliers(L))
+    @test active == vcat(1:M, M .+ [1, 3])
+    for i in active
+        e = zeros(T, M + F)
+        e[i] = h
+        @test abs(g[i] - (D̆(point + e) - D̆(point - e)) / 2h) <=
+              tolerance * max(1, abs(g[i]))
+        Hcolumn = (gradientAt(point + e) - gradientAt(point - e)) / 2h
+        @test maximum(abs, H[:, i] - Hcolumn) <=
+              tolerance * max(1, maximum(abs, H[:, i]))
+    end
+    inactive = setdiff(1:M+F, active)
+    @test all(iszero, g[inactive]) && all(iszero, H[inactive, :])
+    @test c.gap ≈ sum(point .* g) rtol = 1e-25
+end
+
+@testset "instances: inactive until written, embedding, and checks" begin
+    rng = Xoshiro(383)
+    n = 7
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, Float64, s, floor(sum(s) / 2) + 1;
+                                   l = 2.0, u = 5.0)
+    λ = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001]
+    # One instance is the layout λ₁, …, λ_F, ν₁, …, ν_F, to the last bit.
+    one = Lagrangian(objective, families; multipliers = λ, evalSlots = 1)
+    L = Lagrangian(objective, families; multipliers = λ,
+                   instances = [2, 3, 1, 1, 2, 1], evalSlots = 2,
+                   wallCapacity = 1)
+    M, F = 10, 6
+    @test one.instances == ones(Int, 6) &&
+          multipliers(one, 1) == vcat(λ, zeros(6))
+    @test L.offsets == [0, 2, 5, 6, 7, 9]
+    @test multipliers(L, 1) ==
+          [3.0, 0, 0.02, 0, 0, 0.01, 0.03, 0.01, 0, 0.001, 0, 0, 0, 0, 0, 0]
+    # The instances beyond the first are copies, inactive until written: the
+    # dual, to the last bit, is the one-instance Lagrangian's.
+    @test activeMultipliers(L)[1:M] ==
+          Bool[1, 0, 1, 0, 0, 1, 1, 1, 0, 1]
+    @test solved!(L, 1).rawDual == solved!(one, 1).rawDual
+    g = gradient!(zeros(M + F), L, 1)
+    @test all(iszero, g[[2, 4, 5, 9]]) && all(!iszero, g[[1, 3, 6, 7, 8, 10]])
+    H = hessian!(zeros(M + F, M + F), L, 1)
+    @test all(iszero, H[[2, 4, 5, 9], :])
+    nonzero = multipliers(L, 1)
+    nonzero[4] = 0.1
+    @test_throws ArgumentError setMultipliers!(L, 1, nonzero)
+    @test_throws DimensionMismatch setMultipliers!(L, 1, zeros(2F))
+    updateRepresentative!(L, 2, rand(rng, n); instance = 2)
+    @test activeMultipliers(L)[4] && !activeMultipliers(L)[5]
+    setMultipliers!(L, 1, nonzero)
+    @test multipliers(L, 1)[4] == 0.1
+    @test_throws ArgumentError updateRepresentative!(L, 2, rand(rng, n);
+                                                     instance = 4)
+    @test_throws ArgumentError updateRepresentative!(L, 6, rand(rng, n);
+                                                     instance = 2)
+    @test_throws BoundsError updateRepresentative!(L, 7, rand(rng, n))
+    # The options, checked.
+    @test_throws ArgumentError Lagrangian(objective, families;
+                                          multipliers = λ, instances = 0)
+    @test_throws ArgumentError Lagrangian(objective, families;
+                                          multipliers = λ,
+                                          instances = [1, 1, 1, 1, 1, 2])
+    @test_throws ArgumentError Lagrangian(objective, families;
+                                          multipliers = λ,
+                                          instances = [1, 0, 1, 1, 1, 1])
+    @test_throws DimensionMismatch Lagrangian(objective, families;
+                                              multipliers = λ,
+                                              instances = [1, 1])
+    @test_throws ArgumentError compress!(L; families = [1],
+                                         instances = [1 => 1])
+    @test_throws ArgumentError compress!(L; instances = [2 => 1, 2 => 1])
+    @test_throws ArgumentError compress!(L; instances = [2 => 4])
+    @test_throws BoundsError compress!(L; instances = [7 => 1])
+    @test_throws BoundsError compress!(L; families = [7])
+
+    # Embedding carries the instances: their representatives, which are
+    # written, the fold, and the multipliers, the new families' λ at their
+    # places.
+    compress!(L; instances = [2 => [1, 2]])
+    addWallSource!(L, randn(rng, n); μ = 0.2)
+    aux = DiagonalFamily(zeros(3), zeros(3), ones(3); label = :equality,
+                         into = [1])
+    E = embed(L, [3, n], [2]; families = [aux, aux],
+              multipliers = [1.0, 2.0], instances = [2, 1])
+    @test E.instances == [2, 3, 1, 1, 2, 1, 2, 1] &&
+          E.offsets == [0, 2, 5, 6, 7, 9, 10, 12]
+    m = multipliers(L, 1)
+    @test multipliers(E, 1) ==
+          vcat(m[1:M], [1.0, 0, 2.0], m[M+1:end], [0, 0])
+    @test E.written == vcat(L.written, [true, false, true]) &&
+          E.folded == vcat(L.folded, [false, false])
+    @test all(j -> denseForm(E.representatives[j]) ==
+                   denseForm(L.representatives[j]), 1:M)
+    @test denseForm(E.compressed[2]) == denseForm(L.compressed[2])
+    embedded, original = solved!(E, 1), solved!(L, 1)
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors)
+        @test getfield(embedded, name) ≈ getfield(original, name) rtol =
+            1e-12 atol = 1e-12 * (abs(original.rawDual) + abs(original.shor))
+    end
+    @test_throws ArgumentError embed(L, [3, n], [2]; families = [aux],
+                                     multipliers = [1.0], instances = 0)
 end
 
 # =============================================================================

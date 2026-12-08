@@ -100,17 +100,19 @@ before changing any solver, and keep both documents in step with the code.
   P = D + Ξ and its factorization P − σ = T D_T Tᴴ (Bunch–Kaufman, with every
   2 × 2 pivot diagonalized, so D_T is real diagonal), whose coordinates
   z = Tᴴx are the factor basis.
-- The Lagrangian (`src/qcqp/`): families f = 1, …, F, with representatives R_f,
-  compressed constraints Q_f, global multipliers λ_f and ν_f (laid out λ₁, …,
-  λ_F, ν₁, …, ν_F), and n_f underlying constraints; N workspaces, the number of
-  evaluation slots (`evalSlots`) set separately; wall sources as unit directions
-  Ŵ with magnitudes μ, K active of at most K_max, and their fields Ŷ (K counts
-  sources here, as in §1 of the developer notes; blocks are counted by
-  `blockCount`). The vector an update writes is r, as for the free vectors r₁,
-  …, r₄ of subSetSum-playground's `docs/subsetSum.tex`, and a compressed
-  constraint's vector is r_Q. The point errors are E_f, n_f × (1 + K), with
-  e_f = E_f·1: the discussion's point violations, named errors as residual
-  vectors are here, by `errors!`.
+- The Lagrangian (`src/qcqp/`): families f = 1, …, F, with representatives R_f
+  (R_{f,i} for a family with m_f instances), compressed constraints Q_f, global
+  multipliers λ_f and ν_f (laid out λ family by family and instance by
+  instance, M = Σ_f m_f of them, then ν₁, …, ν_F: λ₁, …, λ_F, ν₁, …, ν_F with
+  one instance each), and n_f underlying constraints; N workspaces, the number
+  of evaluation slots (`evalSlots`) set separately; wall sources as unit
+  directions Ŵ with magnitudes μ, K active of at most K_max, and their fields
+  Ŷ (K counts sources here, as in §1 of the developer notes; blocks are
+  counted by `blockCount`). The vector an update writes is r, as for the free
+  vectors r₁, …, r₄ of subSetSum-playground's `docs/subsetSum.tex`, and a
+  compressed constraint's vector is r_Q. The point errors are E_f,
+  n_f × (1 + K), with e_f = E_f·1: the discussion's point violations, named
+  errors as residual vectors are here, by `errors!`.
 
 ## Style
 
@@ -136,6 +138,15 @@ before changing any solver, and keep both documents in step with the code.
   indexing disabled, against references that are independent of the code under
   test: dense matrices, the pure-Julia pipeline in BigFloat or Double64, and
   closed forms.
+- `test/test_stress.jl` runs randomized campaigns (random quadratics with the
+  hard features at once, subset-sum Lagrangians tuned to the wall, quadratics
+  with rule parts) against the dense homogeneous matrix built from the stored
+  parts by loops, in BigFloat: a dozen instances of each in the default
+  tier, hundreds in the extended one (on Julia 1.11 and later: Julia 1.10
+  takes three times as long to compile them). A finding prints the seed that
+  reproduces it (`stressProbe(seed, T; …)`); a new feature of a quadratic
+  belongs in its generator (`stressQuadratic`) and its reference
+  (`stressHomogeneous`).
 - `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
   that stops running fails the tests; the values its comments quote are
   checked by hand when the manual changes, with `docs/checkManual.jl`, which
