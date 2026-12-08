@@ -522,6 +522,32 @@ end
     @test H(scale!(2, q1)) ≈ 2 * Q1 rtol = tolerance(T)
 end
 
+@testset "weighted sums in place: a core is written where it goes" begin
+    # The core of a factor group is r × r: n × n for an objective stored by
+    # its eigendecomposition. A sum into a quadratic that shares nothing
+    # with its terms writes it there (every core was built in a fresh array
+    # first); one that is among its terms still goes through fresh arrays.
+    rng = Xoshiro(41)
+    n = 120
+    H(q) = Array(homogeneousMatrix(q))
+    q = Quadratic(n; b = randn(rng, n), D = rand(rng, n),
+                  lowRank = LowRank(randn(rng, n, n),
+                                    Matrix(Diagonal(randn(rng, n)))),
+                  completeSquares = false)
+    r = Quadratic(n; b = randn(rng, n), D = rand(rng, n))
+    plan = sumPlan([q, r])
+    dest = weightedSum([1.0, 1.0], plan)
+    α = [0.5, 2.0]
+    expected = 0.5 * H(q) + 2 * H(r)
+    weightedSum!(dest, α, plan)
+    @test (@allocated weightedSum!(dest, α, plan)) <
+          sizeof(only(q.lowRank).C) ÷ 2
+    @test H(dest) ≈ expected rtol = tolerance(Float64)
+    # dest among the terms: q ← 0.5 q + 2 r.
+    weightedSum!(q, α, [q, r])
+    @test H(q) ≈ expected rtol = tolerance(Float64)
+end
+
 @testset "precision: squared residuals stay exact ($(B.name))" for B in BACKENDS
     # Subset sum at κ = 1: weights up to 2^40, target off by one from a subset
     # sum, so q(x) = −(sᵀx − v)² = −1 exactly. v² ≈ 2^87 cannot be stored in
