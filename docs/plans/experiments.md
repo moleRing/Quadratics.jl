@@ -138,6 +138,42 @@ a change keeps the certificates. Related lists: `review.md` (the review of
     pairings per gradient and the Hessian (M + F)² entries, against the
     outer iterations they save. The policy tests decide m_f.
 
+## Compile time
+
+18. **An inference barrier in the keyword constructor.** On Julia 1.10
+    CI's default tier takes 4 h 20 min, where the current release takes
+    1 h 36 min, and the nightly extended tier has taken 5 h 30 min of the
+    hosted runners' six hours. Of the 176 minutes between the two, 115 are
+    in 25 testsets, the worst of them over a hundred times slower than on
+    the current release ("applyA! and normBound: CPU, Float64": 16.7 min
+    against 8 s).
+    The cause is one inference. `Quadratic{T}(n; …)` called where the
+    compiler knows neither T nor the types of b and D (a helper that takes
+    T as an argument, a T promoted from the terms of a vector of
+    quadratics) is inferred in 70 s per call signature on Julia 1.10, and
+    in 0.15 s on 1.13; with T known it takes under half a second on both.
+    Its pieces are fast there too (`_quadraticParts` 2 s,
+    `_completeSquares` none), which leaves the type of
+    `new{T, RealT, typeof(b), …}`: eight parameters that are not known,
+    with bounds that refer to T.
+    *Tried in a scratch copy*: the constructor's body in a positional inner
+    constructor that the keyword one calls through `Base.inferencebarrier`,
+    so that it is compiled for the types that arrive and never inferred for
+    a caller's. The 70 s become none, and on Julia 1.10, each section run
+    alone on this machine, the five testsets "applyA! and normBound" take
+    1 min 30 s where they took 17 min 34 s (13 min 18 s of it the first),
+    and the five "weighted sums" 1 min 38 s where they took 13 min 24 s,
+    every assertion passing either way.
+    A caller then sees `Quadratic{T}` for the result. It sees little more
+    today: the type is abstract in the parts' parameters for concrete
+    arguments too, the parts being copied and merged before their types
+    are known. *Before adopting*: the harness (bit for bit), the tests that
+    count allocations, the benchmarks, and CI's time on Julia 1.10. The
+    internal constructor from a like quadratic (`copy`, `scale`, `adapt`,
+    a slot's storage) infers concretely for concrete arguments and should
+    stay as it is unless a measurement says otherwise. The other remedy is
+    a floor of Julia 1.11, where the inference is fast.
+
 ## Constants that are not yet options
 
 Budgets and thresholds written into the code, each to become a documented

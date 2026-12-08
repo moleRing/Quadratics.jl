@@ -151,7 +151,8 @@ before changing any solver, and keep both documents in step with the code.
   that stops running fails the tests; the values its comments quote are
   checked by hand when the manual changes, with `docs/checkManual.jl`, which
   prints each value beside its comment.
-- The default tier takes about 80 minutes with two threads, mostly
-  compilation. The test files share helpers defined by the files before them
+- The default tier takes about 95 minutes with two threads, mostly
+  compilation, and over four hours on Julia 1.10 (developer notes §9,
+  "Compile time"). The test files share helpers defined by the files before them
   (`test_quadratic.jl`, `test_linalg.jl`, `test_rules.jl`), so a file run
   alone needs those, after the imports of `test/runtests.jl`.
