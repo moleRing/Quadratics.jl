@@ -1104,7 +1104,10 @@ end
 # formed from the compression without the stiff terms
 # (`_deflatedRightHandSide!`), so that the stiff offsets never enter a
 # right-hand side. The curvature is tested against the deflated
-# operator's scale. Returns what `_cgSolve!` returns.
+# operator's scale. The first coarse solve is refined once where the error
+# it leaves is its own, and a column is done, besides at its tolerance, where
+# its error is at the rounding of the coarse solve's subtraction, and where
+# its direction is spent. Returns what `_cgSolve!` returns.
 function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                            method::ConjugateGradient, q::Quadratic{T}, W,
                            workspace::Workspace)::SolveResult where {T}
@@ -1150,20 +1153,42 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                          size(rhs)...), rhs)
     γ = _onDeviceOf(Z, coarse(R))            # y₀ = Z E⁻¹ Zᴴ rhs
     multiply!(X, Z, γ, true, true)
+    # The error the coarse solve leaves, rhs − AZγ, is resolved only above
+    # the rounding of its own formation, k + 1 terms that cancel; at or
+    # below it there is nothing left to iterate on (a size that is not
+    # finite sets no such level).
+    rounding = map(r -> isfinite(r) ? r : zero(r),
+                   (size(Z, 2) + 1) * eps(RealT) .*
+                   (_columnNorms(R) .+ norm(AZ) .* _columnNorms(γ)))
     multiply!(R, AZ, γ, -1, true)
+    # The coarse solve is as accurate as E allows. With stiff columns that
+    # are nearly dependent, the error it leaves holds AZ times the error of
+    # γ, far above the rounding of the subtraction, where it should be
+    # orthogonal to Z. A second coarse solve finds that part, and where it
+    # is most of what is left it is applied: one step of iterative
+    # refinement, which the iteration's own corrections would take only
+    # after a step along a direction made of that error.
+    AP = _scratch(workspace, :directionProducts, rhs, TZ, size(rhs)...)
+    δγ = coarse(R)
+    multiply!(AP, AZ, _onDeviceOf(Z, δγ))
+    refined = _columnNorms(AP) .> _columnNorms(R) ./ 2
+    if any(refined)
+        δγ = _onDeviceOf(Z, δγ .* transpose(refined))
+        multiply!(X, Z, δγ, true, true)
+        multiply!(R, AZ, δγ, -1, true)
+    end
     V = _precondition!(_scratch(workspace, :preconditioned, rhs, TZ,
                                 size(rhs)...), R, setup, q, workspace)
     P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...), V)
     multiply!(P, Z, _onDeviceOf(Z, coarseSolve(Array(multiply(AZ', V)))), -1,
               true)
-    AP = _scratch(workspace, :directionProducts, rhs, TZ, size(rhs)...)
     ez = real.(_columnDots(R, V))
     # Relative to the errors left after the coarse solve, which the iteration
     # works on: the stationarity error at x_p carries the rounding of the
     # stiff arguments along Z, which the coarse solve removes exactly, and
     # measured against it every column would stop at once.
     targetNorms = _columnNorms(R)
-    active = (targetNorms .> 0) .& .!spent(P, V)
+    active = (targetNorms .> rounding) .& .!spent(P, V)
     status = any(active) ? :maxIterations : :converged
     direction = nothing
     iterations = 0
@@ -1183,7 +1208,8 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
         γ = _onDeviceOf(Z, coarse(R) .* transpose(active))
         multiply!(X, Z, γ, true, true)
         multiply!(R, AZ, γ, -1, true)
-        active .&= _columnNorms(R) .> method.tolerance .* targetNorms
+        active .&= _columnNorms(R) .> max.(method.tolerance .* targetNorms,
+                                           rounding)
         if !any(active)
             status = :converged
             break
