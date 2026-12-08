@@ -546,23 +546,13 @@ function _innerCounts(system::_CoupledSystem)::Tuple{Int, Int}
 end
 
 # V and AV with the directions t appended, orthonormal against V (none when
-# they depend on it numerically), and their products counted.
+# they depend on it numerically: the step has stagnated), and their products
+# counted.
 function _appendDirections(q::Quadratic, V::AbstractMatrix, AV::AbstractMatrix,
                            t::AbstractMatrix,
                            cost::_ShiftInvertCost)::Tuple
-    new = _orthonormalize(_projectOut(_copyAs(eltype(V), t), V))
-    # A direction nearly in span(V) leaves a remainder of rounding, which the
-    # normalization scales up, with the overlap rounding left in it: projected
-    # again while its overlap with V is above the type's resolution, and
-    # dropped if it stays there (the step has stagnated). Without this the
-    # basis drifts from orthonormal over many steps, and a Ritz value from
-    # VᴴAV is then no Rayleigh quotient (developer notes §11).
-    threshold = _dependenceThreshold(real(eltype(V)))
-    for pass in 1:2
-        (size(new, 2) == 0 || _overlap(V, new) <= threshold) && break
-        new = _orthonormalize(_projectOut(new, V))
-    end
-    (size(new, 2) == 0 || _overlap(V, new) > threshold) && return V, AV
+    new = _orthonormalAgainst(V, t)
+    size(new, 2) == 0 && return V, AV
     cost.products += size(new, 2)
     return hcat(V, new), hcat(AV, applyA(q, new))
 end
@@ -576,8 +566,3 @@ function _unitRitzVector(V::AbstractMatrix, AV::AbstractMatrix,
     ν = norm(u)
     return u ./ ν, Au ./ ν
 end
-
-# The largest |entry| of VᴴX for unit columns: how far X is from
-# orthogonal to V.
-_overlap(V::AbstractMatrix, X::AbstractMatrix)::Real =
-    maximum(abs, Array(multiply(V', X)); init = zero(real(eltype(V))))

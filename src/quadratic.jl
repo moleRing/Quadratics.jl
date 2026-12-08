@@ -684,13 +684,18 @@ The solvers use it as the scale ‖A‖ of their tolerances and residuals.
 normBound(q::Quadratic)::Real = _normBound(q, _pointwiseNorm(q))
 
 # normBound(q) from the bound on its pointwise part, `_pointwiseNorm(q)`, for
-# the callers that need that bound too.
-function _normBound(q::Quadratic{T}, pointwiseNorm::Real)::real(T) where {T}
+# the callers that need that bound too; and from its rule terms' norms
+# (`_ruleNorms(q)`) for those that need these as well: for a rule that gives
+# no bounds each is an estimate from thirty products, to form once.
+function _normBound(q::Quadratic{T}, pointwiseNorm::Real,
+                    ruleNorms = nothing)::real(T) where {T}
     _checkRules(q, "normBound")
     normC, normU² = _factorNorms(q)
     bound = pointwiseNorm + normC * normU²
     q.rules === nothing && return bound
-    return bound + _rulesNormBound(q)
+    # (Not `something(ruleNorms, _ruleNorms(q))`, which would estimate anyway.)
+    ruleNorms === nothing && (ruleNorms = _ruleNorms(q))
+    return bound + _rulesNormBound(q, ruleNorms)
 end
 
 # -----------------------------------------------------------------------------
@@ -1741,12 +1746,19 @@ function _hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted, includeLowRank::Bool,
         Ĝ.body .+= b .* transpose(t)                # b tⱼ
     end
     if q.offsets !== nothing       # [oᴴD(f − oτ); −D(f − oτ)] for f̂ = (τ, f)
+        # Outside the support f vanishes, and what is left of the top row
+        # there is the constant −oᴴDo τ of those blocks.
+        outside = setdiff(_allBlocks(q.layout), support)
         for part in q.offsets
             d = _supportRows(part.d, q.layout, support)
             o = _supportRows(part.o, q.layout, support)
             centred = B .- o .* transpose(t)
             Ĝ.top .+= vec(sum(conj.(o) .* d .* centred; dims = 1))
             Ĝ.body .-= d .* centred
+            isempty(outside) && continue
+            d = _supportRows(part.d, q.layout, outside)
+            o = _supportRows(part.o, q.layout, outside)
+            Ĝ.top .-= sum(abs2.(o) .* d) .* t
         end
     elseif q.D !== nothing
         Ĝ.body .-= _supportRows(q.D.diag, q.layout, support) .* B

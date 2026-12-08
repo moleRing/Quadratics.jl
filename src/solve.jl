@@ -423,6 +423,10 @@ vectors. Why this is reliable:
   eigenvalue below +window raises the bracket's lower end to it, one below
   −window lowers its upper end there, and otherwise the bracket closes on
   the window; `negativeCount` and `coreRank` then come from those counts.
+  An end the products gave that contradicts a count (λ below a certified
+  lower end, say: it is right to its product's rounding only) gives way to
+  the direct methods' bound from the structure, so λ can lie outside the
+  bracket by that rounding.
 
 The structure enters through the preconditioner. With `:diagonal`,
 M_σ = |D − σ|, so N_σ = sign(D − σ) + (rank r) has at most 2r + 2 distinct
@@ -870,7 +874,11 @@ function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
         isempty(compressed.Λhost) &&
             return _diagonalEigen(q, compressed, factor,
                                   systems.factorizationError[])
-        (q.D === nothing && q.couplings === nothing) &&
+        # A diagonal that is identically zero is no diagonal: on the general
+        # path it would leave the bisection no scale but normBound(q), which
+        # can exceed ‖A‖ by orders (a large core value on a short column).
+        (q.couplings === nothing &&
+         (q.D === nothing || !any(!iszero, q.D.diag))) &&
             return _factoredEigen(q, compressed, method, rng)
     end
     tolerance = RealT(method.tolerance)
@@ -1019,6 +1027,8 @@ function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     AP = _scratch(workspace, :directionProducts, rhs, TZ, size(rhs)...)
     ez = real.(_columnDots(E, Z))                # eᴴM⁻¹e per column
     rhsNorms = _columnNorms(rhs)
+    _finiteRightHandSide(rhsNorms, rhs) ||
+        return _nonFiniteSolve(Xout, factor)
     active = rhsNorms .> 0
     status = any(active) ? :maxIterations : :converged
     direction = nothing
@@ -1055,8 +1065,28 @@ function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                            q, X, Wmatrix)
     residuals = _residuals(errors, X, normA, rhsNorms)
     products += m
+    # A solution that is not finite (an overflow on the way) solves nothing.
+    status === :converged && any(!isfinite, residuals) && (status = :singular)
     return SolveResult(Xout, status, Float64(maximum(residuals)), iterations,
                        products, direction, nothing,
+                       factor === nothing ? 0.0 : factor.backwardError,
+                       nothing)
+end
+
+# Whether a right-hand side is finite, from its columns' norms: where a norm
+# is not, the entries decide (a finite right-hand side whose squares overflow
+# goes on, and the iteration's own tests then find nothing resolved).
+_finiteRightHandSide(rhsNorms, rhs::AbstractVecOrMat)::Bool =
+    all(isfinite, rhsNorms) || all(isfinite, rhs)
+
+# Conjugate gradients on a right-hand side that is not finite: there is
+# nothing to solve, and a column the iteration never enters (its norm
+# compares false with everything) must not come back as a converged zero.
+# The solution is NaN and the status `:singular`, as for the direct solve's
+# breakdown.
+function _nonFiniteSolve(Xout::AbstractVecOrMat, factor)::SolveResult
+    fill!(Xout, NaN)
+    return SolveResult(Xout, :singular, Inf, 0, 0, nothing, nothing,
                        factor === nothing ? 0.0 : factor.backwardError,
                        nothing)
 end
@@ -1091,15 +1121,30 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                      size(X)...), q, X, deflation, workspace)
         products += 1
         # The certificate's scale, as for every solve(q): ‖b − UCβ‖.
-        rhsNorms = [norm(_stationaryRightHandSide!(
-            _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q))]
+        given = _stationaryRightHandSide!(
+            _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)
+        rhsNorms = [norm(given)]
     else
         rhs, rhsNorms = Wmatrix, _columnNorms(Wmatrix)
+        given = Wmatrix
     end
+    _finiteRightHandSide(rhsNorms, given) ||
+        return _nonFiniteSolve(Xout, factor)
     m = size(rhs, 2)
     TZ = _preconditionedEltype(setup, rhs)
-    # The coarse solution E⁻¹Zᴴ·R of residuals R (k × m, on the host).
-    coarse(R)::Matrix = solveLU(E, Array(multiply(Z', R)))
+    # E⁻¹B on the host, and the coarse solution E⁻¹Zᴴ·R of residuals R
+    # (k × m). A B that is not finite (an overflow on the way) gives NaN, so
+    # that the iteration ends by its own tests rather than by an exception.
+    coarseSolve(B)::Matrix = all(isfinite, B) ? solveLU(E, B) :
+                             fill!(similar(B, float(eltype(B))), NaN)
+    coarse(R)::Matrix = coarseSolve(Array(multiply(Z', R)))
+    # A direction is the preconditioned residual V made A-orthogonal to Z.
+    # Where the coarse solve has left nothing outside Z, the two cancel to
+    # rounding, a direction that is no direction (its curvature is the stiff
+    # columns', so the curvature test would pass it, and its step would be
+    # the residual's rounding divided by its own): the column is spent.
+    spent(P, V)::Vector{Bool} =
+        _columnNorms(P) .<= _dependenceThreshold(RealT) .* _columnNorms(V)
 
     R = copyto!(_scratch(workspace, :recurrenceErrors, rhs, eltype(rhs),
                          size(rhs)...), rhs)
@@ -1109,7 +1154,7 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     V = _precondition!(_scratch(workspace, :preconditioned, rhs, TZ,
                                 size(rhs)...), R, setup, q, workspace)
     P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...), V)
-    multiply!(P, Z, _onDeviceOf(Z, solveLU(E, Array(multiply(AZ', V)))), -1,
+    multiply!(P, Z, _onDeviceOf(Z, coarseSolve(Array(multiply(AZ', V)))), -1,
               true)
     AP = _scratch(workspace, :directionProducts, rhs, TZ, size(rhs)...)
     ez = real.(_columnDots(R, V))
@@ -1118,7 +1163,7 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     # stiff arguments along Z, which the coarse solve removes exactly, and
     # measured against it every column would stop at once.
     targetNorms = _columnNorms(R)
-    active = targetNorms .> 0
+    active = (targetNorms .> 0) .& .!spent(P, V)
     status = any(active) ? :maxIterations : :converged
     direction = nothing
     iterations = 0
@@ -1148,9 +1193,15 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
         conjugation = [active[k] ? ezNext[k] / ez[k] : zero(RealT)
                        for k in 1:m]
         P .= V .+ P .* _deviceRow(X, conjugation)
-        multiply!(P, Z, _onDeviceOf(Z, solveLU(E, Array(multiply(AZ', V)))),
-                  -1, true)
+        multiply!(P, Z,
+                  _onDeviceOf(Z, coarseSolve(Array(multiply(AZ', V)))), -1,
+                  true)
         ez = ezNext
+        active .&= .!spent(P, V)
+        if !any(active)
+            status = :converged
+            break
+        end
     end
 
     # Certificates from the true errors of x_p + y, not the recurrence.
@@ -1159,6 +1210,8 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                            q, X, Wmatrix)
     residuals = _residuals(errors, X, normA, rhsNorms)
     products += m
+    # A solution that is not finite (an overflow on the way) solves nothing.
+    status === :converged && any(!isfinite, residuals) && (status = :singular)
     return SolveResult(Xout, status, Float64(maximum(residuals)), iterations,
                        products, direction, nothing,
                        factor === nothing ? 0.0 : factor.backwardError,
@@ -1577,7 +1630,9 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
                         workspace::Workspace)::EigenResult where {T}
     RealT = real(T)
     pointwiseNorm = _pointwiseNorm(q)
-    normA = _normBound(q, pointwiseNorm)
+    # The rule terms' norms, for ‖A‖ and for the congruence at every shift.
+    ruleNorms = _ruleNorms(q)
+    normA = _normBound(q, pointwiseNorm, ruleNorms)
     # In the problem's precision: a Float64 target would promote the
     # confirming runs, and the returned vector, of a Float32 problem.
     target = RealT(method.tolerance) * normA
@@ -1622,13 +1677,13 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
                                       workspace)
             factorizationError = max(factorizationError, factor.backwardError)
             scaling = inv.(sqrt.(max.(abs.(factor.d), floor)))
-            q.rules === nothing || _scaleRuleRows!(scaling, q)
+            q.rules === nothing || _scaleRuleRows!(scaling, q, ruleNorms)
             F = _Congruence(q, factor, scaling, σRun)
         else
             scaling = d === nothing ? nothing :
                       inv.(sqrt.(max.(abs.(d .- σRun), floor)))
             q.rules === nothing || scaling === nothing ||
-                _scaleRuleRows!(scaling, q)
+                _scaleRuleRows!(scaling, q, ruleNorms)
             F = _Congruence(q, nothing, scaling, σRun)
         end
 
@@ -1733,14 +1788,26 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
     counter = InertiaCount(RealT; singularTolerance = method.singularTolerance,
                            pointwise = method.pointwise)
     systems = _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
-    if _countBelow(systems, window) == 0
+    # The counts certify their side of the window. The ends they leave are
+    # the products': the confirming shift below and λ, a Rayleigh quotient,
+    # above, each right to a product's rounding only, which in this regime
+    # (d_max ≪ ‖A‖) exceeds the window. An end that contradicts a count is
+    # that rounding, and the direct methods' bound from the structure
+    # (`_bracket`) takes its place.
+    if _countBelow(systems, window) == 0             # λ_min ≥ +window
         lo, negativeCount = max(lo, window), 0
+        hi < lo && (hi = max(lo, RealT(last(_bracket(systems)))))
     else
         negativeCount = _countBelow(systems, -window)
-        negativeCount > 0 ? (hi = min(hi, -window)) :
-                            ((lo, hi) = (max(lo, -window), min(hi, window)))
+        if negativeCount > 0                         # λ_min < −window
+            hi = min(hi, -window)
+            lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
+        else                                         # in the window
+            lo, hi = max(lo, -window), min(hi, window)
+            lo > hi && ((lo, hi) = (-window, window))
+        end
     end
-    return (lo, max(hi, lo)), negativeCount, systems.coreRank[]
+    return (lo, hi), negativeCount, systems.coreRank[]
 end
 
 # =============================================================================
@@ -2022,6 +2089,35 @@ function _orthonormalize(X::AbstractMatrix)::AbstractMatrix
     end
     return X
 end
+
+# The directions X orthonormalized against a basis V with orthonormal
+# columns, for the Davidson methods' expansions: fewer columns than X has,
+# or none, where they depend on V numerically. The normalization scales up
+# what the projection left: of two nearly parallel directions it keeps their
+# small difference, with the projection's rounding ε relative to X and so
+# ε/δ relative to a difference of relative size δ; and against a basis that
+# spans the whole space nothing but rounding is left at all. So the block is
+# projected again while its overlap with V is above the type's resolution,
+# and a column that stays there is dropped (it has nothing new). Without
+# this the basis drifts from orthonormal, and a Ritz value from VᴴAV is then
+# no Rayleigh quotient (developer notes §11).
+function _orthonormalAgainst(V::AbstractMatrix,
+                             X::AbstractMatrix)::AbstractMatrix
+    new = _orthonormalize(_projectOut(_copyAs(eltype(V), X), V))
+    threshold = _dependenceThreshold(real(eltype(V)))
+    for pass in 1:2
+        (size(new, 2) == 0 || _overlap(V, new) <= threshold) && break
+        new = _orthonormalize(_projectOut(new, V))
+    end
+    (size(new, 2) == 0 || _overlap(V, new) <= threshold) && return new
+    overlaps = vec(maximum(abs, Array(multiply(V', new)); dims = 1))
+    return new[:, findall(<=(threshold), overlaps)]
+end
+
+# The largest |entry| of VᴴX for unit columns: how far X is from
+# orthogonal to V.
+_overlap(V::AbstractMatrix, X::AbstractMatrix)::Real =
+    maximum(abs, Array(multiply(V', X)); init = zero(real(eltype(V))))
 
 # Rayleigh–Ritz on a block V with orthonormal columns: the eigenpairs of the
 # projected matrix Vᴴ(AV), on the host.
@@ -2585,8 +2681,8 @@ end
 #
 # and A − σI is singular exactly when B is. No division by a small dᵢ − σ
 # ever happens. B is equilibrated by a congruence with a diagonal of powers of
-# two, which introduces no rounding and changes neither the solution
-# (rescaled back) nor the inertia.
+# two (`_equilibration`), which introduces no rounding and changes neither
+# the solution (rescaled back) nor the inertia.
 _borderedSystem(compressed::_Compressed, σ::Real, threshold::Real,
                 workspace::Workspace = Workspace();
                 forSolving::Bool = true)::_BorderedSystem =
@@ -2639,24 +2735,49 @@ function _borderedSystem(compressed::_Compressed{RealT}, σ::Real,
             core[i, i] -= inv(Λhost[i])
         end
     end
-    equilibration = _equilibration(B)
+    equilibration = _equilibration(B, m)
     B .= equilibration .* B .* transpose(equilibration)
     return _BorderedSystem(inverseDiagonal, part.S, B, equilibration,
                            negativeRest)
 end
 
-# Powers of two ≈ 1/√(maxⱼ |Bᵢⱼ|), so that the equilibrated B has entries of
-# order one.
-function _equilibration(B::AbstractMatrix{T})::Vector{real(T)} where {T}
+# The powers of two that equilibrate a bordered matrix B = [D_S − σ, U_S;
+# U_Sᴴ, −G] by a congruence, m the size of S. Each row of the core (the last
+# p) is scaled by the largest entry of its row of G, 1/√(maxⱼ |Gᵢⱼ|), so that
+# the core has entries of order one whatever the size of U_S; then each row
+# of S by its largest entry against the scaled core, its own diagonal or its
+# row of U_S. The core's scale is its own on purpose: a row scaled by the
+# largest entry of its whole row leaves a core that is small beside U_S as
+# small as it was, and the elimination then loses it to U_S's rounding,
+# although with more columns than S has coordinates that core is all that
+# makes B nonsingular (developer notes §6). Without S the two scalings are
+# the same.
+function _equilibration(B::AbstractMatrix{T},
+                        m::Integer)::Vector{real(T)} where {T}
     RealT = real(T)
-    scaling = ones(RealT, size(B, 1))
+    n = size(B, 1)
+    scaling = ones(RealT, n)
+    core = m+1:n
     # The largest entry of each row, swept down the columns: a maximum is
-    # exact in any order, and a row of a column-major B is a strided walk.
-    rowMaxima = vec(maximum(abs, B; dims = 2))
-    for i in axes(B, 1)
-        largest = rowMaxima[i]
+    # exact in any order, and a row of a column-major B is a strided walk. A
+    # core row that is zero within the core takes its whole row's.
+    rowMaxima(columns)::Vector{RealT} =
+        isempty(columns) || isempty(core) ? zeros(RealT, length(core)) :
+        vec(maximum(abs, view(B, core, columns); dims = 2))
+    coreMaxima, borderMaxima = rowMaxima(core), rowMaxima(1:m)
+    for (k, i) in enumerate(core)
+        largest = coreMaxima[k] > 0 ? coreMaxima[k] : borderMaxima[k]
         if largest > 0 && isfinite(largest)
             scaling[i] = RealT(2)^(-fld(exponent(largest), 2))
+        end
+    end
+    for i in 1:m
+        largest = sqrt(abs(B[i, i]))
+        for j in core
+            largest = max(largest, abs(B[i, j]) * scaling[j])
+        end
+        if largest > 0 && isfinite(largest)
+            scaling[i] = RealT(2)^(-exponent(largest))
         end
     end
     return scaling
@@ -2666,8 +2787,21 @@ end
 # a Bunch–Kaufman factorization of B (Sylvester's law of inertia).
 function _inertiaCount(compressed::_Compressed,
                        system::_BorderedSystem)::Int
-    negativeB = isempty(system.B) ? 0 : hermitianInertia(system.B)[2]
+    negativeB = isempty(system.B) ? 0 : _negativeInertia(system.B)
     return system.negativeRest + negativeB - count(>(0), compressed.Λhost)
+end
+
+# i₋(B) of a bordered matrix, which must be finite: factoring a matrix with
+# an entry that is not finite gives pivots that are not numbers, each backend
+# its own, and counting the negative ones would count nothing. Finite parts
+# get here only where their scales overflow in B (a square, or the
+# reciprocal of a subnormal).
+function _negativeInertia(B::AbstractMatrix)::Int
+    all(isfinite, B) || throw(ArgumentError(
+        "the bordered system of A − σ has entries that are not finite: the " *
+        "scales of A's parts overflow in it, so no count can be trusted; " *
+        "rescale the quadratic"))
+    return hermitianInertia(B)[2]
 end
 
 _inertiaCount(compressed::_Compressed, σ::Real, threshold::Real,
@@ -3144,38 +3278,78 @@ function _diagonalEigen(q::Quadratic{T}, compressed::_Compressed{RealT},
                        count(<(0), d), factorizationError, 0, (λ, λ))
 end
 
-# No diagonal: A = UΛUᴴ has rank at most p. With the thin decomposition
-# U = QΓVᴴ (from the Gram matrix UᴴU = VΓ²Vᴴ), A = Q(ΓVᴴΛVΓ)Qᴴ, so the nonzero
-# eigenvalues are those of the small matrix ΓVᴴΛVΓ; if rank(U) < n, zero is
-# an eigenvalue too, with eigenvectors orthogonal to the range of U.
+# No diagonal: A = UΛUᴴ has rank at most p. The columns are first scaled to
+# unit size by powers of two, U = ÛN and A = ÛΛ̃Ûᴴ with Λ̃ = NΛN, exactly: a
+# column's size goes to its core value, so that a short column with a large
+# value counts for what it adds to A, and no square overflows or underflows.
+# With the thin decomposition Û = QΓVᴴ (from the Gram matrix ÛᴴÛ = VΓ²Vᴴ, the
+# directions with Γ² at most coreTolerance times the largest being dependent,
+# and dropped), A = Q(ΓVᴴΛ̃VΓ)Qᴴ, so the nonzero eigenvalues are those of the
+# small matrix M = ΓVᴴΛ̃VΓ; if rank(U) < n, zero is an eigenvalue too, with
+# eigenvectors orthogonal to the range of U. M's eigenvalues round at ε‖M‖,
+# and the bracket says so: λ ∓ 100ε‖M‖ (`_dependenceThreshold`), which a
+# small eigenvalue beside a large one of the other sign does not resolve.
+# The count of negative eigenvalues does: with no direction dropped the
+# columns are independent, and by Sylvester's law A has the inertia of Λ.
 function _factoredEigen(q::Quadratic{T}, compressed::_Compressed{RealT},
                         method::DirectEigen,
                         rng)::EigenResult where {T, RealT}
-    (; Λhost, normA) = compressed
-    γ², V = hermitianEigen(_stackedGram(compressed.layout, compressed.groups))
-    keep = findall(>(RealT(method.coreTolerance) * maximum(γ²)), γ²)
+    (; layout, groups, Λhost, normA) = compressed
+    p = length(Λhost)
+    N = ones(RealT, p)
+    for group in groups
+        N[group.columns] .= _powerOfTwo.(vec(Array(_columnMaxima(abs,
+                                                                group.U))))
+    end
+    scaled = [(U = group.U ./ _deviceRow(group.U, N[group.columns]),
+               support = group.support) for group in groups]
+    Λ̃ = N .* Λhost .* N
+    γ², V = hermitianEigen(_stackedGram(layout, scaled))
+    largest = maximum(γ²)
+    keep = largest > 0 ?
+           findall(>(RealT(method.coreTolerance) * largest), γ²) : Int[]
+    if isempty(keep) || all(iszero, Λ̃)       # A = 0, to the type's range
+        w = _zerosLike(_prototype(q), T, q.n)
+        fill!(view(w, 1:1), 1)
+        return EigenResult(zero(RealT), w, _eigenResidual(q, w, 0, normA),
+                           :converged, 0, 1, 0, 0.0, p,
+                           (zero(RealT), zero(RealT)))
+    end
     γ = sqrt.(γ²[keep])
     Vk = V[:, keep]
-    coefficients = Vk ./ transpose(γ)
+    # Q = ÛVΓ⁻¹ = U(N⁻¹VΓ⁻¹), from the columns as stored.
+    coefficients = (Vk ./ transpose(γ)) ./ N
     Q = _factorTimes!(similar(compressed.prototype,
                               promote_type(eltype(compressed.prototype),
                                            eltype(coefficients)),
                               q.n, size(coefficients, 2)),
                       compressed, coefficients)
-    core = multiply(Vk', Λhost .* Vk)
+    core = multiply(Vk', Λ̃ .* Vk)
     θ, Y = hermitianEigen(γ .* ((core + core') / 2) .* transpose(γ))
-    negativeCount = count(<(0), θ)
-    if length(keep) < q.n && first(θ) >= 0
+    rounding = _dependenceThreshold(RealT) * RealT(maximum(abs, θ))
+    independent = length(keep) == p
+    negativeCount = independent ? count(<(0), Λhost) :
+                                  count(<(-rounding), θ)
+    if length(keep) < q.n && negativeCount == 0
+        # A ⪰ 0 with a null space: λ_min = 0, exactly so for independent
+        # columns.
         λ = zero(RealT)
         w = _projectOut(_randomBlock(rng, _prototype(q), T, q.n, 1), Q)
+        bracket = (independent ? λ : -rounding, λ)
     else
         λ = RealT(first(θ))
         w = multiply(Q, _onDeviceOf(Q, Y[:, 1:1]))
+        bracket = (λ - rounding, λ + rounding)
     end
     w = vec(w ./ norm(w))
     return EigenResult(λ, w, _eigenResidual(q, w, λ, normA), :converged, 0, 1,
-                       negativeCount, 0.0, length(Λhost), (λ, λ))
+                       negativeCount, 0.0, p, bracket)
 end
+
+# The power of two at or below a positive magnitude; one for zero and for
+# values that are not finite.
+(_powerOfTwo(x::RealT)::RealT) where {RealT<:Real} =
+    x > 0 && isfinite(x) ? ldexp(one(RealT), exponent(x)) : one(RealT)
 
 # =============================================================================
 # Helpers of preconditioned Lanczos

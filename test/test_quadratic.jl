@@ -740,6 +740,19 @@ end
           agree(linearTerm(q), linearTerm(expanded))
     @test agree(traceInner(q, q), traceInner(expanded, expanded)) &&
           agree(traceInner(q, expanded), traceInner(expanded, expanded))
+    # On blocks, a factor group with offsets on some of them meets the
+    # diagonal's offsets on the others, whose constant the product restricted
+    # to the group's support must keep (it summed the support's alone).
+    onBlocks(D, c, b) = Quadratic{T}(
+        n; c, b, D, blockSizes = [3, 2, 3], completeSquares = false,
+        lowRank = B.to(LowRank{T}(U[1:5, :], β, M * M' + I; support = [1, 2])))
+    blocked = onBlocks(parts, c, B.to(b))
+    flat = onBlocks(B.to(d1 .+ d2),
+                    c - real(dot(o1, d1 .* o1) + dot(o2, d2 .* o2)),
+                    B.to(b .+ d1 .* o1 .+ d2 .* o2))
+    @test agree(traceInner(blocked, blocked), traceInner(flat, flat)) &&
+          agree(traceInner(blocked, flat), traceInner(flat, flat)) &&
+          agree(traceInner(flat, blocked), traceInner(flat, flat))
     # A alone: bit for bit
     @test Array(applyA(q, V)) == Array(applyA(expanded, V))
     for method in (DirectSolve(T), ConjugateGradient(T))

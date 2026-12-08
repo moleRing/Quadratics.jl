@@ -144,14 +144,14 @@ function _preconditionRules!(Z::AbstractMatrix, E::AbstractMatrix,
 end
 
 # The scaling of a Lanczos congruence on the rule rows: a constant,
-# 1/√(the rules' scale), so that the rule block of N is R/‖R‖-sized; any
-# positive scaling keeps the inertia (Sylvester), and only the speed depends
-# on it (developer notes §11).
-function _scaleRuleRows!(scaling::AbstractVector, q::Quadratic)::AbstractVector
+# 1/√(the rules' scale), the largest of their norms (`_ruleNorms(q)`, formed
+# once for every shift of a run), so that the rule block of N is
+# R/‖R‖-sized; any positive scaling keeps the inertia (Sylvester), and only
+# the speed depends on it (developer notes §11).
+function _scaleRuleRows!(scaling::AbstractVector, q::Quadratic,
+                         ruleNorms::AbstractVector)::AbstractVector
     q.rules === nothing && return scaling
-    RealT, like = real(eltype(scaling)), _typedPrototype(q)
-    scale = maximum(term -> RealT(_ruleNormBound(term.rule, term.ϑ, like)),
-                    q.rules)
+    scale = maximum(real(eltype(scaling)).(ruleNorms))
     value = scale > 0 ? inv(sqrt(scale)) : one(real(eltype(scaling)))
     foreach(term -> fill!(view(scaling, blockRange(q.layout, term.block)),
                           value), q.rules)

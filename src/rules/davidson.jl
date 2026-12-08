@@ -19,8 +19,9 @@
     TwoPathDavidson(T = Float64; tolerance, maxIterations, blockSize,
                     basisSize, restartSize, paths, couplingCorrection,
                     newtonTolerance, newtonSteps, deflatedNewtonSteps,
-                    packageTolerance, poleMargin, smallDiagonal,
-                    coreTolerance, pointwise)
+                    packageTolerance, poleMargin, ownWeight,
+                    marginResolution, smallDiagonal, coreTolerance,
+                    pointwise)
 
 The minimum eigenvalue of A and its eigenvector for a quadratic with rule
 parts, from the rules' products and preconditioners alone (developer notes
@@ -58,6 +59,22 @@ the package's bottom eigenvector is deflated into the projected problem.
 Only if neither converges (a cluster at the bottom of the package) does the
 method continue as [`PreconditionedLanczos`](@ref) from its best vector.
 
+A Ritz vector that is the package's own (the weight ‖u_x‖² of its rule rows
+at most `ownWeight`) is an eigenvector of A whatever the basis holds, so its
+residual says nothing of the rule blocks: before the method stops there it
+verifies them. With q₁ deflated, A has an eigenvalue below θ exactly where
+the bordered T̃(θ) over the rule side and q₁ has a negative one; the method
+iterates on that matrix's second eigenpair (μ₂, x₂) over V (its first is the
+Ritz vector's), with the same directions, until the pair is resolved, or a
+negative Ritz value appears and the iteration carries on below θ. Resolved
+means a residual at most `marginResolution`·μ₂ through
+1 + ⌈log n_x / (2 log(1/`marginResolution`))⌉ expansions in a row, or at
+most the tolerance: an eigenvector below θ then lies 1/`marginResolution`
+residuals from the pair, each expansion multiplies its weight in the basis
+by about that factor squared, and a random start holds 1/n_x of it
+(developer notes §11). `details` then has `verificationSteps` and
+`ruleMargin` = μ₂: the rule side holds nothing within about that much of λ.
+
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
 ‖Aw − λw‖/‖A‖), `maxIterations = 200` (outer iterations), `blockSize = 2`
 (the start, from the warm start's rule rows, the rules' witnesses and random
@@ -71,8 +88,10 @@ steps of each search, Newton's and the bisection's) and
 λ_min(Q) that Newton starts from, relative, never below `DirectEigen`'s 4ε
 of the problem's type) and `poleMargin = 1e-6` (the start lies below that
 bound by its bracket's width or by poleMargin·max(|λ_min(Q)|, the scale of
-A's diagonal), whichever is larger); and the options of the package's
-direct solves, `smallDiagonal = √ε`, `coreTolerance = 100ε` and
+A's diagonal), whichever is larger); `ownWeight = tolerance` (a negative
+value never verifies) and `marginResolution = 0.1` (0 resolves the pair to
+the tolerance); and the options of the package's direct solves,
+`smallDiagonal = √ε`, `coreTolerance = 100ε` and
 `pointwise = PointwiseFactorization()`.
 """
 TwoPathDavidson(T::Type{<:Number} = Float64;
@@ -81,13 +100,15 @@ TwoPathDavidson(T::Type{<:Number} = Float64;
                 paths = :both, couplingCorrection = true,
                 newtonTolerance = 10 * eps(real(T)), newtonSteps = 200,
                 deflatedNewtonSteps = 100, packageTolerance = 1e-8,
-                poleMargin = 1e-6, smallDiagonal = sqrt(eps(real(T))),
+                poleMargin = 1e-6, ownWeight = tolerance,
+                marginResolution = 0.1, smallDiagonal = sqrt(eps(real(T))),
                 coreTolerance = 100 * eps(real(T)),
                 pointwise = PointwiseFactorization())::TwoPathDavidson =
     TwoPathDavidson(tolerance, maxIterations, blockSize, basisSize,
                     restartSize, paths, couplingCorrection, newtonTolerance,
                     newtonSteps, deflatedNewtonSteps, packageTolerance,
-                    poleMargin, smallDiagonal, coreTolerance, pointwise)
+                    poleMargin, ownWeight, marginResolution, smallDiagonal,
+                    coreTolerance, pointwise)
 
 function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                         rng, workspace::Workspace)::EigenResult where {T}
@@ -96,9 +117,9 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         "TwoPathDavidson is for quadratics with rule parts; use DirectEigen " *
         "or PreconditionedLanczos"))
     _checkComposable(q, "TwoPathDavidson")
-    normA = normBound(q)
-    target = RealT(method.tolerance) * normA      # in the problem's precision
     systems = _ShiftedSystems(q, method, workspace)
+    normA = systems.normA                  # normBound(q), formed once
+    target = RealT(method.tolerance) * normA      # in the problem's precision
     side = _ruleSide(q, systems.rules)
     Qy = side.ny > 0 ? _packageQuadratic(q) : nothing
     Qsystems = Qy === nothing ? nothing :
@@ -106,6 +127,9 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                                _subWorkspace(workspace, :davidsonPackage))
     scale = systems.dMax
 
+    # The rules' own parameters for path 2, their blocks' rows of D absorbed:
+    # they depend on no shift.
+    own = method.paths in (:both, :blockwise) ? _ownParameters(q) : nothing
     V = _davidsonStart(q, side, method.blockSize, warmStart, rng)
     AV = _embeddedProducts(q, side, V)
     products = size(V, 2)
@@ -121,6 +145,20 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     # The largest backward error of the package's own direct checks (its
     # lower bound and its bottom eigenpair), for the certificate.
     packageError = Ref(0.0)
+    # The verification of the rule side, when the Ritz vector is the
+    # package's own: its steps, and the lowest eigenvalue it found of the
+    # rule side's problem at θ.
+    verificationSteps = 0
+    ruleMargin = nothing
+    # The verification steps in a row whose pair was resolved to
+    # marginResolution of its margin, and how many of them end it (one more
+    # than the expansions between them): an expansion multiplies the weight
+    # of an eigenvector below zero in the basis by about marginResolution⁻²,
+    # and a random start holds 1/n_x of it.
+    resolvedSteps = 0
+    resolvedNeeded = method.marginResolution > 0 ?
+        2 + ceil(Int, log(side.nx) / (2 * log(1 / method.marginResolution))) :
+        typemax(Int)
     status = :maxIterations
     iterations = 0
     while iterations < method.maxIterations
@@ -174,17 +212,47 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         ρ = _rayleighQuotient(u, Au)
         r = Au .- ρ .* u
         best = u
+        # The rule rows the directions come from: the residual's, or those of
+        # the verification pair's.
+        rx = nothing
+        verifying = false
         if norm(r) <= target
-            # Confirmed with a fresh product, which the reported λ uses.
-            Au = applyA(q, u)
-            products += 1
-            norm(Au .- _rayleighQuotient(u, Au) .* u) <= target &&
-                (status = :converged; break)
-            r = Au .- _rayleighQuotient(u, Au) .* u
+            verified = true
+            if Qy !== nothing && _ruleWeight(u, side) <= method.ownWeight
+                verifying = true
+                # The package's own vector: an eigenvector of A whatever V
+                # holds, so its residual says nothing of the rule side, which
+                # is verified through the deflated problem before it is
+                # accepted (developer notes §11).
+                if deflation === nothing
+                    deflation = _packageBottom(Qy, method, scale, workspace,
+                                               packageError)
+                    iterations -= 1          # the same step again, deflated
+                    continue
+                end
+                ruleMargin, rx = _verificationPair(q, side, V, AV, H, CV,
+                                                   CVr, Zr, θ, deflation)
+                verificationSteps += 1
+                resolvedSteps = norm(rx) <= method.marginResolution *
+                                            ruleMargin ? resolvedSteps + 1 : 0
+                verified = norm(rx) <= target ||
+                           resolvedSteps >= resolvedNeeded
+            end
+            if verified
+                # Confirmed with a fresh product, which the reported λ uses.
+                Au = applyA(q, u)
+                products += 1
+                norm(Au .- _rayleighQuotient(u, Au) .* u) <= target &&
+                    (status = :converged; break)
+                r = Au .- _rayleighQuotient(u, Au) .* u
+                rx = nothing
+            end
         end
+        verifying || (resolvedSteps = 0)
+        rx === nothing && (rx = _denseRows(r, side.rules))
         directions = _davidsonDirections(method, q, systems, side, Qsystems,
-                                         Qy, _denseRows(r, side.rules), θ,
-                                         workspace; deflation)
+                                         Qy, rx, θ, own, workspace;
+                                         deflation)
         if size(V, 2) + size(directions, 2) > method.basisSize
             # Deflated, the restart keeps the Ritz vector through the
             # border (CVᴴq₁, λ_Q) of the projected problem.
@@ -193,7 +261,7 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
             V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ,
                                      method.restartSize; border)
         end
-        new = _orthonormalize(_projectOut(directions, V))
+        new = _orthonormalAgainst(V, directions)
         if size(new, 2) == 0
             status = :stagnated
             break
@@ -207,11 +275,13 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     residual = normA > 0 ? Float64(norm(Aw .- λ .* best) / normA) : 0.0
     status === :stagnated && residual <= method.tolerance &&
         (status = :converged)
+    details = verificationSteps == 0 ? NamedTuple() :
+              (; verificationSteps, ruleMargin)
     return EigenResult(λ, vec(best), residual, status, iterations,
                        products + 1, nothing,
                        _davidsonError(systems, Qsystems, deflation,
                                       packageError), nothing,
-                       (RealT(-Inf), λ))
+                       (RealT(-Inf), λ), details)
 end
 
 # =============================================================================
@@ -499,9 +569,10 @@ end
 
 # The completed Ritz vector ũ = (V c, y), unit, and its product
 # A ũ = AV c + (A without rules)·(0, y), with y the package part (−Z c, or
-# α q₁ − Z⊥c deflated; nothing without a package side).
-function _completedVector(q::Quadratic{T}, side, V, AV, c,
-                          y)::Tuple where {T}
+# α q₁ − Z⊥c deflated; nothing without a package side). With `unit = false`
+# the vector is left as it is formed.
+function _completedVector(q::Quadratic{T}, side, V, AV, c, y;
+                          unit::Bool = true)::Tuple where {T}
     coefficients = _onDeviceOf(V, reshape(c, :, 1))
     u = fill!(similar(AV, promote_type(T, eltype(c)), q.n, 1), 0)
     _rowView(u, side.rules) .= multiply(V, coefficients)
@@ -512,14 +583,53 @@ function _completedVector(q::Quadratic{T}, side, V, AV, c,
         u .+= uy
         Au .+= _productWithoutRules!(similar(u), q, uy)
     end
+    unit || return u, Au
     ν = norm(u)
     return u ./ ν, Au ./ ν
 end
 
+# The weight ‖u_x‖² of a unit vector's rule rows.
+_ruleWeight(u::AbstractVecOrMat, side)::Real =
+    norm(_denseRows(u, side.rules))^2
+
+# The verification of the rule side for a Ritz vector that is the package's
+# own, in deflated mode (developer notes §11). With q₁ kept explicit, A − θ
+# reduces to the bordered T̃(θ) of _deflatedRoot over the whole rule side
+# and q₁, the rest of the package eliminated, and by Haynsworth A has an
+# eigenvalue below θ exactly where that matrix has a negative one (θ left of
+# the deflated pole). Over V its lowest eigenpair is the Ritz vector's, with
+# eigenvalue zero; its second, (μ₂, (c₂, α₂)), is the verification pair, and
+# the rule rows of its residual,
+#
+#     r₂ = (A_xx − θ − μ₂)Vc₂ + C(α₂q₁ − Z⊥c₂),
+#
+# from the stored products and one product without the rule terms, are the
+# whole residual (the row along q₁ vanishes, q₁ being in the projected
+# problem). Returns (μ₂, r₂): the rule side is verified once ‖r₂‖ meets the
+# tolerance, and r₂ gives the directions until then.
+function _verificationPair(q::Quadratic, side, V, AV, H::Matrix,
+                           CV::AbstractMatrix, PCV::AbstractMatrix,
+                           Z::AbstractMatrix, θ::Real, deflation)::Tuple
+    q₁, λQ = deflation[1], deflation[2]
+    k = size(H, 1)
+    b = Array(multiply(CV', q₁))
+    M = [H - θ * I - Array(multiply(PCV', Z))  b;
+         Matrix(b')                            λQ - θ]
+    values, vectors = hermitianEigen((M + M') / 2)
+    μ₂, c₂, α₂ = real(values[2]), vectors[1:k, 2], vectors[k+1, 2]
+    y₂ = α₂ .* q₁ .- multiply(Z, _onDeviceOf(Z, reshape(c₂, :, 1)))
+    ũ, Aũ = _completedVector(q, side, V, AV, c₂, y₂; unit = false)
+    r₂ = _denseRows(Aũ, side.rules) .- (θ + μ₂) .* _denseRows(ũ, side.rules)
+    return μ₂, r₂
+end
+
 # The directions of one step from the rule rows r_x of the residual, by the
 # paths of the method, block by block of the rule side (nx × at most 2).
+# `own` holds the rules' own parameters (`_ownParameters`), for path 2. Each
+# path builds its preconditioners once, at θ: path 2's serve the residual and
+# then its coupling correction.
 function _davidsonDirections(method::TwoPathDavidson, q::Quadratic{T},
-                             systems, side, Qsystems, Qy, rx, θ,
+                             systems, side, Qsystems, Qy, rx, θ, own,
                              workspace::Workspace;
                              deflation = nothing)::AbstractMatrix where {T}
     directions = similar(rx, T, side.nx, 0)
@@ -527,36 +637,46 @@ function _davidsonDirections(method::TwoPathDavidson, q::Quadratic{T},
         reduced = _reducedParameters(systems, θ,
                                      _subWorkspace(workspace, :davidsonReduced))
         directions = hcat(directions, _blockwisePreconditioned(
-            q, side, rx, θ, r -> reduced[r]))
+            side, _blockPreconditioners(q, reduced, θ), rx))
     end
     if method.paths in (:both, :blockwise)
-        own(r) = (ϑ = copy(q.rules[r].ϑ);
-                  q.D === nothing ||
-                      absorb!(ϑ, 1, 1, q.D.diag[blockRange(q.layout,
-                                                           q.rules[r].block)]);
-                  ϑ)
-        parameters = [own(r) for r in eachindex(q.rules)]
-        t = _blockwisePreconditioned(q, side, rx, θ, r -> parameters[r])
+        preconditioners = _blockPreconditioners(q, own, θ)
+        t = _blockwisePreconditioned(side, preconditioners, rx)
         if method.couplingCorrection && Qsystems !== nothing
             correction = _couplingCorrection(q, side, Qsystems, Qy, t, θ,
                                              workspace; deflation)
             correction === nothing ||
-                (t = t .+ _blockwisePreconditioned(q, side, correction, θ,
-                                                   r -> parameters[r]))
+                (t = t .+ _blockwisePreconditioned(side, preconditioners,
+                                                   correction))
         end
         directions = hcat(directions, t)
     end
     return directions
 end
 
-# M⁻¹X block by block of the rule side, each rule's preconditioner at the
-# parameter `parameter(r)` and the shift θ.
-function _blockwisePreconditioned(q::Quadratic, side, X::AbstractMatrix, θ,
-                                  parameter)::AbstractMatrix
+# Each rule's own parameter with its block's rows of D absorbed: the
+# parameters of path 2's preconditioners, whatever the shift.
+function _ownParameters(q::Quadratic)::Vector
+    return map(q.rules) do term
+        ϑ = copy(term.ϑ)
+        q.D === nothing ||
+            absorb!(ϑ, 1, 1, q.D.diag[blockRange(q.layout, term.block)])
+        ϑ
+    end
+end
+
+# Each rule's preconditioner at its parameter in `parameters` and the shift
+# θ.
+_blockPreconditioners(q::Quadratic, parameters, θ)::Vector =
+    [rulePreconditioner(term.rule, parameters[r], θ)
+     for (r, term) in enumerate(q.rules)]
+
+# M⁻¹X block by block of the rule side, with each rule's preconditioner.
+function _blockwisePreconditioned(side, preconditioners,
+                                  X::AbstractMatrix)::AbstractMatrix
     out = similar(X)
-    for (r, term) in enumerate(q.rules)
+    for (r, M) in enumerate(preconditioners)
         positions = side.positions[r]
-        M = rulePreconditioner(term.rule, parameter(r), θ)
         block = similar(X, length(positions), size(X, 2))
         ldiv!(block, M, copy(view(X, positions, :)))
         view(out, positions, :) .= block

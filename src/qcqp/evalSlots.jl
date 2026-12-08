@@ -14,23 +14,31 @@
 """
     setMultipliers!(L, evalSlot, m)
 
-Set the evaluation slot's multipliers (λ, ν) to `m`, 2F entries in the layout
-of [`multipliers`](@ref); an inactive compressed multiplier must be zero. The
-stage becomes `:multipliers`, the label `:unverified`, and the wall direction
-is dropped as the current point's (it stays the Davidson methods' default
+Set the evaluation slot's multipliers (λ, ν) to `m`, M + F entries in the
+layout of [`multipliers`](@ref); an inactive multiplier must be zero (the λ
+of an instance not yet written, the ν of a family not yet folded). The stage
+becomes `:multipliers`, the label `:unverified`, and the wall direction is
+dropped as the current point's (it stays the Davidson methods' default
 start, [`definiteCheck!`](@ref)).
 """
 function setMultipliers!(L::Lagrangian, evalSlot::Integer,
                          m::AbstractVector{<:Real})::Lagrangian
     s = _evalSlot(L, evalSlot)
-    F = length(L.families)
-    length(m) == 2F || throw(DimensionMismatch(
-        "$(length(m)) multipliers; the layout has 2F = $(2F)"))
+    F, M = length(L.families), length(L.representatives)
+    length(m) == M + F || throw(DimensionMismatch(
+        "$(length(m)) multipliers; the layout has $(M + F): $M " *
+        "representatives' λ, then $F compressed ν"))
     all(isfinite, m) || throw(ArgumentError("the multipliers must be finite"))
+    for f in 1:F, i in 1:L.instances[f]
+        j = L.offsets[f] + i
+        L.written[j] || iszero(m[j]) || throw(ArgumentError(
+            "λ of instance $i of family $f is inactive (its representative " *
+            "has not been written), so it must be zero"))
+    end
     for f in 1:F
         why = _isScalar(L.families[f]) ? "family $f is a scalar constraint" :
                                           "family $f has not been folded"
-        L.folded[f] || iszero(m[F+f]) || throw(ArgumentError(
+        L.folded[f] || iszero(m[M+f]) || throw(ArgumentError(
             "ν_$f is inactive ($why), so it must be zero"))
     end
     copyto!(s.multipliers, m)
@@ -42,26 +50,25 @@ end
     assemble!(L, evalSlot)
 
 Assemble the evaluation slot's quadratic at its multipliers: each family's
-combine rule writes λ_f R_f + ν_f Q_f into the evaluation slot's copy of its
-structure, and the evaluation slot's plan sums q₀ and those terms with weight
-one, and each scalar constraint with weight λ_f. The multipliers enter the
-written components, which are rounded once per assembly; fixed columns, their
-offsets and the structures' cores are copied, never rounded, and equal fixed
-columns are merged by the plan. The stage becomes `:assembled`; the label
-stays, since the multipliers do.
+combine rule writes Σᵢ λ_{f,i} R_{f,i} + ν_f Q_f into the evaluation slot's
+copy of its structure, and the evaluation slot's plan sums q₀ and those terms
+with weight one, and each scalar constraint with weight λ_f. The multipliers
+enter the written components, which are rounded once per instance; fixed
+columns, their offsets and the structures' cores are copied, never rounded,
+and equal fixed columns are merged by the plan. The stage becomes
+`:assembled`; the label stays, since the multipliers do.
 """
 function assemble!(L::Lagrangian{T, RealT},
                    evalSlot::Integer)::Lagrangian where {T, RealT}
     s = _evalSlot(L, evalSlot)
-    F = length(L.families)
+    F, M = length(L.families), length(L.representatives)
     m = s.multipliers
     α = ones(RealT, 1 + F)
     for (f, family) in enumerate(L.families)
         if _isScalar(family)
-            α[1 + f] = m[f]
+            α[1 + f] = m[L.offsets[f]+1]
         else
-            family.combine!(s.copies[f], m[f], L.representatives[f], m[F+f],
-                            L.compressed[f])
+            _combineInstances!(s.copies[f], L, f, m, m[M+f])
         end
     end
     weightedSum!(s.quadratic, α, s.plan)
@@ -249,6 +256,7 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :solved, "certificates")
     F, K = length(L.families), length(L.μ)
+    M = length(L.representatives)
     Y = _scaledFields(L, s, ws)
     refine && s.quadratic.rules !== nothing && throw(ArgumentError(
         "certificates(…; refine = true): the refinement computes residuals " *
@@ -261,8 +269,8 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
                           _refinedEnergy(L, s, s.check.bracket[1]) :
                           (_energy(L, s), bounds.energyError)
     shor = RealT(pair(L.objective, s.x, K == 0 ? nothing : Y))
-    g = _gradient!(zeros(RealT, 2F), L, s, Y, ws)
-    # Inactive ν are zero, and so is their g.
+    g = _gradient!(zeros(RealT, M + F), L, s, Y, ws)
+    # Inactive multipliers are zero, and so is their g.
     gap = sum(s.multipliers .* g)
     pointErrors = maximum(f -> _pointErrorNorm(L, s, f, Y, ws), 1:F;
                           init = zero(RealT))
@@ -296,20 +304,20 @@ end
 """
     gradient!(g, L, evalSlot; workspace = 1)
 
-The gradient of the penalized dual D̆ with respect to the 2F global
-multipliers, into `g` (on the host): g_f = pair(R_f, x, Y) and
-g_{F+f} = pair(Q_f, x, Y) on the family's rows, with Y = Ŷ diag(μ), and zero
-where the multiplier is inactive (developer notes §1: the derivatives of D̆
-are the point errors of the moment matrix). Needs the evaluation slot
-solved.
+The gradient of the penalized dual D̆ with respect to the M + F global
+multipliers, into `g` (on the host, in the layout of [`multipliers`](@ref)):
+pair(R_{f,i}, x, Y) for λ_{f,i} and pair(Q_f, x, Y) for ν_f, on the family's
+rows, with Y = Ŷ diag(μ), and zero where the multiplier is inactive
+(developer notes §1: the derivatives of D̆ are the point errors of the moment
+matrix). Needs the evaluation slot solved.
 """
 function gradient!(g::AbstractVector, L::Lagrangian, evalSlot::Integer;
                    workspace::Integer = 1)::AbstractVector
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    length(g) == 2 * length(L.families) || throw(DimensionMismatch(
-        "g has length $(length(g)); the layout has 2F = " *
-        "$(2 * length(L.families))"))
+    layout = length(L.representatives) + length(L.families)
+    length(g) == layout || throw(DimensionMismatch(
+        "g has length $(length(g)); the layout has $layout multipliers"))
     _needStage(L, evalSlot, :solved, "gradient!")
     return _gradient!(g, L, s, _scaledFields(L, s, ws), ws)
 end
@@ -366,13 +374,15 @@ end
     hessian!(H, L, evalSlot; workspace = 1, method = L.solveMethod,
              tolerance = nothing, eigenMethod = L.eigenMethod)
 
-The Hessian of the penalized dual D̆ with respect to the 2F global
-multipliers, into `H` (2F × 2F, on the host; zero in the rows and columns of
-inactive multipliers):
+The Hessian of the penalized dual D̆ with respect to the M + F global
+multipliers, into `H` (square, on the host, in the layout of
+[`multipliers`](@ref); zero in the rows and columns of inactive
+multipliers):
 
     H_ij = 2 Re Σ_{k=0}^{K} ĝ_{i,k}ᴴ A_λ⁻¹ ĝ_{j,k}.
 
-Term j is q_j, a representative R_f or an active compressed constraint Q_f,
+Term j is q_j, a written representative R_{f,i} or an active compressed
+constraint Q_f,
 and ĝ_{j,k} is the body of Q̂_j f̂_k: with f̂₀ = (1, x), half the gradient of
 q_j at x; with f̂ₖ = (0, μₖŷₖ), −μₖA_jŷₖ. (From A_λx⊛ = b_λ − U_λC_λβ_λ and
 A_λyₖ = wₖ: ∂x⊛/∂λ_j = A_λ⁻¹ĝ_{j,0} and ∂yₖ/∂λ_j = −A_λ⁻¹A_jyₖ.) The
@@ -417,9 +427,10 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                   )::AbstractMatrix where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    F, K, n = length(L.families), length(L.μ), L.objective.n
-    size(H) == (2F, 2F) || throw(DimensionMismatch(
-        "H has size $(size(H)); the Hessian is $(2F) × $(2F)"))
+    K, n = length(L.μ), L.objective.n
+    layout = length(L.representatives) + length(L.families)
+    size(H) == (layout, layout) || throw(DimensionMismatch(
+        "H has size $(size(H)); the Hessian is $layout × $layout"))
     tolerance === nothing || _checkNonnegative(; tolerance)
     _needStage(L, evalSlot, :solved, "hessian!")
     terms = _activeTerms(L)
@@ -434,7 +445,8 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                                 K, ws) :
                  method isa DirectSolve ?
                  _solvedHessian(s.quadratic, G, m, K, method, ws) :
-                 _quadratureHessian(s.quadratic, G, m, K, indices, 2F, method,
+                 _quadratureHessian(s.quadratic, G, m, K, indices, layout,
+                                    method,
                                     something(tolerance, method.tolerance),
                                     eigenMethod, ws)
     fill!(H, 0)
@@ -446,8 +458,9 @@ end
 """
     hessianTimes!(Hv, L, evalSlot, v; workspace = 1, method = L.solveMethod)
 
-The product of the Hessian of [`hessian!`](@ref) with the vector `v` (2F, on
-the host), matrix-free, for many global multipliers: Σⱼ vⱼĝ_{j,k} is the body
+The product of the Hessian of [`hessian!`](@ref) with the vector `v` (M + F
+entries, on the host), matrix-free, for many global multipliers: Σⱼ vⱼĝ_{j,k}
+is the body
 of Q̂(v)f̂ₖ, with Q(v) = Σⱼ vⱼqⱼ assembled like an evaluation slot (the
 objective's weight zero) into storage kept per workspace; one solve with
 1 + K columns gives the zₖ = A_λ⁻¹Σⱼ vⱼĝ_{j,k}, and
@@ -466,20 +479,20 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T, RealT},
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     F, K, n = length(L.families), length(L.μ), L.objective.n
-    length(v) == length(Hv) == 2F || throw(DimensionMismatch(
+    M = length(L.representatives)
+    length(v) == length(Hv) == M + F || throw(DimensionMismatch(
         "v and Hv have lengths $(length(v)) and $(length(Hv)); the layout " *
-        "has 2F = $(2F)"))
+        "has $(M + F) multipliers"))
     _needStage(L, evalSlot, :solved, "hessianTimes!")
     # Q(v) in the workspace's copy of the evaluation slots' structure.
     scratch = _workspaceScratch(L, workspace)
     α = zeros(RealT, 1 + F)
     for (f, family) in enumerate(L.families)
         if _isScalar(family)
-            α[1 + f] = v[f]
+            α[1 + f] = v[L.offsets[f]+1]
         else
-            family.combine!(scratch.copies[f], v[f], L.representatives[f],
-                            L.folded[f] ? v[F+f] : zero(RealT),
-                            L.compressed[f])
+            _combineInstances!(scratch.copies[f], L, f, v,
+                               L.folded[f] ? v[M+f] : zero(RealT))
             α[1 + f] = 1
         end
     end
@@ -583,15 +596,34 @@ function _definitenessLabel(result::EigenResult)::Symbol
 end
 
 # The active terms: (family, quadratic, index in the multiplier layout), every
-# representative and the folded compressed constraints.
+# written representative and the folded compressed constraints.
 function _activeTerms(L::Lagrangian)::Vector{Tuple{Int, Quadratic, Int}}
-    F = length(L.families)
-    terms = Tuple{Int, Quadratic, Int}[(f, L.representatives[f], f)
-                                       for f in 1:F]
+    F, M = length(L.families), length(L.representatives)
+    terms = Tuple{Int, Quadratic, Int}[
+        (f, L.representatives[j], j)
+        for f in 1:F for j in L.offsets[f]+1:L.offsets[f]+L.instances[f]
+        if L.written[j]]
     for f in 1:F
-        L.folded[f] && push!(terms, (f, L.compressed[f], F + f))
+        L.folded[f] && push!(terms, (f, L.compressed[f], M + f))
     end
     return terms
+end
+
+# Family f's term Σᵢ wᵢR_{f,i} + νQ_f into T (an evaluation slot's copy of
+# the family's structure, or a workspace's), by the family's combine rule:
+# the first instance with νQ_f, the one call of a family with one instance,
+# then each further written instance of nonzero weight added to T itself (a
+# rule reads its last argument before it writes it, families.jl). The weights
+# w are laid out as the multipliers.
+function _combineInstances!(T::Quadratic, L::Lagrangian, f::Integer,
+                            w::AbstractVector, ν::Real)::Quadratic
+    family, o = L.families[f], L.offsets[f]
+    family.combine!(T, w[o+1], L.representatives[o+1], ν, L.compressed[f])
+    for i in 2:L.instances[f]
+        (L.written[o+i] && !iszero(w[o+i])) || continue
+        family.combine!(T, w[o+i], L.representatives[o+i], one(ν), T)
+    end
+    return T
 end
 
 # The fields of the sources, Y = Ŷ diag(μ), in the workspace; an empty block
@@ -624,7 +656,7 @@ function _familyRows(L::Lagrangian, f::Integer, X::AbstractVecOrMat,
                      workspace::Workspace, role::Symbol)::AbstractVecOrMat
     blocks, layout = L.into[f], L.objective.layout
     length(blocks) == 1 && return _rowView(X, blockRange(layout, only(blocks)))
-    R = L.representatives[f]
+    R = _representative(L, f)
     gathered = workspaceArray(workspace, (:lagrangian, role, f), X, eltype(X),
                               R.n, size(X)[2:end]...)
     for (k, target) in enumerate(blocks)
@@ -637,7 +669,7 @@ end
 # G[rows of family f, columns] .= the family's rows, block by block.
 function _scatterRows!(G::AbstractMatrix, L::Lagrangian, f::Integer,
                        rows::AbstractMatrix, columns)::AbstractMatrix
-    blocks, layout, R = L.into[f], L.objective.layout, L.representatives[f]
+    blocks, layout, R = L.into[f], L.objective.layout, _representative(L, f)
     for (k, target) in enumerate(blocks)
         view(G, blockRange(layout, target), columns) .=
             view(rows, blockRange(R.layout, k), :)
@@ -858,7 +890,10 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
         fieldNorms = K == 0 ? RealT[] : RealT.(_columnNorms(Yf))
         bound(q) = _pairErrorBound(q, RealT(norm(x)), displacement,
                                    fieldNorms, fieldDisplacements)
-        gradientError = max(gradientError, bound(L.representatives[f]))
+        for j in L.offsets[f]+1:L.offsets[f]+L.instances[f]
+            L.written[j] && (gradientError = max(
+                gradientError, bound(L.representatives[j])))
+        end
         L.folded[f] && (gradientError = max(gradientError,
                                             bound(L.compressed[f])))
     end
@@ -957,19 +992,22 @@ function _pairErrorBound(q::Quadratic, xNorm::Real, δ::Real,
 end
 
 # The scale of the dual's terms, from the Lagrangian's own parts:
-# scale(q₀) + Σ_f (|λ_f| scale(R_f) + |ν_f| scale(Q_f)) at x̃, each part's
-# `_evaluationScale` on its rows. It bounds the rounding of evaluating
+# scale(q₀) + Σ_f (Σᵢ |λ_{f,i}| scale(R_{f,i}) + |ν_f| scale(Q_f)) at x̃, each
+# part's `_evaluationScale` on its rows. It bounds the rounding of evaluating
 # q_λ(x̃) and of assembling q_λ from the parts, cancellation between them
 # included, which the assembled quadratic's own scale would hide.
 function _dualScale(L::Lagrangian{T, RealT}, s::_EvalSlot,
                     workspace::Workspace)::RealT where {T, RealT}
-    F = length(L.families)
+    F, M = length(L.families), length(L.representatives)
     scale = _evaluationScale(L.objective, s.x)
     for f in 1:F
         x = _familyRows(L, f, s.x, workspace, :familyX)
-        scale += abs(s.multipliers[f]) *
-                 _evaluationScale(L.representatives[f], x)
-        L.folded[f] && (scale += abs(s.multipliers[F + f]) *
+        for j in L.offsets[f]+1:L.offsets[f]+L.instances[f]
+            L.written[j] || continue
+            scale += abs(s.multipliers[j]) *
+                     _evaluationScale(L.representatives[j], x)
+        end
+        L.folded[f] && (scale += abs(s.multipliers[M + f]) *
                                  _evaluationScale(L.compressed[f], x))
     end
     return RealT(scale)
@@ -977,13 +1015,15 @@ end
 
 function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot,
                     Y::AbstractMatrix, workspace::Workspace)::AbstractVector
-    F = length(L.families)
+    F, M = length(L.families), length(L.representatives)
     fill!(g, 0)
     for f in 1:F
         x, Yf = _familyRows(L, f, s.x, Y, workspace)
         fields = size(Yf, 2) == 0 ? nothing : Yf
-        g[f] = pair(L.representatives[f], x, fields)
-        L.folded[f] && (g[F + f] = pair(L.compressed[f], x, fields))
+        for j in L.offsets[f]+1:L.offsets[f]+L.instances[f]
+            L.written[j] && (g[j] = pair(L.representatives[j], x, fields))
+        end
+        L.folded[f] && (g[M + f] = pair(L.compressed[f], x, fields))
     end
     return g
 end
@@ -1082,7 +1122,7 @@ end
 # exact arithmetic, and once rounding along stiff factored directions stalls
 # the iterates while the recurrence goes on, ℓ climbs past H and δ covers
 # what b no longer does (developer notes §10). The report's bounds β are laid
-# out on the 2F multipliers (`indices`), its errorBound is max_i β_i/Ĥ_ii,
+# out on the multipliers' layout (`indices`), its errorBound is max_i β_i/Ĥ_ii,
 # and its status `:stagnated` where the drift alone exceeds the tolerance.
 # The rounding of the inner products adds about ε times their condition,
 # 2Σₖ|z_{i,k}|ᴴ|ĝ_{i,k}| / Ĥ_ii, whose largest value over the indices is the
@@ -1167,8 +1207,9 @@ function _workspaceScratch(L::Lagrangian, k::Integer)::_WorkspaceScratch
     _workspace(L, k)
     scratch = L.scratch[k]
     scratch === nothing || return scratch
+    firsts = [_representative(L, f) for f in eachindex(L.families)]
     copies, plan, quadratic =
-        _evalSlotStructure(L.objective, L.families, L.representatives, L.into,
+        _evalSlotStructure(L.objective, L.families, firsts, L.into,
                            L.objective.layout)
     return L.scratch[k] = _WorkspaceScratch(copies, quadratic, plan)
 end

@@ -45,5 +45,6 @@ JLArrays.allowscalar(false)
     include("test_ruleLagrangian.jl")  # the Lagrangian with rule parts
     include("test_ruleParameter.jl")   # a rule with a parameter of its own
     include("test_certificate.jl")     # the filtered one-sided certificate
+    include("test_stress.jl")          # randomized campaigns, dense references
     include("test_manual.jl")          # the manual's examples
 end
