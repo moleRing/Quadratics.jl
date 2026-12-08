@@ -78,7 +78,7 @@ end
 # =============================================================================
 
 @testset "applyA! and normBound: $(B.name), $T" for B in BACKENDS,
-                                                    T in B.eltypes
+                                                    T in precisionTypes(B)
     rng = Xoshiro(30)
     n = 6
     for s in STRUCTURES
@@ -110,7 +110,7 @@ end
 end
 
 @testset "core compression is exact: $(B.name), $T" for B in BACKENDS,
-                                                        T in B.eltypes
+                                                        T in precisionTypes(B)
     # weightedSum keeps the columns of zero-weight terms, so the core is
     # singular.
     rng = Xoshiro(31)
@@ -142,7 +142,7 @@ end
 # =============================================================================
 
 @testset "direct solve against exact references: \
-          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+          $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
     rng = Xoshiro(32)
     n = 8
     for s in STRUCTURES, trial in 1:2
@@ -188,7 +188,7 @@ end
 end
 
 @testset "direct solve: λₖ → 0, the small set S: \
-          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+          $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
     # Diagonal entries from exact zero to 1e-6 next to entries of order one: the
     # removable singularity of subsetSum.tex. A stays well conditioned because
     # the factored part couples the small coordinates.
@@ -338,7 +338,7 @@ end
 # =============================================================================
 
 @testset "direct definiteCheck against exact references: \
-          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+          $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
     rng = Xoshiro(40)
     n = 8
     for s in STRUCTURES, trial in 1:2
@@ -466,7 +466,7 @@ end
 end
 
 @testset "direct methods: a graded core component's small value decides \
-          λ_min ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+          λ_min ($(B.name), $T)" for B in BACKENDS, T in precisionTypes(B)
     # A group joining a column of ones to one 5·10⁻¹⁰ as long, with the core
     # of a product family's sides: its balanced core [4 −4.7·10⁻¹⁰;
     # −4.7·10⁻¹⁰ 0] has the value −5.4·10⁻²⁰, far below ε times the other.
@@ -531,7 +531,8 @@ end
 # Conjugate gradients
 # =============================================================================
 
-@testset "conjugate gradients: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+@testset "conjugate gradients: $(B.name), $T" for B in BACKENDS,
+                                                  T in precisionTypes(B)
     # CG in BigFloat: see the next testset
     T <: Union{BigFloat, Complex{BigFloat}} && continue
     rng = Xoshiro(50)
@@ -614,7 +615,7 @@ function stiffQuadratic(rng, T, n, bits)
 end
 
 @testset "conjugate gradients deflate the stiff columns: \
-          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+          $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
     T <: Union{BigFloat, Complex{BigFloat}} && continue
     rng = Xoshiro(52)
     n = 40
@@ -681,7 +682,7 @@ const ITERATIVE_METHODS = [
 
 @testset "iterative definiteCheck against direct: \
           $(B.name), $T, $name" for B in BACKENDS,
-                                    T in B.eltypes,
+                                    T in precisionTypes(B),
                                     (name, makeMethod) in ITERATIVE_METHODS
     # see the Double64 testset
     T <: Union{BigFloat, Complex{BigFloat}} && continue

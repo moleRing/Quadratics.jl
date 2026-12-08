@@ -32,6 +32,13 @@ const BACKENDS = [(name = "CPU", to = identity,
 machineTypes(B) = filter(T -> T in (Float64, ComplexF64), B.eltypes)
 singleTypes(B) = map(T -> T <: Complex ? ComplexF32 : Float32, machineTypes(B))
 
+# The element types of the batteries whose claims are about precision (the
+# solvers on plain quadratics; a Lagrangian's certificates and its Hessian's
+# energy split): on the CPU they keep Double64 in the default tier, where a
+# tolerance written for Float64 passes every test in Float64.
+precisionTypes(B) = B.name == "CPU" && !EXTENDED ? (B.eltypes..., Double64) :
+                                                   B.eltypes
+
 # The backends of a testset written in one real element type. On JLArrays it
 # is a specialization that no battery of the default tier shares, so there
 # it runs on the CPU; and the backend of the testsets about Float32, for the

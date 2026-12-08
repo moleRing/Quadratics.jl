@@ -505,7 +505,8 @@ end
 end
 
 @testset "certificates: [rawDual, dual] brackets D(λ), and the residual \
-          bounds hold ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+          bounds hold ($(B.name), $T)" for B in BACKENDS,
+                                           T in precisionTypes(B)
     # D(λ) = q(x̃) + rᴴA⁻¹r for any x̃ (developer notes §1, "Rounding and
     # residuals"): the raw dual lies below D(λ) and the certified one above,
     # and the displacements of x̃ and of the fields and the bounds on the
@@ -1144,7 +1145,8 @@ end
 end
 
 @testset "the Hessian by the energy split, against the exact compression of \
-          its columns ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+          its columns ($(B.name), $T)" for B in BACKENDS,
+                                           T in precisionTypes(B)
     rng = Xoshiro(331)
     RealT = real(T)
     tol = 1e3 * eps(RealT)
