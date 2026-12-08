@@ -120,14 +120,45 @@ innerProduct(a::AbstractArray, b::AbstractArray)::Number =
 """
     solveLU(A, B)
     solveLU(backend, A, B)
+    solveLU(F, B)
 
 `A⁻¹B` for a square `A`, by LU factorization with partial pivoting, in a new
-array. Throws `SingularException` on an exactly zero pivot or a solution that
+array; with a factorization `F` kept by [`factorLU`](@ref), without factoring
+again. Throws `SingularException` on an exactly zero pivot or a solution that
 is not finite; it estimates no condition number, so a matrix singular only to
-working precision gives a large, inaccurate solution.
+working precision gives a large, inaccurate solution. With `F`, the entries
+of `B` must convert to the factorization's element type without loss, and a
+`B` on a device is solved on the host.
 """
 solveLU(A::AbstractMatrix, B::AbstractVecOrMat)::AbstractVecOrMat =
     solveLU(linearAlgebraBackend(A, B), A, B)
+
+function solveLU(F::LUFactorization{T},
+                 B::AbstractVecOrMat)::AbstractVecOrMat where {T}
+    _checkRightHandSide(F.factors, B)
+    promote_type(T, eltype(B)) === T || throw(ArgumentError(
+        "a right-hand side of element type $(eltype(B)) does not convert " *
+        "to the factorization's, $T; factor the matrix in the wider type"))
+    linearAlgebraBackend(B) isa DeviceBackend &&
+        return _onDeviceOf(B, solveLU(F, Array(B)))
+    F.info == 0 || throw(SingularException(F.info))
+    # Each backend's substitutions overwrite a host array of F's element
+    # type with the solution.
+    return _substitute!(F.backend, F, _solutionLike(F.factors, B))
+end
+
+"""
+    factorLU(A)
+    factorLU(backend, A)
+
+The LU factorization with partial pivoting of a square `A`, kept for the
+solves of several right-hand sides: an [`LUFactorization`](@ref) `F`, with
+which `solveLU(F, B)` is `solveLU(A, B)` bit for bit for a `B` of `A`'s
+element type. `A` is not modified, and a matrix on a device is factored on
+the host. A singular `A` does not throw here: the solves do.
+"""
+factorLU(A::AbstractMatrix)::LUFactorization =
+    factorLU(linearAlgebraBackend(A), A)
 
 """
     choleskySolve(A, B)
@@ -255,6 +286,11 @@ function _checkRightHandSide(A, B)::Nothing
         "$(size(A, 1))×$(size(A, 2))"))
     return nothing
 end
+
+# The right-hand side, copied into an array of A's element type: what a
+# solve overwrites with the solution and returns.
+_solutionLike(A, B)::AbstractVecOrMat =
+    copyto!(similar(B, eltype(A), size(B)), B)
 
 # The inertia of a block diagonal Hermitian B with real diagonal `d` and
 # subdiagonal `s`, a nonzero s[i] marking the 2 × 2 block at (i, i + 1).

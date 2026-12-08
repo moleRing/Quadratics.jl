@@ -10,9 +10,12 @@
 //! Names follow the repository's camelCase convention rather than Rust's.
 #![allow(non_snake_case)]
 
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::lu::partial_pivoting::{factor as luFactor, solve as luSolve};
 use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::Solve;
-use faer::{c32, c64, Accum, MatMut, MatRef, Par, Side};
+use faer::perm::PermRef;
+use faer::{c32, c64, Accum, Conj, MatMut, MatRef, Par, Side};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Status codes, mirrored in `src/linalg/faer.jl`.
@@ -27,7 +30,8 @@ fn guard(f: impl FnOnce() -> i32) -> i32 {
 
 macro_rules! bridge {
     ($T:ty, $R:ty, $fromReal:expr, $realPart:expr,
-     $matmulName:ident, $luName:ident, $llt:ident, $eigName:ident, $lbltName:ident) => {
+     $matmulName:ident, $luFactorName:ident, $luSolveName:ident, $llt:ident,
+     $eigName:ident, $lbltName:ident) => {
         /// dst = alpha * op(lhs) * op(rhs), or dst += … when `accumulate`;
         /// op conjugates when the matching flag is set. lhs is m × k, rhs is
         /// k × n and dst is m × n.
@@ -54,16 +58,47 @@ macro_rules! bridge {
             })
         }
 
-        /// rhs = a⁻¹ rhs by LU with partial pivoting; a (n × n) is not modified.
+        /// LU with partial pivoting of a (n × n) in place, P a = L U: U on
+        /// and above the diagonal and L's multipliers below it (L's diagonal
+        /// is one), with the row permutation and its inverse, counted from
+        /// zero, into `perm` and `permInv` (length n each). The steps are
+        /// those of faer's `partial_piv_lu`, on the caller's storage.
         #[no_mangle]
-        pub unsafe extern "C" fn $luName(
-            a: *const $T, n: usize, aRowStride: isize, aColStride: isize,
+        pub unsafe extern "C" fn $luFactorName(
+            a: *mut $T, n: usize, aRowStride: isize, aColStride: isize,
+            perm: *mut usize, permInv: *mut usize,
+        ) -> i32 {
+            guard(|| {
+                let a = MatMut::<$T>::from_raw_parts_mut(a, n, n, aRowStride, aColStride);
+                let perm = std::slice::from_raw_parts_mut(perm, n);
+                let permInv = std::slice::from_raw_parts_mut(permInv, n);
+                let mut memory = MemBuffer::new(luFactor::lu_in_place_scratch::<usize, $T>(
+                    n, n, Par::Seq, Default::default()));
+                luFactor::lu_in_place(a, perm, permInv, Par::Seq, MemStack::new(&mut memory),
+                                      Default::default());
+                OK
+            })
+        }
+
+        /// rhs = a⁻¹ rhs from the factors `lu` (n × n) and the permutation
+        /// that `$luFactorName` wrote, neither of which is modified.
+        #[no_mangle]
+        pub unsafe extern "C" fn $luSolveName(
+            lu: *const $T, n: usize, luRowStride: isize, luColStride: isize,
+            perm: *const usize, permInv: *const usize,
             rhs: *mut $T, nrhs: usize, rhsRowStride: isize, rhsColStride: isize,
         ) -> i32 {
             guard(|| {
-                let a = MatRef::<$T>::from_raw_parts(a, n, n, aRowStride, aColStride);
+                let lu = MatRef::<$T>::from_raw_parts(lu, n, n, luRowStride, luColStride);
+                let perm = PermRef::<usize>::new_checked(
+                    std::slice::from_raw_parts(perm, n),
+                    std::slice::from_raw_parts(permInv, n), n);
                 let rhs = MatMut::<$T>::from_raw_parts_mut(rhs, n, nrhs, rhsRowStride, rhsColStride);
-                a.partial_piv_lu().solve_in_place(rhs);
+                let mut memory = MemBuffer::new(
+                    luSolve::solve_in_place_scratch::<usize, $T>(n, nrhs, Par::Seq));
+                // Each triangular solve reads its own triangle of `lu`.
+                luSolve::solve_in_place_with_conj(lu, lu, perm, Conj::No, rhs, Par::Seq,
+                                                  MemStack::new(&mut memory));
                 OK
             })
         }
@@ -140,13 +175,17 @@ macro_rules! bridge {
 }
 
 bridge!(f32, f32, |a: f32| a, |x: f32| x,
-        faerMatmulF32, faerLuSolveF32, faerCholeskySolveF32, faerHermitianEigenF32, faerLbltF32);
+        faerMatmulF32, faerLuFactorF32, faerLuFactoredSolveF32, faerCholeskySolveF32,
+        faerHermitianEigenF32, faerLbltF32);
 bridge!(f64, f64, |a: f64| a, |x: f64| x,
-        faerMatmulF64, faerLuSolveF64, faerCholeskySolveF64, faerHermitianEigenF64, faerLbltF64);
+        faerMatmulF64, faerLuFactorF64, faerLuFactoredSolveF64, faerCholeskySolveF64,
+        faerHermitianEigenF64, faerLbltF64);
 bridge!(c32, f32, |a: f32| c32::new(a, 0.0), |x: c32| x.re,
-        faerMatmulC32, faerLuSolveC32, faerCholeskySolveC32, faerHermitianEigenC32, faerLbltC32);
+        faerMatmulC32, faerLuFactorC32, faerLuFactoredSolveC32, faerCholeskySolveC32,
+        faerHermitianEigenC32, faerLbltC32);
 bridge!(c64, f64, |a: f64| c64::new(a, 0.0), |x: c64| x.re,
-        faerMatmulC64, faerLuSolveC64, faerCholeskySolveC64, faerHermitianEigenC64, faerLbltC64);
+        faerMatmulC64, faerLuFactorC64, faerLuFactoredSolveC64, faerCholeskySolveC64,
+        faerHermitianEigenC64, faerLbltC64);
 
 /// Approximate minimum degree ordering for the pattern of A + Aᵀ, where A is
 /// n × n in compressed sparse column form: 0-based column pointers (n + 1) and
@@ -158,7 +197,6 @@ pub unsafe extern "C" fn faerAmdOrder(
     n: usize, colPtr: *const usize, rowIdx: *const usize,
     perm: *mut usize, permInv: *mut usize,
 ) -> i32 {
-    use faer::dyn_stack::{MemBuffer, MemStack};
     use faer::sparse::linalg::amd;
     use faer::sparse::SymbolicSparseColMatRef;
     guard(|| {

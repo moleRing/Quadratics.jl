@@ -753,7 +753,7 @@ function _energySplit!(setup::_DirectSetup, q::Quadratic, G::AbstractMatrix,
                        overwrite::Bool = false)::NamedTuple
     (; factor, compressed, system) = setup
     (; layout, groups, Λhost) = compressed
-    (; inverseDiagonal, S, B, equilibration) = system
+    (; inverseDiagonal, S, B) = system
     T = _solveEltype(compressed, factor === nothing ? G :
                                  _transformEltype(factor, G))
     P = overwrite && factor === nothing && eltype(G) === T ? G :
@@ -776,8 +776,7 @@ function _energySplit!(setup::_DirectSetup, q::Quadratic, G::AbstractMatrix,
             .-Array(_measure(layout, (; support = group.support,
                                       U = weighted), P))
     end
-    solution = s + p == 0 ? rhs :
-               equilibration .* solveLU(B, equilibration .* rhs)
+    solution = s + p == 0 ? rhs : _smallSolve(system, rhs)
     XS, xS, η = rhs[1:s, :], solution[1:s, :], solution[s+1:s+p, :]
     # g′ = g − Uη, before the division by D.
     for group in groups
@@ -819,7 +818,7 @@ function _splitSolve!(Z::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
                       overwrite::Bool = false)::AbstractMatrix
     (; factor, compressed, partition, system) = setup
     (; layout, groups, Λhost) = compressed
-    (; inverseDiagonal, S, B, equilibration) = system
+    (; inverseDiagonal, S) = system
     (; XS, P, WP, xS, η) = _energySplit!(setup, q, C, workspace, :splitSolve;
                                          overwrite)
     s, p = length(S), length(Λhost)
@@ -836,7 +835,7 @@ function _splitSolve!(Z::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
         end
         s > 0 && p > 0 &&
             (residual[s+1:s+p, :] .-= multiply(partition.US', xS))
-        correction = equilibration .* solveLU(B, equilibration .* residual)
+        correction = _smallSolve(system, residual)
         xS .+= correction[1:s, :]
         for group in groups
             _subtractGroupProduct!(P, layout, group,
@@ -2764,7 +2763,7 @@ function _borderedSystem(compressed::_Compressed{RealT}, σ::Real,
     equilibration = _equilibration(B, m)
     B .= equilibration .* B .* transpose(equilibration)
     return _BorderedSystem(inverseDiagonal, part.S, B, equilibration,
-                           negativeRest)
+                           negativeRest, _noFactorization())
 end
 
 # The powers of two that equilibrate a bordered matrix B = [D_S − σ, U_S;
@@ -2845,7 +2844,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
                          system::_BorderedSystem, rhs::AbstractMatrix,
                          offsets::Bool, workspace::Workspace)::AbstractMatrix
     (; layout, groups, Λhost) = compressed
-    (; inverseDiagonal, S, B, equilibration) = system
+    (; inverseDiagonal, S, B) = system
     m, p = length(S), length(Λhost)
     rhs = _lessRemainder(rhs, compressed, offsets, workspace)
     X .= inverseDiagonal .* rhs              # (D_S̄ − σ)⁻¹ rhs_S̄, zero on S
@@ -2857,7 +2856,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
         offsets && (top .+= group.β)
         smallRhs[m .+ group.columns, :] .= .-Array(top)
     end
-    solution = equilibration .* solveLU(B, equilibration .* smallRhs)
+    solution = _smallSolve(system, smallRhs)
     if p > 0
         correction = _scratch(workspace, :factorTimes, X,
                               promote_type(eltype(compressed.prototype),
@@ -2868,6 +2867,29 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
     m > 0 && (view(X, S, :) .+= _onDeviceOf(rhs, solution[1:m, :]))
     return X
 end
+
+# B⁻¹·rhs for the small matrix B of a bordered or coupled system, through
+# its equilibration. The first call factors B and the system keeps the
+# factorization, so that a system is factored once however many right-hand
+# sides it solves: the refinement steps of a solve, the fields, and for a
+# Lagrangian's slot the Hessian's columns and products (developer notes §6).
+# A right-hand side of another element type than B's is solved as before,
+# with `solveLU`'s promotion of both. Throws SingularException when B is
+# singular.
+function _smallSolve(system::Union{_BorderedSystem, _CoupledSystem},
+                     rhs::AbstractMatrix)::Matrix
+    (; B, equilibration, factorization) = system
+    scaled = equilibration .* rhs
+    eltype(scaled) === eltype(B) ||
+        return equilibration .* solveLU(B, scaled)
+    F = factorization[]
+    F === nothing && (F = factorization[] = factorLU(B))
+    return equilibration .* solveLU(F, scaled)
+end
+
+# The place of a system's factorization before its first solve.
+_noFactorization()::Base.RefValue{Union{Nothing, LUFactorization}} =
+    Ref{Union{Nothing, LUFactorization}}(nothing)
 
 # The right-hand side of the stationarity system (`offsets`): rhs less the
 # linear part of the columns the compression removed (`_reduceGroup`), in

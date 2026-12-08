@@ -26,6 +26,9 @@ solveLU(::DeviceBackend, A::AbstractMatrix,
         B::AbstractVecOrMat)::AbstractVecOrMat =
     _onDeviceOf(B, solveLU(Array(A), Array(B)))
 
+factorLU(::DeviceBackend, A::AbstractMatrix)::LUFactorization =
+    factorLU(Array(A))
+
 choleskySolve(::DeviceBackend, A::AbstractMatrix,
               B::AbstractVecOrMat)::AbstractVecOrMat =
     _onDeviceOf(B, choleskySolve(Array(A), Array(B)))

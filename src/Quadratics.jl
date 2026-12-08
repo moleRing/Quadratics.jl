@@ -211,9 +211,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 
 # The linear algebra pipelines, behind one interface.      src/linalg/
 @compat public LinearAlgebraBackend, DeviceBackend, JuliaBackend,
-               linearAlgebraBackend
-@compat public multiply, multiply!, innerProduct, solveLU, choleskySolve,
-               isPositiveDefinite, hermitianEigen, hermitianInertia
+               linearAlgebraBackend, LUFactorization
+@compat public multiply, multiply!, innerProduct, solveLU, factorLU,
+               choleskySolve, isPositiveDefinite, hermitianEigen,
+               hermitianInertia
 
 # The CPU backend that QUADRATICS_CPU_BACKEND names, if any, when the module
 # loads.

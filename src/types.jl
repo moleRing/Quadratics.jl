@@ -30,10 +30,11 @@ The implementation that a linear algebra routine runs on: [`FaerBackend`](@ref)
 or [`LapackBackend`](@ref) for CPU arrays of machine floats (see
 [`setCPUBackend!`](@ref)), [`DeviceBackend`](@ref) for GPU arrays, or
 [`JuliaBackend`](@ref). Every routine ([`multiply!`](@ref),
-[`innerProduct`](@ref), [`solveLU`](@ref), [`choleskySolve`](@ref),
-[`isPositiveDefinite`](@ref), [`hermitianEigen`](@ref),
-[`hermitianInertia`](@ref)) picks one with [`linearAlgebraBackend`](@ref), and
-also accepts one as its first argument, to compare pipelines on the same input.
+[`innerProduct`](@ref), [`solveLU`](@ref), [`factorLU`](@ref),
+[`choleskySolve`](@ref), [`isPositiveDefinite`](@ref),
+[`hermitianEigen`](@ref), [`hermitianInertia`](@ref)) picks one with
+[`linearAlgebraBackend`](@ref), and also accepts one as its first argument, to
+compare pipelines on the same input.
 """
 abstract type LinearAlgebraBackend end
 
@@ -99,6 +100,23 @@ struct _FaerView{T}
     rowStride::Int
     colStride::Int
     conjugate::Bool
+end
+
+"""
+    LUFactorization
+
+The LU factorization with partial pivoting of a square matrix, PA = LU, kept
+by [`factorLU`](@ref) for [`solveLU`](@ref) with several right-hand sides:
+the backend that made it, the factors in one matrix (U on and above the
+diagonal, L's multipliers below it; L's diagonal is one), the row exchanges
+in that backend's form, and `info`, zero or the step whose pivot was exactly
+zero.
+"""
+struct LUFactorization{T, B<:LinearAlgebraBackend, P}
+    backend::B
+    factors::Matrix{T}
+    pivots::P
+    info::Int
 end
 
 # =============================================================================
@@ -1290,6 +1308,9 @@ struct _BorderedSystem{TI, TS, TB, RealT}
     B::TB                    # the equilibrated matrix, on the host
     equilibration::Vector{RealT}
     negativeRest::Int        # #{i ∈ S̄: dᵢ < σ}
+    # B's LU factorization, made by the first solve with the system and kept
+    # for the others (`_smallSolve`); nothing until then.
+    factorization::Base.RefValue{Union{Nothing, LUFactorization}}
 end
 
 # The shifted systems A − σ of one call of a direct method, with what does not
@@ -1355,9 +1376,10 @@ end
 # count of negative pivots there) and partition, the rule blocks, the
 # coupling vectors in the factor basis padded with a zero row (vⱼ = T⁻¹gⱼ,
 # (n + 1) × columns, for the gathers through the sentinel n + 1), the coupled
-# matrix B = B₀ − Σᵣ WᵣᴴZᵣ equilibrated, Σᵣ i₋(R(ϑ_eff) − σ) and the number
+# matrix B = B₀ − Σᵣ WᵣᴴZᵣ equilibrated, Σᵣ i₋(R(ϑ_eff) − σ), the number
 # of pivots the rules' factorizations perturbed (a count is certified only
-# when it is 0).
+# when it is 0), and B's LU factorization once a solve has made it, as for
+# a _BorderedSystem.
 struct _CoupledSystem{BS<:_BorderedSystem, PS<:_Partition, TR, TV, TB, RealT}
     package::BS
     partition::PS
@@ -1368,6 +1390,7 @@ struct _CoupledSystem{BS<:_BorderedSystem, PS<:_Partition, TR, TV, TB, RealT}
     negativeRules::Int
     perturbed::Int
     counted::Bool        # every rule block factored (not solved by MINRES)
+    factorization::Base.RefValue{Union{Nothing, LUFactorization}}
 end
 
 # Internal: R(ϑ) − σ solved by preconditioned MINRES to a relative tolerance,

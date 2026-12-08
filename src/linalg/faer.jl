@@ -55,7 +55,36 @@ end
 
 function solveLU(::FaerBackend, A::AbstractMatrix,
                  B::AbstractVecOrMat)::AbstractVecOrMat
-    X, _ = _faerSolveCopy(:lu, A, B)
+    _checkSquare(A)
+    _checkRightHandSide(A, B)
+    _requireFaer()
+    isempty(B) && return _solutionLike(A, B)
+    return solveLU(factorLU(FaerBackend(), A), B)
+end
+
+# faer's partial pivoting in storage that Julia owns: the factors, and for
+# pivots the row permutation and its inverse, counted from zero.
+function factorLU(::FaerBackend, A::AbstractMatrix)::LUFactorization
+    n = _checkSquare(A)
+    _requireFaer()
+    factors = copyto!(Matrix{eltype(A)}(undef, n, n), A)
+    permutation, inverse = zeros(Csize_t, n), zeros(Csize_t, n)
+    if n > 0
+        status = GC.@preserve factors _faerFactorLU!(_faerView(factors),
+                                                     permutation, inverse)
+        _checkFaerStatus(status, "factorLU")
+    end
+    return LUFactorization(FaerBackend(), factors, (permutation, inverse), 0)
+end
+
+function _substitute!(::FaerBackend, F::LUFactorization,
+                      X::AbstractVecOrMat)::AbstractVecOrMat
+    isempty(X) && return X
+    _requireFaer()
+    (; factors, pivots) = F
+    status = GC.@preserve factors X _faerSolveLU!(_faerView(factors),
+                                                  pivots..., _faerView(X))
+    _checkFaerStatus(status, "solveLU")
     # faer does not report singularity; it shows up as non-finite entries.
     all(isfinite, X) || throw(SingularException(0))
     return X
@@ -63,8 +92,15 @@ end
 
 function choleskySolve(::FaerBackend, A::AbstractMatrix,
                        B::AbstractVecOrMat)::AbstractVecOrMat
-    X, status = _faerSolveCopy(:cholesky, A, B)
+    _checkSquare(A)
+    _checkRightHandSide(A, B)
+    _requireFaer()
+    X = _solutionLike(A, B)
+    isempty(X) && return X
+    A = _factorizable(A)
+    status = GC.@preserve A X _faerCholeskySolve!(_faerView(A), _faerView(X))
     status == _faerNotPositiveDefinite && throw(PosDefException(0))
+    _checkFaerStatus(status, "choleskySolve")
     return X
 end
 
@@ -135,20 +171,6 @@ function _checkFaerStatus(status::Cint, routine::String)::Nothing
     error("faer returned status $status in $routine")
 end
 
-function _faerSolveCopy(kind::Symbol, A::AbstractMatrix,
-                        B::AbstractVecOrMat)::Tuple{AbstractVecOrMat, Cint}
-    _checkSquare(A)
-    _checkRightHandSide(A, B)
-    _requireFaer()
-    X = copyto!(similar(B, eltype(A), size(B)), B)
-    isempty(X) && return X, _faerOk
-    A = _factorizable(A)
-    status = GC.@preserve A X _faerSolve!(Val(kind), _faerView(A),
-                                          _faerView(X))
-    status == _faerPanicked && _checkFaerStatus(status, String(kind))
-    return X, status
-end
-
 # A matrix for faer's factorizations, which read pointer and strides only:
 # an adjoint of complex data (conjugation flagged) is materialized.
 _factorizable(A::AbstractMatrix)::AbstractMatrix =
@@ -172,7 +194,8 @@ for (T, suffix) in ((Float32, "F32"), (Float64, "F64"), (ComplexF32, "C32"),
                     (ComplexF64, "C64"))
     RealT = real(T)
     matmulName = Symbol("faerMatmul", suffix)
-    luName = Symbol("faerLuSolve", suffix)
+    luFactorName = Symbol("faerLuFactor", suffix)
+    luSolveName = Symbol("faerLuFactoredSolve", suffix)
     choleskyName = Symbol("faerCholeskySolve", suffix)
     eigenName = Symbol("faerHermitianEigen", suffix)
     lbltName = Symbol("faerLblt", suffix)
@@ -194,17 +217,28 @@ for (T, suffix) in ((Float32, "F32"), (Float64, "F64"), (ComplexF32, "C32"),
             _checkFaerStatus(status, "matmul")
         end
 
-        function _faerSolve!(::Val{:lu}, A::_FaerView{$T},
-                             X::_FaerView{$T})::Cint
-            ccall(($(QuoteNode(luName)), _faerLibrary), Cint,
-                  (Ptr{$T}, Csize_t, Cssize_t, Cssize_t,
-                   Ptr{$T}, Csize_t, Cssize_t, Cssize_t),
-                  A.pointer, A.rows, A.rowStride, A.colStride,
-                  X.pointer, X.cols, X.rowStride, X.colStride)
+        function _faerFactorLU!(A::_FaerView{$T},
+                                permutation::Vector{Csize_t},
+                                inverse::Vector{Csize_t})::Cint
+            ccall(($(QuoteNode(luFactorName)), _faerLibrary), Cint,
+                  (Ptr{$T}, Csize_t, Cssize_t, Cssize_t, Ptr{Csize_t},
+                   Ptr{Csize_t}),
+                  A.pointer, A.rows, A.rowStride, A.colStride, permutation,
+                  inverse)
         end
 
-        function _faerSolve!(::Val{:cholesky}, A::_FaerView{$T},
-                             X::_FaerView{$T})::Cint
+        function _faerSolveLU!(A::_FaerView{$T}, permutation::Vector{Csize_t},
+                               inverse::Vector{Csize_t},
+                               X::_FaerView{$T})::Cint
+            ccall(($(QuoteNode(luSolveName)), _faerLibrary), Cint,
+                  (Ptr{$T}, Csize_t, Cssize_t, Cssize_t, Ptr{Csize_t},
+                   Ptr{Csize_t}, Ptr{$T}, Csize_t, Cssize_t, Cssize_t),
+                  A.pointer, A.rows, A.rowStride, A.colStride, permutation,
+                  inverse, X.pointer, X.cols, X.rowStride, X.colStride)
+        end
+
+        function _faerCholeskySolve!(A::_FaerView{$T},
+                                     X::_FaerView{$T})::Cint
             ccall(($(QuoteNode(choleskyName)), _faerLibrary), Cint,
                   (Ptr{$T}, Csize_t, Cssize_t, Cssize_t,
                    Ptr{$T}, Csize_t, Cssize_t, Cssize_t),

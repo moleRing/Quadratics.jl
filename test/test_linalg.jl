@@ -138,6 +138,16 @@ end
     X = solveLU(backend, M, B)
     @test size(X) == size(B) && norm(M * X - B) <= tol * norm(M) * norm(X)
     @test_throws SingularException solveLU(backend, T[1 2; 2 4], T[1, 1])
+    # A kept factorization solves as often as asked, bit for bit as the
+    # one-shot does; a singular matrix throws at its solves, not before.
+    F = factorLU(backend, M)
+    @test F isa LUFactorization{T}
+    @test isequal(solveLU(F, B), X) && isequal(solveLU(F, B), X) &&
+          isequal(solveLU(F, b), solveLU(backend, M, b))
+    @test_throws SingularException solveLU(factorLU(backend, T[1 2; 2 4]),
+                                           T[1, 1])
+    @test_throws DimensionMismatch solveLU(F, rnd(rng, T, n + 1))
+    T <: Real && @test_throws ArgumentError solveLU(F, complex.(b))
 
     X = choleskySolve(backend, H, B)
     @test norm(H * X - B) <= tol * norm(H) * norm(X)
@@ -274,6 +284,8 @@ end
             @test norm(H * Array(X) - Array(bd)) <=
                   tol * norm(H) * norm(Array(X))
         end
+        X = solveLU(factorLU(Hd), bd)
+        @test X isa JLArray && isequal(Array(X), Array(solveLU(Hd, bd)))
         values, V = hermitianEigen(Hd)
         @test values isa JLArray && V isa JLArray
         @test Array(values) ≈ hermitianEigen(H)[1] rtol = tol

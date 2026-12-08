@@ -38,11 +38,20 @@ function solveLU(::LapackBackend, A::AbstractMatrix,
                  B::AbstractVecOrMat)::AbstractVecOrMat
     _checkSquare(A)
     _checkRightHandSide(A, B)
-    X = _solutionLike(A, B)
-    isempty(A) && return X
-    F = lu(A; check = false)
-    issuccess(F) || throw(SingularException(F.info))
-    ldiv!(F, X)
+    isempty(A) && return _solutionLike(A, B)
+    return solveLU(factorLU(LapackBackend(), A), B)
+end
+
+function factorLU(::LapackBackend, A::AbstractMatrix)::LUFactorization
+    _checkSquare(A)
+    F = lu(A; check = false)                    # getrf
+    return LUFactorization(LapackBackend(), F.factors, F.ipiv, Int(F.info))
+end
+
+function _substitute!(::LapackBackend, F::LUFactorization,
+                      X::AbstractVecOrMat)::AbstractVecOrMat
+    isempty(X) && return X
+    LAPACK.getrs!('N', F.factors, F.pivots, X)
     # As for faer: overflow means a singular matrix.
     all(isfinite, X) || throw(SingularException(0))
     return X
@@ -110,8 +119,3 @@ _blasReady(v::AbstractVector)::Bool = v isa StridedVector
 _blasReady(A::AbstractMatrix)::Bool =
     A isa StridedMatrix &&
     (isempty(A) || (stride(A, 1) == 1 && stride(A, 2) >= max(size(A, 1), 1)))
-
-# The right-hand side, copied into an array of A's element type, as the faer
-# pipeline returns it.
-_solutionLike(A, B)::AbstractVecOrMat =
-    copyto!(similar(B, eltype(A), size(B)), B)
