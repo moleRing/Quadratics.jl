@@ -1270,16 +1270,17 @@ struct _CompressedGroup{TU, TB}
     columns::UnitRange{Int}  # the group's columns in the stacked core Λ
 end
 
-struct _Compressed{RealT, TD, TP, TG, TL, TR}
+struct _Compressed{RealT, TD, TP, TG, TL, TGU, TR}
     layout::BlockLayout
     d::TD                    # n, real
     prototype::TP            # n × 0, on the device, of the factored eltype
     groups::Vector{TG}       # the groups that keep columns
     Λ::TL                    # p, real, on the device
     Λhost::Vector{RealT}     # the same, on the host
-    # ‖U₊‖₂² of the stacked U₊, for DirectEigen's bracket; NaN where it is
-    # not formed (the per-shift compressions, `_compress`'s `bracket`).
-    normU²::RealT
+    # The Gram matrix of the stacked U₊, p × p on the host, from which
+    # DirectEigen's bracket takes ‖U₊‖₂² (`_normU²`); nothing where it is not
+    # formed (the per-shift compressions, `_compress`'s `bracket`).
+    gram₊::TGU
     normA::RealT             # normBound(q)
     dMax::RealT              # max|dᵢ| = ‖D‖, or normBound(q) for D = 0
     # Σ_g E_gU_gρ_g, the linear part of the columns the compression removed,
