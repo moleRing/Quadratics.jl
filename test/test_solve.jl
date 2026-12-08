@@ -1333,13 +1333,17 @@ end
     end
 end
 
-@testset "deflated conjugate gradients: a direction that is spent" begin
+@testset "deflated conjugate gradients: an error that is rounding, a \
+          direction that is spent" begin
     # Where the stiff columns span all that the right-hand side asks for,
-    # the coarse solve leaves a residual of rounding, and the direction, the
-    # preconditioned residual made A-orthogonal to them, cancels to rounding
-    # too. The iteration took it for a direction: 92 and 145 iterations on
-    # noise at these scales, and at 10⁶⁰ a step that overflowed into a
-    # SingularException.
+    # the coarse solve leaves the rounding of its own subtraction, and the
+    # direction, the preconditioned residual made A-orthogonal to them,
+    # cancels to rounding too. The iteration took it for a direction: 92 and
+    # 145 iterations on noise at these scales, and at 10⁶⁰ a step that
+    # overflowed into a SingularException. An error at that rounding ends
+    # its column before any iteration, whatever the backend (a test of the
+    # direction alone ended it after one iteration on faer and three on
+    # LAPACK, by the luck of their rounding).
     rng = Xoshiro(703)
     U₂, β₂, b₂ = 1e5 .* randn(rng, 2, 2), randn(rng, 2), randn(rng, 2)
     for scale in (1.0, 1e60)
@@ -1349,7 +1353,7 @@ end
                         lowRank = LowRank(U₂, β₂, scale .* [1.0 0; 0 2.0]))
         for q in (one, two)
             result = solve(q; method = ConjugateGradient())
-            @test result.status === :converged && result.iterations <= 2
+            @test result.status === :converged && result.iterations == 0
             A, rhs = exactSystem(q)
             @test relativeError(result.x, A \ rhs) <= 1e3 * eps()
             @test result.residual <= 1e3 * eps()
@@ -1362,6 +1366,33 @@ end
     result = solve(q, W; method = ConjugateGradient())
     @test result.status === :converged && result.iterations <= 4
     @test result.residual <= 1e3 * eps()
+    # A field in that range but for a part δ of its size. The part is
+    # resolved to ε/δ, and the iteration, on the three coordinates the stiff
+    # column leaves, ends where its error meets the rounding (at δ = 10⁻¹²
+    # and 10⁻¹⁵ it went on for 4 and 5 iterations, the last ones on noise).
+    As, w = applyA(q, s), randn(rng, 4)
+    for δ in (1e-9, 1e-12, 1e-15)
+        result = solve(q, As .+ δ .* norm(As) .* w;
+                       method = ConjugateGradient())
+        @test result.status === :converged && result.iterations <= 3
+        @test result.residual <= 1e3 * eps()
+    end
+    # Stiff columns that are nearly parallel, as many as coordinates. The
+    # error the coarse solve leaves is then its own, far above the rounding
+    # of its subtraction, and was iterated on as noise: 1000 iterations to
+    # :maxIterations, with errors from 10⁻⁷ to 5. One step of refinement
+    # removes it, and the solution is the coarse solve's, as accurate as the
+    # columns' conditioning allows.
+    for δ in (3e-2, 1e-2, 3e-3)
+        q = Quadratic(2; b = randn(rng, 2), D = [1.0, 2.0],
+                      lowRank = LowRank(1e5 .* [1.0 1.0; 1.0 1.0 + δ],
+                                        randn(rng, 2), [1.0 0; 0 2.0]))
+        result = solve(q; method = ConjugateGradient())
+        @test result.status === :converged && result.iterations == 0
+        A, rhs = exactSystem(q)
+        @test relativeError(result.x, A \ rhs) <= 1e3 * eps() / δ^2
+        @test result.residual <= 1e4 * eps()
+    end
 end
 
 @testset "what is not finite is never a count or a converged solve" begin

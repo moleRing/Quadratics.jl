@@ -67,6 +67,12 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    range), and throw beyond since the audit (§6). One power of two for D, U
    and Λ each, chosen in the compression and undone in the results, is exact
    and would extend that to nearly the whole exponent range.
+   Until then the two backends differ beyond a type's range: in Float32,
+   with weights of 30 bits, the compression's squares overflow, and
+   conjugate gradients return a status on faer (`:unresolvedCurvature`,
+   from an eigendecomposition of NaNs) where LAPACK's refuses the matrix
+   with an `ArgumentError`. One answer for both, a refusal as for the
+   bordered system (§6) or `:singular`, belongs with the rescaling.
 
 ## The Davidson methods
 
