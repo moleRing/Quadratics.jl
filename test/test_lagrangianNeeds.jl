@@ -480,7 +480,7 @@ end
 end
 
 @testset "a product core rotates in a balanced basis: its columns stay \
-          apart ($(B.name))" for B in BACKENDS
+          apart ($(B.name))" for B in REAL_BACKENDS
     # A product of a small written side u (norm about 10⁻³) and the fixed
     # side 1 (norm √n): rotated by the core's own eigenvectors they gave
     # (u ± 1)/√2, nearly parallel; in the balanced basis (û ± 1̂)/√2.

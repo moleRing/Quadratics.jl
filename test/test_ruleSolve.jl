@@ -695,7 +695,7 @@ end
 end
 
 @testset "the Davidson methods' expansions stay orthonormal: $(B.name)" for
-        B in BACKENDS
+        B in REAL_BACKENDS
     # Two nearly parallel directions (the two paths' on a weak coupling):
     # the normalization keeps their difference, of relative size 10⁻⁶, and
     # scales the projection's rounding up with it. One pass left the basis
@@ -814,7 +814,7 @@ end
 end
 
 @testset "shift-and-invert Davidson below its type's resolution: \
-          $(B.name), $T" for B in BACKENDS, T in (Float32, ComplexF32)
+          $(B.name), $T" for B in SINGLE_BACKENDS, T in singleTypes(B)
     # Asked for 10⁻⁹ in Float32 the method cannot converge. Its directions
     # then lie in the basis's span to rounding, and appended after
     # normalization they let the basis drift from orthonormal: over its

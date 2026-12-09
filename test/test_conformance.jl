@@ -1,6 +1,8 @@
 # Tests for the conformance kit (src/rules/conformance.jl): the reference
-# rules pass it on the CPU and JLArrays, a rule from the minimal interface
-# passes it, and each kind of broken rule fails the check meant to catch it.
+# rules pass it on the CPU and JLArrays, and in the extended tier a rule from
+# the minimal interface passes it and each kind of broken rule fails the
+# check meant to catch it (every such rule compiles the kit anew: three
+# minutes for twelve assertions about the kit itself).
 # The helpers (randomHermitian, randomPortBlocks, ProductsOnlyRule) are in
 # test_rules.jl and test_ruleSolve.jl.
 
@@ -33,7 +35,7 @@ failed(report) = Set(check.name for check in report.checks if !check.passed)
 end
 
 @testset "conformance kit: Float32 rules pass: $(B.name), $T" for
-        B in BACKENDS, T in (Float32, ComplexF32)
+        B in SINGLE_BACKENDS, T in singleTypes(B)
     # The eigenvalue checks take the tolerance their type resolves (at 10⁻⁹,
     # below Float32's resolution, a Float32 DenseRule failed them).
     rng = Xoshiro(602)
@@ -139,7 +141,7 @@ Quadratics.applyOperator!(Y, rule::SmallBoundRule, X) =
     multiply!(Y, rule.R₀, X)
 Quadratics.operatorNormBound(rule::SmallBoundRule) = opnorm(rule.R₀) / 10
 
-@testset "conformance kit: broken rules fail their checks" begin
+EXTENDED && @testset "conformance kit: broken rules fail their checks" begin
     rng = Xoshiro(601)
     m = 6
     R₀ = randomHermitian(rng, Float64, m)

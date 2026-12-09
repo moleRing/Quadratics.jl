@@ -52,7 +52,7 @@ end
 
 @testset "blocked direct methods against exact \
           references: $(B.name), $T" for B in BACKENDS,
-                                         T in (Float64, ComplexF64)
+                                         T in machineTypes(B)
     rng = Xoshiro(70)
     for build in (coupledQuadratic, sparseCoupledQuadratic),
         shift in (8.0, 0.0, -1.0)
@@ -114,7 +114,7 @@ end
 end
 
 @testset "blocked iterative methods against direct: $(B.name), \
-          $T" for B in BACKENDS, T in (Float64, ComplexF64)
+          $T" for B in BACKENDS, T in machineTypes(B)
     rng = Xoshiro(71)
     for build in (coupledQuadratic, sparseCoupledQuadratic)
         q = B.to(build(rng, T, 8.0))
@@ -182,7 +182,7 @@ end
     end
 end
 
-@testset "multipliers updated in place ($(B.name))" for B in BACKENDS
+@testset "multipliers updated in place ($(B.name))" for B in REAL_BACKENDS
     # A Lagrangian reassembled with weightedSum! at new multipliers: the
     # structure is kept, and every solve factors the current values.
     rng = Xoshiro(73)

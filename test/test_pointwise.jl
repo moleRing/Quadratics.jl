@@ -154,7 +154,7 @@ end
 
 @testset "pointwise: factorization against dense \
           references ($(B.name), $T)" for B in BACKENDS,
-                                          T in (Float64, ComplexF64)
+                                          T in machineTypes(B)
     rng = Xoshiro(31)
     for kind in (:pairs, :chains, :star, :random)
         q = B.to(pointwiseCase(rng, T, kind))

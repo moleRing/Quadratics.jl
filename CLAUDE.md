@@ -132,13 +132,27 @@ before changing any solver, and keep both documents in step with the code.
 
 ## Tests
 
-- `test/runtests.jl` runs the default tier (`Pkg.test()`); the extended tier,
-  `QUADRATICS_EXTENDED=true`, adds every element type to every battery and the
-  full precision grids, and CI runs it nightly.
-- Every operation is tested on plain arrays and on JLArrays with scalar
-  indexing disabled, against references that are independent of the code under
-  test: dense matrices, the pure-Julia pipeline in BigFloat or Double64, and
-  closed forms.
+- `test/runtests.jl` runs the default tier (`Pkg.test()`): every battery
+  twice, in Float64 on the CPU and in ComplexF64 on JLArrays with scalar
+  indexing disabled, so that real and complex arithmetic, the host and a
+  device each run once. Outside `src/linalg/` the package is one code path
+  for both kinds of array; the backends' own routines are tested in every
+  element type (`test/test_linalg.jl`), compact testsets run each
+  operation once in Double64 and BigFloat, and the batteries whose claims
+  are about precision keep Double64 on the CPU (`precisionTypes`).
+- The extended tier, `QUADRATICS_EXTENDED=true`, runs every battery in every
+  element type on both kinds of array, with the full precision grids and the
+  conformance kit's checks of itself. CI runs it nightly; before merging a
+  change to how the code dispatches on element types or devices, run the
+  files it touches in this tier.
+- Test time is compilation, one specialization per element type, device and
+  structure: a battery costs by the combinations it runs on, hardly by its
+  assertions. A new battery loops over `BACKENDS` and `B.eltypes` (or the
+  other lists of `test/test_quadratic.jl`), so that the tiers decide where
+  it runs: a testset that names element types of its own compiles
+  combinations nothing else shares.
+- References are independent of the code under test: dense matrices, the
+  pure-Julia pipeline in BigFloat or Double64, and closed forms.
 - `test/test_stress.jl` runs randomized campaigns (random quadratics with the
   hard features at once, subset-sum Lagrangians tuned to the wall, quadratics
   with rule parts) against the dense homogeneous matrix built from the stored
@@ -152,8 +166,8 @@ before changing any solver, and keep both documents in step with the code.
   that stops running fails the tests; the values its comments quote are
   checked by hand when the manual changes, with `docs/checkManual.jl`, which
   prints each value beside its comment.
-- The default tier takes about 95 minutes with two threads, mostly
-  compilation, and over four hours on Julia 1.10 (developer notes §9,
-  "Compile time"). The test files share helpers defined by the files before them
+- The default tier takes just under an hour in CI, on Julia 1.13 and on
+  1.10 alike, mostly compilation (developer notes §9, "Compile time"). The
+  test files share helpers defined by the files before them
   (`test_quadratic.jl`, `test_linalg.jl`, `test_rules.jl`), so a file run
   alone needs those, after the imports of `test/runtests.jl`.

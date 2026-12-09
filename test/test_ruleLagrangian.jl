@@ -194,7 +194,8 @@ end
 
 @testset "rule Lagrangian: the same certificates, gradient and Hessian as \
           the factor group's form ($T, factorization = $factorization)" for
-        T in (Float64, Double64, ComplexF64), factorization in (true, false)
+        T in (EXTENDED ? (Float64, Double64, ComplexF64) : (Float64,)),
+        factorization in (true, false)
     ruled, grouped = localLagrangians(700, T; factorization)
     c, cᵍ = solved!(ruled, 1), solved!(grouped, 1)
     @test c.status === cᵍ.status === :converged
@@ -250,7 +251,8 @@ end
 # =============================================================================
 
 @testset "rule Lagrangian: the gradient and the Hessian against central \
-          differences ($T)" for T in (Double64, BigFloat)
+          differences ($T)" for T in (EXTENDED ? (Double64, BigFloat) :
+                                                  (Double64,))
     L, = localLagrangians(710, T; forms = (true,))
     @test solved!(L, 1).status === :converged
     m = multipliers(L, 1)

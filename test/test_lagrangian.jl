@@ -167,7 +167,7 @@ end
                           label = :equality)        # Float64
     native = DiagonalFamily{Float32}(zeros(n), fill(0.5, n), ones(n);
                                      label = :equality)
-    for B in BACKENDS
+    for B in REAL_BACKENDS
         L64, L32 = (Lagrangian(B.to(objective), family; multipliers = [1.0],
                                wallCapacity = 1) for family in (host, native))
         family = L64.families[1]
@@ -203,7 +203,7 @@ end
                                        0.5 .* ones(Float32, m),
                                        ones(Float32, m); label = :equality)
     @test selector.update!.b₀ isa Vector{Float32}
-    for B in BACKENDS
+    for B in REAL_BACKENDS
         L = Lagrangian(B.to(objective), [selector], multipliers = [1.0],
                        evalSlots = 2, workspaces = 1, wallCapacity = 5)
         @test occursin("Lagrangian{Float32}(n = 32, 1 family, " *
@@ -505,7 +505,8 @@ end
 end
 
 @testset "certificates: [rawDual, dual] brackets D(λ), and the residual \
-          bounds hold ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+          bounds hold ($(B.name), $T)" for B in BACKENDS,
+                                           T in precisionTypes(B)
     # D(λ) = q(x̃) + rᴴA⁻¹r for any x̃ (developer notes §1, "Rounding and
     # residuals"): the raw dual lies below D(λ) and the certified one above,
     # and the displacements of x̃ and of the fields and the bounds on the
@@ -595,7 +596,8 @@ end
 # =============================================================================
 
 @testset "derivatives: the gradient and the Hessian against \
-          central differences ($T)" for T in (Double64, BigFloat)
+          central differences ($T)" for T in (EXTENDED ? (Double64, BigFloat) :
+                                                         (Double64,))
     rng = Xoshiro(309)
     n = T === BigFloat ? 5 : 7
     s = Float64.(rand(rng, 1:40, n))
@@ -1143,7 +1145,8 @@ end
 end
 
 @testset "the Hessian by the energy split, against the exact compression of \
-          its columns ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+          its columns ($(B.name), $T)" for B in BACKENDS,
+                                           T in precisionTypes(B)
     rng = Xoshiro(331)
     RealT = real(T)
     tol = 1e3 * eps(RealT)
@@ -1279,7 +1282,7 @@ end
 end
 
 @testset "level one at n = 400: the product cores rotate in a balanced \
-          basis ($(B.name))" for B in BACKENDS
+          basis ($(B.name))" for B in REAL_BACKENDS
     # The interval families' cores [0 −½; −½ 0] join a written side of norm
     # about 10⁻³ to the fixed side 1 of norm √n. Rotated by the cores' own
     # eigenvectors they gave nearly parallel columns: the bordered system's
@@ -1662,7 +1665,7 @@ end
 # =============================================================================
 
 @testset "definite checks on evaluation slots: labels from each \
-          method, and the wall ($(B.name))" for B in BACKENDS
+          method, and the wall ($(B.name))" for B in REAL_BACKENDS
     # Level zero on the negative branch: λ₁ = λ⋆(1 + δ) with λ⋆ = −s₁²/(1 +
     # v⁽¹⁾) the wall, inside for δ < 0 (|λ₁| smaller) and beyond for δ > 0. Far
     # from it every method decides; at δ = ±10⁻⁶ (λ_min ≈ ±10⁻⁷, far above the
