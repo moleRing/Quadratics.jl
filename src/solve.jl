@@ -442,11 +442,12 @@ vectors. Why this is reliable:
 - The sign of λ_min where products cannot resolve it: the bracket (the
   confirming shift, λ) is resolved to about 100ε‖A‖, which says nothing about
   the sign when d_max ≪ ‖A‖ and λ_min is of the order of d_max. Where the
-  bracket meets the window ±singularTolerance·d_max, the direct method's
-  structured counts decide (`InertiaCount`'s, developer notes §6): no
-  eigenvalue below +window raises the bracket's lower end to it, one below
-  −window lowers its upper end there, and otherwise the bracket closes on
-  the window; `negativeCount` and `coreRank` then come from those counts.
+  bracket meets the window ±singularTolerance·d_max, its upper end λ to
+  within that rounding, the direct method's structured counts decide
+  (`InertiaCount`'s, developer notes §6): no eigenvalue below +window
+  raises the bracket's lower end to it, one below −window lowers its upper
+  end there, and otherwise the bracket closes on the window;
+  `negativeCount` and `coreRank` then come from those counts.
   An end the products gave that contradicts a count (λ below a certified
   lower end, say: it is right to its product's rounding only) gives way to
   the direct methods' bound from the structure, so λ can lie outside the
@@ -477,8 +478,9 @@ Defaults (ε = `eps(real(T))`):
 - `pointwise = PointwiseFactorization()`: with couplings, how P − σ is
   factored.
 - `signCounts = true`: decide the sign by structured counts where the bracket
-  meets the window (not with rule parts, nor without a diagonal, where the
-  counts would be dense).
+  meets the window, its upper end to within 100ε‖A‖, the rounding of a
+  quotient from products (not with rule parts, nor without a diagonal,
+  where the counts would be dense).
 - `singularTolerance = 100ε`: the window ±singularTolerance·d_max, as for
   `InertiaCount`.
 """
@@ -1985,7 +1987,8 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
     status === :stagnated && residual <= method.tolerance &&
         (status = :converged)
     bracket, negativeCount, coreRank =
-        _lanczosSign(method, q, (lowerBound, λ), pointwiseNorm, workspace)
+        _lanczosSign(method, q, (lowerBound, λ), pointwiseNorm, normA,
+                     workspace)
     return EigenResult(λ, vec(best), residual, status, iterations,
                        products + 1, negativeCount, factorizationError,
                        coreRank, bracket)
@@ -1995,18 +1998,25 @@ end
 # not resolve it (developer notes §7): where a confirmed bracket meets the
 # window ±singularTolerance·d_max, the structured counts of `InertiaCount`
 # decide, one below +window and, if it finds eigenvalues, one below −window.
-# Returns the bracket, narrowed by them, the count of negative eigenvalues
-# below −window (0 when none lies below +window) and the core's rank; the
-# bracket as it is and nothing for both counts where no count was needed or
-# possible (rule parts, no diagonal, or `signCounts = false`).
+# The upper end λ is a Rayleigh quotient from products, right to their
+# rounding 100ε‖A‖ only (normA is the run's ‖A‖), so it meets the window
+# wherever it lies within that rounding of it; the lower end, the confirming
+# shift, lies `resolvable` (at least that rounding) below the run's shift
+# already. Returns the bracket, narrowed by the counts, the count of
+# negative eigenvalues below −window (0 when none lies below +window) and the
+# core's rank; the bracket as it is and nothing for both counts where no
+# count was needed or possible (rule parts, no diagonal, or
+# `signCounts = false`).
 function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
-                      bracket::Tuple, pointwiseNorm::Real,
+                      bracket::Tuple, pointwiseNorm::Real, normA::Real,
                       workspace::Workspace)::Tuple where {T}
     RealT = real(T)
     lo, hi = bracket
     window = RealT(method.singularTolerance) * RealT(pointwiseNorm)
+    rounding = _dependenceThreshold(RealT) * RealT(normA)
     (method.signCounts && q.rules === nothing && pointwiseNorm > 0 &&
-     -Inf < lo < window && hi > -window) || return bracket, nothing, nothing
+     -Inf < lo < window && hi > -window - rounding) ||
+        return bracket, nothing, nothing
     counter = InertiaCount(RealT; singularTolerance = method.singularTolerance,
                            pointwise = method.pointwise)
     systems = _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))

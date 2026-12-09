@@ -1363,12 +1363,22 @@ end
     s = collect(1.0:n) .* 2.0^20
     method = PreconditionedLanczos()
     sign(q, bracket) = Quadratics._lanczosSign(method, q, bracket, 4e-19,
-                                               Workspace())
+                                               normBound(q), Workspace())
     window = method.singularTolerance * 4e-19
     definite = Quadratic(n; D = fill(4e-19, n), lowRank = LowRank(s, 0.0))
     bracket, negativeCount, _ = sign(definite, (-1.0, 0.0))
     @test bracket == (window, 4e-19) && negativeCount == 0
     @test sign(definite, (-1.0, 1e-17))[1] == (window, 1e-17)   # no conflict
+    # A quotient below −window but within a product's rounding of it
+    # (100ε‖A‖ ≈ 16 here) is that rounding as well: Julia 1.10's start gave
+    # −2.2·10⁻¹⁹ for λ_min = 4·10⁻¹⁹, the counts were skipped, and the
+    # bracket (−resolvable, −2.2·10⁻¹⁹) excluded λ_min. The counts decide
+    # there; an upper end farther below than the rounding stands.
+    bracket, negativeCount, _ = sign(definite, (-26206.0, -2.2e-19))
+    @test bracket == (window, 4e-19) && negativeCount == 0
+    rounding = 100 * eps() * normBound(definite)
+    @test sign(definite, (-26206.0, -2rounding)) ==
+          ((-26206.0, -2rounding), nothing, nothing)
     d = fill(4e-19, n)
     d[1] = -1e-19
     violated = Quadratic(n; D = d, lowRank = LowRank(s, 0.0))
