@@ -648,6 +648,129 @@ end
     end
 end
 
+# Near the wall: a diagonal on [1, 2] and a factored part of rank r with a
+# negative core, the diagonal shifted (in BigFloat) so that λ_min(A) = θ.
+# Returns q and the exact eigendecomposition of A, ascending.
+function wallQuadratic(rng, T, n, r, θ)
+    RealT = real(T)
+    d = RealT.(range(1, 2; length = n))
+    U = rnd(rng, T, n, r)
+    C = -Matrix{RealT}(I, r, r)
+    b = rnd(rng, T, n)
+    q₀ = Quadratic{T}(n; b, D = Diagonal(d), lowRank = LowRank(U, C))
+    λ₀ = first(exactEigen(q₀)[1])
+    q = Quadratic{T}(n; b, D = Diagonal(RealT.(big.(d) .+ (big(θ) - λ₀))),
+                     lowRank = LowRank(U, C))
+    return q, exactEigen(q)
+end
+
+@testset "conjugate gradients deflate a caller's space: \
+          $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    rng = Xoshiro(911)
+    n, r = 40, 4
+    method = ConjugateGradient(T)
+    for θ in (1e-4, 1e-8)
+        q, (values, vectors) = wallQuadratic(rng, T, n, r, θ)
+        q = B.to(q)
+        A, rhs = exactSystem(q)
+        W = rnd(rng, T, n, 3)
+        Wd = B.to(W)
+        # The two bottom eigenvectors, and a nearby space (a field of the
+        # wall sources at a nearby point would be one).
+        Q = B.to(T.(vectors[:, 1:2]))
+        nearby = B.to(T.(vectors[:, 1:2]) .+ T(1e-6) .* rnd(rng, T, n, 2))
+        plain = solve(q, Wd; method)
+        # Products resolve A's action to ε‖A‖: along the bottom eigenvector
+        # that is a relative error of ε‖A‖/θ, deflated or not (in Float64
+        # 1e-10 at θ = 1e-4 and 1e-6 at θ = 1e-8; measured within it).
+        floor = 10 * ε(T) * normBound(q) / θ + 1e3 * ε(T)
+        for space in (Q, nearby)
+            fields = solve(q, Wd; method, deflation = space)
+            x = solve(q; method, deflation = space)
+            @test fields.status === :converged && x.status === :converged
+            @test fields.residual <= 10 * method.tolerance
+            @test x.residual <= 10 * method.tolerance
+            @test relativeError(fields.x, A \ big.(W)) <= floor
+            @test relativeError(x.x, A \ rhs) <= floor
+            @test fields.iterations <= plain.iterations
+            # The setup's products: the space's two columns.
+            @test fields.products == 2 + 3 * (fields.iterations + 1)
+            @test B.name == "CPU" || (x.x isa JLArray && fields.x isa JLArray)
+        end
+        # In Float64 the iteration takes half the steps: it no longer
+        # resolves the bottom of the spectrum by rounding (8 to 13 plain, 4
+        # deflated, measured).
+        real(T) == Float64 &&
+            @test solve(q, Wd; method, deflation = Q).iterations <=
+                  max(5, plain.iterations ÷ 2)
+        # The span is what counts: dependent and zero columns are dropped,
+        # and a vector names a space of one.
+        Qhost = T.(vectors[:, 1:2])
+        padded = B.to(hcat(Qhost, 3 .* Qhost[:, 1], zeros(T, n)))
+        once = solve(q, Wd; method, deflation = padded)
+        @test relativeError(once.x, A \ big.(W)) <= floor
+        @test once.iterations <= plain.iterations
+        one = solve(q, Wd; method, deflation = B.to(Qhost[:, 1]))
+        @test one.status === :converged && one.products == 1 + 3 *
+                                                         (one.iterations + 1)
+        # The direct solve ignores the space: bit for bit.
+        @test Array(solve(q, Wd; deflation = Q).x) == Array(solve(q, Wd).x)
+        @test_throws DimensionMismatch solve(q, Wd; method,
+                                             deflation = B.to(zeros(T, 3)))
+    end
+    # A space of negative curvature proves A indefinite before any iteration:
+    # the solve ends there with its unit direction, as the iteration's own
+    # test would.
+    q, (values, vectors) = wallQuadratic(rng, T, n, r, -1e-3)
+    q = B.to(q)
+    for result in (solve(q, B.to(rnd(rng, T, n, 2)); method,
+                         deflation = B.to(T.(vectors[:, 1:2]))),
+                   solve(q; method, deflation = B.to(T.(vectors[:, 1:2]))))
+        @test result.status === :negativeCurvature
+        @test result.iterations == 0
+        @test rayleigh(q, result.direction) ≈ -1e-3 rtol = 1e-6
+        @test norm(result.direction) ≈ 1 rtol = 10 * ε(T)
+    end
+    # Curvature that products cannot resolve proves nothing: such directions
+    # are dropped, and the solve is the plain one, bit for bit.
+    q, (values, vectors) = wallQuadratic(rng, T, n, r, 0.0)
+    q = B.to(q)
+    Wd = B.to(rnd(rng, T, n, 2))
+    flat = solve(q, Wd; method, deflation = B.to(T.(vectors[:, 1:1])))
+    plain = solve(q, Wd; method)
+    @test Array(flat.x) == Array(plain.x) && flat.status === plain.status
+    @test flat.products == plain.products + 1
+end
+
+@testset "conjugate gradients deflate a caller's space beside the stiff \
+          columns: $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    rng = Xoshiro(912)
+    n = 40
+    # The 30-bit graded quadratic of the stiff columns' testset, deflated by
+    # its bottom eigenvectors as well: the caller's directions are made
+    # A-orthogonal to the stiff column, so that their curvature is the
+    # complement's, and the solution keeps the stiff columns' accuracy.
+    q = B.to(stiffQuadratic(rng, T, n, 30))
+    A, rhs = exactSystem(q)
+    values, vectors = exactEigen(q)
+    W = rnd(rng, T, n, 2)
+    method = ConjugateGradient(T; stiffness = inv(sqrt(eps())))
+    tolerance = max(1e3 * ε(T), 1e-9 * (ε(T) / eps())^2)
+    stiffOnly = solve(q, B.to(W); method)
+    for k in (1, 3)
+        space = B.to(T.(vectors[:, 1:k]))
+        x = solve(q; method, deflation = space)
+        fields = solve(q, B.to(W); method, deflation = space)
+        @test x.status === :converged && fields.status === :converged
+        @test relativeError(x.x, A \ rhs) <= tolerance
+        @test relativeError(fields.x, A \ big.(W)) <= tolerance
+        @test fields.iterations <= stiffOnly.iterations
+        @test B.name == "CPU" || (x.x isa JLArray && fields.x isa JLArray)
+    end
+end
+
 @testset "conjugate gradients: a curvature's sign, resolved or not \
           ($(B.name))" for B in REAL_BACKENDS
     # A = diag(1, −1): the first direction is |D|⁻¹b.
@@ -741,6 +864,111 @@ end
     @test_throws DimensionMismatch definiteCheck(
         q; method = PreconditionedLanczos(), warmStart = randn(n + 1, 2))
 end
+
+@testset "the split certificate: tight where Lanczos's bracket is not: \
+          $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    rng = Xoshiro(913)
+    n, r = 60, 4
+    method = SplitLanczos(T)
+    for θ in (1e-6, 1e-9)
+        q, (values, vectors) = wallQuadratic(rng, T, n, r, θ)
+        q = B.to(q)
+        λmin, normA = values[1], normBound(q)
+        # A start from the bottom eigenvectors, perturbed, and none.
+        start = B.to(T.(vectors[:, 1:2]) .+ T(1e-4) .* rnd(rng, T, n, 2))
+        for warmStart in (nothing, start)
+            result = definiteCheck(q; method, warmStart)
+            lower, upper = result.bracket
+            @test result.status === :converged
+            # A lower bound, short of λ_min by the products' allowance
+            # (100ε‖A‖ per direction) and Kato and Temple's ‖b₁‖²/γ: 4e-12
+            # at θ = 1e-9 in Float64, 0.4% of λ_min, where Lanczos's own
+            # lower end is below zero.
+            @test lower <= λmin
+            @test λmin - lower <= 300 * ε(T) * normA + 1e-3 * θ
+            @test upper >= λmin - 100 * ε(T) * normA
+            @test result.λ == upper
+            @test norm(result.w) ≈ 1 rtol = 100 * ε(T)
+            # The upper end is a Rayleigh quotient from products, rounded
+            # at ε‖A‖ as Lanczos's is.
+            @test rayleigh(q, result.w) ≈ upper atol = 100 * ε(T) * normA
+            split = result.details.split
+            @test split.γ <= values[2] && split.γ > 0.5 * values[2]
+            @test length(split.θ) == size(split.Q, 2) >= 1
+            @test B.name == "CPU" || (result.w isa JLArray &&
+                                      split.Q isa JLArray)
+        end
+        if real(T) == Float64 && θ == 1e-9
+            plain = definiteCheck(q; method = PreconditionedLanczos(
+                T; signCounts = false))
+            @test plain.bracket[1] < 0 < definiteCheck(q; method).bracket[1]
+        end
+    end
+    # A Ritz value below the allowance proves A indefinite: no split.
+    q, (values, vectors) = wallQuadratic(rng, T, n, r, -1e-6)
+    result = definiteCheck(B.to(q); method)
+    @test result.bracket[2] < 0 && result.bracket[1] == -Inf
+    @test result.λ ≈ values[1] rtol = 1e-6
+    # Products cannot resolve λ_min below the allowance: nothing certified.
+    q, (values, vectors) = wallQuadratic(rng, T, n, r, 0.0)
+    @test definiteCheck(B.to(q); method).bracket[1] < 0
+end
+
+@testset "the split certificate: a pair at the wall" begin
+    # Two eigenvalues near the wall, the second within Lanczos's resolution
+    # of the first: the cluster of Lanczos's vector leaves the second to the
+    # lifted run, whose bound γ falls below θ₁ (0.82 θ₁ measured), and the
+    # lifted run's vector joins the cluster.
+    rng = Xoshiro(914)
+    n = 50
+    Qr = Matrix(qr(randn(rng, n, 3)).Q)[:, 1:3]
+    for (λs, augmented) in (([1e-9, 1.0001e-9, 0.3], true),
+                            ([1e-7, 1e-5, 1e-3], false))
+        q = Quadratic(n; D = Diagonal(ones(n)),
+                      lowRank = LowRank(Qr, Matrix(Diagonal(λs .- 1))))
+        result = definiteCheck(q; method = SplitLanczos())
+        @test result.status === :converged
+        @test (result.details.split.augmentations > 0) == augmented
+        @test λs[1] * (1 - 1e-3) <= result.bracket[1] <= λs[1]
+        @test result.bracket[2] ≈ λs[1] rtol = 1e-6
+    end
+end
+
+@testset "the split's bound and correction against dense references" begin
+    rng = Xoshiro(915)
+    # _splitBound is the bottom of M = [diag(θ) Bᴴ; B γI], with ‖B‖² from
+    # BᴴB: against M's eigenvalues, with B of k columns in n = k + 3 rows.
+    for k in (1, 3), trial in 1:20
+        θ = sort(10 .^ (-3 .* rand(rng, k)))
+        γ = 2.0 + rand(rng)
+        B = 0.5 .* randn(rng, k + 3, k)
+        M = [Diagonal(θ) B'; B γ*I(k + 3)]
+        bound = Quadratics._splitBound(θ, Matrix(1.0I, k, k), B' * B, γ)
+        @test bound ≈ eigmin(Symmetric(M)) atol = 1e-12
+    end
+    @test Quadratics._splitBound([1.0], ones(1, 1), zeros(1, 1), -Inf) == -Inf
+    # The correction bounds rᴴA⁻¹r, against the exact value in BigFloat, for
+    # residuals across the cluster, along it and both.
+    q, (values, vectors) = wallQuadratic(rng, Float64, 40, 3, 1e-7)
+    A = exactSystem(q)[1]
+    result = definiteCheck(q; method = SplitLanczos())
+    split = result.details.split
+    v₁ = Float64.(vectors[:, 1])
+    for R in (randn(rng, 40, 2), hcat(v₁, v₁ .+ 1e-3 .* randn(rng, 40)),
+              1e-9 .* randn(rng, 40, 1))
+        bounds = Quadratics._splitCorrection(split, R)
+        for j in axes(R, 2)
+            exact = Float64(dot(big.(R[:, j]), A \ big.(R[:, j])))
+            @test exact <= bounds[j]
+            # Across the cluster the bound divides by γ, not by λ_min:
+            # within a factor two of the exact value where the cluster's
+            # part dominates or is absent.
+            @test bounds[j] <= 2 * exact + 1e-30
+        end
+    end
+end
+
 
 @testset "iterative definiteCheck: indefinite, \
           small and high-precision problems" begin

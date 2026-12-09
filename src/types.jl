@@ -1059,6 +1059,30 @@ struct PreconditionedLanczos <: EigenMethod
     end
 end
 
+# The options of the split certificate (developer notes §7): a cluster of
+# directions at the bottom of the spectrum, lifted out of the way, and the
+# remainder bounded by a Lanczos run on the lifted operator. Constructor,
+# defaults and documentation: src/splitCertificate.jl.
+struct SplitLanczos <: EigenMethod
+    lanczos::PreconditionedLanczos
+    clusterRatio::Float64
+    augmentations::Int
+    tightness::Float64
+    roundingUnits::Float64
+    function SplitLanczos(lanczos::PreconditionedLanczos, clusterRatio::Real,
+                          augmentations::Integer, tightness::Real,
+                          roundingUnits::Real)::SplitLanczos
+        clusterRatio >= 1 || throw(ArgumentError(
+            "clusterRatio must be at least 1; got $clusterRatio"))
+        0 <= tightness < 1 || throw(ArgumentError(
+            "tightness must lie in [0, 1); got $tightness"))
+        augmentations >= 0 && roundingUnits >= 0 || throw(ArgumentError(
+            "augmentations and roundingUnits must be nonnegative"))
+        return new(lanczos, clusterRatio, augmentations, tightness,
+                   roundingUnits)
+    end
+end
+
 # The options of the two-path Davidson method, for quadratics with rule parts
 # (rules known by their products and preconditioners). Constructor, defaults
 # and documentation: src/rules/davidson.jl.

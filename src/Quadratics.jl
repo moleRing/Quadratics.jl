@@ -54,6 +54,7 @@ include("rules/reference.jl")       # the reference rules
 include("placement.jl")
 include("pointwise.jl")
 include("solve.jl")
+include("splitCertificate.jl")       # the split certificate of λ_min
 include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
 include("rules/davidson.jl")        # the two-path Davidson method,
@@ -129,9 +130,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public solve, solve!, definiteCheck, definiteCheck!
 @compat public DirectSolve, ConjugateGradient, DirectEigen,
                PreconditionedLanczos, InertiaCount, PointwiseFactorization
+#   SplitLanczos (the split certificate)                src/splitCertificate.jl
 #   TwoPathDavidson (with rule parts)                      src/rules/davidson.jl
 #   ShiftInvertDavidson (any quadratic)                 src/rules/shiftInvert.jl
-@compat public TwoPathDavidson, ShiftInvertDavidson
+@compat public SplitLanczos, TwoPathDavidson, ShiftInvertDavidson
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})

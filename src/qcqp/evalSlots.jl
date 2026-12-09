@@ -84,7 +84,8 @@ function assemble!(L::Lagrangian{T, RealT},
 end
 
 """
-    solve!(L, evalSlot; workspace = 1, method = L.solveMethod)
+    solve!(L, evalSlot; workspace = 1, method = L.solveMethod,
+           deflation = nothing)
 
 Solve the evaluation slot's assembled quadratic into its moment factor: x⊛
 into x, and with wall sources the fields of the unit sources, Ŷ = A_λ⁻¹Ŵ,
@@ -100,6 +101,9 @@ negative eigenvalues at zero (the direct solve), or on a direction of
 negative curvature with a negative Rayleigh quotient (conjugate gradients).
 Conjugate gradients' unit direction is kept as the evaluation slot's wall
 direction, a candidate wall source. A solve never sets `:verified`.
+`deflation` is passed to the iterative solves, as in [`solve`](@ref): the
+directions the iteration deflates, such as the slot's fields at an earlier
+point; the direct solve ignores it.
 
 The direct solve keeps its setup with the evaluation slot while it is solved
 (the compression, the factorization of the pointwise part, the partition and
@@ -109,7 +113,8 @@ the bordered system), in storage the slot owns, so that [`hessian!`](@ref),
 it again; their results are those of a fresh setup.
 """
 function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
-                method::SolveMethod = L.solveMethod
+                method::SolveMethod = L.solveMethod,
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing
                 )::Tuple{SolveResult, Union{Nothing, SolveResult}}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
@@ -124,10 +129,12 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
             _solveKeepingSetup!(s.x, Ŷ, q, Ŵ, method, ws, s.setupWorkspace)
         s.setup = setup
     elseif K == 0
-        stationary, fields = solve!(s.x, q; method, workspace = ws), nothing
+        stationary = solve!(s.x, q; method, workspace = ws, deflation)
+        fields = nothing
     else
         stationary, fields = solve!(s.x, view(s.Ŷ, :, 1:K), q,
-                                    view(L.Ŵ, :, 1:K); method, workspace = ws)
+                                    view(L.Ŵ, :, 1:K); method, workspace = ws,
+                                    deflation)
     end
     s.stationary, s.fields = stationary, fields
     s.stage = :solved
@@ -147,7 +154,8 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
 end
 
 """
-    solve!(Z, L, evalSlot, G; workspace = 1, method = L.solveMethod)
+    solve!(Z, L, evalSlot, G; workspace = 1, method = L.solveMethod,
+           deflation = nothing)
 
 Solve A_λ Z = G at an evaluation slot, for right-hand sides of the caller's
 (`G` and `Z` n × N, or vectors for one right-hand side, on the Lagrangian's
@@ -164,12 +172,14 @@ status is `:converged`, or `:singular` where the solution is not finite, and
 the residual the largest ‖gⱼ − A_λzⱼ‖/(‖A_λ‖‖zⱼ‖ + ‖gⱼ‖), from one product
 per column. An iterative method, and any method with rule parts or with `Z`
 or `G` on another device, is `solve!(Z, q, G)` on the slot's quadratic, with
-a setup of its own. Returns the `SolveResult`; `G` is not changed. Needs the
+a setup of its own and the directions `deflation` deflated (as in
+[`solve`](@ref)). Returns the `SolveResult`; `G` is not changed. Needs the
 evaluation slot assembled.
 """
 function solve!(Z::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer,
                 G::AbstractMatrix; workspace::Integer = 1,
-                method::SolveMethod = L.solveMethod
+                method::SolveMethod = L.solveMethod,
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing
                 )::SolveResult where {T}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
@@ -181,7 +191,7 @@ function solve!(Z::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer,
     q = s.quadratic
     (method isa DirectSolve && q.rules === nothing &&
      _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
-        return solve!(Z, q, G; method, workspace = ws)
+        return solve!(Z, q, G; method, workspace = ws, deflation)
     setup = _slotSetup(s, method, ws)
     try
         _splitSolve!(Z, setup, q, G, ws)
@@ -218,8 +228,9 @@ end
 The definite check of the evaluation slot's assembled quadratic, the only
 operation that sets the labels `:verified` and `:singular`. Returns the
 `EigenResult` and keeps it. With an eigenpair method (`DirectEigen`,
-`PreconditionedLanczos`, `TwoPathDavidson`, `ShiftInvertDavidson`) the
-eigenvector goes into the evaluation slot's wall direction; with
+`PreconditionedLanczos`, `SplitLanczos`, `TwoPathDavidson`,
+`ShiftInvertDavidson`) the eigenvector goes into the evaluation slot's wall
+direction; with
 `InertiaCount` there is none, and the wall direction is marked absent. It
 needs the evaluation slot assembled.
 
@@ -233,7 +244,8 @@ the method's starting block is that one vector (`blockSize = 1`, or a
 `startPerturbation` times its norm along a random unit vector, so that it has
 a component along every eigenvector, the new bottom one included. A slot
 that has found no wall direction yet gives no start, and Lanczos starts from
-[x Ŷ] when the evaluation slot is solved. `warmStart = nothing` starts every
+[x Ŷ] when the evaluation slot is solved, and the split certificate from
+[x Ŷ] and the slot's last wall direction. `warmStart = nothing` starts every
 method from its own start; a vector or a block of vectors with n rows on the
 quadratic's device (one elsewhere is copied there, with a warning) starts it
 there, as in [`definiteCheck`](@ref).
@@ -251,6 +263,8 @@ The label follows from the result:
 `DirectEigen` certifies by its bisection bracket and its count at zero,
 `PreconditionedLanczos` bounds λ_min above by the Rayleigh quotient of its
 vector and, at a confirmed fixed point, below by the confirming run's shift,
+`SplitLanczos` below by its split (tight relative to λ_min, where Lanczos's
+shift is resolved only relative to ‖A‖),
 and `InertiaCount` by its counts. `TwoPathDavidson` (with rule parts,
 developer notes §11) bounds λ_min only above: a negative λ labels the slot
 `:violated`, and a positive one leaves it `:unverified`;
@@ -980,7 +994,8 @@ end
 # `perturbation` of its norm along a random unit vector, so that the start
 # has a component along every eigenvector (developer notes §11, "A start
 # from the previous point"); for Lanczos on a solved slot [x Ŷ], by
-# broadcasts (hcat is not GPU safe); otherwise none.
+# broadcasts (hcat is not GPU safe), and for the split certificate the last
+# wall direction after them; otherwise none.
 function _automaticStart(L::Lagrangian{T}, s::_EvalSlot, method::EigenMethod,
                          workspace::Workspace, rng::AbstractRNG,
                          perturbation::Real)::Union{Nothing,
@@ -997,12 +1012,16 @@ function _automaticStart(L::Lagrangian{T}, s::_EvalSlot, method::EigenMethod,
         end
         return start
     end
-    (method isa PreconditionedLanczos && s.stage === :solved) || return nothing
+    (method isa Union{PreconditionedLanczos, SplitLanczos} &&
+     s.stage === :solved) || return nothing
     K = length(L.μ)
-    start = workspaceArray(workspace, (:lagrangian, :warmStart), s.x, T, n,
-                           1 + K)
+    # The split's cluster also takes the slot's last wall direction.
+    W = method isa SplitLanczos && s.hasLastWall ? 1 : 0
+    start = workspaceArray(workspace, (:lagrangian, :warmStart, W), s.x, T, n,
+                           1 + K + W)
     view(start, :, 1) .= s.x
     K > 0 && (view(start, :, 2:1+K) .= view(s.Ŷ, :, 1:K))
+    W > 0 && (view(start, :, 2 + K) .= s.wall)
     return start
 end
 
@@ -1019,8 +1038,9 @@ _startBlockSize(method::ShiftInvertDavidson)::Int =
 # check's bracket: the residuals r = b − Ax̃ and rₖ = ŵₖ − Aŷₖ computed in the
 # factored form, the displacements ‖r‖/λ_lower ≥ ‖x⊛ − x̃‖ and
 # μₖ‖rₖ‖/λ_lower ≥ ‖yₖ − ỹₖ‖, the correction ‖r‖²/λ_lower ≥ rᴴA⁻¹r of the
-# dual, and the first-order bounds on the gradient and on R that follow.
-# Each is Inf without a positive λ_lower, and 0 for a zero residual.
+# dual (or the split's bound of it after a `SplitLanczos` check, where that
+# is smaller), and the first-order bounds on the gradient and on R that
+# follow. Each is Inf without a positive λ_lower, and 0 for a zero residual.
 function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                          Y::AbstractMatrix, workspace::Workspace,
                          refineMethod)::NamedTuple where {T, RealT}
@@ -1042,6 +1062,16 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                                               refineMethod)
         dualCorrection = min(dualCorrection, RealT(correction))
         displacement = min(displacement, RealT(distance))
+    end
+    # After a split certificate, rᴴA⁻¹r by the split (`_splitCorrection`):
+    # the residual's part across the cluster is divided by the complement's
+    # bound γ, not by λ_lower.
+    split = s.check === nothing ? nothing : get(s.check.details, :split,
+                                                nothing)
+    if split !== nothing && !iszero(errorNorms[1])
+        dualCorrection = min(dualCorrection,
+                             RealT(only(_splitCorrection(split,
+                                                         view(E, :, 1:1)))))
     end
     fieldDisplacements = [L.μ[k] * over(errorNorms[1 + k]) for k in 1:K]
     energyError = sum(k -> L.μ[k]^2 * over(errorNorms[1 + k]), 1:K;
