@@ -583,6 +583,7 @@ end
         # solve): never looser, and still a bound.
         r = certificates(L, 1; refine = true)
         @test r.refined && !c.refined
+        @test r.refinement isa SolveResult && c.refinement === nothing
         @test r.dualCorrection <= c.dualCorrection &&
               r.displacement <= c.displacement
         @test D <= r.dual && norm(big.(Array(x)) - xExact) <= r.displacement
@@ -1885,7 +1886,8 @@ end
         for (a, b) in zip(sequential, concurrent)
             @test all(fieldnames(DualCertificates)) do name
                 x, y = getfield(a[1], name), getfield(b[1], name)
-                name in (:stationary, :fields, :definiteCheck) || isequal(x, y)
+                name in (:stationary, :fields, :refinement, :definiteCheck) ||
+                    isequal(x, y)
             end
             @test all(isequal(a[i], b[i]) for i in 2:7)
         end

@@ -383,7 +383,7 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
                             s.definiteness, inCone,
                             s.definiteness === :verified && inCone, status,
                             residual, factorizationError, stationary.coreRank,
-                            stationary, fields, s.check)
+                            stationary, fields, bounds.refinement, s.check)
 end
 
 """
@@ -1057,9 +1057,10 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     displacement = over(errorNorms[1])
     dualCorrection = errorNorms[1] * displacement
     refined = refineMethod !== nothing && lower > 0
+    refinement = nothing
     if refined && !iszero(errorNorms[1])
-        correction, distance = _refinedBounds(s.quadratic, s.x, lower,
-                                              refineMethod)
+        correction, distance, refinement = _refinedBounds(s.quadratic, s.x,
+                                                          lower, refineMethod)
         dualCorrection = min(dualCorrection, RealT(correction))
         displacement = min(displacement, RealT(distance))
     end
@@ -1095,7 +1096,7 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                                                 bound(L.compressed[k])))
         end
     end
-    return (; dualCorrection, displacement, refined,
+    return (; dualCorrection, displacement, refined, refinement,
             fieldDisplacement = maximum(fieldDisplacements;
                                         init = zero(RealT)),
             gradientError, energyError)
@@ -1109,8 +1110,9 @@ end
 # β = ‖r₂‖/√λ_lower, so a ≤ (β + √(β² + 4γ))/2, γ = max(Re(rᴴz̃), 0), and
 # ‖x⊛ − x̃‖ = ‖A⁻¹r‖ ≤ ‖z̃‖ + ‖r₂‖/λ_lower. Returns (a², that displacement),
 # each no larger than the plain bound from the extended residual,
-# ‖r‖²/λ_lower and ‖r‖/λ_lower. On the host, for a quadratic without rule
-# parts, whose products the extended type reaches exactly.
+# ‖r‖²/λ_lower and ‖r‖/λ_lower, and the solve's `SolveResult`. On the
+# host, for a quadratic without rule parts, whose products the extended
+# type reaches exactly.
 function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
                         method::SolveMethod)::Tuple where {T}
     host = adapt(Array, q)
@@ -1118,14 +1120,15 @@ function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
     RE = real(TE)
     r = _solveErrors!(zeros(TE, q.n, 1), host,
                       reshape(TE.(Array(x)), :, 1), nothing)
-    z = TE.(Array(solve(host, T.(r); method).x))
+    result = solve(host, T.(r); method)
+    z = TE.(Array(result.x))
     r₂ = _solveErrors!(zeros(TE, q.n, 1), host, reshape(z, :, 1), r)
     λ = RE(lower)
     β = norm(r₂) / sqrt(λ)
     γ = max(real(dot(r, z)), zero(RE))
     a = (β + sqrt(β^2 + 4γ)) / 2
     ρ = norm(r)
-    return min(ρ^2 / λ, a^2), min(ρ / λ, norm(z) + norm(r₂) / λ)
+    return min(ρ^2 / λ, a^2), min(ρ / λ, norm(z) + norm(r₂) / λ), result
 end
 
 # The energy in its second-order form, refined: R̂ = Σₖ μₖ² (2Re(ŵₖᴴŷₖ) −

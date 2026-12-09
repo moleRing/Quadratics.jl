@@ -1952,7 +1952,8 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   re-centring, truncation or packing), until the next solve: the fields come
   from a recombination, their residual computed afresh.
 - `stationary`, `fields`: the two `SolveResult`s (`fields` is `nothing`
-  without wall sources); `definiteCheck`: the slot's last `EigenResult`, or
+  without wall sources); `refinement`: the refinement's solve (`refine =
+  true`), or `nothing`; `definiteCheck`: the slot's last `EigenResult`, or
   `nothing`.
 
 The bounds are certified to rounding (CLAUDE.md): λ_lower is the check's
@@ -1986,5 +1987,6 @@ struct DualCertificates{R<:Real}
     coreRank::Union{Int, Nothing}
     stationary::SolveResult
     fields::Union{Nothing, SolveResult}
+    refinement::Union{Nothing, SolveResult}
     definiteCheck::Union{Nothing, EigenResult}
 end
