@@ -30,10 +30,11 @@ The implementation that a linear algebra routine runs on: [`FaerBackend`](@ref)
 or [`LapackBackend`](@ref) for CPU arrays of machine floats (see
 [`setCPUBackend!`](@ref)), [`DeviceBackend`](@ref) for GPU arrays, or
 [`JuliaBackend`](@ref). Every routine ([`multiply!`](@ref),
-[`innerProduct`](@ref), [`solveLU`](@ref), [`choleskySolve`](@ref),
-[`isPositiveDefinite`](@ref), [`hermitianEigen`](@ref),
-[`hermitianInertia`](@ref)) picks one with [`linearAlgebraBackend`](@ref), and
-also accepts one as its first argument, to compare pipelines on the same input.
+[`innerProduct`](@ref), [`solveLU`](@ref), [`factorLU`](@ref),
+[`choleskySolve`](@ref), [`isPositiveDefinite`](@ref),
+[`hermitianEigen`](@ref), [`hermitianInertia`](@ref)) picks one with
+[`linearAlgebraBackend`](@ref), and also accepts one as its first argument, to
+compare pipelines on the same input.
 """
 abstract type LinearAlgebraBackend end
 
@@ -99,6 +100,23 @@ struct _FaerView{T}
     rowStride::Int
     colStride::Int
     conjugate::Bool
+end
+
+"""
+    LUFactorization
+
+The LU factorization with partial pivoting of a square matrix, PA = LU, kept
+by [`factorLU`](@ref) for [`solveLU`](@ref) with several right-hand sides:
+the backend that made it, the factors in one matrix (U on and above the
+diagonal, L's multipliers below it; L's diagonal is one), the row exchanges
+in that backend's form, and `info`, zero or the step whose pivot was exactly
+zero.
+"""
+struct LUFactorization{T, B<:LinearAlgebraBackend, P}
+    backend::B
+    factors::Matrix{T}
+    pivots::P
+    info::Int
 end
 
 # =============================================================================
@@ -552,6 +570,10 @@ end
 # −x_bᴴR(ϑ)x_b on its block, with the structure of how they meet the other
 # parts (`nothing` without rules). Constructors and documentation:
 # src/quadratic.jl.
+# Internal: marks the inner constructor of Quadratic that takes the keyword
+# constructor's arguments by position (below).
+struct _GivenParts end
+
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
@@ -577,6 +599,19 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
                           lowRank = nothing, blockSizes = nothing,
                           couplings = nothing, labels = nothing,
                           rules = nothing, completeSquares::Bool = true
+                          )::Quadratic{T} where {T<:Number}
+        # The work is the next constructor's, called through an inference
+        # barrier, so that it is compiled for the arguments that arrive and
+        # never inferred for a caller's: where a caller's T or parts are not
+        # known to the compiler, Julia 1.10 took 70 s to infer the type built
+        # there, for every such caller (developer notes §9, "Compile time").
+        build = Base.inferencebarrier(Quadratic{T})
+        return build(_GivenParts(), n, c, b, D, lowRank, blockSizes,
+                     couplings, labels, rules, completeSquares)
+    end
+    function Quadratic{T}(::_GivenParts, n::Integer, c::Real, b, D, lowRank,
+                          blockSizes, couplings, labels, rules,
+                          completeSquares::Bool
                           )::Quadratic{T} where {T<:Number}
         RealT = real(T)
         # Checked and copied as T, on one device (src/quadratic.jl).
@@ -1252,16 +1287,17 @@ struct _CompressedGroup{TU, TB}
     columns::UnitRange{Int}  # the group's columns in the stacked core Λ
 end
 
-struct _Compressed{RealT, TD, TP, TG, TL, TR}
+struct _Compressed{RealT, TD, TP, TG, TL, TGU, TR}
     layout::BlockLayout
     d::TD                    # n, real
     prototype::TP            # n × 0, on the device, of the factored eltype
     groups::Vector{TG}       # the groups that keep columns
     Λ::TL                    # p, real, on the device
     Λhost::Vector{RealT}     # the same, on the host
-    # ‖U₊‖₂² of the stacked U₊, for DirectEigen's bracket; NaN where it is
-    # not formed (the per-shift compressions, `_compress`'s `bracket`).
-    normU²::RealT
+    # The Gram matrix of the stacked U₊, p × p on the host, from which
+    # DirectEigen's bracket takes ‖U₊‖₂² (`_normU²`); nothing where it is not
+    # formed (the per-shift compressions, `_compress`'s `bracket`).
+    gram₊::TGU
     normA::RealT             # normBound(q)
     dMax::RealT              # max|dᵢ| = ‖D‖, or normBound(q) for D = 0
     # Σ_g E_gU_gρ_g, the linear part of the columns the compression removed,
@@ -1290,6 +1326,9 @@ struct _BorderedSystem{TI, TS, TB, RealT}
     B::TB                    # the equilibrated matrix, on the host
     equilibration::Vector{RealT}
     negativeRest::Int        # #{i ∈ S̄: dᵢ < σ}
+    # B's LU factorization, made by the first solve with the system and kept
+    # for the others (`_smallSolve`); nothing until then.
+    factorization::Base.RefValue{Union{Nothing, LUFactorization}}
 end
 
 # The shifted systems A − σ of one call of a direct method, with what does not
@@ -1355,9 +1394,10 @@ end
 # count of negative pivots there) and partition, the rule blocks, the
 # coupling vectors in the factor basis padded with a zero row (vⱼ = T⁻¹gⱼ,
 # (n + 1) × columns, for the gathers through the sentinel n + 1), the coupled
-# matrix B = B₀ − Σᵣ WᵣᴴZᵣ equilibrated, Σᵣ i₋(R(ϑ_eff) − σ) and the number
+# matrix B = B₀ − Σᵣ WᵣᴴZᵣ equilibrated, Σᵣ i₋(R(ϑ_eff) − σ), the number
 # of pivots the rules' factorizations perturbed (a count is certified only
-# when it is 0).
+# when it is 0), and B's LU factorization once a solve has made it, as for
+# a _BorderedSystem.
 struct _CoupledSystem{BS<:_BorderedSystem, PS<:_Partition, TR, TV, TB, RealT}
     package::BS
     partition::PS
@@ -1368,6 +1408,7 @@ struct _CoupledSystem{BS<:_BorderedSystem, PS<:_Partition, TR, TV, TB, RealT}
     negativeRules::Int
     perturbed::Int
     counted::Bool        # every rule block factored (not solved by MINRES)
+    factorization::Base.RefValue{Union{Nothing, LUFactorization}}
 end
 
 # Internal: R(ϑ) − σ solved by preconditioned MINRES to a relative tolerance,

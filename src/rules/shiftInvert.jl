@@ -483,7 +483,7 @@ _krylovRuleSolve(rule::RulePart, ϑ, σ::Real,
 
 # The coupled system with each rule block that MINRES solves taking the
 # expansions' iterations and tolerance instead of the border's, with the
-# same preconditioner.
+# same preconditioner, and the same B and place for its factorization.
 function _innerSystem(system::_CoupledSystem,
                       method::ShiftInvertDavidson)::_CoupledSystem
     blocks = map(system.rules) do block
@@ -499,7 +499,7 @@ function _innerSystem(system::_CoupledSystem,
     return _CoupledSystem(system.package, system.partition, blocks,
                           system.vectors, system.B, system.equilibration,
                           system.negativeRules, system.perturbed,
-                          system.counted)
+                          system.counted, system.factorization)
 end
 
 # The port products of the elimination per column of a solve or of the

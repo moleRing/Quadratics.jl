@@ -1088,9 +1088,15 @@ end
                       for name in fieldnames(SolveResult))
         end
         @test L.evalSlots[1].setup !== nothing
+        # The solve factored the setup's bordered matrix, and the Hessian
+        # and its products solve with that factorization.
+        kept = L.evalSlots[1].setup.system.factorization
+        factored = kept[]
+        @test factored isa LUFactorization
         H₁ = hessian!(zeros(RealT, 2F, 2F), L, 1)
         v = rnd(rng, RealT, 2F)
         Hv₁ = hessianTimes!(zeros(RealT, 2F), L, 1, v)
+        @test kept[] === factored
         # Another slot solved in the same workspace leaves slot 1's setup
         # alone: it lives in the slot's own storage.
         solve!(L, 2)

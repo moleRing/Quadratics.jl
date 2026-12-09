@@ -753,7 +753,7 @@ function _energySplit!(setup::_DirectSetup, q::Quadratic, G::AbstractMatrix,
                        overwrite::Bool = false)::NamedTuple
     (; factor, compressed, system) = setup
     (; layout, groups, Λhost) = compressed
-    (; inverseDiagonal, S, B, equilibration) = system
+    (; inverseDiagonal, S, B) = system
     T = _solveEltype(compressed, factor === nothing ? G :
                                  _transformEltype(factor, G))
     P = overwrite && factor === nothing && eltype(G) === T ? G :
@@ -776,8 +776,7 @@ function _energySplit!(setup::_DirectSetup, q::Quadratic, G::AbstractMatrix,
             .-Array(_measure(layout, (; support = group.support,
                                       U = weighted), P))
     end
-    solution = s + p == 0 ? rhs :
-               equilibration .* solveLU(B, equilibration .* rhs)
+    solution = s + p == 0 ? rhs : _smallSolve(system, rhs)
     XS, xS, η = rhs[1:s, :], solution[1:s, :], solution[s+1:s+p, :]
     # g′ = g − Uη, before the division by D.
     for group in groups
@@ -819,7 +818,7 @@ function _splitSolve!(Z::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
                       overwrite::Bool = false)::AbstractMatrix
     (; factor, compressed, partition, system) = setup
     (; layout, groups, Λhost) = compressed
-    (; inverseDiagonal, S, B, equilibration) = system
+    (; inverseDiagonal, S) = system
     (; XS, P, WP, xS, η) = _energySplit!(setup, q, C, workspace, :splitSolve;
                                          overwrite)
     s, p = length(S), length(Λhost)
@@ -836,7 +835,7 @@ function _splitSolve!(Z::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
         end
         s > 0 && p > 0 &&
             (residual[s+1:s+p, :] .-= multiply(partition.US', xS))
-        correction = equilibration .* solveLU(B, equilibration .* residual)
+        correction = _smallSolve(system, residual)
         xS .+= correction[1:s, :]
         for group in groups
             _subtractGroupProduct!(P, layout, group,
@@ -1640,10 +1639,10 @@ end
 function _generalizedCount(compressed::_Compressed, m::AbstractVector,
                            σ::Real, threshold::Real,
                            workspace::Workspace)::Int
-    (; layout, d, prototype, groups, Λ, Λhost, normU², normA, dMax,
+    (; layout, d, prototype, groups, Λ, Λhost, gram₊, normA, dMax,
        remainder) = compressed
     shifted = _Compressed(layout, d .- σ .* m, prototype, groups, Λ, Λhost,
-                          normU², normA, dMax, remainder)
+                          gram₊, normA, dMax, remainder)
     return _inertiaCount(shifted, 0, threshold, workspace)
 end
 
@@ -2217,8 +2216,8 @@ end
 # part that enters normBound(q). `normA` and `dMax`, when given, replace the
 # values computed here (in the factor basis the Gram matrix of the
 # transformed groups is not that of the raw ones, and d_max is the scale of
-# D + Ξ), and are then not computed. ‖U₊‖², which only DirectEigen's bracket
-# reads, is NaN unless `bracket`, and its Gram matrix is then not formed.
+# D + Ξ), and are then not computed. The Gram matrix of U₊, which only
+# DirectEigen's bracket reads (`_normU²`), is formed only with `bracket`.
 function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
                    coreTolerance::Real, prototype::AbstractMatrix{T};
                    normA = nothing, dMax = nothing,
@@ -2233,7 +2232,7 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
         dMax = something(dMax, normA)
         return _Compressed(layout, d, prototype, _CompressedGroup{TU, TB}[],
                            _zerosLike(prototype, RealT, 0), RealT[],
-                           zero(RealT), normA, dMax, nothing)
+                           zeros(T, 0, 0), normA, dMax, nothing)
     end
     gram = _stackedGram(layout, groups)
     # normBound(q), with the Gram matrix of the stacked U formed once.
@@ -2296,7 +2295,7 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     p = length(Λhost)
     bracket || return _Compressed(layout, d, prototype, compressedGroups,
                                   _onDeviceOf(prototype, Λhost), Λhost,
-                                  RealT(NaN), normA, dMax, remainder)
+                                  nothing, normA, dMax, remainder)
     # The Gram matrix of the stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block (Q₊ is
     # block diagonal: a selection of columns for a diagonal core).
     gram₊ = zeros(eltype(gram), p, p)
@@ -2309,12 +2308,20 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
         gram₊[compressedGroups[g].columns, compressedGroups[h].columns] .=
             block
     end
-    normU² = p == 0 ? zero(RealT) :
-             max(RealT(last(hermitianEigen((gram₊ + gram₊') / 2)[1])),
-                 zero(RealT))
     return _Compressed(layout, d, prototype, compressedGroups,
-                       _onDeviceOf(prototype, Λhost), Λhost, normU², normA,
+                       _onDeviceOf(prototype, Λhost), Λhost, gram₊, normA,
                        dMax, remainder)
+end
+
+# ‖U₊‖₂² of the stacked U₊ of a compression made with `bracket`: the largest
+# eigenvalue of its Gram matrix. Only the bracket of λ_min reads it, so it
+# is found when a bracket is asked for, not with every compression: a solve
+# never pays its eigendecomposition (developer notes §6).
+function _normU²(compressed::_Compressed{RealT})::RealT where {RealT}
+    gram₊ = compressed.gram₊
+    isempty(gram₊) && return zero(RealT)
+    return max(RealT(last(hermitianEigen((gram₊ + gram₊') / 2)[1])),
+               zero(RealT))
 end
 
 # Each group's core over the columns it keeps (`_reduceGroup`), as
@@ -2764,7 +2771,7 @@ function _borderedSystem(compressed::_Compressed{RealT}, σ::Real,
     equilibration = _equilibration(B, m)
     B .= equilibration .* B .* transpose(equilibration)
     return _BorderedSystem(inverseDiagonal, part.S, B, equilibration,
-                           negativeRest)
+                           negativeRest, _noFactorization())
 end
 
 # The powers of two that equilibrate a bordered matrix B = [D_S − σ, U_S;
@@ -2845,7 +2852,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
                          system::_BorderedSystem, rhs::AbstractMatrix,
                          offsets::Bool, workspace::Workspace)::AbstractMatrix
     (; layout, groups, Λhost) = compressed
-    (; inverseDiagonal, S, B, equilibration) = system
+    (; inverseDiagonal, S, B) = system
     m, p = length(S), length(Λhost)
     rhs = _lessRemainder(rhs, compressed, offsets, workspace)
     X .= inverseDiagonal .* rhs              # (D_S̄ − σ)⁻¹ rhs_S̄, zero on S
@@ -2857,7 +2864,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
         offsets && (top .+= group.β)
         smallRhs[m .+ group.columns, :] .= .-Array(top)
     end
-    solution = equilibration .* solveLU(B, equilibration .* smallRhs)
+    solution = _smallSolve(system, smallRhs)
     if p > 0
         correction = _scratch(workspace, :factorTimes, X,
                               promote_type(eltype(compressed.prototype),
@@ -2868,6 +2875,29 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
     m > 0 && (view(X, S, :) .+= _onDeviceOf(rhs, solution[1:m, :]))
     return X
 end
+
+# B⁻¹·rhs for the small matrix B of a bordered or coupled system, through
+# its equilibration. The first call factors B and the system keeps the
+# factorization, so that a system is factored once however many right-hand
+# sides it solves: the refinement steps of a solve, the fields, and for a
+# Lagrangian's slot the Hessian's columns and products (developer notes §6).
+# A right-hand side of another element type than B's is solved as before,
+# with `solveLU`'s promotion of both. Throws SingularException when B is
+# singular.
+function _smallSolve(system::Union{_BorderedSystem, _CoupledSystem},
+                     rhs::AbstractMatrix)::Matrix
+    (; B, equilibration, factorization) = system
+    scaled = equilibration .* rhs
+    eltype(scaled) === eltype(B) ||
+        return equilibration .* solveLU(B, scaled)
+    F = factorization[]
+    F === nothing && (F = factorization[] = factorLU(B))
+    return equilibration .* solveLU(F, scaled)
+end
+
+# The place of a system's factorization before its first solve.
+_noFactorization()::Base.RefValue{Union{Nothing, LUFactorization}} =
+    Ref{Union{Nothing, LUFactorization}}(nothing)
 
 # The right-hand side of the stationarity system (`offsets`): rhs less the
 # linear part of the columns the compression removed (`_reduceGroup`), in
@@ -3083,8 +3113,9 @@ function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     systems.rules === nothing || return _ruleBracket(systems)
     if systems.fixed !== nothing
         compressed = last(systems.fixed)
-        (; d, Λhost, normU²) = compressed
-        lo = minimum(d) - max(zero(RealT), -minimum(Λhost)) * normU²
+        (; d, Λhost) = compressed
+        lo = minimum(d) -
+             max(zero(RealT), -minimum(Λhost)) * _normU²(compressed)
         hi = minimum(d .+ _factorDiagonal(compressed))
         positiveCore = count(>(0), Λhost)
         positiveCore < q.n && (hi = min(hi, _kthSmallest(d, positiveCore + 1)))
@@ -3093,7 +3124,8 @@ function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     raw = _compress(q, systems.method.coreTolerance)
     d = q.D === nothing ? _zerosLike(_prototype(q), RealT, q.n) : q.D.diag
     lo = minimum(d .- _couplingRadii(q)) -
-         max(zero(RealT), -minimum(raw.Λhost; init = zero(RealT))) * raw.normU²
+         max(zero(RealT), -minimum(raw.Λhost; init = zero(RealT))) *
+         _normU²(raw)
     hi = minimum(d .+ _factorDiagonal(raw))
     return lo, hi
 end

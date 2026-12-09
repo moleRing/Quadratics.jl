@@ -29,34 +29,57 @@ function innerProduct(::JuliaBackend, a::AbstractArray,
     return s
 end
 
-# LU with partial pivoting: at step k, swap the row with the largest entry in
-# column k (on and below the diagonal) to the pivot position, then eliminate.
+# LU with partial pivoting, in the promoted element type of A and B.
 function solveLU(::JuliaBackend, A::AbstractMatrix,
                  B::AbstractVecOrMat)::AbstractVecOrMat
-    n = _checkSquare(A)
+    _checkSquare(A)
     _checkRightHandSide(A, B)
     T = promote_type(eltype(A), eltype(B))
-    M = Matrix{T}(A)
-    X = Array{T}(B)
+    return solveLU(factorLU(JuliaBackend(), eltype(A) === T ? A : Matrix{T}(A)),
+                   B)
+end
+
+# At step k, swap the row with the largest entry in column k (on and below
+# the diagonal) to the pivot position, then eliminate, each row's multiplier
+# kept in place of the entry it removes. The pivots are the rows swapped,
+# and the multipliers stay in the rows they were formed in: a solve replays
+# the steps on its right-hand side (`_substitute!`).
+function factorLU(::JuliaBackend, A::AbstractMatrix)::LUFactorization
+    n = _checkSquare(A)
+    M = copyto!(Matrix{eltype(A)}(undef, n, n), A)
+    pivots = collect(1:n)
     for k in 1:n
         p = k - 1 + argmax([abs(M[i, k]) for i in k:n])
-        iszero(M[p, k]) && throw(SingularException(k))
+        iszero(M[p, k]) && return LUFactorization(JuliaBackend(), M, pivots, k)
+        pivots[k] = p
         if p != k
-            for j in 1:n
+            for j in k:n
                 M[k, j], M[p, j] = M[p, j], M[k, j]
-            end
-            for j in 1:size(X, 2)
-                X[k, j], X[p, j] = X[p, j], X[k, j]
             end
         end
         for i in k+1:n
             factor = M[i, k] / M[k, k]
+            M[i, k] = factor
             for j in k+1:n
                 M[i, j] -= factor * M[k, j]
             end
+        end
+    end
+    return LUFactorization(JuliaBackend(), M, pivots, 0)
+end
+
+function _substitute!(::JuliaBackend, F::LUFactorization,
+                      X::AbstractVecOrMat)::AbstractVecOrMat
+    M, n = F.factors, size(F.factors, 1)
+    for k in 1:n                                     # the elimination's steps
+        p = F.pivots[k]
+        if p != k
             for j in 1:size(X, 2)
-                X[i, j] -= factor * X[k, j]
+                X[k, j], X[p, j] = X[p, j], X[k, j]
             end
+        end
+        for i in k+1:n, j in 1:size(X, 2)
+            X[i, j] -= M[i, k] * X[k, j]
         end
     end
     for j in 1:size(X, 2), i in n:-1:1               # back substitution

@@ -254,7 +254,8 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
                     init = 0.0)
     systems.factorizationError[] = max(systems.factorizationError[], error)
     return _CoupledSystem(package, part, blocks, Vpad, B, equilibration,
-                          negativeRules, perturbed, counted)
+                          negativeRules, perturbed, counted,
+                          _noFactorization())
 end
 
 # The direct solve's setup with rule parts (`_directSetup`): the coupled
@@ -386,7 +387,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
                          system::_CoupledSystem, rhs::AbstractMatrix,
                          offsets::Bool, workspace::Workspace)::AbstractMatrix
     (; layout, groups, Λhost) = compressed
-    (; package, vectors, B, equilibration) = system
+    (; package, vectors, B) = system
     (; inverseDiagonal, S) = package
     s, p = length(S), length(Λhost)
     k = size(rhs, 2)
@@ -414,8 +415,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
         s + p > 0 && (smallRhs .-= Array(multiply(block.W', Y)))
         Y
     end
-    ω = s + p == 0 ? smallRhs :
-        equilibration .* solveLU(B, equilibration .* smallRhs)
+    ω = s + p == 0 ? smallRhs : _smallSolve(system, smallRhs)
     ωDevice = _onDeviceOf(X, ω)
     for (block, Y) in zip(system.rules, solves)
         s + p > 0 && multiply!(Y, block.Z, ωDevice, -1, true)  # x = Y − Zω
