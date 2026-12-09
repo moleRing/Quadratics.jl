@@ -1147,6 +1147,13 @@ The work of 2026-11-20 in three rounds, with the bit-identity harness and the de
 
   At level one of subset sum ($n = 10^{5}$) nothing changes: $S$ is empty and the core has a few columns, so the system is a few rows.
   What remains of the slot's solve on the wide form is the two eigendecompositions behind $\lVert\mathbf{A}\rVert$'s bound, 115 of a direct solve's 162 ms at $n = 800$ (`docs/plans/experiments.md`, item 5).
+- **Deflation by a caller's space; the split certificate; recombinations refined** (2026-12-09; §7 "Deflating a caller's space" and "The split certificate", §10 "A cancellation refines").
+  The harness against `main` (f30d784): all 3519 results bit for bit, each new path being an option (`deflation`, `SplitLanczos`) or one its instances do not reach (the recombination's refinement: the harness holds no Lagrangian).
+  The refinement moves subSetSum-playground's dual solves, whose recombinations cancel, and the split's ends move its corner runs; on its iterative campaign (`experiments/results/iterativeDualSolve-67531f4.txt`, 162 runs per pair of methods, against the same campaign before both changes):
+  of the direct pair's runs 50 moved, 38 along the same path by at most $4.0\times 10^{-11}s$ in the gap and 12 along another by at most $0.55\,\varepsilon_{\text{gap}}s$ ($5.6\times 10^{-8}s$ at $\varepsilon_{\text{gap}} = 10^{-6}$), and no stop changed;
+  the pairs with the split certificate moved alike, at most $3.7\times 10^{-11}s$ along the same path and $0.14\,\varepsilon_{\text{gap}}s$ among the runs converged both times, one run (sparse Max-Cut) going from `:rounding` to converged;
+  at the corner, 13 of the 18 runs of the split over sign-counting Lanczos that had ended at the resolution converge, the counts' bracket standing below the products' resolution.
+  The pairs with Lanczos's own certificate moved by up to $21\,\varepsilon_{\text{gap}}s$ among their runs converged both times, the size of that certificate's wrong verdicts near the wall (§7; three of the campaign's runs reported converged at 9 to 83 times $\varepsilon_{\text{gap}}s$, subSetSum-playground's developer notes, §6, "By products alone").
 
 Where things stood after the third round (one core, a reused workspace):
 
