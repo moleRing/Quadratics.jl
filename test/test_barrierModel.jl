@@ -372,6 +372,26 @@ end
         1e2 * tol * maximum(abs, E)
     @test_throws DimensionMismatch errors!(zeros(RealT, n, 4), L, 1, 2;
                                            fields = B.to(Matrix{T}(Y[:, 1:2])))
+    # errors! at a given point: the slot's own point gives its errors, the
+    # fields' columns do not see the point, and the point's column holds the
+    # constraints' values there, quadratics with the parts A_{f,i}, whose
+    # second differences along δ are −2δᴴA_{f,i}δ.
+    for f in eachindex(families)
+        count = L.families[f].count
+        at(point) = Array(errors!(B.to(zeros(RealT, count, 4)), L, 1, f;
+                                  point = B.to(Vector{T}(point))))
+        Ef = Array(errors!(B.to(zeros(RealT, count, 4)), L, 1, f))
+        @test at(x) == Ef
+        δ = rnd(rng, T, n)
+        up, down = at(x .+ δ), at(x .- δ)
+        @test up[:, 2:4] == Ef[:, 2:4]
+        second = up[:, 1] .+ down[:, 1] .- 2 .* Ef[:, 1]
+        dense = [-2 * real(δ' * Ai * δ) for Ai in parts(f)]
+        scale = maximum(abs, [up[:, 1]; down[:, 1]; Ef[:, 1]])
+        @test second ≈ dense rtol = 1e2 * tol atol = 1e2 * tol * scale
+    end
+    @test_throws DimensionMismatch errors!(zeros(RealT, n, 4), L, 1, 2;
+                                           point = B.to(zeros(T, n + 1)))
 end
 
 @testset "a family's own crossPairings! is the one called" begin

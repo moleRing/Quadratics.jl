@@ -394,7 +394,8 @@ function gradient!(g::AbstractVector, L::Lagrangian, evalSlot::Integer;
 end
 
 """
-    errors!(E, L, evalSlot, f; workspace = 1, fields = nothing)
+    errors!(E, L, evalSlot, f; workspace = 1, fields = nothing,
+            point = nothing)
 
 The point errors of family f's underlying constraints at the evaluation
 slot's moment factor, into `E` (n_f × (1 + K), real, on the Lagrangian's
@@ -410,11 +411,15 @@ Y = Ŷ diag(μ), as the pairings take them, and `E` is then n_f × (1 + K′):
 the point errors of other combinations of the fields, such as those a
 recombination of the sources would give (the barrier model's deflation
 tests, developer notes §10); fields on another device are copied over, with
-a warning.
+a warning. `point`, a vector of length n, takes the place of the slot's
+x⊛ the same way: with both, `E` holds the point errors of any moment
+xxᴴ + YYᴴ whose factor the caller gives, such as one moved within the
+fields' span at fixed multipliers (developer notes §1, "the lock-in").
 """
 function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer,
                  f::Integer; workspace::Integer = 1,
-                 fields::Union{Nothing, AbstractMatrix} = nothing
+                 fields::Union{Nothing, AbstractMatrix} = nothing,
+                 point::Union{Nothing, AbstractVector} = nothing
                  )::AbstractMatrix
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
@@ -427,10 +432,16 @@ function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer,
     size(E) == (family.count, 1 + columns) || throw(DimensionMismatch(
         "E has size $(size(E)); family $f's point errors are " *
         "$(family.count) × $(1 + columns)"))
+    point === nothing || length(point) == L.objective.n ||
+        throw(DimensionMismatch(
+            "point has length $(length(point)); expected n = " *
+            "$(L.objective.n)"))
     _needStage(L, evalSlot, :solved, "errors!")
     Y = fields === nothing ? _scaledFields(L, s, ws) :
                              _matchDevice(s.x, fields, "errors!", "fields")
-    x, Y = _familyRows(L, f, s.x, Y, ws)
+    x = point === nothing ? s.x :
+                            _matchDevice(s.x, point, "errors!", "point")
+    x, Y = _familyRows(L, f, x, Y, ws)
     _sameDevice(E, s.x) && return family.errors!(E, x, Y)
     _warnDeviceCopy(
         "errors!",
