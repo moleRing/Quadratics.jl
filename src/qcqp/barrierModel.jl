@@ -24,8 +24,8 @@
                    tapiaThreshold = 0.5, memoryType = T, panelColumns = 4,
                    onFull = :replaceWeakest, slack = false, proactive = false,
                    memoryTolerance = √ε(memoryType), dependenceTolerance = 100ε,
-                   blindSpotFraction = 0.5, coveredFraction = 0.75,
-                   eigenMethod = the Lagrangian's)
+                   refineFactor = 16, blindSpotFraction = 0.5,
+                   coveredFraction = 0.75, eigenMethod = the Lagrangian's)
 
 The options of a Lagrangian's barrier model: give them as its option
 `barrier` ([`Lagrangian`](@ref)) or to [`setBarrier!`](@ref) (developer
@@ -67,6 +67,9 @@ the model is built.
   for a crash (the memory's Rayleigh–Ritz).
 - `dependenceTolerance`: fields whose scaled Gram has eigenvalues below this
   fraction of its largest are dependent ([`wallRitz`](@ref)).
+- `refineFactor`: a recombination of the sources (a re-centring, a pack)
+  refines a field whose normwise residual it raised above this many times
+  the fields' before, by one solve ([`recombineWallSources!`](@ref)).
 - `blindSpotFraction`: a pack is dissolved when a crash direction has at
   least this much of its weight in the span of the pack's constituents but
   orthogonal to the pack itself.
@@ -90,6 +93,7 @@ function BarrierOptions(; budget::Real, memoryCapacity::Integer = 16,
                         slack::Bool = false, proactive::Bool = false,
                         memoryTolerance::Union{Nothing, Real} = nothing,
                         dependenceTolerance::Union{Nothing, Real} = nothing,
+                        refineFactor::Real = 16,
                         blindSpotFraction::Real = 0.5,
                         coveredFraction::Real = 0.75,
                         eigenMethod::Union{Nothing, EigenMethod} = nothing
@@ -112,6 +116,8 @@ function BarrierOptions(; budget::Real, memoryCapacity::Integer = 16,
     panelColumns >= 1 || throw(ArgumentError("panelColumns must be positive"))
     onFull in (:replaceWeakest, :error) || throw(ArgumentError(
         "onFull is :replaceWeakest or :error; got :$onFull"))
+    refineFactor >= 1 || throw(ArgumentError(
+        "refineFactor is at least 1; got $refineFactor"))
     0 < blindSpotFraction <= 1 || throw(ArgumentError(
         "blindSpotFraction lies in (0, 1]; got $blindSpotFraction"))
     0 < coveredFraction <= 1 || throw(ArgumentError(
@@ -127,7 +133,8 @@ function BarrierOptions(; budget::Real, memoryCapacity::Integer = 16,
                           rigidAngle, tapiaThreshold, memoryType,
                           panelColumns, onFull, slack, proactive,
                           memoryTolerance, dependenceTolerance,
-                          blindSpotFraction, coveredFraction, eigenMethod)
+                          Float64(refineFactor), blindSpotFraction,
+                          coveredFraction, eigenMethod)
 end
 
 """
@@ -165,7 +172,8 @@ function setBarrier!(L::Lagrangian{T, RealT},
         options.slack, options.proactive,
         Float64(something(options.memoryTolerance, sqrt(eps(real(MT))))),
         RealT(something(options.dependenceTolerance, 100 * eps(RealT))),
-        options.blindSpotFraction, options.coveredFraction, eigenMethod)
+        options.refineFactor, options.blindSpotFraction,
+        options.coveredFraction, eigenMethod)
     bm = BarrierModel{MT, RealT}(
         zeros(MT, n, memoryCapacity), 0, fill(:none, memoryCapacity),
         zeros(Int, memoryCapacity), fill(NaN, memoryCapacity),
@@ -1073,8 +1081,9 @@ function _carriedBarrier(L::Lagrangian)::Union{Nothing, BarrierOptions}
                           o.packTolerance, o.rigidAngle, o.tapiaThreshold,
                           o.memoryType, o.panelColumns, o.onFull, o.slack,
                           o.proactive, o.memoryTolerance,
-                          o.dependenceTolerance, o.blindSpotFraction,
-                          o.coveredFraction, o.eigenMethod)
+                          o.dependenceTolerance, o.refineFactor,
+                          o.blindSpotFraction, o.coveredFraction,
+                          o.eigenMethod)
 end
 
 # r = R⋆/Σₖpₖ, the share of one constituent (R⋆ without sources).
@@ -1275,7 +1284,8 @@ function _recombineModel!(bm::BarrierModel{MT}, L::Lagrangian,
                           states::AbstractVector,
                           workspace::Workspace)::Vector where {MT}
     ν = _recombineSources!(L, C, factors, workspace,
-                           bm.options.dependenceTolerance)
+                           bm.options.dependenceTolerance,
+                           bm.options.refineFactor)
     bm.coordinates = multiply(bm.coordinates,
                               MT.(C) ./ transpose(MT.(ν)))
     bm.states = collect(states)

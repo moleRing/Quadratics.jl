@@ -1059,6 +1059,30 @@ struct PreconditionedLanczos <: EigenMethod
     end
 end
 
+# The options of the split certificate (developer notes §7): a cluster of
+# directions at the bottom of the spectrum, lifted out of the way, and the
+# remainder bounded by a Lanczos run on the lifted operator. Constructor,
+# defaults and documentation: src/splitCertificate.jl.
+struct SplitLanczos <: EigenMethod
+    lanczos::PreconditionedLanczos
+    clusterRatio::Float64
+    augmentations::Int
+    tightness::Float64
+    roundingUnits::Float64
+    function SplitLanczos(lanczos::PreconditionedLanczos, clusterRatio::Real,
+                          augmentations::Integer, tightness::Real,
+                          roundingUnits::Real)::SplitLanczos
+        clusterRatio >= 1 || throw(ArgumentError(
+            "clusterRatio must be at least 1; got $clusterRatio"))
+        0 <= tightness < 1 || throw(ArgumentError(
+            "tightness must lie in [0, 1); got $tightness"))
+        augmentations >= 0 && roundingUnits >= 0 || throw(ArgumentError(
+            "augmentations and roundingUnits must be nonnegative"))
+        return new(lanczos, clusterRatio, augmentations, tightness,
+                   roundingUnits)
+    end
+end
+
 # The options of the two-path Davidson method, for quadratics with rule parts
 # (rules known by their products and preconditioners). Constructor, defaults
 # and documentation: src/rules/davidson.jl.
@@ -1627,6 +1651,7 @@ struct BarrierOptions
     proactive::Bool
     memoryTolerance::Union{Nothing, Real}
     dependenceTolerance::Union{Nothing, Real}
+    refineFactor::Float64
     blindSpotFraction::Float64
     coveredFraction::Float64
     eigenMethod::Union{Nothing, EigenMethod}
@@ -1649,6 +1674,7 @@ struct _BarrierOptions{R<:Real}
     proactive::Bool
     memoryTolerance::Float64
     dependenceTolerance::R
+    refineFactor::Float64
     blindSpotFraction::Float64
     coveredFraction::Float64
     eigenMethod::EigenMethod             # the minimal eigenpair's method
@@ -1928,7 +1954,8 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   re-centring, truncation or packing), until the next solve: the fields come
   from a recombination, their residual computed afresh.
 - `stationary`, `fields`: the two `SolveResult`s (`fields` is `nothing`
-  without wall sources); `definiteCheck`: the slot's last `EigenResult`, or
+  without wall sources); `refinement`: the refinement's solve (`refine =
+  true`), or `nothing`; `definiteCheck`: the slot's last `EigenResult`, or
   `nothing`.
 
 The bounds are certified to rounding (CLAUDE.md): λ_lower is the check's
@@ -1962,5 +1989,6 @@ struct DualCertificates{R<:Real}
     coreRank::Union{Int, Nothing}
     stationary::SolveResult
     fields::Union{Nothing, SolveResult}
+    refinement::Union{Nothing, SolveResult}
     definiteCheck::Union{Nothing, EigenResult}
 end

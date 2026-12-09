@@ -13,7 +13,7 @@
 
 """
     recombineWallSources!(L, T; workspace = 1,
-                          dependenceTolerance = 100ε)
+                          dependenceTolerance = 100ε, refineFactor = 16)
 
 Recombine the K wall sources W = Ŵ diag(μ) into the K′ sources WT, for a
 K × K′ matrix `T` (K′ at most `wallCapacity`): each new column is split into
@@ -27,21 +27,28 @@ solve's accuracy (developer notes §10).
 
 A column of WT whose norm is at most `dependenceTolerance` times
 Σⱼ μⱼ|Tⱼₖ|, the scale at which it rounds, is rounding: it throws, and the
-caller drops it from `T`. The fields' `SolveResult` becomes a record with
-status `:recombined` (unless the solve's status was not `:converged`, which
-it keeps) and the normwise residual of the new fields, computed afresh (one
-product with A_λ per source and solved slot); the certificates recompute the
+caller drops it from `T`. Short of that, a column that cancels carries the
+fields' errors multiplied by the cancellation, Σⱼ μⱼ|Tⱼₖ| over its norm: a
+new field whose normwise residual exceeds `refineFactor` times the fields'
+before the recombination is refined by one solve of its residual with the
+Lagrangian's method, kept where it lowers that residual (developer notes
+§10). The fields' `SolveResult` becomes a record with status `:recombined`
+(unless the solve's status was not `:converged`, which it keeps), the
+normwise residual of the new fields, computed afresh (one product with A_λ
+per source and solved slot, and as many again after a refinement), and the
+refinement's iterations and products; the certificates recompute the
 fields' residuals in any case. Serial.
 """
 function recombineWallSources!(L::Lagrangian{<:Number, RealT},
                                T::AbstractMatrix; workspace::Integer = 1,
-                               dependenceTolerance::Real = 100 * eps(RealT)
+                               dependenceTolerance::Real = 100 * eps(RealT),
+                               refineFactor::Real = 16
                                )::Lagrangian where {RealT}
     size(T, 1) == length(L.μ) || throw(DimensionMismatch(
         "T has $(size(T, 1)) rows for $(length(L.μ)) wall sources"))
     # On the unit sources: W T = Ŵ (diag(μ) T).
     _recombineSources!(L, L.μ .* T, nothing, _workspace(L, workspace),
-                       dependenceTolerance)
+                       dependenceTolerance, refineFactor)
     return L
 end
 
@@ -217,8 +224,8 @@ end
 # is rounding and throws. Then the fields' records, with their residuals
 # computed afresh. Returns ν.
 function _recombineSources!(L::Lagrangian{T, RealT}, C::AbstractMatrix,
-                            factors, workspace::Workspace,
-                            tolerance::Real)::Vector{RealT} where {T, RealT}
+                            factors, workspace::Workspace, tolerance::Real,
+                            refineFactor::Real)::Vector{RealT} where {T, RealT}
     K, K′ = size(C)
     n = L.objective.n
     K == length(L.μ) || throw(DimensionMismatch(
@@ -232,6 +239,8 @@ function _recombineSources!(L::Lagrangian{T, RealT}, C::AbstractMatrix,
         "a complex recombination of the sources of a real Lagrangian"))
     tolerance >= 0 || throw(ArgumentError(
         "dependenceTolerance must be nonnegative"))
+    refineFactor >= 1 || throw(ArgumentError(
+        "refineFactor is at least 1; got $refineFactor"))
     host = Matrix{T}(C)
     factors === nothing || length(factors) == K′ || throw(DimensionMismatch(
         "$(length(factors)) magnitude factors for $K′ sources"))
@@ -265,7 +274,8 @@ function _recombineSources!(L::Lagrangian{T, RealT}, C::AbstractMatrix,
     L.wallChanges += 1
     for s in L.evalSlots
         s.stage === :solved || continue
-        s.fields = K′ == 0 ? nothing : _recombinedFields(L, s, workspace)
+        s.fields = K′ == 0 ? nothing :
+                   _recombinedFields(L, s, workspace; refineFactor)
     end
     return ν
 end
@@ -282,24 +292,75 @@ end
 # the status `:recombined`, unless the solve's was not `:converged` (with
 # `inherit = false` whatever the solve's was: fields that products formed,
 # refreshWalls!, owe it nothing); the solve's counts and factorization
-# error, which belong to A_λ.
+# error, which belong to A_λ. With `refineFactor`, the fields whose residual
+# exceeds that factor times the record's before (`s.fields`, the solve's or
+# the last recombination's) are refined first (`_refineFields!`), and the
+# refinement's iterations and products are the record's.
 function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
-                           workspace::Workspace;
-                           inherit::Bool = true)::SolveResult where {T}
+                           workspace::Workspace; inherit::Bool = true,
+                           refineFactor::Union{Nothing, Real} = nothing
+                           )::SolveResult where {T}
     K = length(L.μ)
     Ŷ, Ŵ = view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K)
     errors = workspaceArray(workspace, (:walls, :errors), L.Ŵ, T,
                             L.objective.n, K)
     _solveErrors!(errors, s.quadratic, Ŷ, Ŵ)
-    residual = Float64(maximum(_residuals(errors, Ŷ, normBound(s.quadratic),
-                                          ones(real(T), K))))
+    residuals = _residuals(errors, Ŷ, normBound(s.quadratic),
+                           ones(real(T), K))
     old = s.fields
+    iterations, products = 0, K
+    if refineFactor !== nothing && old !== nothing
+        level = refineFactor * max(old.residual, eps(real(T)))
+        stale = findall(>(level), residuals)
+        if !isempty(stale)
+            residuals, refinement = _refineFields!(L, s, errors, residuals,
+                                                   stale, workspace)
+            iterations, products = refinement.iterations,
+                                   products + refinement.products
+        end
+    end
     status = !inherit || old === nothing || old.status === :converged ?
              :recombined : old.status
-    return SolveResult(Ŷ, status, residual, 0, K, nothing,
+    return SolveResult(Ŷ, status, Float64(maximum(residuals)), iterations,
+                       products, nothing,
                        old === nothing ? nothing : old.negativeCount,
                        old === nothing ? 0.0 : old.factorizationError,
                        old === nothing ? nothing : old.coreRank)
+end
+
+# One step of iterative refinement of the fields `stale` of the slot s, whose
+# errors E = Ŵ − A_λŶ and normwise residuals are given: A_λΔ = E[:, stale]
+# solved with the Lagrangian's method (the direct solve with the slot's kept
+# setup), and each field moved by its Δ where that lowers its residual,
+# computed afresh. The columns are gathered and scattered by products with a
+# selection matrix, the choice by a row of flags: no scalar indexing on a
+# device. Returns the residuals after it and the solve's result, its
+# products counting the second evaluation of the errors.
+function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
+                        residuals::AbstractVector, stale::AbstractVector,
+                        workspace::Workspace)::Tuple where {T}
+    K = length(L.μ)
+    Ŷ, Ŵ = view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K)
+    selection = zeros(T, K, length(stale))
+    foreach(((j, k),) -> selection[k, j] = one(T), enumerate(stale))
+    S = _onDeviceOf(L.Ŵ, selection)
+    G = multiply(errors, S)
+    Δ = similar(G)
+    result = _slotSolve!(Δ, s, G, L.solveMethod, workspace, nothing)
+    candidate = copyto!(similar(Ŷ), Ŷ)
+    multiply!(candidate, Δ, _onDeviceOf(L.Ŵ, Matrix(transpose(selection))),
+              true, true)
+    _solveErrors!(errors, s.quadratic, candidate, Ŵ)
+    after = _residuals(errors, candidate, normBound(s.quadratic),
+                       ones(real(T), K))
+    # (A residual that is not finite is never lower.)
+    better = after .< residuals
+    Ŷ .= ifelse.(_deviceRow(L.Ŵ, better), candidate, Ŷ)
+    refined = SolveResult(Δ, result.status, result.residual,
+                          result.iterations, result.products + K,
+                          result.direction, result.negativeCount,
+                          result.factorizationError, result.coreRank)
+    return ifelse.(better, after, residuals), refined
 end
 
 # The three Grams of a solved slot, Hermitian (G symmetrized).

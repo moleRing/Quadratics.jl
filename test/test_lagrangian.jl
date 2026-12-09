@@ -512,13 +512,16 @@ end
     # and the displacements of x̃ and of the fields and the bounds on the
     # gradient and on R hold, against BigFloat from the stored parts. Near
     # the wall (λ = 10⁻⁴) conjugate gradients end with a small normwise
-    # residual and a raw dual below D(λ) by much more than rounding.
+    # residual and a raw dual below D(λ) by much more than rounding. The
+    # bounds hold after the direct check and after the split certificate,
+    # whose correction is the split's (from products alone).
     rng = Xoshiro(311)
     n = 24
     s = Float64.(rand(rng, 1:200, n))
     v = sum(s) / 2 + 1 // 2
     RealT = real(T)
-    for λ in (1.0, 1e-4), method in (DirectSolve(T), ConjugateGradient(T))
+    for λ in (1.0, 1e-4), method in (DirectSolve(T), ConjugateGradient(T)),
+        check in (DirectEigen(T), SplitLanczos(T))
         objective, family = subsetSumObjective(T, s, v), binaryFamily(T, n)
         L = Lagrangian(B.to(objective), family; multipliers = [λ],
                        wallCapacity = 1)
@@ -531,7 +534,7 @@ end
         unchecked = certificates(L, 1)
         @test !unchecked.certified && isinf(unchecked.dual) &&
               isinf(unchecked.displacement) && isfinite(unchecked.rawDual)
-        definiteCheck!(L, 1; method = DirectEigen(T))
+        definiteCheck!(L, 1; method = check)
         c = certificates(L, 1)
         @test c.certified
         @test c.dual == c.rawDual + c.dualCorrection + c.dualRounding
@@ -580,6 +583,7 @@ end
         # solve): never looser, and still a bound.
         r = certificates(L, 1; refine = true)
         @test r.refined && !c.refined
+        @test r.refinement isa SolveResult && c.refinement === nothing
         @test r.dualCorrection <= c.dualCorrection &&
               r.displacement <= c.displacement
         @test D <= r.dual && norm(big.(Array(x)) - xExact) <= r.displacement
@@ -1882,7 +1886,8 @@ end
         for (a, b) in zip(sequential, concurrent)
             @test all(fieldnames(DualCertificates)) do name
                 x, y = getfield(a[1], name), getfield(b[1], name)
-                name in (:stationary, :fields, :definiteCheck) || isequal(x, y)
+                name in (:stationary, :fields, :refinement, :definiteCheck) ||
+                    isequal(x, y)
             end
             @test all(isequal(a[i], b[i]) for i in 2:7)
         end

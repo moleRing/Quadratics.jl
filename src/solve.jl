@@ -35,8 +35,9 @@
 # =============================================================================
 
 """
-    solve(q; method = DirectSolve(eltype(q)), workspace = Workspace())
-    solve(q, W; method = DirectSolve(eltype(q)), workspace = Workspace())
+    solve(q; method = DirectSolve(eltype(q)), workspace = Workspace(),
+          deflation = nothing)
+    solve(q, W; method, workspace, deflation)
 
 `solve(q)` is the stationary point x⊛ = A⁻¹(b − UCβ) of q, its maximizer when
 A ≻ 0; `solve(q, W)` is A⁻¹W, the fields yₖ = A⁻¹wₖ of the wall sources wₖ,
@@ -46,30 +47,45 @@ the solution with its certificates; `q` is not modified. See
 [`Workspace`](@ref) to reuse storage across calls. The solution lives on the
 quadratic's device, and a `W` elsewhere is copied there, with a warning.
 `solve` is [`solve!`](@ref) into new arrays.
+
+`deflation`, a vector or an n × k matrix, names directions for
+[`ConjugateGradient`](@ref) to deflate besides its stiff columns: the
+near-null space of A, such as the fields of the wall sources at a nearby
+point (developer notes §7). It changes how fast the iteration converges, not
+what it converges to, except that a direction of negative curvature among
+them ends the solve as the iteration's own would; the direct methods ignore
+it. One elsewhere than the quadratic is copied there, with a warning.
 """
 function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
-               workspace::Workspace = Workspace())::SolveResult
+               workspace::Workspace = Workspace(),
+               deflation::Union{Nothing, AbstractVecOrMat} = nothing
+               )::SolveResult
     _checkRules(q, "solve")
+    deflation = _checkDeflation(q, deflation, "solve")
     return _solve!(method, q, similar(_prototype(q), eltype(q), q.n),
-                   nothing, workspace)
+                   nothing, workspace; deflation)
 end
 
 function solve(q::Quadratic, W::AbstractVecOrMat;
                method::SolveMethod = DirectSolve(eltype(q)),
-               workspace::Workspace = Workspace())::SolveResult
+               workspace::Workspace = Workspace(),
+               deflation::Union{Nothing, AbstractVecOrMat} = nothing
+               )::SolveResult
     _checkRules(q, "solve")
     size(W, 1) == q.n || throw(DimensionMismatch(
         "W has $(size(W, 1)) rows; expected n = $(q.n)"))
     W = _matchDevice(_deviceArray(q), W, "solve", "W")
+    deflation = _checkDeflation(q, deflation, "solve")
     return _solve!(method, q,
                    similar(W, promote_type(eltype(q), eltype(W)), size(W)),
-                   W, workspace)
+                   W, workspace; deflation)
 end
 
 """
-    solve!(x, q; method = DirectSolve(eltype(q)), workspace = Workspace())
-    solve!(Y, q, W; method, workspace)
-    solve!(x, Y, q, W; method, workspace)
+    solve!(x, q; method = DirectSolve(eltype(q)), workspace = Workspace(),
+           deflation = nothing)
+    solve!(Y, q, W; method, workspace, deflation)
+    solve!(x, Y, q, W; method, workspace, deflation)
 
 [`solve`](@ref) into the caller's arrays: `solve!(x, q)` writes x⊛ into the
 vector `x` and `solve!(Y, q, W)` writes A⁻¹W into `Y`, of the shape of `W`,
@@ -93,39 +109,47 @@ copy of the solution, formed there, with a warning.
 """
 function solve!(x::AbstractVector, q::Quadratic;
                 method::SolveMethod = DirectSolve(eltype(q)),
-                workspace::Workspace = Workspace())::SolveResult
+                workspace::Workspace = Workspace(),
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing
+                )::SolveResult
     _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     _checkUnaliased(q, nothing, x)
+    deflation = _checkDeflation(q, deflation, "solve!")
     return _intoCallerArrays(q, "solve!", x) do X
-        _solve!(method, q, X, nothing, workspace)
+        _solve!(method, q, X, nothing, workspace; deflation)
     end
 end
 
 function solve!(Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat;
                 method::SolveMethod = DirectSolve(eltype(q)),
-                workspace::Workspace = Workspace())::SolveResult
+                workspace::Workspace = Workspace(),
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing
+                )::SolveResult
     _checkRules(q, "solve!")
     _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, Y)
     W = _matchDevice(_deviceArray(q), W, "solve!", "W")
+    deflation = _checkDeflation(q, deflation, "solve!")
     return _intoCallerArrays(q, "solve!", Y) do X
-        _solve!(method, q, X, W, workspace)
+        _solve!(method, q, X, W, workspace; deflation)
     end
 end
 
 function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
                 W::AbstractVecOrMat;
                 method::SolveMethod = DirectSolve(eltype(q)),
-                workspace::Workspace = Workspace()
+                workspace::Workspace = Workspace(),
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing
                 )::Tuple{SolveResult, SolveResult}
     _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, x, Y)
     W = _matchDevice(_deviceArray(q), W, "solve!", "W")
+    deflation = _checkDeflation(q, deflation, "solve!")
     return _intoCallerArrays(q, "solve!", x, Y) do X, Z
-        _solveBoth!(method, q, X, Z, W, workspace)
+        _solveBoth!(method, q, X, Z, W, workspace; deflation)
     end
 end
 
@@ -418,11 +442,12 @@ vectors. Why this is reliable:
 - The sign of λ_min where products cannot resolve it: the bracket (the
   confirming shift, λ) is resolved to about 100ε‖A‖, which says nothing about
   the sign when d_max ≪ ‖A‖ and λ_min is of the order of d_max. Where the
-  bracket meets the window ±singularTolerance·d_max, the direct method's
-  structured counts decide (`InertiaCount`'s, developer notes §6): no
-  eigenvalue below +window raises the bracket's lower end to it, one below
-  −window lowers its upper end there, and otherwise the bracket closes on
-  the window; `negativeCount` and `coreRank` then come from those counts.
+  bracket meets the window ±singularTolerance·d_max, its upper end λ to
+  within that rounding, the direct method's structured counts decide
+  (`InertiaCount`'s, developer notes §6): no eigenvalue below +window
+  raises the bracket's lower end to it, one below −window lowers its upper
+  end there, and otherwise the bracket closes on the window;
+  `negativeCount` and `coreRank` then come from those counts.
   An end the products gave that contradicts a count (λ below a certified
   lower end, say: it is right to its product's rounding only) gives way to
   the direct methods' bound from the structure, so λ can lie outside the
@@ -453,8 +478,9 @@ Defaults (ε = `eps(real(T))`):
 - `pointwise = PointwiseFactorization()`: with couplings, how P − σ is
   factored.
 - `signCounts = true`: decide the sign by structured counts where the bracket
-  meets the window (not with rule parts, nor without a diagonal, where the
-  counts would be dense).
+  meets the window, its upper end to within 100ε‖A‖, the rounding of a
+  quotient from products (not with rule parts, nor without a diagonal,
+  where the counts would be dense).
 - `singularTolerance = 100ε`: the window ±singularTolerance·d_max, as for
   `InertiaCount`.
 """
@@ -554,14 +580,16 @@ end
 
 # One right-hand side (x⊛ for W = nothing, or the fields of W) into X, the
 # solution in the shape the caller asked for; or both, from one setup.
+# (A deflation space is a hint for the iterative methods: ignored here.)
 function _solve!(method::DirectSolve, q::Quadratic, X, W,
-                 workspace::Workspace)::SolveResult
+                 workspace::Workspace; deflation = nothing)::SolveResult
     return _directSolve!(X, _directSetup(method, q, workspace), method, q, W,
                          workspace)
 end
 
 function _solveBoth!(method::DirectSolve, q::Quadratic, x, Y, W,
-                     workspace::Workspace)::Tuple{SolveResult, SolveResult}
+                     workspace::Workspace; deflation = nothing
+                     )::Tuple{SolveResult, SolveResult}
     setup = _directSetup(method, q, workspace)
     return _directSolve!(x, setup, method, q, nothing, workspace),
            _directSolve!(Y, setup, method, q, W, workspace)
@@ -965,25 +993,28 @@ end
 # =============================================================================
 
 function _solve!(method::ConjugateGradient, q::Quadratic, X, W,
-                 workspace::Workspace)::SolveResult
-    return _cgSolve!(X, _cgSetup(method, q, workspace), method, q, W,
-                     workspace)
+                 workspace::Workspace; deflation = nothing)::SolveResult
+    return _cgSolve!(X, _cgSetup(method, q, workspace; deflation), method, q,
+                     W, workspace)
 end
 
 # The two solves of solve!(x, Y, q, W) share the preconditioner (and its
-# factorization, with couplings), and run one after the other.
+# factorization, with couplings) and the deflation space, and run one after
+# the other.
 function _solveBoth!(method::ConjugateGradient, q::Quadratic, x, Y, W,
-                     workspace::Workspace)::Tuple{SolveResult, SolveResult}
-    setup = _cgSetup(method, q, workspace)
+                     workspace::Workspace; deflation = nothing
+                     )::Tuple{SolveResult, SolveResult}
+    setup = _cgSetup(method, q, workspace; deflation)
     return _cgSolve!(x, setup, method, q, nothing, workspace),
            _cgSolve!(Y, setup, method, q, W, workspace)
 end
 
-# What the right-hand sides share: ‖A‖, and the preconditioner, with
-# couplings T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization at 0.
+# What the right-hand sides share: ‖A‖, the preconditioner, with couplings
+# T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization at 0, and the deflation space: the
+# stiff columns and the caller's directions (`deflation`), or nothing.
 function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
-                  workspace::Workspace;
-                  deflate::Bool = true)::NamedTuple where {T}
+                  workspace::Workspace; deflate::Bool = true,
+                  deflation = nothing)::NamedTuple where {T}
     RealT = real(T)
     normA = normBound(q)
     factor = (method.preconditioner === :diagonal && q.pointwise !== nothing) ?
@@ -992,8 +1023,10 @@ function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
     Minv = _diagonalPreconditioner(q, method.preconditioner, normA, factor)
     # With rule parts, the rule rows take each rule's preconditioner.
     rules = method.preconditioner === :diagonal ? _rulePreconditioners(q) : []
-    deflation = deflate ? _deflationSpace(method, q, normA) : nothing
-    return (; normA, factor, Minv, rules, deflation)
+    space, setupProducts = deflate ?
+                           _deflationSpace(method, q, normA, deflation) :
+                           (nothing, 0)
+    return (; normA, factor, Minv, rules, deflation = space, setupProducts)
 end
 
 function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
@@ -1031,7 +1064,9 @@ function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     active = rhsNorms .> 0
     status = any(active) ? :maxIterations : :converged
     direction = nothing
-    iterations = products = 0
+    iterations = 0
+    # The products the setup took (a caller's space, all of it dropped).
+    products = setup.setupProducts
     while any(active) && iterations < method.maxIterations
         iterations += 1
         applyA!(AP, q, P)
@@ -1090,34 +1125,64 @@ function _nonFiniteSolve(Xout::AbstractVecOrMat, factor)::SolveResult
                        nothing)
 end
 
-# Conjugate gradients deflated by the stiff columns Z of the compression
-# (`_deflationSpace`; developer notes §7), after Saad, Yeung, Erhel and
-# Guyomarc'h (2000): the part of the solution along Z comes from the coarse
-# matrix E = ZᴴAZ, and every search direction is made A-orthogonal to Z, so
-# the iteration runs on the complement, where A is as well conditioned as
-# its other parts. The coarse correction is applied at every step: rounding
-# in the products AP leaves components of the errors along AZ, of size
-# ε‖A‖, that the recursion alone never removes. solve(q) starts from x_p, the
-# point of least norm where the stiff columns' factored arguments vanish
-# (Zᴴx_p = −β_Z), and solves A y = e(x_p), the stationarity error at x_p
+# A deflated solve whose caller's directions hold one of negative curvature
+# (`_deflationSpace`): A is not positive definite, and the solve ends before
+# the iteration, as at the iteration's own test, with that direction and the
+# solution zero, whose residual is the right-hand side's.
+function _negativeCurvatureSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
+                                  q::Quadratic{T}, Wmatrix, products::Integer,
+                                  workspace::Workspace
+                                  )::SolveResult where {T}
+    X = fill!(_asMatrix(Xout), 0)
+    errors = _solveErrors!(_scratch(workspace, :errors, X,
+                                    promote_type(T, eltype(X)), size(X)...),
+                           q, X, Wmatrix)
+    rhsNorms = _columnNorms(errors)          # the errors of 0: rhs itself
+    residuals = _residuals(errors, X, setup.normA, rhsNorms)
+    return SolveResult(Xout, :negativeCurvature,
+                       Float64(maximum(residuals; init = 0.0)), 0,
+                       products + size(X, 2), setup.deflation.negative,
+                       nothing,
+                       setup.factor === nothing ? 0.0 :
+                                                  setup.factor.backwardError,
+                       nothing)
+end
+
+# Conjugate gradients deflated by the coarse basis Z of `_deflationSpace`
+# (developer notes §7): the stiff columns of the compression and the
+# caller's directions. After Saad, Yeung, Erhel and Guyomarc'h (2000): the
+# part of the solution along Z comes from the coarse matrix E = ZᴴAZ, and
+# every search direction is made A-orthogonal to Z, so the iteration runs on
+# the complement, where A is as well conditioned as its other parts. The
+# coarse correction is applied at every step: rounding in the products AP
+# leaves components of the errors along AZ, of size ε‖A‖, that the recursion
+# alone never removes. With stiff columns Z_s, solve(q) starts from x_p, the
+# point of least norm where their factored arguments vanish
+# (Z_sᴴx_p = −β_Z), and solves A y = e(x_p), the stationarity error at x_p
 # formed from the compression without the stiff terms
 # (`_deflatedRightHandSide!`), so that the stiff offsets never enter a
-# right-hand side. The curvature is tested against the deflated
-# operator's scale. The first coarse solve is refined once where the error
-# it leaves is its own, and a column is done, besides at its tolerance, where
-# its error is at the rounding of the coarse solve's subtraction, and where
-# its direction is spent. Returns what `_cgSolve!` returns.
+# right-hand side; without them it starts from 0. The curvature is tested
+# against the deflated operator's scale. The first coarse solve is refined
+# once where the error it leaves is its own, and a column is done, besides at
+# its tolerance, where its error is at the rounding of the coarse solve's
+# subtraction, and where its direction is spent. A caller's direction of
+# negative curvature ends the solve before the iteration, with that
+# direction. Returns what `_cgSolve!` returns.
 function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                            method::ConjugateGradient, q::Quadratic{T}, W,
                            workspace::Workspace)::SolveResult where {T}
     RealT = real(T)
     (; normA, factor, deflation) = setup
-    (; Z, AZ, E, gramZ, βZ, scale) = deflation
+    (; Z, AZ, E, gramZ, βZ, scale, stiffZ) = deflation
     Wmatrix = _columns(q, W)
     X = fill!(_asMatrix(Xout), 0)            # the caller's array: x_p + y
-    products = size(Z, 2)                    # AZ, formed with the setup
-    if W === nothing
-        multiply!(X, Z, _onDeviceOf(Z, reshape(-solveLU(gramZ, βZ), :, 1)))
+    products = setup.setupProducts           # AZ, formed with the setup
+    deflation.negative === nothing ||
+        return _negativeCurvatureSolve!(Xout, setup, q, Wmatrix, products,
+                                        workspace)
+    if W === nothing && stiffZ !== nothing
+        multiply!(X, stiffZ,
+                  _onDeviceOf(Z, reshape(-solveLU(gramZ, βZ), :, 1)))
         rhs = _deflatedRightHandSide!(
             _scratch(workspace, :shiftedRhs, X, promote_type(T, eltype(X)),
                      size(X)...), q, X, deflation, workspace)
@@ -1126,6 +1191,10 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
         given = _stationaryRightHandSide!(
             _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)
         rhsNorms = [norm(given)]
+    elseif W === nothing
+        given = _stationaryRightHandSide!(
+            _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)
+        rhs, rhsNorms = _asMatrix(given), [norm(given)]
     else
         rhs, rhsNorms = Wmatrix, _columnNorms(Wmatrix)
         given = Wmatrix
@@ -1140,6 +1209,12 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     coarseSolve(B)::Matrix = all(isfinite, B) ? solveLU(E, B) :
                              fill!(similar(B, float(eltype(B))), NaN)
     coarse(R)::Matrix = coarseSolve(Array(multiply(Z', R)))
+    # The directions' projection solves with Eᴴ: (AZ)ᴴP = 0 after it.
+    Eadjoint = deflation.Eadjoint
+    projectionSolve(B)::Matrix =
+        Eadjoint === E ? coarseSolve(B) :
+        all(isfinite, B) ? solveLU(Eadjoint, B) :
+        fill!(similar(B, float(eltype(B))), NaN)
     # A direction is the preconditioned residual V made A-orthogonal to Z.
     # Where the coarse solve has left nothing outside Z, the two cancel to
     # rounding, a direction that is no direction (its curvature is the stiff
@@ -1150,15 +1225,24 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
 
     R = copyto!(_scratch(workspace, :recurrenceErrors, rhs, eltype(rhs),
                          size(rhs)...), rhs)
-    γ = _onDeviceOf(Z, coarse(R))            # y₀ = Z E⁻¹ Zᴴ rhs
+    γhost = coarse(R)
+    γ = _onDeviceOf(Z, γhost)                # y₀ = Z E⁻¹ Zᴴ rhs
     multiply!(X, Z, γ, true, true)
     # The error the coarse solve leaves, rhs − AZγ, is resolved only above
     # the rounding of its own formation, k + 1 terms that cancel; at or
     # below it there is nothing left to iterate on (a size that is not
-    # finite sets no such level).
+    # finite sets no such level). The caller's columns count one by one:
+    # their coefficients are of the solution's size, and a stiff column's
+    # product, of its own scale, must not multiply them.
+    ks = stiffZ === nothing ? 0 : size(stiffZ, 2)
+    terms = ks == size(Z, 2) ? norm(AZ) .* _columnNorms(γ) :
+            (ks == 0 ? zeros(RealT, m) :
+             norm(view(AZ, :, 1:ks)) .* _columnNorms(γhost[1:ks, :])) .+
+            vec(transpose(_columnNorms(view(AZ, :, ks+1:size(Z, 2)))) *
+                abs.(γhost[ks+1:end, :]))
     rounding = map(r -> isfinite(r) ? r : zero(r),
                    (size(Z, 2) + 1) * eps(RealT) .*
-                   (_columnNorms(R) .+ norm(AZ) .* _columnNorms(γ)))
+                   (_columnNorms(R) .+ terms))
     multiply!(R, AZ, γ, -1, true)
     # The coarse solve is as accurate as E allows. With stiff columns that
     # are nearly dependent, the error it leaves holds AZ times the error of
@@ -1179,8 +1263,8 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     V = _precondition!(_scratch(workspace, :preconditioned, rhs, TZ,
                                 size(rhs)...), R, setup, q, workspace)
     P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...), V)
-    multiply!(P, Z, _onDeviceOf(Z, coarseSolve(Array(multiply(AZ', V)))), -1,
-              true)
+    multiply!(P, Z, _onDeviceOf(Z, projectionSolve(Array(multiply(AZ', V)))),
+              -1, true)
     ez = real.(_columnDots(R, V))
     # Relative to the errors left after the coarse solve, which the iteration
     # works on: the stationarity error at x_p carries the rounding of the
@@ -1219,8 +1303,8 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                        for k in 1:m]
         P .= V .+ P .* _deviceRow(X, conjugation)
         multiply!(P, Z,
-                  _onDeviceOf(Z, coarseSolve(Array(multiply(AZ', V)))), -1,
-                  true)
+                  _onDeviceOf(Z, projectionSolve(Array(multiply(AZ', V)))),
+                  -1, true)
         ez = ezNext
         active .&= .!spent(P, V)
         if !any(active)
@@ -1243,9 +1327,124 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
                        nothing)
 end
 
-# The columns conjugate gradients deflate (`_deflatedCGSolve!`; developer
-# notes §7): the compressed factor columns u₊ᵢ (developer notes §6) with
-# |Λᵢ|‖u₊ᵢ‖² ≥ stiffness·d_max, whose products with a direction round at
+# The space conjugate gradients deflate (`_deflatedCGSolve!`; developer
+# notes §7): the stiff columns Z_s of the compression (`_stiffColumns`) and
+# the caller's directions (`deflation`, or nothing), which
+# `_callerDirections` turns into Ritz vectors Q̃ A-orthogonal to Z_s. The
+# coarse basis is Z = [Z_s Q̃] with AZ, and the coarse matrix E = ZᴴAZ for
+# the coarse correction, with `Eadjoint` for the directions' projection: the
+# stiff columns' own (Hermitian) alone, diag(θ) for Q̃ alone (θ the Ritz
+# values), and for both Zᴴ(AZ) as formed, with its adjoint; the scale of the
+# deflated operator is the stiff columns' (below), or ‖A‖ without them. With
+# the stiff columns' own (`stiffZ`, their Gram matrix, offsets and
+# compression, for solve(q)'s start) and `negative`, a caller's unit
+# direction of negative curvature, which ends the solve, or nothing. Nothing
+# when there is nothing to deflate. Returns the pair (space, the products
+# the setup took).
+function _deflationSpace(method::ConjugateGradient, q::Quadratic{T},
+                         normA::Real, directions)::Tuple where {T}
+    RealT = real(T)
+    stiff = _stiffColumns(method, q, normA)
+    scale = stiff === nothing ? RealT(normA) : stiff.scale
+    caller = directions === nothing ? nothing :
+             _callerDirections(method, q, directions, stiff, scale)
+    products = (stiff === nothing ? 0 : size(stiff.Z, 2)) +
+               (caller === nothing ? 0 : caller.products)
+    if caller === nothing || (isempty(caller.θ) && caller.negative === nothing)
+        stiff === nothing && return nothing, products
+        return merge(stiff, (; Eadjoint = stiff.E, stiffZ = stiff.Z,
+                             negative = nothing)), products
+    end
+    if stiff === nothing
+        E = Matrix(Diagonal(eltype(caller.Q).(caller.θ)))
+        return (; Z = caller.Q, AZ = caller.AQ, E, Eadjoint = E,
+                gramZ = nothing, βZ = nothing, scale, compressed = nothing,
+                stiff = Int[], offsets = nothing, stiffZ = nothing,
+                negative = caller.negative), products
+    end
+    # The coarse matrix in full, as formed, E = Zᴴ(AZ), for the coarse
+    # correction (ZᴴR = 0 after it), and its adjoint (AZ)ᴴZ for the
+    # directions' projection ((AZ)ᴴP = 0 after it). The caller's directions
+    # are A-orthogonal to the stiff columns only to the rounding of the
+    # products with them, which at the stiff columns' scale is a coupling
+    # far above the caller's curvature, and the two products round it
+    # differently: a block-diagonal E, or one made Hermitian, broke both
+    # conditions at the caller's scale, and the iteration diverged.
+    Z, AZ = hcat(stiff.Z, caller.Q), hcat(stiff.AZ, caller.AQ)
+    E = Array(multiply(Z', AZ))
+    return merge(stiff, (; Z, AZ, E, Eadjoint = Matrix(E'),
+                         stiffZ = stiff.Z, negative = caller.negative)),
+           products
+end
+
+# The caller's directions Q for `_deflationSpace` (developer notes §7): made
+# A-orthogonal to the stiff columns Z_s (Q − Z_sE_s⁻¹(AZ_s)ᴴQ, so that their
+# curvature is the complement's, which products resolve to the deflated
+# scale), given an orthonormal basis of their span (unit columns, then the
+# Gram matrix's eigenvectors twice, dropping directions dependent to
+# `_dependenceThreshold`), and replaced by the Ritz vectors of A in it, with
+# their Ritz values θ. Those with θ > flat = curvatureTolerance·scale are
+# kept, as Q̃ and AQ̃ with θ; a θ < −flat proves A indefinite to the products'
+# rounding, and its unit Ritz vector is `negative`; those between, unresolved,
+# are dropped. Also the products taken. Nothing for an empty space.
+function _callerDirections(method::ConjugateGradient, q::Quadratic{T},
+                           directions::AbstractVecOrMat, stiff,
+                           scale::Real)::Union{Nothing, NamedTuple} where {T}
+    RealT = real(T)
+    TQ = stiff === nothing ? promote_type(T, eltype(directions)) :
+         promote_type(eltype(stiff.Z), eltype(directions))
+    Q = copyto!(similar(directions, TQ, q.n, size(directions, 2)),
+                directions)
+    size(Q, 2) == 0 && return nothing
+    if stiff !== nothing
+        coefficients = solveLU(stiff.E, Array(multiply(stiff.AZ', Q)))
+        multiply!(Q, stiff.Z, _onDeviceOf(Q, coefficients), -1, true)
+    end
+    Q = _orthonormalColumns(Q)
+    Q === nothing && return nothing
+    AQ = applyA!(similar(Q), q, Q)
+    products = size(Q, 2)
+    EQ = Array(multiply(Q', AQ))
+    θ, V = hermitianEigen((EQ + EQ') / 2)
+    flat = RealT(method.curvatureTolerance) * RealT(scale)
+    negative = nothing
+    if θ[1] < -flat                         # ascending: the most negative
+        w = multiply(Q, _onDeviceOf(Q, V[:, 1:1]))
+        negative = vec(w ./ sqrt(sum(abs2, w)))
+    end
+    kept = findall(>(flat), θ)
+    Vkept = _onDeviceOf(Q, V[:, kept])
+    return (; Q = multiply(Q, Vkept), AQ = multiply(AQ, Vkept),
+            θ = θ[kept], negative, products)
+end
+
+# An orthonormal basis of the span of the columns of Q, on its device: unit
+# columns (zero and non-finite ones dropped), then the Gram matrix's
+# eigenvectors twice, as in Cholesky QR's second step (developer notes §10),
+# dropping the directions dependent to `_dependenceThreshold`. Nothing for an
+# empty span.
+function _orthonormalColumns(Q::AbstractMatrix
+                             )::Union{Nothing, AbstractMatrix}
+    RealT = real(eltype(Q))
+    norms = _columnNorms(Q)
+    nonzero = findall(x -> isfinite(x) && x > 0, norms)
+    isempty(nonzero) && return nothing
+    Q = Q[:, _indexSet(Q, nonzero)] ./ _deviceRow(Q, norms[nonzero])
+    for pass in 1:2
+        G = Array(multiply(Q', Q))
+        values, vectors = hermitianEigen((G + G') / 2)
+        keep = findall(>(_dependenceThreshold(RealT) *
+                         maximum(values; init = zero(RealT))), values)
+        isempty(keep) && return nothing
+        Q = multiply(Q, _onDeviceOf(
+            Q, vectors[:, keep] ./ transpose(sqrt.(values[keep]))))
+    end
+    return Q
+end
+
+# The stiff columns conjugate gradients deflate (`_deflationSpace`;
+# developer notes §7): the compressed factor columns u₊ᵢ (developer notes §6)
+# with |Λᵢ|‖u₊ᵢ‖² ≥ stiffness·d_max, whose products with a direction round at
 # about ε|Λᵢ|‖u₊ᵢ‖², beyond what the rest of A resolves. Returns Z (n × k)
 # and AZ on the device; the coarse matrix E = ZᴴAZ, the Gram matrix ZᴴZ and
 # the columns' offsets β_Z on the host; and the scale of the deflated
@@ -1255,8 +1454,8 @@ end
 # the stiff columns' positions and every column's offset. Nothing when no
 # column is stiff, when E or ZᴴZ is singular to coreTolerance, without a
 # factored part, or with rule parts.
-function _deflationSpace(method::ConjugateGradient, q::Quadratic{T},
-                         normA::Real)::Union{Nothing, NamedTuple} where {T}
+function _stiffColumns(method::ConjugateGradient, q::Quadratic{T},
+                       normA::Real)::Union{Nothing, NamedTuple} where {T}
     RealT = real(T)
     (isfinite(method.stiffness) && q.lowRank !== nothing &&
      q.rules === nothing) || return nothing
@@ -1788,7 +1987,8 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
     status === :stagnated && residual <= method.tolerance &&
         (status = :converged)
     bracket, negativeCount, coreRank =
-        _lanczosSign(method, q, (lowerBound, λ), pointwiseNorm, workspace)
+        _lanczosSign(method, q, (lowerBound, λ), pointwiseNorm, normA,
+                     workspace)
     return EigenResult(λ, vec(best), residual, status, iterations,
                        products + 1, negativeCount, factorizationError,
                        coreRank, bracket)
@@ -1798,18 +1998,25 @@ end
 # not resolve it (developer notes §7): where a confirmed bracket meets the
 # window ±singularTolerance·d_max, the structured counts of `InertiaCount`
 # decide, one below +window and, if it finds eigenvalues, one below −window.
-# Returns the bracket, narrowed by them, the count of negative eigenvalues
-# below −window (0 when none lies below +window) and the core's rank; the
-# bracket as it is and nothing for both counts where no count was needed or
-# possible (rule parts, no diagonal, or `signCounts = false`).
+# The upper end λ is a Rayleigh quotient from products, right to their
+# rounding 100ε‖A‖ only (normA is the run's ‖A‖), so it meets the window
+# wherever it lies within that rounding of it; the lower end, the confirming
+# shift, lies `resolvable` (at least that rounding) below the run's shift
+# already. Returns the bracket, narrowed by the counts, the count of
+# negative eigenvalues below −window (0 when none lies below +window) and the
+# core's rank; the bracket as it is and nothing for both counts where no
+# count was needed or possible (rule parts, no diagonal, or
+# `signCounts = false`).
 function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
-                      bracket::Tuple, pointwiseNorm::Real,
+                      bracket::Tuple, pointwiseNorm::Real, normA::Real,
                       workspace::Workspace)::Tuple where {T}
     RealT = real(T)
     lo, hi = bracket
     window = RealT(method.singularTolerance) * RealT(pointwiseNorm)
+    rounding = _dependenceThreshold(RealT) * RealT(normA)
     (method.signCounts && q.rules === nothing && pointwiseNorm > 0 &&
-     -Inf < lo < window && hi > -window) || return bracket, nothing, nothing
+     -Inf < lo < window && hi > -window - rounding) ||
+        return bracket, nothing, nothing
     counter = InertiaCount(RealT; singularTolerance = method.singularTolerance,
                            pointwise = method.pointwise)
     systems = _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
@@ -1865,6 +2072,20 @@ function _checkSolution(q::Quadratic, X::AbstractVecOrMat, W,
     eltype(X) == T || throw(ArgumentError(
         "$name has element type $(eltype(X)); the solution has $T"))
     return nothing
+end
+
+# A deflation space for solve and solve! (`deflation`): nothing, or n rows,
+# on the quadratic's device (copied there, with a warning, from elsewhere),
+# as an n × k matrix.
+function _checkDeflation(q::Quadratic, deflation, operation::String
+                         )::Union{Nothing, AbstractMatrix}
+    deflation === nothing && return nothing
+    size(deflation, 1) == q.n || throw(DimensionMismatch(
+        "deflation has $(size(deflation, 1)) rows; expected n = $(q.n)"))
+    deflation = _matchDevice(_deviceArray(q), deflation, operation,
+                             "deflation")
+    return deflation isa AbstractVector ? reshape(deflation, :, 1) :
+                                          deflation
 end
 
 # The outputs of solve! must not share memory with each other, with the wall
