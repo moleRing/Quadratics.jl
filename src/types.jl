@@ -1651,6 +1651,7 @@ struct BarrierOptions
     proactive::Bool
     memoryTolerance::Union{Nothing, Real}
     dependenceTolerance::Union{Nothing, Real}
+    refineFactor::Float64
     blindSpotFraction::Float64
     coveredFraction::Float64
     eigenMethod::Union{Nothing, EigenMethod}
@@ -1673,6 +1674,7 @@ struct _BarrierOptions{R<:Real}
     proactive::Bool
     memoryTolerance::Float64
     dependenceTolerance::R
+    refineFactor::Float64
     blindSpotFraction::Float64
     coveredFraction::Float64
     eigenMethod::EigenMethod             # the minimal eigenpair's method

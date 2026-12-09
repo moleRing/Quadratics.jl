@@ -237,6 +237,63 @@ end
                                             nothing
 end
 
+@testset "recombination: a T that cancels refines the fields it spoils \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(507)
+    RealT = real(T)
+    _, objective, families = wallInstance(rng, T, B.to)
+    # Two sources 10⁻⁶ apart: their difference is a source whose field
+    # carries the fields' errors times 10⁶.
+    w, v = rnd(rng, T, 7), rnd(rng, T, 7)
+    δ = RealT(1e-6)
+    difference = reshape(T[1, -1], 2, 1)
+    # The fields' residuals ‖ŵₖ − Aŷₖ‖, from the dense A.
+    function fieldErrors(L)
+        A, Ŷ = denseA(L, 1), Array(moments(L, 1)[2])
+        Ŵ = Array(wallSources(L)[1])
+        return [norm(Ŵ[:, k] - A * Ŷ[:, k]) for k in axes(Ŵ, 2)]
+    end
+    for method in (DirectSolve(T), ConjugateGradient(T))
+        make() = Lagrangian(B.to(objective), families;
+                            multipliers = [3.0, 0.02, 0.01, 0.03, 0.01,
+                                           0.001],
+                            evalSlots = 1, wallCapacity = 2,
+                            solveMethod = method)
+        built = map(1:2) do _
+            L = make()
+            addWallSource!(L, B.to(w); μ = 0.5)
+            addWallSource!(L, B.to(w .+ δ .* v); μ = 0.5)
+            solved!(L, 1)
+            L
+        end
+        before = maximum(fieldErrors(built[1]))
+        Ŵ, μ = wallSources(built[1])
+        WT = Array(Ŵ) * (Array(μ) .* difference)
+        # Without refinement the new field's residual is the old ones' times
+        # the cancellation; with it, a fresh solve's.
+        recombineWallSources!(built[1], difference; refineFactor = Inf)
+        recombineWallSources!(built[2], difference)
+        spoiled, refined = only(fieldErrors(built[1])),
+                           only(fieldErrors(built[2]))
+        fresh = make()
+        addWallSource!(fresh, B.to(WT[:, 1]))
+        solved!(fresh, 1)
+        @test spoiled > 1e3 * max(before, eps(RealT))
+        @test refined < 1e-2 * spoiled
+        @test refined <= 16 * max(only(fieldErrors(fresh)), before)
+        record = certificates(built[2], 1).fields
+        @test record.status === :recombined && record.products > 1 &&
+              record.residual < certificates(built[1], 1).fields.residual
+        # Against the fresh solve, to the rounding of forming WT, ε/δ.
+        tol = 1e4 * eps(RealT) / δ
+        @test Array(moments(built[2], 1)[2]) ≈
+              Array(moments(fresh, 1)[2]) rtol = tol
+        @test wallSources(built[2])[2] ≈ wallSources(fresh)[2] rtol = tol
+    end
+    @test_throws ArgumentError recombineWallSources!(
+        wallInstance(rng, T, B.to)[1], Matrix{T}(I, 3, 3); refineFactor = 0.5)
+end
+
 @testset "wallGrams, wallRitz and slotCrossGram against dense Rayleigh–Ritz \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(502)

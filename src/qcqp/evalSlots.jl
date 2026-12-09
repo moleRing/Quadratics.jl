@@ -188,28 +188,7 @@ function solve!(Z::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer,
         "G and Z have sizes $(size(G)) and $(size(Z)); both are $n × N"))
     Base.mightalias(Z, G) && throw(ArgumentError("Z must not alias G"))
     _needStage(L, evalSlot, :assembled, "solve!")
-    q = s.quadratic
-    (method isa DirectSolve && q.rules === nothing &&
-     _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
-        return solve!(Z, q, G; method, workspace = ws, deflation)
-    setup = _slotSetup(s, method, ws)
-    try
-        _splitSolve!(Z, setup, q, G, ws)
-    catch err
-        err isa SingularException || rethrow()
-        fill!(Z, NaN)                # A_λ is singular: so is the solve's Z
-    end
-    E = _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
-                                     promote_type(T, eltype(Z)), size(Z)...),
-                      q, Z, G)
-    residuals = _residuals(E, Z, setup.systems.normA, _columnNorms(G))
-    finite = all(isfinite, residuals)
-    return SolveResult(Z, finite ? :converged : :singular,
-                       finite ? Float64(maximum(residuals; init = 0.0)) : Inf,
-                       0, size(G, 2), nothing, nothing,
-                       setup.factor === nothing ? 0.0 :
-                                                  setup.factor.backwardError,
-                       nothing)
+    return _slotSolve!(Z, s, G, method, ws, deflation)
 end
 
 # One right-hand side, as vectors: the same solve on n × 1 views.
@@ -1232,6 +1211,36 @@ function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot,
         end
     end
     return g
+end
+
+# The solve of `solve!(Z, L, evalSlot, G)` at the slot s, its arguments
+# checked: with the slot's setup for a direct method, else `solve!(Z, q, G)`.
+function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
+                     method::SolveMethod, ws::Workspace,
+                     deflation)::SolveResult
+    T = eltype(s.quadratic)
+    q = s.quadratic
+    (method isa DirectSolve && q.rules === nothing &&
+     _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
+        return solve!(Z, q, G; method, workspace = ws, deflation)
+    setup = _slotSetup(s, method, ws)
+    try
+        _splitSolve!(Z, setup, q, G, ws)
+    catch err
+        err isa SingularException || rethrow()
+        fill!(Z, NaN)                # A_λ is singular: so is the solve's Z
+    end
+    E = _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
+                                     promote_type(T, eltype(Z)), size(Z)...),
+                      q, Z, G)
+    residuals = _residuals(E, Z, setup.systems.normA, _columnNorms(G))
+    finite = all(isfinite, residuals)
+    return SolveResult(Z, finite ? :converged : :singular,
+                       finite ? Float64(maximum(residuals; init = 0.0)) : Inf,
+                       0, size(G, 2), nothing, nothing,
+                       setup.factor === nothing ? 0.0 :
+                                                  setup.factor.backwardError,
+                       nothing)
 end
 
 # The setup of a direct solve with `method` of the solved evaluation slot's
