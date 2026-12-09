@@ -941,6 +941,40 @@ end
     end
 end
 
+@testset "the split certificate at a wall's face: the warm start's \
+          cluster" begin
+    # Ten eigenvalues at the bottom (a wall's face), below what a Lanczos
+    # run on the lifted operator resolves once one of them is left out, and
+    # more than Lanczos's vector and the augmentations cover one at a time.
+    # A dual loop's fields, one step of inverse iteration from its sources,
+    # span them: as a warm start they seed the cluster, which then holds the
+    # face, and the bound is tight. Without them it is valid only.
+    rng = Xoshiro(915)
+    n, k = 60, 10
+    Qr = Matrix(qr(randn(rng, n, k)).Q)[:, 1:k]
+    λs = sort(1e-11 .* (1 .+ 4 .* rand(rng, k)))
+    q = Quadratic(n; D = Diagonal(ones(n)),
+                  lowRank = LowRank(Qr, Matrix(Diagonal(λs .- 1))))
+    A⁻¹ = Qr * Diagonal(1 ./ λs) * Qr' + (I - Qr * Qr')
+    fields = A⁻¹ * randn(rng, n, k + 2)
+    method = SplitLanczos()
+    seeded = definiteCheck(q; method, warmStart = fields)
+    split = seeded.details.split
+    @test split.start === :seeded && length(split.θ) >= k
+    @test split.γ > 0.5
+    # Short of λ_min by the products' allowance, 100ε‖A‖√k (1% of λ_min
+    # here), and Kato and Temple's ‖b₁‖²/γ.
+    allowance = 100 * eps() * normBound(q) * sqrt(length(split.θ))
+    @test 0 <= λs[1] - seeded.bracket[1] <= 2 * allowance + 1e-3 * λs[1]
+    @test seeded.bracket[2] ≈ λs[1] rtol = 1e-3
+    for warmStart in (nothing, fields[:, 1:1])
+        plain = definiteCheck(q; method, warmStart)
+        @test plain.bracket[1] <= λs[1]
+        @test plain.bracket[1] >= definiteCheck(
+            q; method = method.lanczos, warmStart).bracket[1]
+    end
+end
+
 @testset "the split's bound and correction against dense references" begin
     rng = Xoshiro(915)
     # _splitBound is the bottom of M = [diag(θ) Bᴴ; B γI], with ‖B‖² from

@@ -9,9 +9,9 @@
 
 The definite check by the split certificate (developer notes §7), from
 products with A alone. A cluster Q of k orthonormal directions at the bottom
-of the spectrum (Lanczos's eigenvector, from the warm start, such as the
-fields of the wall sources, and the directions that augment it, below)
-splits A in the basis [Q, Q⊥] as
+of the spectrum (Lanczos's eigenvector, from the warm start, with the warm
+start's own directions, such as the fields of the wall sources, and the
+directions that augment it, below) splits A in the basis [Q, Q⊥] as
 
     A = [E Bᴴ; B C],   E = QᴴAQ = diag(θ),   B = (I − QQᴴ)AQ,
 
@@ -29,14 +29,20 @@ residual of the bottom Ritz pair (Kato and Temple's bound, with the gap
 certified), tight relative to θ₁ where the cluster holds the bottom of the
 spectrum and b₁² ≪ θ₁γ: Lanczos's residual, at its tolerance, is far below
 what its own bracket needs (developer notes §7). E and BᴴB carry allowances
-for the
-products' rounding, `roundingUnits`·ε·‖A‖·√k each, so that ℓ is a lower bound
-to rounding, as Lanczos's own bracket is. A Ritz value within that allowance
-of zero or below it gives no positive bound, and the lifted run is not made
-(below it, A is indefinite). The lower end reported is the better of ℓ and
-the first Lanczos run's own (its confirming shift, or its structured counts
-where `signCounts` let them decide), with that run's `negativeCount` and
-`coreRank`.
+for the products' rounding, `roundingUnits`·ε·‖A‖·√k each, so that ℓ is a
+lower bound to rounding, as Lanczos's own bracket is. A Ritz value within
+that allowance of zero or below it gives no positive bound, and the lifted
+run is not made (below it, A is indefinite).
+
+With a warm start the cluster is first formed from Lanczos's eigenvector and
+the warm start's directions together: at a wall's face the bottom of the
+spectrum holds as many eigenvalues below Lanczos's resolution as the face's
+dimension, which a dual loop's fields span and augmentations would add one
+at a time. Where that bound is not tight the cluster of Lanczos's vector
+alone is tried as well; every bound is valid, and the best is kept. The
+lower end reported is the better of ℓ and the first Lanczos run's own (its
+confirming shift, or its structured counts where `signCounts` let them
+decide), with that run's `negativeCount` and `coreRank`.
 
 Options (ε = `eps(real(T))`):
 
@@ -46,9 +52,11 @@ Options (ε = `eps(real(T))`):
   θᵢ ≤ clusterRatio·max(θ₁, roundingUnits·ε·‖A‖); the others stay in C,
   where the lifted run sees them, since the bound would couple them to C's
   bottom.
-- `augmentations = 2`: where ℓ < (1 − tightness)·θ₁, the lifted run's
+- `augmentations = 8`: where ℓ < (1 − tightness)·θ₁, the lifted run's
   eigenvector, a direction near the bottom that the cluster does not cover,
-  joins the cluster and the bound is formed again, at most this many times.
+  joins the cluster and the bound is formed again, at most this many times
+  (a wall's face of eight eigenvalues, of which the fields held seven,
+  needed one more round than two allowed: developer notes §7).
 - `tightness = 0.01`: the share of θ₁ the bound may lose before a direction
   is added.
 - `roundingUnits = 100`: the allowance, in units of ε‖A‖ per direction, as
@@ -58,13 +66,14 @@ The result: λ = θ₁ and w = q₁, the bottom Ritz pair from the cluster's
 products (or the lifted run's vector and its Rayleigh quotient where that is
 lower), the bracket (ℓ, λ), the lifted run's status, and in `details` the
 split, `details.split`: Q and AQ on the device, θ, BᴴB and QᴴQ (k × k, with
-the allowance in BᴴB), γ, the allowance on E, and the augmentations made,
-from which [`certificates`](@ref) bounds the dual's correction by the split
-rather than by ℓ alone. Without a positive ‖A‖ it is the Lanczos check.
+the allowance in BᴴB), γ, the allowance on E, the augmentations made and
+the cluster's `start` (`:seeded` or `:lanczos`), from which
+[`certificates`](@ref) bounds the dual's correction by the split rather than
+by ℓ alone. Without a positive ‖A‖ it is the Lanczos check.
 """
 SplitLanczos(T::Type{<:Number} = Float64;
              lanczos = PreconditionedLanczos(T; signCounts = false),
-             clusterRatio = 1e4, augmentations = 2, tightness = 0.01,
+             clusterRatio = 1e4, augmentations = 8, tightness = 0.01,
              roundingUnits = 100)::SplitLanczos =
     SplitLanczos(lanczos, clusterRatio, augmentations, tightness,
                  roundingUnits)
@@ -79,14 +88,75 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
     # The cluster's first direction: Lanczos's eigenvector, from the warm
     # start. The bound is θ₁ − ‖b₁‖²/(γ − θ₁) to first order, so the residual
     # b₁ must be small against √(θ₁γ): a start's own vectors (perturbed
-    # eigenvectors, fields at a nearby point) are not, Lanczos's are.
+    # eigenvectors, fields at a nearby point) need not be, Lanczos's are.
     first = _definiteCheck(method.lanczos, q, warmStart, rng, workspace)
     products, iterations = first.products, first.iterations
     first.w === nothing && return first
-    Q = _orthonormalColumns(_copyAs(T, reshape(first.w, :, 1)))
-    Q === nothing && return first
-    rounds = 0
-    local AQ, θ, BB, G, δE, γ, ℓ, lifted, B
+    single = _orthonormalColumns(_copyAs(T, reshape(first.w, :, 1)))
+    single === nothing && return first
+    # The cluster seeded with the warm start's directions as well: on a dual
+    # loop's slot they are its fields, one step of inverse iteration on the
+    # bottom of the spectrum, whose face at the wall holds as many
+    # eigenvalues below Lanczos's resolution as the moment's rank, more than
+    # augmentations add one at a time. A direction that is not soft leaves
+    # by its Ritz value; one whose residual is not small weakens the bound,
+    # and the cluster of Lanczos's vector alone is tried then. Every round's
+    # bound is valid, and the best is kept.
+    seeded = warmStart === nothing ? nothing :
+             _orthonormalColumns(hcat(single, _copyAs(T, warmStart)))
+    starts = seeded === nothing || size(seeded, 2) == 1 ?
+             ((:lanczos, single),) : ((:seeded, seeded), (:lanczos, single))
+    split = nothing
+    for (start, Q) in starts
+        found = _splitRounds(method, q, Q, unit, normA, rng, workspace)
+        products += found.products
+        iterations += found.iterations
+        (split === nothing || found.ℓ > split.ℓ) &&
+            (split = merge(found, (; start)))
+        found.tight && break
+    end
+    (; Q, AQ, θ, BB, G, γ, δE, B, ℓ, lifted, rounds) = split
+    λ, w = θ[1], Q[:, 1]
+    residual = Float64(norm(B[:, 1]) / normA)
+    if lifted !== nothing && lifted.w !== nothing && lifted.λ < λ
+        # The lifted run's vector lies below the cluster's: its Rayleigh
+        # quotient for A, from a product, is the better upper end.
+        Aw = applyA(q, lifted.w)
+        products += 1
+        quotient = real(dot(lifted.w, Aw))
+        if quotient < λ
+            λ, w = quotient, lifted.w
+            residual = Float64(norm(Aw .- quotient .* w) / normA)
+        end
+    end
+    # The lower end is the better of the split's and the first run's own (its
+    # confirming shift, or its structured counts, where they decided).
+    status = lifted === nothing ? first.status : lifted.status
+    lower = max(min(ℓ, λ), RealT(first.bracket[1]))
+    factorizationError = max(first.factorizationError,
+                             lifted === nothing ? 0.0 :
+                                                  lifted.factorizationError)
+    details = (; Q, AQ, θ, BB, G, γ, δE, augmentations = rounds,
+               split.start)
+    return EigenResult(λ, vec(copy(w)), residual, status, iterations,
+                       products, first.negativeCount, factorizationError,
+                       first.coreRank, (lower, λ), (; split = details))
+end
+
+# The split's rounds from a cluster Q (`_definiteCheck` of `SplitLanczos`):
+# the Ritz pairs of A on Q, the cluster kept to the Ritz values within
+# `clusterRatio` of the bottom one, the allowances, the lifted run's γ and
+# the bound ℓ; while ℓ loses more than `tightness` of θ₁, the lifted run's
+# eigenvector joins the cluster, `augmentations` times at most. Returns the
+# last round's split, its lifted run, the rounds, whether the bound is
+# tight (or no positive bound exists: θ₁ within the allowance), and the
+# products and iterations spent.
+function _splitRounds(method::SplitLanczos, q::Quadratic{T}, Q::AbstractMatrix,
+                      unit::Real, normA::Real, rng,
+                      workspace::Workspace)::NamedTuple where {T}
+    RealT = real(T)
+    products, iterations, rounds = 0, 0, 0
+    local AQ, θ, BB, G, δE, γ, ℓ, lifted, B, tight
     while true
         AQ = applyA(q, Q)
         products += size(Q, 2)
@@ -108,7 +178,7 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
         if θ[1] <= δE
             # A Ritz value within the allowance: no positive bound, and the
             # lifted run is not made; below it, A is indefinite.
-            lifted, γ, ℓ = nothing, RealT(-Inf), RealT(-Inf)
+            lifted, γ, ℓ, tight = nothing, RealT(-Inf), RealT(-Inf), true
             break
         end
         # The lift τQQᴴ, τ = ‖A‖, as √(τ/c)Q with the core cI, c the largest
@@ -129,7 +199,7 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
         iterations += lifted.iterations
         γ = RealT(lifted.bracket[1])
         ℓ = _splitBound(θ .- δE, G, BB, γ)
-        tight = θ[1] <= δE || ℓ >= (1 - RealT(method.tightness)) * θ[1]
+        tight = ℓ >= (1 - RealT(method.tightness)) * θ[1]
         (tight || rounds >= method.augmentations || lifted.w === nothing) &&
             break
         # A direction near the bottom that the cluster does not cover.
@@ -138,30 +208,8 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
         widened === nothing && break
         Q = widened
     end
-    λ, w = θ[1], Q[:, 1]
-    residual = Float64(norm(B[:, 1]) / normA)
-    if lifted !== nothing && lifted.w !== nothing && lifted.λ < λ
-        # The lifted run's vector lies below the cluster's: its Rayleigh
-        # quotient for A, from a product, is the better upper end.
-        Aw = applyA(q, lifted.w)
-        products += 1
-        quotient = real(dot(lifted.w, Aw))
-        if quotient < λ
-            λ, w = quotient, lifted.w
-            residual = Float64(norm(Aw .- quotient .* w) / normA)
-        end
-    end
-    # The lower end is the better of the split's and the first run's own (its
-    # confirming shift, or its structured counts, where they decided).
-    status = lifted === nothing ? first.status : lifted.status
-    lower = max(min(ℓ, λ), RealT(first.bracket[1]))
-    factorizationError = max(first.factorizationError,
-                             lifted === nothing ? 0.0 :
-                                                  lifted.factorizationError)
-    split = (; Q, AQ, θ, BB, G, γ, δE, augmentations = rounds)
-    return EigenResult(λ, vec(copy(w)), residual, status, iterations,
-                       products, first.negativeCount, factorizationError,
-                       first.coreRank, (lower, λ), (; split))
+    return (; Q, AQ, θ, BB, G, γ, δE, B, ℓ, lifted, rounds, tight, products,
+            iterations)
 end
 
 # The largest ℓ < γ with E − ℓG − BB/(γ − ℓ) ⪰ 0 for E = diag(θ) (developer
