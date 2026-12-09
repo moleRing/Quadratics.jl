@@ -64,12 +64,16 @@ Options (ε = `eps(real(T))`):
 
 The result: λ = θ₁ and w = q₁, the bottom Ritz pair from the cluster's
 products (or the lifted run's vector and its Rayleigh quotient where that is
-lower), the bracket (ℓ, λ), the lifted run's status, and in `details` the
-split, `details.split`: Q and AQ on the device, θ, BᴴB and QᴴQ (k × k, with
-the allowance in BᴴB), γ, the allowance on E, the augmentations made and
-the cluster's `start` (`:seeded` or `:lanczos`), from which
+lower), the bracket (ℓ, λ) with ℓ never below the Lanczos run's own lower
+end, the lifted run's status, and in `details` the split, `details.split`:
+Q and AQ on the device, θ, BᴴB and QᴴQ (k × k, with the allowance in BᴴB),
+γ, the allowance on E, the augmentations made and the cluster's `start`
+(`:seeded` or `:lanczos`), from which
 [`certificates`](@ref) bounds the dual's correction by the split rather than
-by ℓ alone. Without a positive ‖A‖ it is the Lanczos check.
+by ℓ alone. Where the Lanczos run's lower end lies above θ₁ (its structured
+counts certified a sign below the products' resolution, of which θ₁ is
+rounding), its estimate, vector and upper end are the result's. Without a
+positive ‖A‖ it is the Lanczos check.
 """
 SplitLanczos(T::Type{<:Number} = Float64;
              lanczos = PreconditionedLanczos(T; signCounts = false),
@@ -133,6 +137,17 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
     # confirming shift, or its structured counts, where they decided).
     status = lifted === nothing ? first.status : lifted.status
     lower = max(min(ℓ, λ), RealT(first.bracket[1]))
+    upper = λ
+    # Below the products' resolution (a subset-sum corner, whose sign only
+    # the first run's counts decide) the cluster's Ritz values are rounding,
+    # and the smallest can fall below a lower end that the counts certified:
+    # the first run's ends and estimate then stand, as Lanczos's own do
+    # against its counts (`_lanczosSign`).
+    if λ < lower
+        upper = max(lower, RealT(first.bracket[2]))
+        λ, w = clamp(RealT(first.λ), lower, upper), first.w
+        residual = first.residual
+    end
     factorizationError = max(first.factorizationError,
                              lifted === nothing ? 0.0 :
                                                   lifted.factorizationError)
@@ -140,7 +155,7 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
                split.start)
     return EigenResult(λ, vec(copy(w)), residual, status, iterations,
                        products, first.negativeCount, factorizationError,
-                       first.coreRank, (lower, λ), (; split = details))
+                       first.coreRank, (lower, upper), (; split = details))
 end
 
 # The split's rounds from a cluster Q (`_definiteCheck` of `SplitLanczos`):

@@ -975,6 +975,34 @@ end
     end
 end
 
+@testset "the split certificate below the products' resolution: the \
+          counts' bracket stands" begin
+    # The corner of "preconditioned Lanczos: the sign by structured counts":
+    # λ_min = 4·10⁻¹⁹ under ‖A‖ ≈ 10¹⁴, where a product's rounding is ten
+    # orders above λ_min. The cluster's Ritz values are that rounding, and
+    # from a warm start the smallest falls below the lower end that the
+    # Lanczos run's counts certified, of either sign: the result is then the
+    # Lanczos run's, whose bracket holds λ_min, and never one inverted.
+    rng = Xoshiro(916)
+    n = 12
+    s = collect(1.0:n) .* 2.0^20
+    q = Quadratic(n; D = fill(4e-19, n), lowRank = LowRank(s, 0.0))
+    λexact = Float64(exactEigen(q)[1][1])
+    method = SplitLanczos(;
+                          lanczos = PreconditionedLanczos(; signCounts = true))
+    window = method.lanczos.singularTolerance * 4e-19
+    fellBack = 0
+    for trial in 1:6
+        result = definiteCheck(q; method, warmStart = randn(rng, n, 3),
+                               rng = Xoshiro(trial))
+        lower, upper = result.bracket
+        @test window <= lower <= λexact <= upper
+        @test lower <= result.λ <= upper
+        fellBack += result.details.split.θ[1] < lower
+    end
+    @test fellBack > 0
+end
+
 @testset "the split's bound and correction against dense references" begin
     rng = Xoshiro(915)
     # _splitBound is the bottom of M = [diag(θ) Bᴴ; B γI], with ‖B‖² from
