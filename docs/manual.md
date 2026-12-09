@@ -313,6 +313,9 @@ The methods are objects whose fields are the tolerances, with defaults scaled to
 - `DirectSolve(T; smallDiagonal, coreTolerance, singularTolerance, refinementSteps, statusCounts, pointwise)`: through the structure, with the eigenvalue counts that give the status (developer notes §6). The default.
 - `ConjugateGradient(T; tolerance, maxIterations, curvatureTolerance, preconditioner, pointwise, stiffness, coreTolerance)`: products only, preconditioned by $\lvert\mathbf{D}\rvert$ by default. The factored columns whose share of $\mathbf{A}$, $\lvert\Lambda_{i}\rvert\lVert\mathbf{u}_{i}\rVert^{2}$ in the compression of the direct methods, is at least `stiffness` $=1/\sqrt{\varepsilon}$ times $d_{\max}$ are deflated: the solution along them comes from a small exact system, the iteration runs across them, and `solve(q)` keeps their offsets factored (developer notes §7). `stiffness = Inf` turns this off.
 
+`deflation` (a vector or an $n\times k$ matrix, keyword of `solve` and `solve!`) names directions for conjugate gradients to deflate besides the stiff columns: the bottom of $\mathbf{A}$'s spectrum, which they otherwise resolve by rounding, such as the fields of the wall sources at a nearby point.
+The solve takes the Ritz vectors of $\mathbf{A}$ in their span ($k$ products), keeps those whose curvature it resolves, and ends at once with `:negativeCurvature` on one of negative curvature; it converges to the same solution in fewer iterations (developer notes §7). The direct method ignores it.
+
 With rule parts `DirectSolve` takes three more options, `ruleTolerance`, `ruleIterations` and `ruleRefinementSteps`, for the rules without a factorization (§7.3).
 
 ```julia
@@ -326,6 +329,9 @@ cg = Quad.solve(L0; method = Quad.ConjugateGradient())
 cg.x ≈ result.x, cg.iterations                # (true, 2): rank r takes r + 1
 fields = Quad.solve(L0, [1.0 0.0; 0.0 1.0; 0.0 0.0])
 size(fields.x)                                # A⁻¹W: (3, 2)
+deflated = Quad.solve(L0, [1.0 0.0; 0.0 1.0; 0.0 0.0];
+                      method = Quad.ConjugateGradient(), deflation = cg.x)
+deflated.x ≈ fields.x                         # true
 ```
 
 ### 3.2 Reading a `SolveResult`: the statuses
@@ -363,6 +369,7 @@ It returns an `EigenResult`: `λ`, `w` (a unit eigenvector), `residual` ($\lVert
 
 - `DirectEigen(T; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default.
 - `PreconditionedLanczos(T; blockSize, tolerance, krylovDimension, maxIterations, innerTolerance, preconditioner, smallDiagonal, pointwise, signCounts, singularTolerance)`: products only, with a congruence built from the structure and a confirming run that certifies nothing lies below; `warmStart` (a vector or a block) starts it (developer notes §7). Where its certified bracket meets the window $\pm\mathtt{singularTolerance}\cdot d_{\max}$, which products cannot resolve when $d_{\max}\ll\lVert\mathbf{A}\rVert$, the direct method's structured counts decide the sign (`signCounts = true`), as `InertiaCount` would, and set `negativeCount` and `coreRank`.
+- `SplitLanczos(T; lanczos, clusterRatio, augmentations, tightness, roundingUnits)`: products only, with a lower end tight relative to $\lambda_{\min}$, where Lanczos's is resolved only relative to $\lVert\mathbf{A}\rVert$: a cluster of directions at the bottom (Lanczos's eigenvector from `warmStart`, and the directions it misses) is lifted out of the way, a Lanczos run on the lifted operator bounds the rest of the spectrum below by $\gamma$, and $\lambda_{\min}\geq\ell\approx\theta_{1} - \lVert\mathbf{b}_{1}\rVert^{2}/(\gamma - \theta_{1})$ (developer notes §7). At about twice Lanczos's products it certifies $\lambda_{\min}$ to a few hundred $\varepsilon\lVert\mathbf{A}\rVert$; its `details.split` carries the split, which `certificates` uses for the dual's correction (§6.3).
 - `InertiaCount(T; singularTolerance, smallDiagonal, coreTolerance, pointwise)`: one or two counts around zero, the status `:definite`, `:singular` or `:notConcave`, and no eigenpair (`λ` and `w` are `nothing`); much cheaper when no wall direction is needed.
 - `TwoPathDavidson(T; …)`: for quadratics with rule parts, from the rules' products and preconditioners (§7.3).
 - `ShiftInvertDavidson(T; …)`: Davidson on full vectors whose directions solve with $\mathbf{A} - \sigma$ through the direct methods' elimination, inexactly (MINRES on a rule block) or exactly (with a rule's factorization, or without rule parts, when its counts close a certified bracket); for quadratics with rule parts above all (§7.3).
@@ -372,6 +379,8 @@ check = Quad.definiteCheck(L0)
 check.λ > 0, check.bracket[1] > 0             # (true, true): certified ≻ 0
 lanczos = Quad.definiteCheck(L0; method = Quad.PreconditionedLanczos())
 lanczos.λ ≈ check.λ                           # true
+split = Quad.definiteCheck(L0; method = Quad.SplitLanczos())
+split.λ ≈ check.λ, split.bracket[1] > 0       # (true, true)
 indefinite = Quad.weightedSum([1.0, 1.0], [objective,
                               Quad.Quadratic(3; D = [-30.0, 20.0, 20.0])])
 Quad.definiteCheck(indefinite).λ < 0          # true: not concave
@@ -380,7 +389,7 @@ counts.status, counts.λ                       # (:notConcave, nothing)
 ```
 
 - **!** Without a diagonal (or with one that is identically zero) and without couplings, $\mathbf{A} = \mathbf{U}\mathbf{C}\mathbf{U}^{\dagger}$ alone, `DirectEigen` reads the nonzero eigenvalues off a small eigenproblem of the order of the columns instead of bisecting: they round at $\varepsilon\lVert\mathbf{A}\rVert$, so its `bracket` is `λ` $\mp 100\varepsilon\lVert\mathbf{A}\rVert$ (of zero width only for $\lambda_{\min} = 0$ exactly), and a small eigenvalue beside a large one of the other sign may be unresolved in value. Its `negativeCount` is exact all the same when the columns are independent: by Sylvester's law $\mathbf{A}$ then has the core's inertia (developer notes §6).
-- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better, so that where the counts ran it can lie outside the bracket they certify (developer notes §7); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
+- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better, so that where the counts ran it can lie outside the bracket they certify (developer notes §7); `SplitLanczos` certifies its split's $\ell$, and its `λ` is the cluster's Rayleigh quotient, rounded at $\varepsilon\lVert\mathbf{A}\rVert$; `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
 
 ### 3.4 Choosing a method
 
@@ -390,6 +399,7 @@ counts.status, counts.λ                       # (:notConcave, nothing)
 | $\mathbf{x}_{\circledast}$, products only | `ConjugateGradient` | `applyA!` | nothing about definiteness |
 | $\lambda_{\min}$ and the wall direction | `DirectEigen` (default) | the structure | $\lambda_{\min}$ in its bracket |
 | $\lambda_{\min}$, products only | `PreconditionedLanczos` | `applyA!` | no eigenvalue below its confirming shift |
+| $\lambda_{\min}$ near the wall, products only | `SplitLanczos` | `applyA!` | $\lambda_{\min}\geq\ell$, tight relative to it |
 | definite or not, cheaply | `InertiaCount` | the structure | the sign, by counts |
 | $\lambda_{\min}$ with rules known by products | `TwoPathDavidson` | rule products | a negative eigenvalue, never definiteness |
 | $\lambda_{\min}$ with rules that factor, in few factorizations | `ShiftInvertDavidson` | rule products and factorizations | $\lambda_{\min}$ in its bracket, by a closing count |
@@ -642,7 +652,8 @@ An operation on a slot that has not reached the stage it needs throws `StaleEval
 Its `warmStart` starts the iterative methods (the direct ones take none).
 By default (`:auto`) the Davidson methods of §7 start from the slot's last wall direction, found at its earlier multipliers and kept by `setMultipliers!` for this: in a dual loop the bottom of the spectrum moves little from one point to the next (developer notes §11, "A start from the previous point").
 When the method starts from that one vector (`blockSize = 1`), the start gains `startPerturbation` (0.05) of its norm along a random direction, so that it reaches every eigenvector.
-`PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot.
+`PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot, and `SplitLanczos` from that and the slot's last wall direction.
+`solve!(L, k; deflation)` and `solve!(Z, L, k, G; deflation)` pass directions to deflate to the iterative solves (§3.1), the fields at the last point, say.
 `warmStart = nothing` starts any method from its own start, and a vector or a block with $n$ rows on the quadratic's device starts it there, as in `definiteCheck` (§3.3).
 A solved slot gives:
 
@@ -697,7 +708,7 @@ Quad.evaluate(Quad.quadratic(L, 2), y) -
     Quad.evaluate(Quad.quadratic(L, 1), y) ≈ Quad.evaluate(Qd, y)   # true
 ```
 
-- **!** The bound is `dual`, not `rawDual`. For any computed point $\tilde{\mathbf{x}}$, $\mathtt{D}(\boldsymbol{\lambda}) = q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}}) + \mathbf{r}^{\dagger}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{r}$ with $\mathbf{r} = \mathbf{b}_{\boldsymbol{\lambda}} - \mathbf{A}_{\boldsymbol{\lambda}}\tilde{\mathbf{x}}$, so the raw dual lies *below* the dual function, by an amount second order in the solve's residual but divided by $\lambda_{\min}$: near the wall an iterative solve with a normwise residual near $\varepsilon$ can leave it far below (developer notes §1, "Rounding and residuals"). `dual` adds $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$, with $\lambda_{\text{lower}}$ the lower end of the last definite check's bracket, and an allowance for rounding (`dualRounding`), and is `Inf` until a check bounds $\lambda_{\min}$ below. A dual program minimizes `rawDual` (or `penalizedDual`, built from it) and reports `dual`.
+- **!** The bound is `dual`, not `rawDual`. For any computed point $\tilde{\mathbf{x}}$, $\mathtt{D}(\boldsymbol{\lambda}) = q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}}) + \mathbf{r}^{\dagger}\mathbf{A}_{\boldsymbol{\lambda}}^{-1}\mathbf{r}$ with $\mathbf{r} = \mathbf{b}_{\boldsymbol{\lambda}} - \mathbf{A}_{\boldsymbol{\lambda}}\tilde{\mathbf{x}}$, so the raw dual lies *below* the dual function, by an amount second order in the solve's residual but divided by $\lambda_{\min}$: near the wall an iterative solve with a normwise residual near $\varepsilon$ can leave it far below (developer notes §1, "Rounding and residuals"). `dual` adds $\lVert\mathbf{r}\rVert^{2}/\lambda_{\text{lower}}$, with $\lambda_{\text{lower}}$ the lower end of the last definite check's bracket (after `SplitLanczos`, the smaller of that and the split's bound of $\mathbf{r}^{\dagger}\mathbf{A}^{-1}\mathbf{r}$), and an allowance for rounding (`dualRounding`), and is `Inf` until a check bounds $\lambda_{\min}$ below. A dual program minimizes `rawDual` (or `penalizedDual`, built from it) and reports `dual`.
 - **!** $\mathtt{D}(\boldsymbol{\lambda})$ is a bound on the primal only where $\mathbf{A}_{\boldsymbol{\lambda}}\succ 0$ and the inequality multipliers are nonnegative; read `certified`, which also needs valid representatives and folds (nothing checks those).
 - **!** `setMultipliers!` takes every multiplier of the layout ($M + M_{\nu}$ of them, $2F$ with one instance and one store per family), and an inactive one must be zero: a store's $\nu_{f,j}$ before its first fold, the $\lambda_{f,i}$ of an instance not yet written.
 - **!** The gradient and Hessian are those of the *penalized* dual $\breve{\mathtt{D}} = \mathtt{D} + \mathbf{R}$, with zero rows for inactive multipliers; at $K = 0$ wall sources they are $\mathtt{D}$'s.
@@ -1177,7 +1188,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `weightedSum`, `weightedSum!`, `scale`, `scale!` | §2.6 |
 | `adapt` | §2.7 |
 | `solve`, `SolveResult`, `SolveMethod`, `DirectSolve`, `ConjugateGradient` | §3.1, §3.2 |
-| `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `InertiaCount` | §3.3 |
+| `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `SplitLanczos`, `InertiaCount` | §3.3 |
 | `LinearAlgebraBackend`, `FaerBackend`, `LapackBackend`, `DeviceBackend`, `JuliaBackend`, `linearAlgebraBackend`, `setCPUBackend!`, `cpuBackend`, `multiply`, `multiply!`, `innerProduct`, `solveLU`, `factorLU`, `LUFactorization`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianInertia`, `Double64` | §3.5 |
 | `BlockLayout`, `blockCount`, `blockRange`, `blockView` | §4.1 |
 | `PointwiseCoupling`, `PointwiseStructure`, `PointwiseFactorization` | §4.2 |

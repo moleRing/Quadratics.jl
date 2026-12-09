@@ -31,8 +31,12 @@ spectrum and b₁² ≪ θ₁γ: Lanczos's residual, at its tolerance, is far be
 what its own bracket needs (developer notes §7). E and BᴴB carry allowances
 for the
 products' rounding, `roundingUnits`·ε·‖A‖·√k each, so that ℓ is a lower bound
-to rounding, as Lanczos's own bracket is. A Ritz value below −that
-allowance proves A indefinite, and the lifted run is skipped.
+to rounding, as Lanczos's own bracket is. A Ritz value within that allowance
+of zero or below it gives no positive bound, and the lifted run is not made
+(below it, A is indefinite). The lower end reported is the better of ℓ and
+the first Lanczos run's own (its confirming shift, or its structured counts
+where `signCounts` let them decide), with that run's `negativeCount` and
+`coreRank`.
 
 Options (ε = `eps(real(T))`):
 
@@ -101,8 +105,9 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
         δB = 2 * δE
         BB += (2 * sqrt(max(_largestEigenvalue(BB), zero(RealT))) * δB +
                δB^2) * I
-        if θ[1] < -δE
-            # A Ritz value certified negative: A is indefinite.
+        if θ[1] <= δE
+            # A Ritz value within the allowance: no positive bound, and the
+            # lifted run is not made; below it, A is indefinite.
             lifted, γ, ℓ = nothing, RealT(-Inf), RealT(-Inf)
             break
         end
@@ -146,12 +151,17 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
             residual = Float64(norm(Aw .- quotient .* w) / normA)
         end
     end
-    status = lifted === nothing ? :converged : lifted.status
+    # The lower end is the better of the split's and the first run's own (its
+    # confirming shift, or its structured counts, where they decided).
+    status = lifted === nothing ? first.status : lifted.status
+    lower = max(min(ℓ, λ), RealT(first.bracket[1]))
+    factorizationError = max(first.factorizationError,
+                             lifted === nothing ? 0.0 :
+                                                  lifted.factorizationError)
     split = (; Q, AQ, θ, BB, G, γ, δE, augmentations = rounds)
     return EigenResult(λ, vec(copy(w)), residual, status, iterations,
-                       products, nothing,
-                       lifted === nothing ? 0.0 : lifted.factorizationError,
-                       nothing, (min(ℓ, λ), λ), (; split))
+                       products, first.negativeCount, factorizationError,
+                       first.coreRank, (lower, λ), (; split))
 end
 
 # The largest ℓ < γ with E − ℓG − BB/(γ − ℓ) ⪰ 0 for E = diag(θ) (developer

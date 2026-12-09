@@ -889,6 +889,10 @@ end
             @test λmin - lower <= 300 * ε(T) * normA + 1e-3 * θ
             @test upper >= λmin - 100 * ε(T) * normA
             @test result.λ == upper
+            # Never below the lower end of its own Lanczos run (the same
+            # start and random draws as this one).
+            @test lower >= definiteCheck(q; method = method.lanczos,
+                                         warmStart).bracket[1]
             @test norm(result.w) ≈ 1 rtol = 100 * ε(T)
             # The upper end is a Rayleigh quotient from products, rounded
             # at ε‖A‖ as Lanczos's is.
@@ -905,10 +909,12 @@ end
             @test plain.bracket[1] < 0 < definiteCheck(q; method).bracket[1]
         end
     end
-    # A Ritz value below the allowance proves A indefinite: no split.
+    # A Ritz value below the allowance proves A indefinite: no split, and
+    # the bracket is the Lanczos run's.
     q, (values, vectors) = wallQuadratic(rng, T, n, r, -1e-6)
     result = definiteCheck(B.to(q); method)
-    @test result.bracket[2] < 0 && result.bracket[1] == -Inf
+    @test result.bracket[1] <= result.bracket[2] < 0
+    @test result.details.split.γ == -Inf
     @test result.λ ≈ values[1] rtol = 1e-6
     # Products cannot resolve λ_min below the allowance: nothing certified.
     q, (values, vectors) = wallQuadratic(rng, T, n, r, 0.0)
