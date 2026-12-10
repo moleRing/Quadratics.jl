@@ -771,6 +771,66 @@ end
     end
 end
 
+# A wall's face: diagonal entries δ and 1.3δ on two coordinates that the
+# factored part does not touch, beside entries on [0.5, 2], and the bottom
+# eigenvalue of the coupled block lowered to δ/2 along its eigenvector v (in
+# BigFloat). Returns q and the near-null basis [e₁ e₂ v].
+function faceQuadratic(rng, T, n, r, δ)
+    RealT = real(T)
+    d = RealT.(0.5 .+ 1.5 .* rand(rng, n))
+    d[1:2] .= RealT.(δ .* [1.0, 1.3])
+    U = rnd(rng, T, n, r) ./ RealT(sqrt(n))
+    U[1:2, :] .= 0
+    values, vectors = exactEigen(Quadratic{T}(
+        n; D = Diagonal(d), lowRank = LowRank(U, Matrix{RealT}(I, r, r))))
+    # The coupled block's bottom eigenpair is the third: e₁ and e₂ are the
+    # first two.
+    v = T.(vectors[:, 3])
+    v[1:2] .= 0
+    core = Matrix(Diagonal(vcat(ones(RealT, r),
+                                -RealT(values[3] - big(δ) / 2))))
+    q = Quadratic{T}(n; D = Diagonal(d), lowRank = LowRank(hcat(U, v), core))
+    return q, hcat(Matrix{T}(I, n, 2), v)
+end
+
+@testset "deflated conjugate gradients: a preconditioner that is large on \
+          the deflated space: $(B.name), $T" for B in BACKENDS,
+                                                 T in precisionTypes(B)
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    # |D|⁻¹ is 1/δ on the two coordinates of the face, which the space
+    # deflates, and the right-hand sides lie in its image but for parts of
+    # 10⁻⁵ to 10⁻⁷: the coarse solve leaves the rest with a part along the
+    # space at the rounding of the coarse matrix, ε‖A‖/δ of what it removed.
+    # The recurrence's inner products once took that part times 1/δ for
+    # most of eᴴM⁻¹e, a first step far too long (in Float64 35 to 1000
+    # iterations, the limit, on twelve such quadratics, against 15 to 21
+    # without the preconditioner); from the projected M⁻¹e they are the
+    # line search's, and the preconditioner helps as it should (5 to 8).
+    n, r, δ = 24, 3, 1e-8
+    for seed in (1, 5, 8, 10)
+        rng = Xoshiro(seed)
+        q, basis = faceQuadratic(rng, T, n, r, δ)
+        A = exactSystem(q)[1]
+        space = B.to(basis * rnd(rng, T, 3, 3))
+        G = reduce(hcat, [basis * ones(T, 3) .+ T(η) .* rnd(rng, T, n)
+                          for η in (1e-5, 1e-6, 1e-7)])
+        q = B.to(q)
+        results = map((:diagonal, :none)) do preconditioner
+            method = ConjugateGradient(T; preconditioner)
+            result = solve(q, B.to(G); method, deflation = space)
+            @test result.status === :converged
+            @test result.residual <= 10 * method.tolerance
+            # Products resolve A's action along the space to ε‖A‖, a
+            # relative error of ε‖A‖/(δ/2) in the solution.
+            @test relativeError(result.x, A \ big.(G)) <=
+                  20 * ε(T) * normBound(q) / δ + 1e3 * ε(T)
+            @test B.name == "CPU" || result.x isa JLArray
+            result
+        end
+        @test results[1].iterations <= results[2].iterations
+    end
+end
+
 @testset "conjugate gradients: a curvature's sign, resolved or not \
           ($(B.name))" for B in REAL_BACKENDS
     # A = diag(1, −1): the first direction is |D|⁻¹b.
@@ -1380,6 +1440,41 @@ end
     @test Quadratics._carriedBound(
         Quadratics._spaceModel(S, A * S, unit), 2, 5 * unit, opnorm(A)) ===
           nothing
+    # A stiff direction in the working space, as a warm start brings one:
+    # its residual is 10⁹ times the soft Ritz vectors', and the factor holds
+    # every column's couplings to that column's own rounding. (From the
+    # Gram of R itself the soft columns were lost, to ε of the stiff one's
+    # square, and the bound's validity with them: a refreshed carry's lower
+    # end stood above λ_min on subset-sum corners.)
+    stiffValues = vcat([0.2, 0.21, 0.22], range(1, 2; length = n - 4), 1e8)
+    Astiff = Symmetric(vectors * Diagonal(stiffValues) * vectors')
+    X = orthonormal(hcat(vectors[:, 1:3] .+ 1e-3 .* randn(rng, n, 3),
+                         vectors[:, n] .+ 0.3 .* randn(rng, n)))
+    S = X * eigen(Symmetric(X' * Astiff * X)).vectors
+    stiffModel = Quadratics._spaceModel(S, Astiff * S, 0.0)
+    R = Astiff * S - S * stiffModel.H
+    ρ = [norm(R[:, j]) for j in 1:4]
+    @test ρ[4] > 1e9 * maximum(ρ[1:3])
+    @test (stiffModel.L' * stiffModel.L) ./ (ρ * ρ') ≈
+          (R' * R) ./ (ρ * ρ') atol = 1e-12
+    # The bound for the three soft Ritz vectors as the cluster: the bottom
+    # of the carry's matrix from the exact blocks (in BigFloat), a lower
+    # bound of λ_min, and nearly all of it.
+    softComplement = nullspace(Matrix(S[:, 1:3]'))
+    γstiff = eigmin(Symmetric(softComplement' * Astiff * softComplement)) *
+             (1 - 1e-6)
+    stiffBound = Quadratics._carriedBound(stiffModel, 3, γstiff,
+                                          opnorm(Astiff))
+    Ab, Sb = big.(Matrix(Astiff)), big.(S)
+    Hb = Sb' * Ab * Sb
+    Hb = (Hb + Hb') / 2
+    Lb = Matrix(qr(Ab * Sb - Sb * Hb).R)
+    cornerb = big(γstiff) * I + Lb[:, 4:4] * Lb[:, 4:4]' ./
+                                (Hb[4, 4] - big(γstiff))
+    exactBottom = hermitianEigen(JuliaBackend(),
+                                 [Hb Lb'; Lb cornerb])[1][1]
+    @test stiffBound.ℓ ≈ Float64(exactBottom) rtol = 1e-6
+    @test 0.99 * eigmin(Astiff) <= stiffBound.ℓ <= eigmin(Astiff)
 end
 
 
@@ -1735,6 +1830,56 @@ end
     atWall = Quadratic(n; D = d, lowRank = LowRank(s, 0.0))
     bracket, negativeCount, _ = sign(atWall, (window / 2, window / 4))
     @test bracket == (-window, window) && negativeCount == 0
+end
+
+# A zero diagonal entry under a factored part that is not small there, at
+# the wall: d₁ = 0 beside entries on [0.05, 1], a positive semidefinite
+# factored part of rank r, and the bottom eigenvalue of their sum lowered to
+# δ along its eigenvector (in BigFloat). Returns q and the exact eigenvalues
+# of its operator, ascending.
+function flooredQuadratic(rng, T, n, r, δ)
+    RealT = real(T)
+    d = RealT.(vcat(0, range(0.05, 1; length = n - 1)))
+    U = rnd(rng, T, n, r) ./ RealT(sqrt(n))
+    values, vectors = exactEigen(Quadratic{T}(
+        n; D = Diagonal(d), lowRank = LowRank(U, Matrix{RealT}(I, r, r))))
+    core = Matrix(Diagonal(vcat(ones(RealT, r),
+                                -RealT(values[1] - big(δ)))))
+    q = Quadratic{T}(n; D = Diagonal(d),
+                     lowRank = LowRank(hcat(U, T.(vectors[:, 1])), core))
+    return q, exactEigen(q)[1]
+end
+
+@testset "preconditioned Lanczos: a diagonal entry at the congruence's \
+          floor: $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    # M_σ holds its floor on the zero entry's coordinate, N_σ an entry of
+    # 1/smallDiagonal times the factored part's there, and the runs' Ritz
+    # values round at ε‖N‖, in Float64 above the margin of the confirming
+    # run at a tolerance of 10⁻¹³. Its shift then stood above λ_min (on
+    # these two seeds by 7·10⁻¹³ for λ_min = 10⁻⁹: a bracket with its ends
+    # in the wrong order, which the split took for its own). The lower end
+    # carries the congruence's rounding, so Lanczos's bracket holds λ_min,
+    # loosely; the split's bound, from products with A alone, stays tight.
+    n, r, δ = 32, 3, 1e-9
+    lanczos = PreconditionedLanczos(T; tolerance = 1e-13, signCounts = false)
+    for seed in (7, 8)
+        q, values = flooredQuadratic(Xoshiro(seed), T, n, r, δ)
+        q = B.to(q)
+        λmin, normA = values[1], normBound(q)
+        rounding = 100 * ε(T) * normA
+        plain = definiteCheck(q; method = lanczos)
+        lower, upper = plain.bracket
+        @test lower <= λmin <= upper + rounding
+        @test plain.λ == upper
+        @test rayleigh(q, plain.w) ≈ upper atol = rounding
+        for method in (SplitLanczos(T; lanczos), SplitLanczos(T))
+            result = definiteCheck(q; method)
+            lower, upper = result.bracket
+            @test 0 < lower <= λmin <= upper + rounding
+            @test λmin - lower <= 3 * rounding + 1e-3 * δ
+        end
+    end
 end
 
 @testset "method objects" begin

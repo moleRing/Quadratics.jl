@@ -78,6 +78,33 @@ function _ruleNorms(q::Quadratic{T})::Vector{real(T)} where {T}
                  for term in q.rules]
 end
 
+# Whether `_rulesNormBound(q)` is a bound (`hasNormBound`): every rule
+# term's norm is its rule's bound (`_ruleBounded`), and so is the norm of
+# every port that carries a coupling.
+function _rulesBounded(q::Quadratic)::Bool
+    all(term -> _ruleBounded(term.rule, term.ϑ), q.rules) || return false
+    return all(group -> portNormBound(q.rules[group[2][1]].rule,
+                                      group[2][2]) !== nothing,
+               _portCouplingGroups(q))
+end
+
+# Whether `ruleNormBound(rule, ϑ)` is a bound, by the method that applies:
+# the generic one estimates; the built-in kinds' bound where the rule gives
+# ‖R₀‖ (or its weight is zero) or every port's norm, at a parameter of their
+# kind; a rule's own is a bound by the interface's contract.
+function _ruleBounded(rule::RulePart, ϑ)::Bool
+    method = which(ruleNormBound, Tuple{typeof(rule), typeof(ϑ)})
+    method === which(ruleNormBound, Tuple{RulePart, Any}) && return false
+    method === which(ruleNormBound, Tuple{OperatorRule, Any}) &&
+        return ϑ isa DiagonalParameter &&
+               (iszero(ϑ.weight) || operatorNormBound(rule) !== nothing)
+    method === which(ruleNormBound, Tuple{PortRule, Any}) &&
+        return ϑ isa PortParameter &&
+               all(j -> portNormBound(rule, j) !== nothing,
+                   2:portCount(rule))
+    return true
+end
+
 # Q[2:end, 2:end] −= R_q, densely (homogeneousMatrix: tests and small
 # examples): each term by products with the identity of its block, each port
 # coupling by the rows of the dense port it selects.

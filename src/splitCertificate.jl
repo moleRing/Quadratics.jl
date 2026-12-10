@@ -96,10 +96,11 @@ the result of a check whose split certified an operator A′ (or its
 A − A′ ⪰ −`moved`·I for the quadratic checked now, the rounding of both
 assemblies included: ‖A − A′‖₂ is such a bound, and for a change with a
 structure, such as a Lagrangian's `directionQuadratic!`, the lower end of
-its [`spectrumBounds`](@ref), negated, is a sharp one. On Q₀'s complement
-A is then at least γ′ = γ − `moved` (Weyl). With S a working space of
-orthonormal columns that holds Q₀, N its part outside Q₀, and the products
-AS, A splits in the basis [S, S⊥] as
+its [`spectrumBounds`](@ref), negated, is a sharp one (where the change
+[`hasNormBound`](@ref): a rule's norm estimated from products bounds
+nothing). On Q₀'s complement A is then at least γ′ = γ − `moved` (Weyl).
+With S a working space of orthonormal columns that holds Q₀, N its part
+outside Q₀, and the products AS, A splits in the basis [S, S⊥] as
 
     A = [H Rᴴ; R C],   H = SᴴAS,   R = (I − SSᴴ)AS,
 
@@ -218,9 +219,16 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
         end
     end
     # The lower end is the better of the split's and the first run's own (its
-    # confirming shift, or its structured counts, where they decided).
+    # confirming shift, or its structured counts, where they decided). A
+    # confirming shift above the cluster's lowest Ritz value, an upper bound
+    # on λ_min to δE, is refuted by it (Lanczos's test at that shift rounded
+    # the other way) and gives no lower end; counts are the structure's and
+    # stand, below.
     status = lifted === nothing ? first.status : lifted.status
-    lower = max(min(ℓ, λ), RealT(first.bracket[1]))
+    firstLower = RealT(first.bracket[1])
+    first.negativeCount === nothing && firstLower > λ + δE &&
+        (firstLower = RealT(-Inf))
+    lower = max(min(ℓ, λ), firstLower)
     upper = λ
     # Below the products' resolution (a subset-sum corner, whose sign only
     # the first run's counts decide) the cluster's Ritz values are rounding,
@@ -472,16 +480,23 @@ end
 # residual's Gram, LᴴL = RᴴR for R = AS − SH, so that R = PL for
 # orthonormal columns P of S's complement; and the allowance for the
 # products' rounding, 3·unit·√k: H and R as computed are the blocks of an
-# operator within it of A. On the host but for R's Gram.
+# operator within it of A. The factor comes from the Gram of R's unit
+# columns, which resolves every column to ε of its own norm: the Gram of R
+# itself resolves them to ε of the largest, and a soft Ritz vector's
+# residual beside a stiff direction's (10⁻³ beside 10⁷) is lost there, its
+# coupling and the bound's validity with it. On the host but for R's Gram.
 function _spaceModel(S::AbstractMatrix, AS::AbstractMatrix,
                      unit::RealT)::NamedTuple where {RealT <: Real}
     H = Array(multiply(S', AS))
     H = (H + H') / 2
     R = AS .- multiply(S, _onDeviceOf(S, H))
+    ρ = _columnNorms(R)
+    ρ = ifelse.(ρ .> 0, ρ, one(eltype(ρ)))
+    R = R ./ _deviceRow(R, ρ)
     RR = Array(multiply(R', R))
     Θ, Z = hermitianEigen(H)
     Λ, W = hermitianEigen((RR + RR') / 2)
-    L = sqrt.(max.(Λ, zero(RealT))) .* W'
+    L = (sqrt.(max.(Λ, zero(RealT))) .* W') .* transpose(ρ)
     return (; H, Θ, Z, L, allowance = 3 * unit * sqrt(RealT(size(S, 2))))
 end
 

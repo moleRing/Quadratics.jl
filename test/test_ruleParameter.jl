@@ -206,6 +206,9 @@ end
     @test -normBound(qb) - slack <= lower && upper <= normBound(qb) + slack
     @test upper - lower ≈ 2 * (Quadratics._rulesNormBound(qb) + 0.3)
     @test upper + lower ≈ 2
+    # They are bounds with the rule's own bound, and scales with the
+    # generic estimate.
+    @test hasNormBound(qb) && !hasNormBound(q)
     @test solve(qb).x ≈ denseRuleA(qb) \ denseLinear(qb) rtol = 1e-10
     ϑ₂ = OwnParameter(-0.7, randn(rng, m))
     check(rule) = only(c for c in checkRule(rule, ϑ; ϑ₂).checks

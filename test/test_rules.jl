@@ -595,3 +595,34 @@ Quadratics.ruleWitnesses(rule::UntypedPortRule, ϑ, count) = nothing
     A = cat(R₀ + 5I, Matrix(1.0I, 2, 2); dims = (1, 2))
     @test check.λ ≈ eigmin(Hermitian(A)) rtol = 1e-10
 end
+
+@testset "hasNormBound: whether the norm's bound is one" begin
+    rng = Xoshiro(407)
+    m = 6
+    R₀ = randomHermitian(rng, Float64, m)
+    L = randn(rng, m, m)
+    ϑ = DiagonalParameter(0.5, randn(rng, m))
+    pϑ = PortParameter(randomPortBlocks(rng, Float64, m, 2))
+    quadratic(rule, parameter) =
+        Quadratic(m + 2; D = vcat(zeros(m), ones(2)), blockSizes = [m, 2],
+                  rules = RuleTerm(1, rule, parameter))
+    # Without rule parts the bounds are the structure's.
+    @test hasNormBound(Quadratic(3; D = ones(3)))
+    # An operator rule bounds with its ‖R₀‖ (the reference gives it), or
+    # where its weight is zero; from products alone its norm is an estimate.
+    @test hasNormBound(quadratic(DenseRule(R₀), ϑ))
+    @test !hasNormBound(quadratic(FusedOperatorRule(R₀), ϑ))
+    @test hasNormBound(quadratic(FusedOperatorRule(R₀),
+                                 DiagonalParameter(0.0, ϑ.d)))
+    # A port rule bounds with every port's norm.
+    @test hasNormBound(quadratic(DensePortRule(L), pϑ))
+    @test hasNormBound(quadratic(UntypedPortRule(L), pϑ))
+    @test !hasNormBound(quadratic(DiagonalKnowingPortRule(L), pϑ))
+    # Where it holds, the bounds hold the dense spectrum.
+    for q in (quadratic(DenseRule(R₀), ϑ), quadratic(UntypedPortRule(L), pϑ))
+        lower, upper = spectrumBounds(q)
+        extremes = extrema(eigvals(Hermitian(denseRuleA(q))))
+        slack = 1e-12 * normBound(q)
+        @test lower <= extremes[1] + slack && upper >= extremes[2] - slack
+    end
+end

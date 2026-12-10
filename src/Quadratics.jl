@@ -202,9 +202,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                homogeneousMatrix
 
 # The operator A, the primitive of the iterative methods, the bound on ‖A‖
-# that scales the tolerances, and the bounds of its spectrum from its
-# structure.                                               src/quadratic.jl
-@compat public applyA, applyA!, normBound, spectrumBounds
+# that scales the tolerances, the bounds of its spectrum from its structure,
+# and whether they are bounds (with rule parts).           src/quadratic.jl
+@compat public applyA, applyA!, normBound, spectrumBounds, hasNormBound
 
 # The structure behind blocks, rules and the pointwise part.
 #   BlockLayout, RuleUndefinedError                        src/blocks.jl

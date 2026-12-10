@@ -726,6 +726,19 @@ function spectrumBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     return lower + factorLower - rules, upper + factorUpper + rules
 end
 
+"""
+    hasNormBound(q)
+
+Whether [`normBound`](@ref) and [`spectrumBounds`](@ref) bound A: true
+without rule parts, and with them when every rule gives its bounds
+([`operatorNormBound`](@ref), [`portNormBound`](@ref) for each of its
+ports, or a [`ruleNormBound`](@ref) of its own). The norm of a rule that
+gives none is estimated from products, and the two are then scales: what
+must hold as a bound, such as the change a carried certificate allows for
+([`CarriedSplit`](@ref)), cannot be taken from them.
+"""
+hasNormBound(q::Quadratic)::Bool = q.rules === nothing || _rulesBounded(q)
+
 # Gershgorin bounds of the pointwise part D + Ξ: the least of dᵢ − Σ |ξ| and
 # the most of dᵢ + Σ |ξ| over the rows, the sums over the couplings at i
 # (those on a rule's port count with the rule); zeros for no rows.
