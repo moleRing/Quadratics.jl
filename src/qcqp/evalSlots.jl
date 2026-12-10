@@ -281,7 +281,8 @@ end
 
 """
     certificates(L, evalSlot; workspace = 1, roundingUnits = 32,
-                 refine = false, refineMethod = L.solveMethod)
+                 refine = false, refineMethod = L.solveMethod,
+                 refineRounds = 3)
 
 The [`DualCertificates`](@ref) of a solved evaluation slot: the bound D(λ)
 certifies, the raw dual q_λ(x̃) and the correction for the solve's residual
@@ -308,14 +309,18 @@ the first- or second-order form whose bound from the fields' residuals in
 that precision is the smaller (`refined`): the step to take
 before reporting a dual value, since in working precision the residual's own
 rounding sets the floor of the correction (developer notes §1, "Before
-reporting a dual value"). It runs on the host, for quadratics without rule
+reporting a dual value"). Where that solve's own residual sets the bound
+and `refineMethod` is conjugate gradients, the residual left is solved
+again in that precision, at most `refineRounds` times and while the bound
+falls (0: never). It runs on the host, for quadratics without rule
 parts. The value of the evaluation slot's quadratic at any other point is
 `evaluate(quadratic(L, evalSlot), x)`.
 """
 function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
                       workspace::Integer = 1, roundingUnits::Real = 32,
                       refine::Bool = false,
-                      refineMethod::SolveMethod = L.solveMethod
+                      refineMethod::SolveMethod = L.solveMethod,
+                      refineRounds::Integer = 3
                       )::DualCertificates where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
@@ -327,7 +332,10 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
         "in twice the working precision, which a rule's products need not " *
         "take; it is for quadratics without rule parts (developer notes §1)"))
     rawDual = RealT(evaluate(s.quadratic, s.x))
-    bounds = _residualBounds(L, s, Y, ws, refine ? refineMethod : nothing)
+    refineRounds >= 0 || throw(ArgumentError(
+        "refineRounds is at least 0; got $refineRounds"))
+    bounds = _residualBounds(L, s, Y, ws, refine ? refineMethod : nothing,
+                             refineRounds)
     energy, energyError = refine && K > 0 && s.check !== nothing &&
                           s.check.bracket[1] > 0 ?
                           _refinedEnergy(L, s, s.check.bracket[1]) :
@@ -1022,7 +1030,8 @@ _startBlockSize(method::ShiftInvertDavidson)::Int =
 # follow. Each is Inf without a positive λ_lower, and 0 for a zero residual.
 function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                          Y::AbstractMatrix, workspace::Workspace,
-                         refineMethod)::NamedTuple where {T, RealT}
+                         refineMethod, refineRounds::Integer
+                         )::NamedTuple where {T, RealT}
     F, K = length(L.families), length(L.μ)
     lower = s.check === nothing ? RealT(NaN) : RealT(s.check.bracket[1])
     # e/λ_lower, an exact zero staying zero (no 0·Inf below).
@@ -1038,8 +1047,9 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     refined = refineMethod !== nothing && lower > 0
     refinement = nothing
     if refined && !iszero(errorNorms[1])
-        correction, distance, refinement = _refinedBounds(s.quadratic, s.x,
-                                                          lower, refineMethod)
+        correction, distance, refinement =
+            _refinedBounds(s.quadratic, s.x, lower, refineMethod,
+                           refineRounds)
         dualCorrection = min(dualCorrection, RealT(correction))
         displacement = min(displacement, RealT(distance))
     end
@@ -1090,45 +1100,52 @@ end
 # ‖x⊛ − x̃‖ = ‖A⁻¹r‖ ≤ ‖z̃‖ + ‖r₂‖/λ_lower. Where that solve's own residual
 # sets the bound (β² above γ: a λ_lower far below the rounding of the
 # solve's products, as at a wall's corner) and the method is conjugate
-# gradients, the solve runs once more on r in the extended type, the
-# iteration's vectors with it, so that the products round at that type.
-# Returns (a², that displacement), each the smallest found and no larger
-# than the plain bound from the extended residual, ‖r‖²/λ_lower and
-# ‖r‖/λ_lower, and the last solve's `SolveResult` with the iterations and
-# products of both. On the host, for a quadratic without rule parts, whose
-# products the extended type reaches exactly.
+# gradients, the residual left is solved again with r₂ in the extended type,
+# the iteration's vectors with it, so that the products round at that type,
+# and z̃ takes the correction: at most `rounds` times, while the residual
+# sets the bound and the bound falls. Returns (a², that displacement), each
+# the smallest found and no larger than the plain bound from the extended
+# residual, ‖r‖²/λ_lower and ‖r‖/λ_lower, and the last solve's
+# `SolveResult` with the iterations and products of all. On the host, for a
+# quadratic without rule parts, whose products the extended type reaches
+# exactly.
 function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
-                        method::SolveMethod)::Tuple where {T}
+                        method::SolveMethod, rounds::Integer
+                        )::Tuple where {T}
     host = adapt(Array, q)
     TE = _extendedType(T)
     RE = real(TE)
     r = _solveErrors!(zeros(TE, q.n, 1), host,
                       reshape(TE.(Array(x)), :, 1), nothing)
     λ, ρ = RE(lower), norm(r)
-    # What a solution z̃ of Az = r certifies: a², the displacement, and
-    # whether its own residual sets a².
-    function certified(z̃)::Tuple
-        z = TE.(Array(z̃))
-        r₂ = _solveErrors!(zeros(TE, q.n, 1), host, reshape(z, :, 1), r)
+    # What a solution z of Az = r certifies: a², the displacement, whether
+    # its own residual sets a², and that residual.
+    function certified(z)::Tuple
+        r₂ = _solveErrors!(zeros(TE, q.n, 1), host, z, r)
         β = norm(r₂) / sqrt(λ)
         γ = max(real(dot(r, z)), zero(RE))
         a = (β + sqrt(β^2 + 4γ)) / 2
-        return a^2, norm(z) + norm(r₂) / λ, β^2 > γ
+        return a^2, norm(z) + norm(r₂) / λ, β^2 > γ, r₂
     end
     # The smaller of two bounds, the first where the second is not a number.
     smaller(a, b) = b < a ? b : a
     result = solve(host, T.(r); method)
-    correction, distance, limited = certified(result.x)
-    if limited && method isa ConjugateGradient && TE !== T
-        extended = solve(host, r; method)
-        correctionE, distanceE, _ = certified(extended.x)
-        correction = smaller(correction, correctionE)
-        distance = smaller(distance, distanceE)
-        result = SolveResult(extended.x, extended.status, extended.residual,
-                             result.iterations + extended.iterations,
-                             result.products + extended.products,
-                             extended.direction, extended.negativeCount,
-                             extended.factorizationError, extended.coreRank)
+    z = reshape(TE.(Array(result.x)), :, 1)
+    correction, distance, limited, r₂ = certified(z)
+    extended = method isa ConjugateGradient && TE !== T
+    for _ in 1:(extended ? rounds : 0)
+        limited || break
+        step = solve(host, r₂; method)
+        result = SolveResult(step.x, step.status, step.residual,
+                             result.iterations + step.iterations,
+                             result.products + step.products,
+                             step.direction, step.negativeCount,
+                             step.factorizationError, step.coreRank)
+        zNext = z .+ reshape(TE.(Array(step.x)), :, 1)
+        correctionNext, distanceNext, limited, r₂Next = certified(zNext)
+        correctionNext < correction || break
+        z, r₂, correction = zNext, r₂Next, correctionNext
+        distance = smaller(distance, distanceNext)
     end
     return smaller(ρ^2 / λ, correction), smaller(ρ / λ, distance), result
 end

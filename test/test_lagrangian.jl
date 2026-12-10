@@ -595,6 +595,55 @@ end
     end
 end
 
+@testset "certificates: the refinement's rounds in the extended type \
+          ($(B.name), $T)" for B in BACKENDS, T in precisionTypes(B)
+    # A stiff column beside a near-null direction, as at a wall's corner
+    # (developer notes §1, "Before reporting a dual value"): A = I −
+    # (1 − δ)vvᴴ + uuᴴ/δ with u ⊥ v. The solution of Az = r is long along
+    # v, the stiff column's product rounds at that length, and under a
+    # lower end of 100εδ, the counts' window, the working precision's solve
+    # certifies nothing. The rounds in the extended type certify rᴴA⁻¹r
+    # itself and the displacement, against the stored parts in BigFloat.
+    RealT = real(T)
+    ε = eps(RealT)
+    rng = Xoshiro(5)
+    n = 8
+    v = normalize(rnd(rng, T, n))
+    u = rnd(rng, T, n)
+    u .-= v .* dot(v, u)
+    normalize!(u)
+    δ = ε^(5 // 8)
+    U, C = hcat(v, u), Matrix(Diagonal(RealT[-(1 - δ), 1 / δ]))
+    b = rnd(rng, T, n)
+    q = Quadratic{T}(n; b, D = ones(RealT, n), lowRank = LowRank(U, C))
+    x = Array(solve(q).x)
+    lower = 100ε * δ
+    method = ConjugateGradient(T; tolerance = 100ε)
+    exact, zNorm = exactly(T) do
+        A = I + big.(U) * big.(C) * big.(U)'
+        r = big.(b) - A * big.(x)
+        z = A \ r
+        real(dot(r, z)), norm(z)
+    end
+    correction, displacement, result =
+        Quadratics._refinedBounds(B.to(q), B.to(x), lower, method, 3)
+    single, _, first =
+        Quadratics._refinedBounds(B.to(q), B.to(x), lower, method, 0)
+    # Bounds either way, to the rounding of their own sums.
+    slack = 1 + sqrt(ε)
+    @test exact <= correction * slack && exact <= single * slack
+    @test zNorm <= displacement * slack
+    @test correction <= single
+    # Where the package has a wider type, the rounds reach the correction
+    # itself; the working precision's solve alone is orders above it.
+    if Quadratics._extendedType(T) !== T
+        @test correction <= 2 * exact
+        @test single > 1000 * exact
+        @test result.iterations > first.iterations &&
+              result.products > first.products
+    end
+end
+
 # =============================================================================
 # Derivatives and weak duality
 # =============================================================================

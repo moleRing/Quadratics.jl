@@ -619,7 +619,8 @@ end
     @test hasNormBound(quadratic(UntypedPortRule(L), pϑ))
     @test !hasNormBound(quadratic(DiagonalKnowingPortRule(L), pϑ))
     # Where it holds, the bounds hold the dense spectrum.
-    for q in (quadratic(DenseRule(R₀), ϑ), quadratic(UntypedPortRule(L), pϑ))
+    for q in (quadratic(DenseRule(R₀), ϑ),
+              quadratic(DensePortRule(L), pϑ))
         lower, upper = spectrumBounds(q)
         extremes = extrema(eigvals(Hermitian(denseRuleA(q))))
         slack = 1e-12 * normBound(q)
