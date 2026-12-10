@@ -1083,6 +1083,35 @@ struct SplitLanczos <: EigenMethod
     end
 end
 
+# The split certificate carried from a nearby operator (developer notes §7,
+# "The carried split"): the cluster Q (n × k₀ on the device, k₀ ≥ 1;
+# `nothing` where there is no certificate to carry) and the complement's
+# bound γ of the certificate carried, a bound on how far the operator has
+# moved down since, and the options of the carry, with the split made
+# afresh where the carry certifies nothing. Constructor, defaults and
+# documentation: src/splitCertificate.jl.
+struct CarriedSplit{TQ, RealT <: Real} <: EigenMethod
+    fresh::SplitLanczos
+    Q::TQ
+    γ::RealT
+    moved::RealT
+    share::Float64
+    foldLoss::Float64
+    function CarriedSplit(fresh::SplitLanczos, Q, γ::Real, moved::Real,
+                          share::Real, foldLoss::Real)::CarriedSplit
+        Q === nothing || Q isa AbstractMatrix || throw(ArgumentError(
+            "the carried cluster must be a matrix or nothing"))
+        moved >= 0 || throw(ArgumentError(
+            "moved, a bound on a decrease, must be nonnegative; got $moved"))
+        0 < share <= 1 || throw(ArgumentError(
+            "share must lie in (0, 1]; got $share"))
+        0 <= foldLoss < 1 || throw(ArgumentError(
+            "foldLoss must lie in [0, 1); got $foldLoss"))
+        γ, moved = promote(γ, moved)
+        return new{typeof(Q), typeof(γ)}(fresh, Q, γ, moved, share, foldLoss)
+    end
+end
+
 # The options of the two-path Davidson method, for quadratics with rule parts
 # (rules known by their products and preconditioners). Constructor, defaults
 # and documentation: src/rules/davidson.jl.

@@ -197,6 +197,17 @@ function denseHomogeneous(q)
     return Q
 end
 
+# spectrumBounds(q) holds the spectrum of the dense A (a BigFloat reference),
+# to the rounding of the pointwise part's sums, within ∓normBound(q).
+function holdsSpectrum(q, A)
+    exact = hermitianEigen(JuliaBackend(), A)[1]
+    lower, upper = BigFloat.(spectrumBounds(q))
+    bound = BigFloat(normBound(q))
+    slack = 4 * eps(real(eltype(q))) * bound
+    return lower <= first(exact) + slack && upper >= last(exact) - slack &&
+           -bound - slack <= lower && upper <= bound + slack
+end
+
 # A random quadratic on the layout `sizes`, with one factor group of rank
 # `rank` on each support (nothing for every block).
 function randomBlocked(rng, T, sizes, supports; linear = true,
@@ -321,10 +332,11 @@ end
         @test Array(applyA(q, B.to(V[:, 1]))) ≈ A * V[:, 1] rtol = tol
 
         # normBound bounds ‖A‖₂, and is the bound of the zero-padded single
-        # group.
+        # group; spectrumBounds holds the spectrum, within ∓normBound.
         @test normBound(q) >=
               Float64(maximum(abs, hermitianEigen(JuliaBackend(), A)[1])) *
               (1 - 1e-12)
+        @test holdsSpectrum(q, A)
 
         # The trace inner product against another blocked quadratic, and its
         # symmetry.
@@ -390,6 +402,53 @@ end
                 max(last(hermitianEigen(Array(multiply(U', U)))[1]), 0)
         @test normBound(q) == today
     end
+end
+
+@testset "spectrumBounds: the factored part's own extremes, where \
+          normBound multiplies the groups' scales: $(B.name), $T" for
+        B in BACKENDS, T in B.eltypes
+    # Two factor groups of norm one each, the first with a large U and a
+    # small core, on overlapping supports, over a diagonal in [−0.2, 0.1]:
+    # normBound multiplies the second's ‖C‖₂ by the first's ‖U‖₂², 10⁶
+    # times the norm, where spectrumBounds is the pointwise interval plus
+    # the factored part's extreme eigenvalues, to their rounding.
+    rng = Xoshiro(81)
+    sizes = [4, 3, 5]
+    n = sum(sizes)
+    unit(v) = v ./ norm(v)
+    u, v = unit(rnd(rng, T, 7)), unit(rnd(rng, T, 8))
+    d = range(-0.2, 0.1; length = n)
+    q = B.to(Quadratic{T}(
+        n; D = Diagonal(real(T).(d)), blockSizes = sizes,
+        lowRank = [LowRank(reshape(1e3 .* u, :, 1), fill(T(-1e-6), 1, 1);
+                           support = [1, 2]),
+                   LowRank(reshape(v, :, 1), fill(T(1), 1, 1);
+                           support = [2, 3])]))
+    A = -denseHomogeneous(q)[2:end, 2:end]
+    exact = hermitianEigen(JuliaBackend(), A)[1]
+    lower, upper = spectrumBounds(q)
+    @test holdsSpectrum(q, A)
+    @test normBound(q) > 1e5 * maximum(abs, exact)
+    # The factored part alone: its two nonzero eigenvalues, with zero.
+    factored = B.to(Quadratic{T}(n; blockSizes = sizes,
+                                 lowRank = adapt(Array, q).lowRank))
+    F = -denseHomogeneous(factored)[2:end, 2:end]
+    extremes = hermitianEigen(JuliaBackend(), F)[1][[1, end]]
+    resolution = 100 * eps(real(T)) * normBound(factored)
+    low, high = spectrumBounds(factored)
+    @test extremes[1] - resolution <= BigFloat(low) <= extremes[1]
+    @test extremes[2] <= BigFloat(high) <= extremes[2] + resolution
+    @test lower ≈ low - 0.2 && upper ≈ high + 0.1
+    # A part that only raises the operator has zero for its lower end, and
+    # no parts at all give zeros.
+    raised = B.to(Quadratic{T}(n; blockSizes = sizes,
+                               lowRank = LowRank(reshape(v, :, 1),
+                                                 fill(T(2), 1, 1);
+                                                 support = [2, 3])))
+    @test spectrumBounds(raised)[1] <= 0
+    @test spectrumBounds(raised)[1] >= -resolution
+    @test spectrumBounds(raised)[2] ≈ 2
+    @test spectrumBounds(Quadratic{T}(n; blockSizes = sizes)) == (0, 0)
 end
 
 @testset "outer products with sides on blocks: $(B.name), $T" for B in BACKENDS,
@@ -639,6 +698,7 @@ end
         @test normBound(q) >=
               Float64(maximum(abs, hermitianEigen(JuliaBackend(), A)[1])) *
               (1 - 1e-12)
+        @test holdsSpectrum(q, A)
 
         # Trace inner products, against a second coupled quadratic on the layout
         # (its couplings share some patterns and entries with the first).

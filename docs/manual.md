@@ -245,19 +245,23 @@ Quad.traceInner(q, q) ≈ tr(Quad.homogeneousMatrix(q)^2)   # true
 - **!** To evaluate $q$, use `evaluate`, not $\hat{\mathbf{f}}^{\dagger}(\hat{\mathbf{Q}}\hat{\mathbf{f}})$ from `hMul`: recombining the product reintroduces the cancellation that the factored storage avoids.
 - **!** `traceInner` depends on coordinates: under $\hat{\mathbf{x}} = \mathbf{T}\hat{\mathbf{z}}$ it is preserved only for unitary $\mathbf{T}$ (developer notes §2). It throws `RuleUnsupportedError` for quadratics with rule parts, which give products, not entries.
 
-### 2.5 The operator: `applyA`, `normBound`
+### 2.5 The operator: `applyA`, `normBound`, `spectrumBounds`
 
 `applyA(q, V)` and `applyA!(out, q, V)` are $\mathbf{A}\mathbf{V}$ for a vector or a matrix, column by column: the only access the iterative methods have to $\mathbf{A}$ (rule parts enter it through their own products, §7).
 `normBound(q)` bounds $\lVert\mathbf{A}\rVert_{2}$ by the parts: $\lVert\mathbf{D} + \boldsymbol{\Xi}\rVert$ from row sums plus $\max_{g}\lVert\mathbf{C}_{g}\rVert$ times $\lambda_{\max}$ of the Gram matrix of the stacked directions, plus the rule parts' bounds; the solvers scale their tolerances by it.
+`spectrumBounds(q)` bounds the spectrum on each side, $\mathtt{lower}\cdot\mathbf{I}\preceq\mathbf{A}\preceq\mathtt{upper}\cdot\mathbf{I}$: Gershgorin's intervals for $\mathbf{D} + \boldsymbol{\Xi}$, the factored part's own extreme eigenvalues (from a small eigenproblem of the order of its columns, on the host) with zero between them, and the rule parts' bounds on both sides. For the change of an operator its lower end, negated, bounds the largest decrease, which is what a carried certificate needs (§3.3).
 
 ```julia
 Quad.applyA(objective, [1.0, 0.0, 0.0])       # s·s₁ = [9.0, 15.0, 21.0]
 Quad.normBound(objective)                     # ‖s‖² = 83.0
+lower, upper = Quad.spectrumBounds(objective)
+abs(lower) < 1e-12, upper ≈ 83.0              # (true, true): ssᵀ lowers nothing
 out = zeros(3, 2)
 Quad.applyA!(out, q, [1.0 0.0; 0.0 1.0; 0.0 0.0])   # D's first two columns
 ```
 
 - **!** `normBound` is an upper bound from the structure, not the norm; for a rule that gives no norm bound it rests on a power-iteration estimate, a scale rather than a bound (§7.1).
+- **!** `normBound` multiplies the largest $\lVert\mathbf{C}_{g}\rVert$ by the norm of all the groups' directions together, so with factor groups of different scales it can exceed the norm by orders of magnitude ($10^{3}$ to $10^{5}$ times on the direction quadratics of a knapsack Lagrangian, developer notes §7); `spectrumBounds` does not, and is the bound to use for a difference of operators. Neither is a bound with a rule whose norm is an estimate.
 - **!** `out` must not share memory with `V` (an `ArgumentError` otherwise).
 
 ### 2.6 Combining: `weightedSum`, `scale`
@@ -370,6 +374,7 @@ It returns an `EigenResult`: `λ`, `w` (a unit eigenvector), `residual` ($\lVert
 - `DirectEigen(T; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default.
 - `PreconditionedLanczos(T; blockSize, tolerance, krylovDimension, maxIterations, innerTolerance, preconditioner, smallDiagonal, pointwise, signCounts, singularTolerance)`: products only, with a congruence built from the structure and a confirming run that certifies nothing lies below; `warmStart` (a vector or a block) starts it (developer notes §7). Where its certified bracket meets the window $\pm\mathtt{singularTolerance}\cdot d_{\max}$, which products cannot resolve when $d_{\max}\ll\lVert\mathbf{A}\rVert$ (its upper end, a Rayleigh quotient, to within a product's rounding, $100\varepsilon\lVert\mathbf{A}\rVert$), the direct method's structured counts decide the sign (`signCounts = true`), as `InertiaCount` would, and set `negativeCount` and `coreRank`.
 - `SplitLanczos(T; lanczos, clusterRatio, augmentations, tightness, roundingUnits)`: products only, with a lower end tight relative to $\lambda_{\min}$, where Lanczos's is resolved only relative to $\lVert\mathbf{A}\rVert$: a cluster of directions at the bottom (Lanczos's eigenvector and the soft directions of `warmStart`, such as a dual loop's fields, and the directions they miss) is lifted out of the way, a Lanczos run on the lifted operator bounds the rest of the spectrum below by $\gamma$, and $\lambda_{\min}\geq\ell\approx\theta_{1} - \lVert\mathbf{b}_{1}\rVert^{2}/(\gamma - \theta_{1})$ (developer notes §7). At about twice Lanczos's products it certifies $\lambda_{\min}$ to a few hundred $\varepsilon\lVert\mathbf{A}\rVert$; its `details.split` carries the split, which `certificates` uses for the dual's correction (§6.3).
+- `CarriedSplit(fresh, from, moved; share, foldLoss)`: the split's certificate carried from a nearby operator, for a loop that checks one point after another (developer notes §7, "The carried split"). `from` is the result of a check whose split certified an operator $\mathbf{A}'$ (a `SplitLanczos` check's, or a carried one's), and `moved` bounds the largest decrease since, $\mathbf{A} - \mathbf{A}'\succeq -\mathtt{moved}\cdot\mathbf{I}$, rounding included: for a change with a structure, `-spectrumBounds(change)[1]`. The certified cluster's products (one per vector), and where they do not decide the warm start's directions and a few residuals, bracket $\lambda_{\min}$ on either side of zero with no Lanczos run: a check stands where the bracket is within $1 - \mathtt{share}$ (a half) of $\lvert\lambda\rvert$, beyond the wall as inside it. Where the carried bound is spent, one lifted run refreshes it; where that decides nothing either, the check is `fresh`'s, a `SplitLanczos`. `details.split.start` says which (`:carried`, `:refreshed`, or the fresh split's label), and the result's split is the certificate for the next check.
 - `InertiaCount(T; singularTolerance, smallDiagonal, coreTolerance, pointwise)`: one or two counts around zero, the status `:definite`, `:singular` or `:notConcave`, and no eigenpair (`λ` and `w` are `nothing`); much cheaper when no wall direction is needed.
 - `TwoPathDavidson(T; …)`: for quadratics with rule parts, from the rules' products and preconditioners (§7.3).
 - `ShiftInvertDavidson(T; …)`: Davidson on full vectors whose directions solve with $\mathbf{A} - \sigma$ through the direct methods' elimination, inexactly (MINRES on a rule block) or exactly (with a rule's factorization, or without rule parts, when its counts close a certified bracket); for quadratics with rule parts above all (§7.3).
@@ -381,6 +386,13 @@ lanczos = Quad.definiteCheck(L0; method = Quad.PreconditionedLanczos())
 lanczos.λ ≈ check.λ                           # true
 split = Quad.definiteCheck(L0; method = Quad.SplitLanczos())
 split.λ ≈ check.λ, split.bracket[1] > 0       # (true, true)
+change = Quad.Quadratic(3; D = [-0.5, 0.25, 0.0])   # L0 moves, down by ≤ 0.5
+moved = -Quad.spectrumBounds(change)[1]       # 0.5
+carry = Quad.CarriedSplit(Quad.SplitLanczos(), split, moved)
+next = Quad.definiteCheck(Quad.weightedSum([1.0, 1.0], [L0, change]);
+                          method = carry)
+next.details.split.start, next.products       # (:carried, 1)
+next.bracket[1] > 0                           # true: certified ≻ 0
 indefinite = Quad.weightedSum([1.0, 1.0], [objective,
                               Quad.Quadratic(3; D = [-30.0, 20.0, 20.0])])
 Quad.definiteCheck(indefinite).λ < 0          # true: not concave
@@ -389,7 +401,7 @@ counts.status, counts.λ                       # (:notConcave, nothing)
 ```
 
 - **!** Without a diagonal (or with one that is identically zero) and without couplings, $\mathbf{A} = \mathbf{U}\mathbf{C}\mathbf{U}^{\dagger}$ alone, `DirectEigen` reads the nonzero eigenvalues off a small eigenproblem of the order of the columns instead of bisecting: they round at $\varepsilon\lVert\mathbf{A}\rVert$, so its `bracket` is `λ` $\mp 100\varepsilon\lVert\mathbf{A}\rVert$ (of zero width only for $\lambda_{\min} = 0$ exactly), and a small eigenvalue beside a large one of the other sign may be unresolved in value. Its `negativeCount` is exact all the same when the columns are independent: by Sylvester's law $\mathbf{A}$ then has the core's inertia (developer notes §6).
-- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better, so that where the counts ran it can lie outside the bracket they certify (developer notes §7); `SplitLanczos` certifies its split's $\ell$, and its `λ` is the cluster's Rayleigh quotient, rounded at $\varepsilon\lVert\mathbf{A}\rVert$ (where its Lanczos run's counts certified a lower end above that quotient, the run's ends are its own, and `λ` the run's, within them); `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
+- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better, so that where the counts ran it can lie outside the bracket they certify (developer notes §7); `SplitLanczos` certifies its split's $\ell$, and its `λ` is the cluster's Rayleigh quotient, rounded at $\varepsilon\lVert\mathbf{A}\rVert$ (where its Lanczos run's counts certified a lower end above that quotient, the run's ends are its own, and `λ` the run's, within them); `CarriedSplit` certifies both ends of its bracket provided `moved` bounds the operator's decrease: with a claim below the true move its lower end certifies nothing, and only the upper end, a Rayleigh quotient of the operator checked, and a negative sign with it, still hold; `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
 
 ### 3.4 Choosing a method
 
@@ -400,6 +412,7 @@ counts.status, counts.λ                       # (:notConcave, nothing)
 | $\lambda_{\min}$ and the wall direction | `DirectEigen` (default) | the structure | $\lambda_{\min}$ in its bracket |
 | $\lambda_{\min}$, products only | `PreconditionedLanczos` | `applyA!` | no eigenvalue below its confirming shift |
 | $\lambda_{\min}$ near the wall, products only | `SplitLanczos` | `applyA!` | $\lambda_{\min}\geq\ell$, tight relative to it |
+| $\lambda_{\min}$ at one point after another, products only | `CarriedSplit` | `applyA!`, the last check's split, a bound on the move | $\lambda_{\min}$ in its bracket, on either side of zero, if the move's bound holds |
 | definite or not, cheaply | `InertiaCount` | the structure | the sign, by counts |
 | $\lambda_{\min}$ with rules known by products | `TwoPathDavidson` | rule products | a negative eigenvalue, never definiteness |
 | $\lambda_{\min}$ with rules that factor, in few factorizations | `ShiftInvertDavidson` | rule products and factorizations | $\lambda_{\min}$ in its bracket, by a closing count |
@@ -652,7 +665,7 @@ An operation on a slot that has not reached the stage it needs throws `StaleEval
 Its `warmStart` starts the iterative methods (the direct ones take none).
 By default (`:auto`) the Davidson methods of §7 start from the slot's last wall direction, found at its earlier multipliers and kept by `setMultipliers!` for this: in a dual loop the bottom of the spectrum moves little from one point to the next (developer notes §11, "A start from the previous point").
 When the method starts from that one vector (`blockSize = 1`), the start gains `startPerturbation` (0.05) of its norm along a random direction, so that it reaches every eigenvector.
-`PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot, and `SplitLanczos` from that and the slot's last wall direction.
+`PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot, and `SplitLanczos` and `CarriedSplit` from that and the slot's last wall direction.
 `solve!(L, k; deflation)` and `solve!(Z, L, k, G; deflation)` pass directions to deflate to the iterative solves (§3.1), the fields at the last point, say.
 `warmStart = nothing` starts any method from its own start, and a vector or a block with $n$ rows on the quadratic's device starts it there, as in `definiteCheck` (§3.3).
 A solved slot gives:
@@ -1200,11 +1213,11 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `constantTerm`, `linearTerm` | §2.2 |
 | `evaluate`, `pair` | §2.3 |
 | `Lifted`, `lift`, `hPair`, `hMul`, `hMul!`, `liftedFactor`, `traceInner`, `homogeneousMatrix` | §2.4 |
-| `applyA`, `applyA!`, `normBound` | §2.5 |
+| `applyA`, `applyA!`, `normBound`, `spectrumBounds` | §2.5 |
 | `weightedSum`, `weightedSum!`, `scale`, `scale!` | §2.6 |
 | `adapt` | §2.7 |
 | `solve`, `SolveResult`, `SolveMethod`, `DirectSolve`, `ConjugateGradient` | §3.1, §3.2 |
-| `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `SplitLanczos`, `InertiaCount` | §3.3 |
+| `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `SplitLanczos`, `CarriedSplit`, `InertiaCount` | §3.3 |
 | `LinearAlgebraBackend`, `FaerBackend`, `LapackBackend`, `DeviceBackend`, `JuliaBackend`, `linearAlgebraBackend`, `setCPUBackend!`, `cpuBackend`, `multiply`, `multiply!`, `innerProduct`, `solveLU`, `factorLU`, `LUFactorization`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianInertia`, `Double64` | §3.5 |
 | `BlockLayout`, `blockCount`, `blockRange`, `blockView` | §4.1 |
 | `PointwiseCoupling`, `PointwiseStructure`, `PointwiseFactorization` | §4.2 |

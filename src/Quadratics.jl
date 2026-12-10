@@ -130,10 +130,12 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public solve, solve!, definiteCheck, definiteCheck!
 @compat public DirectSolve, ConjugateGradient, DirectEigen,
                PreconditionedLanczos, InertiaCount, PointwiseFactorization
-#   SplitLanczos (the split certificate)                src/splitCertificate.jl
+#   SplitLanczos (the split certificate), CarriedSplit (that certificate
+#   carried from a nearby operator)                     src/splitCertificate.jl
 #   TwoPathDavidson (with rule parts)                      src/rules/davidson.jl
 #   ShiftInvertDavidson (any quadratic)                 src/rules/shiftInvert.jl
-@compat public SplitLanczos, TwoPathDavidson, ShiftInvertDavidson
+@compat public SplitLanczos, CarriedSplit, TwoPathDavidson,
+               ShiftInvertDavidson
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
@@ -199,9 +201,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public Lifted, lift, liftedFactor, hPair, hMul, hMul!, traceInner,
                homogeneousMatrix
 
-# The operator A, the primitive of the iterative methods, and the bound on ‖A‖
-# that scales the tolerances.                              src/quadratic.jl
-@compat public applyA, applyA!, normBound
+# The operator A, the primitive of the iterative methods, the bound on ‖A‖
+# that scales the tolerances, and the bounds of its spectrum from its
+# structure.                                               src/quadratic.jl
+@compat public applyA, applyA!, normBound, spectrumBounds
 
 # The structure behind blocks, rules and the pointwise part.
 #   BlockLayout, RuleUndefinedError                        src/blocks.jl

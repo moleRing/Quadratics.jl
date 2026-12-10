@@ -196,6 +196,16 @@ end
                                                  [0.3, 0.3]))
     @test Quadratics._rulesNormBound(qb) == ruleNormBound(bounded, ϑ)
     @test normBound(qb) >= opnorm(denseRuleA(qb)) * (1 - 1e-12)
+    # The spectrum's bounds take the rule's bound on both sides of the
+    # pointwise part's interval: Gershgorin's, the diagonal 1 with the
+    # coupling's 0.3 in its rows.
+    lower, upper = spectrumBounds(qb)
+    extremes = extrema(eigvals(Hermitian(denseRuleA(qb))))
+    slack = 1e-12 * normBound(qb)
+    @test lower <= extremes[1] + slack && upper >= extremes[2] - slack
+    @test -normBound(qb) - slack <= lower && upper <= normBound(qb) + slack
+    @test upper - lower ≈ 2 * (Quadratics._rulesNormBound(qb) + 0.3)
+    @test upper + lower ≈ 2
     @test solve(qb).x ≈ denseRuleA(qb) \ denseLinear(qb) rtol = 1e-10
     ϑ₂ = OwnParameter(-0.7, randn(rng, m))
     check(rule) = only(c for c in checkRule(rule, ϑ; ϑ₂).checks

@@ -1,7 +1,9 @@
 # The split certificate (developer notes §7): a lower bound on λ_min(A) from
 # products with A alone that is tight relative to λ_min, for definite checks
 # near the wall, where a Lanczos run's bracket is resolved only relative to
-# ‖A‖. The type is in src/types.jl.
+# ‖A‖; and the certificate carried from a nearby operator, whose
+# complement's bound moves down by no more than the operator does. The
+# types are in src/types.jl.
 
 """
     SplitLanczos(T = Float64; lanczos, clusterRatio, augmentations, tightness,
@@ -82,6 +84,88 @@ SplitLanczos(T::Type{<:Number} = Float64;
     SplitLanczos(lanczos, clusterRatio, augmentations, tightness,
                  roundingUnits)
 
+"""
+    CarriedSplit(fresh, from, moved; share = 0.5, foldLoss = 0.02)
+
+The definite check by a split certificate carried from a nearby operator
+(developer notes §7, "The carried split"), with the split `fresh`, a
+[`SplitLanczos`](@ref), made where the carry decides nothing. `from` is
+the result of a check whose split certified an operator A′ (or its
+`details.split`): a cluster Q₀ and γ ≤ λ_min of A′ on Q₀'s complement.
+`moved` bounds how far the operator has moved down since,
+A − A′ ⪰ −`moved`·I for the quadratic checked now, the rounding of both
+assemblies included: ‖A − A′‖₂ is such a bound, and for a change with a
+structure, such as a Lagrangian's `directionQuadratic!`, the lower end of
+its [`spectrumBounds`](@ref), negated, is a sharp one. On Q₀'s complement
+A is then at least γ′ = γ − `moved` (Weyl). With S a working space of
+orthonormal columns that holds Q₀, N its part outside Q₀, and the products
+AS, A splits in the basis [S, S⊥] as
+
+    A = [H Rᴴ; R C],   H = SᴴAS,   R = (I − SSᴴ)AS,
+
+and the bound on Q₀'s complement, [H_NN R_Nᴴ; R_N C] ⪰ γ′I, is by its Schur
+complement a bound on C,
+
+    C ⪰ γ′I + R_N(H_NN − γ′I)⁻¹R_Nᴴ:
+
+the complement is stiff where the directions joined to the cluster couple
+to it, so a direction that is not soft costs the bound nothing (in the
+split's own bound, with γ′I alone, it has to leave the cluster). Then
+λ_min(A) ≥ ℓ, the bottom of [H Rᴴ; R C] with that bound in C's place (a
+matrix of twice the working space's dimension), from products with S alone
+and no Lanczos run; and λ_min(A) ≤ θ₁, the space's bottom Ritz value. The
+bracket (ℓ, θ₁) holds on either side of zero: beyond the wall it certifies
+the negative eigenvalue, with the Ritz vector for its direction. The
+working space grows in stages, each made only while the bracket is wider
+than (1 − `share`) of |θ₁| (inside the wall ℓ ≥ `share`·min(θ₁, γ′) is
+enough, the most that γ′ allows):
+
+1. Q₀ alone (its k₀ products);
+2. Q₀ and the warm start's directions (a product each);
+3. the residual of the space's bottom Ritz pair, a product each,
+   `fresh.augmentations` times at most.
+
+Where the bracket is that tight the carry stands. The certificate to carry
+on is then the cluster of the space's lowest Ritz vectors, the fewest whose
+complement keeps (1 − `foldLoss`) of γ′ by the same bound; the rest of the
+working space folds back into the complement (the directions that the
+bottom of the spectrum has turned away from), so the cluster follows a
+wall's face as it turns and does not grow with the steps. Where the carry
+does not stand (the bound moved to zero, a step too long for the working
+space), the certificate is refreshed: one lifted Lanczos run, the split's,
+for the cluster of the working space's Ritz vectors within
+`fresh.clusterRatio` of the bottom gives a new γ, and the carry is made
+from it in the same working space. Where that does not stand either (a
+point at the wall, or one below the products' resolution), the check is
+the fresh one from its own start, whose result this then is.
+
+The products' rounding enters as for the split: the blocks H and R as
+computed are those of an operator within 3·`fresh.roundingUnits`·ε‖A‖√k of
+A (k the working space's dimension), γ′ and ℓ are each lowered by that,
+and a θ₁ within it of zero decides nothing.
+
+The result is a split's: λ = θ₁ with its vector, the bracket (ℓ, θ₁), the
+`products` of every stage and run, and `details.split` as
+[`SplitLanczos`](@ref) gives it, for the cluster carried on and its
+complement's bound, with `start` `:carried` or `:refreshed` (or the fresh
+check's): the next check carries from it, on either side of the wall, and
+[`certificates`](@ref) bounds the dual's correction by it. No sign counts
+are made (`negativeCount` and `coreRank` are `nothing`). A `from` without
+a split's certificate (no `details.split`, or one whose γ is not positive)
+makes the check the fresh one.
+"""
+function CarriedSplit(fresh::SplitLanczos, from, moved::Real;
+                      share::Real = 0.5,
+                      foldLoss::Real = 0.02)::CarriedSplit
+    split = from isa EigenResult ? get(from.details, :split, nothing) : from
+    certified = split !== nothing && haskey(split, :Q) &&
+                haskey(split, :γ) && size(split.Q, 2) > 0 &&
+                isfinite(split.γ) && split.γ > 0
+    return certified ?
+           CarriedSplit(fresh, split.Q, split.γ, moved, share, foldLoss) :
+           CarriedSplit(fresh, nothing, -Inf, moved, share, foldLoss)
+end
+
 function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
                         rng, workspace::Workspace)::EigenResult where {T}
     RealT = real(T)
@@ -158,6 +242,68 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
                        first.coreRank, (lower, upper), (; split = details))
 end
 
+function _definiteCheck(method::CarriedSplit, q::Quadratic{T}, warmStart,
+                        rng, workspace::Workspace)::EigenResult where {T}
+    RealT = real(T)
+    fresh = method.fresh
+    normA = normBound(q)
+    (method.Q !== nothing && normA > 0) ||
+        return _definiteCheck(fresh, q, warmStart, rng, workspace)
+    size(method.Q, 1) == q.n || throw(DimensionMismatch(
+        "the carried cluster has $(size(method.Q, 1)) rows; expected " *
+        "n = $(q.n)"))
+    unit = RealT(fresh.roundingUnits) * eps(RealT) * normA
+    # An orthonormal basis of the carried cluster's span (its own columns
+    # are orthonormal to the rounding of every carry before this one, which
+    # must not add up); a cluster that loses a direction to that certifies
+    # nothing.
+    Q₀ = _orthonormalColumns(_copyAs(T, _matchDevice(
+        _deviceArray(q), method.Q, "definiteCheck", "the carried cluster")))
+    (Q₀ !== nothing && size(Q₀, 2) == size(method.Q, 2)) ||
+        return _definiteCheck(fresh, q, warmStart, rng, workspace)
+    start = warmStart === nothing ? nothing : _copyAs(T, warmStart)
+    # The carry: the cluster's products, then the stages, with the bound
+    # of its complement less the operator's move (and the allowance for a
+    # cluster that spans the certificate's to rounding).
+    k₀ = size(Q₀, 2)
+    space = (; S = Q₀, AS = applyA(q, Q₀), k₀, products = k₀,
+             iterations = 0, rounds = 0)
+    γ = RealT(method.γ) - RealT(method.moved) - unit * sqrt(RealT(k₀))
+    carried = _carryStages(method, q, space, γ, start, :carried, unit, normA)
+    carried.result === nothing || return carried.result
+    (; S, AS, products, iterations, rounds) = carried.space
+    (; Θ, Z, allowance) = carried.model
+    if abs(Θ[1]) > allowance
+        # The certificate refreshed: the lifted run of the split for the
+        # working space's soft Ritz vectors (beyond the wall, those below
+        # zero and within the split's ratio of the rounding unit above
+        # it), and the carry from its bound in the same space, the other
+        # Ritz vectors outside the cluster.
+        soft = Θ .<= RealT(fresh.clusterRatio) * max(Θ[1], unit)
+        ritz = _onDeviceOf(S, Z[:, vcat(findall(soft), findall(.!soft))])
+        S, AS, k₀ = multiply(S, ritz), multiply(AS, ritz), count(soft)
+        lifted = _liftedRun(fresh, q, S[:, 1:k₀], normA, rng, workspace)
+        products += lifted.products
+        iterations += lifted.iterations
+        space = (; S, AS, k₀, products, iterations, rounds)
+        γ = RealT(lifted.bracket[1]) - unit
+        refreshed = _carryStages(method, q, space, γ, nothing, :refreshed,
+                                 unit, normA)
+        refreshed.result === nothing || return refreshed.result
+        products = refreshed.space.products
+    end
+    result = _definiteCheck(fresh, q, warmStart, rng, workspace)
+    return EigenResult(result.λ, result.w, result.residual, result.status,
+                       result.iterations + iterations,
+                       result.products + products, result.negativeCount,
+                       result.factorizationError, result.coreRank,
+                       result.bracket, result.details)
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
 # The split's rounds from a cluster Q (`_definiteCheck` of `SplitLanczos`):
 # the Ritz pairs of A on Q, the cluster kept to the Ritz values within
 # `clusterRatio` of the bottom one, the allowances, the lifted run's γ and
@@ -196,20 +342,7 @@ function _splitRounds(method::SplitLanczos, q::Quadratic{T}, Q::AbstractMatrix,
             lifted, γ, ℓ, tight = nothing, RealT(-Inf), RealT(-Inf), true
             break
         end
-        # The lift τQQᴴ, τ = ‖A‖, as √(τ/c)Q with the core cI, c the largest
-        # core norm of q's factored part: the lift joins a factor group of
-        # the same support, and normBound, ‖C‖ times the stacked ‖U‖², then
-        # grows by τ (a core τI made it τ times ‖U‖², 10¹¹ on a subset-sum
-        # Lagrangian, and the lifted run's resolution with it).
-        τ = RealT(normA)
-        c = q.lowRank === nothing ? zero(RealT) : _coreNorm(q.lowRank, RealT)
-        c > 0 || (c = one(RealT))
-        core = _onDeviceOf(Q, Matrix{T}(c * I, k, k))
-        lift = Quadratic{T}(q.n; lowRank = LowRank(sqrt(τ / c) .* Q, core),
-                            blockSizes = q.layout.sizes)
-        liftedQ = weightedSum([one(RealT), one(RealT)], [q, lift])
-        lifted = _definiteCheck(method.lanczos, liftedQ, nothing, rng,
-                                workspace)
+        lifted = _liftedRun(method, q, Q, normA, rng, workspace)
         products += lifted.products
         iterations += lifted.iterations
         γ = RealT(lifted.bracket[1])
@@ -225,6 +358,232 @@ function _splitRounds(method::SplitLanczos, q::Quadratic{T}, Q::AbstractMatrix,
     end
     return (; Q, AQ, θ, BB, G, γ, δE, B, ℓ, lifted, rounds, tight, products,
             iterations)
+end
+
+# The lifted run of a split (developer notes §7): Lanczos's check of
+# A + τQQᴴ, τ = ‖A‖, whose bracket's lower end bounds A on the complement
+# of the cluster Q. The lift is √(τ/c)Q with the core cI, c the largest
+# core norm of q's factored part: it joins a factor group of the same
+# support, and normBound, ‖C‖ times the stacked ‖U‖², then grows by τ (a
+# core τI made it τ times ‖U‖², 10¹¹ on a subset-sum Lagrangian, and the
+# lifted run's resolution with it).
+function _liftedRun(method::SplitLanczos, q::Quadratic{T}, Q::AbstractMatrix,
+                    normA::Real, rng,
+                    workspace::Workspace)::EigenResult where {T}
+    RealT = real(T)
+    k = size(Q, 2)
+    τ = RealT(normA)
+    c = q.lowRank === nothing ? zero(RealT) : _coreNorm(q.lowRank, RealT)
+    c > 0 || (c = one(RealT))
+    core = _onDeviceOf(Q, Matrix{T}(c * I, k, k))
+    lift = Quadratic{T}(q.n; lowRank = LowRank(sqrt(τ / c) .* Q, core),
+                        blockSizes = q.layout.sizes)
+    liftedQ = weightedSum([one(RealT), one(RealT)], [q, lift])
+    return _definiteCheck(method.lanczos, liftedQ, nothing, rng, workspace)
+end
+
+# The stages of a carry (`_definiteCheck` of `CarriedSplit`): from the
+# working space `space` (S and AS on the device, the first k₀ columns of S
+# the cluster of the certificate, with the products, the lifted runs'
+# iterations and the augmentations so far) and the bound γ of A on that
+# cluster's complement, the bound of the space's model; while it does not
+# stand, the start's directions and then the residuals of the bottom Ritz
+# pair join the space. Returns the result where the carry stands, its
+# split labelled `label` (`nothing` otherwise), the space as it ends, and
+# its model. Without a positive γ there is no bound, and the space ends
+# with the start's directions joined, for a refresh.
+function _carryStages(method::CarriedSplit, q::Quadratic{T},
+                      space::NamedTuple, γ::Real, start, label::Symbol,
+                      unit::Real, normA::Real)::NamedTuple where {T}
+    RealT = real(T)
+    fresh = method.fresh
+    share = RealT(method.share)
+    (; S, AS, k₀, products, iterations, rounds) = space
+    certified = isfinite(γ) && γ > 0
+    joined = start === nothing
+    augmented = 0
+    local model, bound, stands
+    while true
+        model = _spaceModel(S, AS, RealT(unit))
+        bound = certified ? _carriedBound(model, k₀, RealT(γ), normA) :
+                            nothing
+        θ₁ = model.Θ[1]
+        # The bracket (ℓ, θ₁) holds λ_min on either side of zero. It stands
+        # where it is within (1 − share) of θ₁: inside the wall no more is
+        # asked of ℓ than the complement's bound allows, and ℓ is positive.
+        stands = bound === nothing ? false :
+                 θ₁ > model.allowance ?
+                 bound.ℓ > 0 && bound.ℓ >= share * min(θ₁, bound.ceiling) :
+                 θ₁ < -model.allowance && bound.ℓ >= (2 - share) * θ₁
+        # Decided; or at the wall, to the products' allowance.
+        (stands || abs(θ₁) <= model.allowance) && break
+        N = nothing
+        if !joined
+            joined = true
+            N = _outsideColumns(S, start)
+        end
+        if N === nothing
+            (bound !== nothing && augmented < fresh.augmentations) || break
+            # The residual of the space's bottom Ritz pair.
+            z = _onDeviceOf(S, reshape(model.Z[:, 1], :, 1))
+            N = _outsideColumns(S, multiply(AS, z) .- θ₁ .* multiply(S, z))
+            N === nothing && break
+            augmented += 1
+        end
+        AN = applyA(q, N)
+        products += size(N, 2)
+        S, AS = hcat(S, N), hcat(AS, AN)
+    end
+    rounds += augmented
+    space = (; S, AS, k₀, products, iterations, rounds)
+    stands || return (; result = nothing, space, model)
+    # The cluster carried on: the fewest of the lowest Ritz vectors whose
+    # complement keeps (1 − foldLoss) of the most a complement can have,
+    # which every Ritz value below that needs; the rest of the space folds
+    # into the complement.
+    (; Θ, Z) = model
+    k = length(Θ)
+    floor = (1 - RealT(method.foldLoss)) * bound.ceiling
+    kept = clamp(count(<(floor), Θ), 1, k)
+    γkept = _complementBound(bound, Θ, kept)
+    while γkept < floor && kept < k
+        kept += 1
+        γkept = _complementBound(bound, Θ, kept)
+    end
+    ritz = _onDeviceOf(S, Z[:, 1:kept])
+    cluster = _clusterBound(multiply(S, ritz), multiply(AS, ritz), γkept,
+                            RealT(unit))
+    (; Q, AQ, θ, B, BB, G, δE) = cluster
+    # The bound: the space's, or the cluster's own as a split's where that
+    # is the better (both hold).
+    ℓ = max(bound.ℓ, cluster.ℓ)
+    λ = θ[1]
+    details = (; Q, AQ, θ, BB, G, γ = γkept, δE, augmentations = rounds,
+               start = label)
+    result = EigenResult(λ, vec(Q[:, 1]), Float64(norm(B[:, 1]) / normA),
+                         :converged, iterations + rounds, products, nothing,
+                         0.0, nothing, (min(ℓ, λ), λ), (; split = details))
+    return (; result, space, model)
+end
+
+# The model of a working space (developer notes §7, "The carried split"):
+# for orthonormal columns S and their products AS, the projected operator
+# H = SᴴAS with its Ritz pairs (Θ ascending, Z); a factor L of the
+# residual's Gram, LᴴL = RᴴR for R = AS − SH, so that R = PL for
+# orthonormal columns P of S's complement; and the allowance for the
+# products' rounding, 3·unit·√k: H and R as computed are the blocks of an
+# operator within it of A. On the host but for R's Gram.
+function _spaceModel(S::AbstractMatrix, AS::AbstractMatrix,
+                     unit::RealT)::NamedTuple where {RealT <: Real}
+    H = Array(multiply(S', AS))
+    H = (H + H') / 2
+    R = AS .- multiply(S, _onDeviceOf(S, H))
+    RR = Array(multiply(R', R))
+    Θ, Z = hermitianEigen(H)
+    Λ, W = hermitianEigen((RR + RR') / 2)
+    L = sqrt.(max.(Λ, zero(RealT))) .* W'
+    return (; H, Θ, Z, L, allowance = 3 * unit * sqrt(RealT(size(S, 2))))
+end
+
+# The carry's bound in a working space (developer notes §7, "The carried
+# split"): with A ⪰ γ on the complement of the space's first k₀ directions
+# and N the others, the operator of the model's blocks, within the
+# allowance of A, is at least γ′ = γ − allowance there, so that its block
+# on the space's complement is at least
+#
+#     C_γ = γ′I + L_N(H_NN − γ′I)⁻¹L_Nᴴ
+#
+# in the coordinates of the residual's factor L (where C is γ′I on the
+# rest of the complement). Returns the bound ℓ on λ_min(A), with C_γ, the
+# coupling LZ of the Ritz vectors, γ′, the allowance and the most a bound
+# from them can be, `ceiling` = γ′ − allowance, for `_complementBound`;
+# nothing where there is no bound: a ceiling that is not positive, or
+# products that contradict the bound carried (H_NN ⪰ γ′I fails, or the
+# stiffness exceeds what ‖A‖ allows), as after a move larger than `moved`.
+function _carriedBound(model::NamedTuple, k₀::Integer, γ::RealT,
+                       normA::Real)::Union{Nothing, NamedTuple} where {
+                           RealT <: Real}
+    (; H, Θ, Z, L, allowance) = model
+    k = length(Θ)
+    γ′ = γ - allowance
+    ceiling = γ′ - allowance
+    ceiling > 0 || return nothing
+    corner = Matrix{eltype(H)}(γ′ * I, k, k)
+    if k > k₀
+        N = k₀+1:k
+        D = H[N, N] - γ′ * I
+        d, V = hermitianEigen((D + D') / 2)
+        d[1] > 0 || return nothing
+        Y = L[:, N] * V
+        stiffness = (Y ./ transpose(d)) * Y'
+        _largestEigenvalue(stiffness) <= 4 * normA || return nothing
+        corner += (stiffness + stiffness') / 2
+    end
+    bound = (; corner, LZ = L * Z, γ′, allowance, ceiling)
+    return (; ℓ = _complementBound(bound, Θ, 0), bound...)
+end
+
+# The bound of A on the complement of a working space's `kept` lowest Ritz
+# vectors, from a carry's bound (`_carriedBound`): the bottom of
+# [Θ_r (LZ_r)ᴴ; LZ_r C_γ] for the other Ritz pairs r, capped at γ′ (the
+# rest of the space's complement), less the allowance. With none kept it
+# bounds λ_min(A).
+function _complementBound(bound::NamedTuple, Θ::AbstractVector,
+                          kept::Integer)::Real
+    (; corner, LZ, γ′, allowance) = bound
+    rest = kept+1:length(Θ)
+    coupling = LZ[:, rest]
+    M = [Matrix(Diagonal(Θ[rest])) coupling'; coupling corner]
+    return min(γ′, _smallestEigenvalue(M)) - allowance
+end
+
+# The split of a cluster X from its products AX, on its device: its Ritz
+# pairs, the residual B = AX − Xθ, the Grams with the products' allowance
+# (as `_splitRounds` forms them), and the bound ℓ for the complement's
+# bound γ (−Inf for a bottom Ritz value within the allowance).
+function _clusterBound(X::AbstractMatrix, AX::AbstractMatrix, γ::RealT,
+                       unit::RealT)::NamedTuple where {RealT <: Real}
+    θ, Q, AQ = _ritzPairs(X, AX)
+    δE = unit * sqrt(RealT(length(θ)))
+    B = AQ .- Q .* _deviceRow(Q, θ)
+    G = Array(multiply(Q', Q))
+    BB = _allowedGram(Array(multiply(B', B)), δE)
+    ℓ = θ[1] > δE ? _splitBound(θ .- δE, G, BB, γ) : RealT(-Inf)
+    return (; Q, AQ, θ, B, BB, G, δE, ℓ)
+end
+
+# A residual's Gram BᴴB with the allowance for the products' rounding, δE
+# on the cluster's Ritz values and 2δE on a residual's norm (developer
+# notes §7).
+function _allowedGram(BB::AbstractMatrix, δE::Real)::AbstractMatrix
+    BB = (BB + BB') / 2
+    δB = 2 * δE
+    largest = max(_largestEigenvalue(BB), zero(δE))
+    return BB + (2 * sqrt(largest) * δB + δB^2) * I
+end
+
+# The part of the columns of W outside the span of the orthonormal columns
+# of S, with orthonormal columns, on the device: unit columns, S projected
+# out twice, the columns left with less than √ε of their norm dropped
+# (they are inside the span, to what products resolve), then an
+# orthonormal basis, with S projected out of it once more. Nothing where
+# nothing is left.
+function _outsideColumns(S::AbstractMatrix, W::AbstractMatrix
+                         )::Union{Nothing, AbstractMatrix}
+    RealT = real(eltype(W))
+    norms = _columnNorms(W)
+    nonzero = findall(x -> isfinite(x) && x > 0, norms)
+    isempty(nonzero) && return nothing
+    W = W[:, _indexSet(W, nonzero)] ./ _deviceRow(W, norms[nonzero])
+    size(S, 2) == 0 && return _orthonormalColumns(W)
+    for pass in 1:2
+        W = W .- multiply(S, multiply(S', W))
+    end
+    outside = findall(>(sqrt(eps(RealT))), _columnNorms(W))
+    isempty(outside) && return nothing
+    N = _orthonormalColumns(W[:, _indexSet(W, outside)])
+    N === nothing && return nothing
+    return _orthonormalColumns(N .- multiply(S, multiply(S', N)))
 end
 
 # The largest ℓ < γ with E − ℓG − BB/(γ − ℓ) ⪰ 0 for E = diag(θ) (developer

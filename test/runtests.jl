@@ -1,7 +1,8 @@
 # Quadratics exports nothing: the tests import what they use, and reach
 # internals as Quadratics._name.
 import Quadratics
-using Quadratics: BlockLayout, ComplexQuadratic, ConjugateGradient,
+using Quadratics: BlockLayout, CarriedSplit, ComplexQuadratic,
+    ConjugateGradient,
     DeviceBackend, DirectEigen, DirectSolve, Double64, FaerBackend,
     JuliaBackend, LUFactorization, LapackBackend, Lifted, LowRank,
     PointwiseCoupling, PointwiseFactorization, PointwiseStructure,
@@ -12,7 +13,8 @@ using Quadratics: BlockLayout, ComplexQuadratic, ConjugateGradient,
     hermitianEigen, hermitianInertia,
     homogeneousMatrix, innerProduct, isPositiveDefinite, lift,
     linearAlgebraBackend, multiply, multiply!, normBound, pair, place, scale,
-    scale!, setCPUBackend!, solve, solveLU, traceInner, weightedSum,
+    scale!, setCPUBackend!, solve, solveLU, spectrumBounds, traceInner,
+    weightedSum,
     weightedSum!, solve!, definiteCheck!, sumPlan, SumPlan, InertiaCount,
     workspaceArray, constantTerm, linearTerm, OffsetDiagonal
 using Adapt

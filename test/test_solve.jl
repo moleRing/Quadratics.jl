@@ -1037,6 +1037,351 @@ end
     end
 end
 
+# A = I + Q(diag(λs) − I)Qᴴ for orthonormal columns Q: the eigenvalues λs on
+# their span (a wall's face, for λs near zero) and 1 on its complement.
+function faceQuadratic(T, Q, λs)
+    RealT = real(T)
+    return Quadratic{T}(size(Q, 1); D = Diagonal(ones(RealT, size(Q, 1))),
+                        lowRank = LowRank(Q, Matrix(Diagonal(
+                            RealT.(λs) .- 1))))
+end
+
+# ‖A − A′‖₂ of two quadratics' operators, exactly, from their stored parts.
+function exactMove(q, q′)
+    values = hermitianEigen(JuliaBackend(),
+                            exactSystem(q)[1] - exactSystem(q′)[1])[1]
+    return max(abs(first(values)), abs(last(values)))
+end
+
+# The bottom of a quadratic's operator on the complement of the columns of
+# Q, exactly (the complement's basis from a QR factorization in BigFloat).
+function exactComplementBottom(q, Q)
+    Qb = big.(Array(Q))
+    n, k = size(Qb)
+    complement = (qr(Qb).Q * Matrix{eltype(Qb)}(I, n, n))[:, k+1:n]
+    A = exactSystem(q)[1]
+    return hermitianEigen(JuliaBackend(), complement' * A * complement)[1][1]
+end
+
+@testset "the carried split: a certificate moved with its operator: \
+          $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    # A split's cluster Q and its complement's bound γ certify a nearby
+    # operator from products with the cluster alone (developer notes §7,
+    # "The carried split"): the complement's bound moves down by no more
+    # than the operator does.
+    rng = Xoshiro(917)
+    n, r = 60, 4
+    RealT = real(T)
+    fresh = SplitLanczos(T)
+    θ = 1e-6
+    q₀, (values₀, vectors₀) = wallQuadratic(rng, T, n, r, θ)
+    normA = normBound(q₀)
+    resolution = 1000 * ε(T) * normA
+    first = definiteCheck(B.to(q₀); method = fresh)
+    k₀ = length(first.details.split.θ)
+    # The same operator: the cluster's products, no Lanczos run, and the
+    # fresh bound to the allowance.
+    same = definiteCheck(B.to(q₀); method = CarriedSplit(fresh, first, 0))
+    @test same.status === :converged
+    @test same.details.split.start === :carried
+    @test same.products == k₀ < first.products
+    @test same.bracket[1] <= values₀[1]
+    @test values₀[1] - same.bracket[1] <= resolution + 1e-3 * θ
+    @test same.bracket[2] ≈ first.bracket[2] atol = resolution
+    @test same.negativeCount === nothing && same.coreRank === nothing
+    # The details are a split's, from which the next check carries.
+    again = definiteCheck(B.to(q₀); method = CarriedSplit(fresh, same, 0))
+    @test again.details.split.start === :carried
+    @test again.bracket[1] <= values₀[1] <= again.bracket[2] + resolution
+    @test again.details.split.γ <= same.details.split.γ <=
+          first.details.split.γ
+    # The operator moved by δ·diag(d′), |d′| ≤ 1 (and the sum's rounding):
+    # by a third of λ_min, and by far more with d′ ≥ 0, away from the wall.
+    d′ = RealT.(2 .* rand(rng, n) .- 1)
+    for (δ, direction) in ((0.3 * θ, d′), (1e-3, abs.(d′)))
+        p = Quadratic{T}(n; D = Diagonal(direction))
+        q = weightedSum([one(RealT), RealT(δ)], [q₀, p])
+        λmin = exactEigen(q)[1][1]
+        moved = RealT(δ) + 4 * ε(T) * normA
+        @test exactMove(q, q₀) <= moved
+        result = definiteCheck(B.to(q);
+                               method = CarriedSplit(fresh, first, moved))
+        lower, upper = result.bracket
+        split = result.details.split
+        @test split.start === :carried && result.products == k₀
+        @test 0 < lower <= λmin
+        # At least the share of λ_min that the carry accepts, and here
+        # nearly all of it.
+        @test lower >= 0.5 * λmin - resolution
+        @test λmin - lower <= resolution + 2e-2 * λmin
+        @test upper >= λmin - resolution && result.λ == upper
+        @test rayleigh(q, result.w) ≈ upper atol = resolution
+        @test norm(result.w) ≈ 1 rtol = 100 * ε(T)
+        # The carried bound of the complement: the old one less the move,
+        # and a bound of the new operator on the cluster's complement.
+        @test split.γ <= first.details.split.γ - moved
+        @test split.γ <= exactComplementBottom(q, split.Q)
+        @test B.name == "CPU" || (result.w isa JLArray &&
+                                  split.Q isa JLArray)
+    end
+    # A move as large as the complement's bound carries nothing: the
+    # certificate is refreshed, by one lifted run for the cluster, without
+    # the Lanczos run that finds a first direction.
+    far = definiteCheck(
+        B.to(q₀);
+        method = CarriedSplit(fresh, first, 2 * first.details.split.γ))
+    @test far.details.split.start === :refreshed
+    @test far.products < first.products
+    @test far.bracket[1] <= values₀[1]
+    @test values₀[1] - far.bracket[1] <= resolution + 1e-3 * θ
+    @test far.details.split.γ <= exactComplementBottom(q₀,
+                                                        far.details.split.Q)
+    # Beyond the wall the bracket lies below zero: the complement's bound
+    # stands on either side, so the cluster's products certify the
+    # negative eigenvalue, to the share, with its vector; and the next
+    # check carries from that certificate, here back inside.
+    p = Quadratic{T}(n; D = Diagonal(-abs.(d′)))
+    q = weightedSum([one(RealT), RealT(1e-3)], [q₀, p])
+    λmin = exactEigen(q)[1][1]
+    @test λmin < 0
+    outside = definiteCheck(
+        B.to(q); method = CarriedSplit(fresh, first, 1e-3 + resolution))
+    lower, upper = outside.bracket
+    @test outside.details.split.start === :carried
+    @test outside.products < first.products ÷ 3
+    @test lower <= λmin <= upper + resolution
+    @test upper < 0 && outside.λ == upper
+    @test upper - lower <= 0.5 * abs(upper) + resolution
+    @test rayleigh(q, outside.w) ≈ upper atol = resolution
+    @test 0 < outside.details.split.γ <=
+          exactComplementBottom(q, outside.details.split.Q)
+    back = definiteCheck(
+        B.to(q₀); method = CarriedSplit(fresh, outside, 1e-3 + resolution))
+    @test back.details.split.start === :carried
+    @test 0 < back.bracket[1] <= values₀[1] <= back.bracket[2] + resolution
+    # A bound on the move that is too small is found out where the products
+    # contradict it, and certifies nothing false here: the operator moved
+    # up by 1 on the cluster's complement's side changes nothing below, and
+    # one moved down by 10⁻³ (claimed: 10⁻⁹) ends below zero all the same.
+    wrong = definiteCheck(B.to(q); method = CarriedSplit(fresh, first, 1e-9))
+    @test wrong.bracket[2] < 0
+    # At the wall to the products' allowance neither side is decided: the
+    # result is the fresh check's, after the cluster's products.
+    identity = Quadratic{T}(n; D = Diagonal(ones(RealT, n)))
+    atWall = weightedSum([one(RealT), -RealT(values₀[1])], [q₀, identity])
+    edge = definiteCheck(
+        B.to(atWall); method = CarriedSplit(fresh, first, θ + resolution))
+    freshEdge = definiteCheck(B.to(atWall); method = fresh)
+    @test edge.details.split.start in (:seeded, :lanczos)
+    @test edge.bracket == freshEdge.bracket
+    @test edge.products == freshEdge.products + k₀
+    # Without a certificate to carry (a Lanczos result, a split that
+    # certified nothing, or none) the check is the fresh one.
+    plain = definiteCheck(B.to(q₀); method = fresh.lanczos)
+    beyond = definiteCheck(B.to(q); method = fresh)
+    @test beyond.bracket[2] < 0
+    @test beyond.details.split.start in (:seeded, :lanczos)
+    for from in (plain, beyond, nothing)
+        method = CarriedSplit(fresh, from, 0)
+        @test method.Q === nothing
+        result = definiteCheck(B.to(q₀); method)
+        @test result.bracket == first.bracket
+        @test result.products == first.products
+    end
+    @test_throws ArgumentError CarriedSplit(fresh, first, -1.0)
+    @test_throws ArgumentError CarriedSplit(fresh, first, 0; share = 0)
+    @test_throws ArgumentError CarriedSplit(fresh, first, 0; foldLoss = 1)
+    short = CarriedSplit(fresh, (; Q = B.to(rnd(rng, T, n + 1, 1)), γ = 1.0),
+                         0)
+    @test_throws DimensionMismatch definiteCheck(B.to(q₀); method = short)
+end
+
+@testset "the carried split along a walk of a wall's face: \
+          $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
+    T <: Union{BigFloat, Complex{BigFloat}} && continue
+    # Three eigenvalues near the wall, whose vectors turn from one operator
+    # to the next by much more than their eigenvalues, over a bulk spread
+    # between 1 and 2: the carried cluster's own directions are no longer
+    # soft, and the fields (one step of inverse iteration, the warm start
+    # of a dual loop's slot) and the bottom pair's residuals complete the
+    # working space, where the bound holds them harmless. Every bracket
+    # holds λ_min, the cluster follows the face without growing, and the
+    # carried checks take a fraction of the fresh check's products.
+    rng = Xoshiro(918)
+    n, f = 48, 3
+    RealT = real(T)
+    fresh = SplitLanczos(T)
+    bulk = collect(range(1, 2; length = n - f))
+    basis(M) = Matrix(qr(M).Q)[:, 1:size(M, 2)]
+    # The operator V·diag(λs, bulk)·Vᴴ of a unitary V, as the diagonal 1
+    # with a factored part.
+    operator(V, λs) = Quadratic{T}(
+        n; D = Diagonal(ones(RealT, n)),
+        lowRank = LowRank(V, Matrix(Diagonal(RealT.(vcat(λs, bulk)) .- 1))))
+    V = basis(rnd(rng, T, n, n))
+    λs = [1e-7, 3e-7, 1e-6]
+    q′ = operator(V, λs)
+    from = definiteCheck(B.to(q′); method = fresh)
+    freshProducts = from.products
+    carried, tight, products, steps = 0, 0, 0, 6
+    for step in 1:steps
+        # A turn of the whole basis by 10⁻² to 10⁻⁴.
+        δ = 10.0^(-1.5 - step / 2)
+        V = basis(V .+ T(δ) .* rnd(rng, T, n, n))
+        moving = λs .* (0.7 .+ 0.6 .* rand(rng, f))
+        q = operator(V, moving)
+        A = exactSystem(q)[1]
+        λmin = exactEigen(q)[1][1]
+        moved = RealT(exactMove(q, q′) * (1 + 1e-6))
+        fields = T.(A \ big.(rnd(rng, T, n, 4)))
+        result = definiteCheck(B.to(q); warmStart = B.to(fields),
+                               method = CarriedSplit(fresh, from, moved))
+        lower, upper = result.bracket
+        normA = normBound(q)
+        @test result.status === :converged
+        @test 0 < lower <= λmin
+        @test upper >= λmin - 100 * ε(T) * normA
+        # At least the share of λ_min that the carry accepts.
+        @test lower >= 0.45 * λmin
+        split = result.details.split
+        @test split.γ <= exactComplementBottom(q, split.Q)
+        if split.start === :carried
+            carried += 1
+            products += result.products
+            tight += λmin - lower <= 0.05 * λmin
+            # The face, and no more.
+            @test length(split.θ) == f
+            @test split.γ > 0.5
+        end
+        q′, from = q, result
+    end
+    @test carried >= steps - 1
+    @test tight >= carried - 1
+    @test products <= carried * freshProducts / 3
+end
+
+@testset "the carried split's model and bounds against dense \
+          references" begin
+    rng = Xoshiro(919)
+    n = 30
+    # A Hermitian A with two eigenvalues near the wall, one between, and the
+    # rest in [1, 2].
+    vectors = Matrix(qr(randn(rng, n, n)).Q)
+    values = vcat([1e-6, 3e-6, 1e-2], range(1, 2; length = n - 3))
+    A = Symmetric(vectors * Diagonal(values) * vectors')
+    orthonormal(M) = Matrix(qr(M).Q)[:, 1:size(M, 2)]
+    # The bottom of A on the complement of the columns of X.
+    function complementBottom(X)
+        N = nullspace(Matrix(X'))
+        return eigmin(Symmetric(N' * A * N))
+    end
+    # _outsideColumns: an orthonormal basis of the part outside a span, and
+    # nothing where nothing is outside.
+    S = vectors[:, 1:4]
+    W = hcat(vectors[:, 2] .+ 1e-12 .* randn(rng, n), randn(rng, n, 2),
+             zeros(n))
+    N = Quadratics._outsideColumns(S, W)
+    @test size(N, 2) == 2
+    @test N' * N ≈ I atol = 1e-13
+    @test norm(S' * N) <= 1e-14
+    @test rank(hcat(S, N, W); atol = 1e-8) == 6
+    @test Quadratics._outsideColumns(S, S * randn(rng, 4, 3)) === nothing
+    @test Quadratics._outsideColumns(S, zeros(n, 2)) === nothing
+    @test size(Quadratics._outsideColumns(zeros(n, 0), W), 2) == 3
+    # The split of a cluster: the bottom of M = [E Bᴴ; B γI], a lower bound
+    # of λ_min(A) for γ the bottom of A on the cluster's complement, tight
+    # where the cluster holds the bottom of the spectrum to 10⁻⁷.
+    X = orthonormal(vectors[:, 1:3] .+ 1e-7 .* randn(rng, n, 3))
+    γ = complementBottom(X) * (1 - 1e-12)
+    cluster = Quadratics._clusterBound(X, A * X, γ, 0.0)
+    complement = nullspace(Matrix(cluster.Q'))
+    B = complement' * A * cluster.Q
+    M = [Diagonal(cluster.θ) B'; B γ*I(n - 3)]
+    @test cluster.ℓ ≈ eigmin(Symmetric(M)) rtol = 1e-6
+    @test cluster.ℓ <= values[1] && cluster.ℓ >= 0.99 * values[1]
+    # With the products' allowance the bound is lower, and still positive.
+    unit = 100 * eps() * opnorm(A)
+    allowed = Quadratics._clusterBound(X, A * X, γ, unit)
+    @test 0 < allowed.ℓ < cluster.ℓ
+    @test Quadratics._clusterBound(X, A * X, γ, 1.0).ℓ == -Inf
+    # The model of a working space: the projected operator, its Ritz pairs
+    # and a factor of the residual's Gram.
+    model = Quadratics._spaceModel(X, A * X, unit)
+    @test model.H ≈ X' * A * X atol = 1e-14
+    @test model.Z * Diagonal(model.Θ) * model.Z' ≈ model.H atol = 1e-13
+    R = A * X - X * model.H
+    @test model.L' * model.L ≈ R' * R atol = 1e-13
+    @test model.allowance == 3 * unit * sqrt(3)
+    # The carry: a cluster Q₀ that held the two soft directions before they
+    # turned by 10⁻², with the bound γ₀ of A on its complement; the working
+    # space joins the two directions as they are now and one more. In the
+    # basis [S, P] of the space and its complement, A is at least the
+    # carry's matrix M⁺ = [H Rᴴ; R γ₀I + R_N(H_NN − γ₀I)⁻¹R_Nᴴ], whose
+    # bottom the bound is: tight, where the split's bound of the same
+    # space, with γ₀I alone, is below zero.
+    Q₀ = orthonormal(vectors[:, 1:2] .+ 1e-2 .* randn(rng, n, 2))
+    γ₀ = complementBottom(Q₀) * (1 - 1e-12)
+    S = hcat(Q₀, Quadratics._outsideColumns(
+        Q₀, hcat(vectors[:, 1:2] .+ 1e-7 .* randn(rng, n, 2),
+                 randn(rng, n))))
+    k = size(S, 2)
+    @test k == 5
+    exactModel = Quadratics._spaceModel(S, A * S, 0.0)
+    bound = Quadratics._carriedBound(exactModel, 2, γ₀, opnorm(A))
+    P = nullspace(Matrix(S'))
+    H, R = S' * A * S, P' * A * S
+    stiff = γ₀ * I + R[:, 3:k] * ((H[3:k, 3:k] - γ₀ * I) \ R[:, 3:k]')
+    M⁺ = Symmetric([H R'; R stiff])
+    inBasis = Symmetric([S P]' * A * [S P])
+    @test eigmin(inBasis - M⁺) >= -1e-10
+    @test bound.ℓ ≈ eigmin(M⁺) rtol = 1e-6
+    @test bound.ℓ <= values[1] && bound.ℓ >= 0.99 * values[1]
+    @test bound.ceiling == γ₀
+    @test Quadratics._clusterBound(S, A * S, γ₀, 0.0).ℓ < 0
+    # Q₀ alone, from its own products: valid, and far from tight.
+    alone = Quadratics._carriedBound(
+        Quadratics._spaceModel(Q₀, A * Q₀, 0.0), 2, γ₀, opnorm(A))
+    @test alone.ℓ < 0.5 * values[1]
+    # The complement of the space's lowest Ritz vectors: bounds of A there,
+    # for every number kept; with the two soft ones kept, nearly all of γ₀
+    # (the old directions fold back into the complement), with one, no more
+    # than the second soft value; with all, γ₀.
+    for kept in 0:k
+        γkept = Quadratics._complementBound(bound, exactModel.Θ, kept)
+        kept == 0 && @test γkept == bound.ℓ
+        kept > 0 && @test γkept <= complementBottom(
+            S * exactModel.Z[:, 1:kept]) + 1e-12
+        kept == 1 && @test γkept <= 1.01 * values[2]
+        kept == 2 && @test γkept >= 0.98 * γ₀
+        kept == k && @test γ₀ * (1 - 1e-12) <= γkept <= γ₀
+    end
+    # With the allowance: lower by it twice, in γ and in the bound.
+    withAllowance = Quadratics._carriedBound(
+        Quadratics._spaceModel(S, A * S, unit), 2, γ₀, opnorm(A))
+    @test withAllowance.ceiling ≈ γ₀ - 6 * unit * sqrt(k) rtol = 1e-12
+    @test 0 < withAllowance.ℓ < bound.ℓ
+    # Beyond the wall the same matrix bounds the negative eigenvalue: the
+    # bottom eigenvalue lowered to −10⁻⁶ along its vector, which leaves the
+    # bound of Q₀'s complement in place.
+    Aout = Symmetric(Matrix(A) - (values[1] + 1e-6) .* vectors[:, 1] *
+                                 vectors[:, 1]')
+    outModel = Quadratics._spaceModel(S, Aout * S, 0.0)
+    γout = eigmin(Symmetric(nullspace(Matrix(Q₀'))' * Aout *
+                            nullspace(Matrix(Q₀')))) * (1 - 1e-12)
+    outBound = Quadratics._carriedBound(outModel, 2, γout, opnorm(Aout))
+    @test outModel.Θ[1] < 0
+    @test outBound.ℓ <= eigmin(Aout) + 1e-18
+    @test outBound.ℓ >= 1.01 * eigmin(Aout)
+    # Products that contradict the bound carried (an operator that moved
+    # by more than was said): no bound.
+    @test Quadratics._carriedBound(exactModel, 2, 2.5, opnorm(A)) === nothing
+    @test Quadratics._carriedBound(exactModel, 2, 0.0, opnorm(A)) === nothing
+    @test Quadratics._carriedBound(
+        Quadratics._spaceModel(S, A * S, unit), 2, 5 * unit, opnorm(A)) ===
+          nothing
+end
+
 
 @testset "iterative definiteCheck: indefinite, \
           small and high-precision problems" begin

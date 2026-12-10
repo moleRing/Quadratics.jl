@@ -991,11 +991,11 @@ function _automaticStart(L::Lagrangian{T}, s::_EvalSlot, method::EigenMethod,
         end
         return start
     end
-    (method isa Union{PreconditionedLanczos, SplitLanczos} &&
+    (method isa Union{PreconditionedLanczos, SplitLanczos, CarriedSplit} &&
      s.stage === :solved) || return nothing
     K = length(L.μ)
     # The split's cluster also takes the slot's last wall direction.
-    W = method isa SplitLanczos && s.hasLastWall ? 1 : 0
+    W = method isa Union{SplitLanczos, CarriedSplit} && s.hasLastWall ? 1 : 0
     start = workspaceArray(workspace, (:lagrangian, :warmStart, W), s.x, T, n,
                            1 + K + W)
     view(start, :, 1) .= s.x
