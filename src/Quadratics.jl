@@ -151,9 +151,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public Lagrangian, StaleEvalSlotError
 @compat public currentEvalSlot, quadratic, moments, multipliers,
                multiplierIndices, activeMultipliers, labels, definiteness,
-               wallDirection, wallSources, hessianReport
+               wallDirection, wallSources, wallCapacity, hessianReport
 @compat public updateRepresentative!, compress!, addWallSource!,
-               removeWallSource!, setWallMagnitudes!, accept!
+               removeWallSource!, growWalls!, setWallMagnitudes!, accept!
 @compat public setMultipliers!, assemble!, certificates, DualCertificates,
                gradient!, errors!, hessian!, hessianTimes!, HessianReport,
                hessianColumns!, directionQuadratic!

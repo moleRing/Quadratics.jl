@@ -630,7 +630,7 @@ The first instance is the family's own representative, with `multipliers`' $\lam
 A slot keeps one term per family whatever $m_{f}$ and $s_{f}$, the sum of its instances and its stores, so instances and stores add multipliers but no columns: the same representatives as families of their own would each bring theirs.
 `multiplierIndices(L, f)` gives family $f$'s places in the layout, the ranges of its $\lambda_{f,i}$ and of its $\nu_{f,j}$.
 
-The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `multiplierIndices(L, f)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$; `barrierModel(L)`, the barrier model or `nothing` (§6.6); and `hessianReport(L, k)` (§6.3).
+The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `multiplierIndices(L, f)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$, and `wallCapacity(L)`, the number of sources there is room for; `barrierModel(L)`, the barrier model or `nothing` (§6.6); and `hessianReport(L, k)` (§6.3).
 At a solved slot, `wallGrams(L, k)` gives the $K\times K$ Grams $(\hat{\mathbf{W}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{Y}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{W}}^{\dagger}\hat{\mathbf{W}})$ on the host, the first the matrix of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the fields' span, and `slotCrossGram(L, k₁, k₂)` the overlaps $\hat{\mathbf{Y}}_{k_{1}}^{\dagger}\hat{\mathbf{Y}}_{k_{2}}$ of two solved slots' fields: reductions on the device, from which the barrier model works (§6.6).
 
 ```julia
@@ -742,7 +742,7 @@ The wall sources change only right-hand sides, never $\mathbf{A}_{\boldsymbol{\l
 
 - `updateRepresentative!(L, f, r; instance = 1)`: write a new vector into the representative of family $f$'s instance (by the family's update function); the instance's multiplier is active from its first write;
 - `compress!(L; families)`: fold the representatives into the compressed constraints, $Q_{f,j}\leftarrow\nu_{f,j}Q_{f,j} + \sum_{i}\lambda_{f,i}R_{f,i}$ over the instances $i$ that store $j$ receives, $\nu_{f,j}\leftarrow 1$, $\lambda_{f,i}\leftarrow 0$, which leaves the dual value unchanged; instance $i$ goes into store $((i - 1)\bmod s_{f}) + 1$, so with one store every instance feeds it and with one store per instance each has its own. `compress!(L; instances = [f => i, …])` folds the listed instances only, each into its default store or, as `f => (i => j)`, into store $j$ (`f => […]` lists several of either); the others keep their multipliers, and so do the stores that receive nothing;
-- `addWallSource!(L, w; μ)`, `removeWallSource!(L, k)` and `setWallMagnitudes!(L, μ)`: the wall sources, kept as unit directions with magnitudes, so that shrinking the magnitudes needs no new solve;
+- `addWallSource!(L, w; μ)`, `removeWallSource!(L, k)` and `setWallMagnitudes!(L, μ)`: the wall sources, kept as unit directions with magnitudes, so that shrinking the magnitudes needs no new solve; `growWalls!(L, wallCapacity)` grows the room for them, the sources and the fields kept (with a barrier model, its memory too: `memoryCapacity`, in proportion by default);
 - `recombineWallSources!(L, T)`: the sources $\mathbf{W} = \hat{\mathbf{W}}\mathrm{diag}(\boldsymbol{\mu})$ become $\mathbf{W}\mathbf{T}$ ($K\times K'$), and every solved slot's fields follow without a solve, since $\mathbf{A}_{\boldsymbol{\lambda}}(\hat{\mathbf{Y}}\mathbf{T}) = \hat{\mathbf{W}}\mathbf{T}$: the slots keep their stages and labels, a unitary $\mathbf{T}$ changes no certificate beyond rounding, and a general one gives what a solve with $\mathbf{W}\mathbf{T}$ gives (a field whose residual the recombination raised above `refineFactor` $= 16$ times the fields' before, where a column of $\mathbf{W}\mathbf{T}$ cancels, refined by one solve);
 - `setBarrier!(L, options)`: give the Lagrangian a barrier model, or remove it (`nothing`), §6.6;
 - `accept!(L, k)`: make slot $k$ current (only an index changes);
@@ -766,6 +766,8 @@ Quad.accept!(L, 2); Quad.currentEvalSlot(L)    # 2
 bigger = Quad.embed(L, [3, 2], [1])            # an auxiliary block of 2
 Quad.multipliers(bigger, 1) == Quad.multipliers(L, 1)    # true
 Quad.removeWallSource!(L, 1); size(first(Quad.wallSources(L)), 2)   # 0
+Quad.wallCapacity(L)                           # 2: the room for sources
+Quad.growWalls!(L, 4); Quad.wallCapacity(L)    # 4: grown, the fields kept
 ```
 
 Several instances of a family feed its compressed constraint.
@@ -811,7 +813,7 @@ Quad.multipliers(Ls, 1)                        # [20.0, 0.0, 0.0, 1.0, 0.0, 1.0,
 
 - **!** A family's instances fold into its stores, each fold into one store; distinct families never share one. Fold an instance before you overwrite its representative, or its multiplier's share of the dual is lost with the old vector.
 - **!** `addWallSource!` normalizes the direction: `w` and `μ` enter as $\mu\thinspace\mathbf{w}/\lVert\mathbf{w}\rVert$, and `moments` returns the fields of the unit directions; the pairings scale them by $\boldsymbol{\mu}$.
-- **!** `wallCapacity` fixes the number of wall sources a Lagrangian can hold (the fields' storage is allocated for it): `addWallSource!` beyond it throws; remove one first.
+- **!** `wallCapacity` is the number of wall sources a Lagrangian has room for (the fields' storage is allocated for it): `addWallSource!` beyond it throws; remove one first, or grow the room with `growWalls!(L, wallCapacity)`, which allocates the larger storage and copies the sources and every slot's fields into it, so that no stage, label or certificate changes.
 - **!** After `recombineWallSources!` the fields' `SolveResult` has the status `:recombined`, its residual computed afresh, so `certificates(L, k).status` reads `:recombined` until the next solve: the fields come from a recombination, and the certificates' bounds (`fieldDisplacement`, `energyError`) say how accurate they are. A column of $\mathbf{W}\mathbf{T}$ that cancels to rounding throws: drop it from $\mathbf{T}$.
 
 ### 6.6 The barrier model
@@ -825,16 +827,26 @@ A solve alerts the program that its slot has stepped past the wall by its label 
 Nothing happens by itself: on an alert, the program may call `updateBarrier!(L, k)`, the update mechanism, which
 
 1. runs the minimal eigenpair routine at slot $k$ (unless its last check gave the eigenpair);
-2. updates the model from the eigenvector, the wall direction: when the sources' span holds most of it (`coveredFraction`, 0.75) the barrier sees this wall already and the step overshot, so nothing changes; otherwise the direction enters the memory and becomes a source, every share returning to $\mathbf{R}_{\star}/P$ for the new $P = \sum_{k}p_{k}$;
-3. updates, from the new model, the Lagrangian's wall sources and fields at the anchor, the current slot when it is solved and not past the wall (else the first such slot): the decisions that read fields are made there (at `wallCapacity`, the consolidation and the weakest source to replace), and it is solved again with the new source, whose share is set there. The other slots return to `:assembled`.
+2. updates the model from the eigenvector, the wall direction: when the sources' span holds most of it (`coveredFraction`, 0.75) the barrier sees this wall already and the step overshot, so nothing changes; otherwise the direction enters the memory and becomes a source, every share returning to $\mathbf{R}_{\star}/P$ for the new $P = \sum_{k}p_{k}$ (a model that is full makes room first: "A full model", below);
+3. updates, from the new model, the Lagrangian's wall sources and fields at the anchor, the current slot when it is solved and not past the wall (else the first such slot): the decisions that read fields are made there (a full model's compaction, and the weakest source where one is replaced), and it is solved again with the new source, whose share is set there. The other slots return to `:assembled`.
 
 The program's other operations:
 
 - `recentreWalls!(L, k)` re-anchors the sources to the Ritz vectors of their fields and gives each its share of the budget; `shrinkWalls!(L, ω)` multiplies the budget by `ω` (the schedule's $\omega < 1$; above one it raises the budget in place), `setBarrierBudget!(L, R⋆)` sets it, and `barrierBudget(L)` returns it. None of them solves.
 - `refreshWalls!(L, k)` re-forms the sources around the current wall from everything the model holds: Rayleigh–Ritz of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the span of the memory together with the slot's fields, at a product per memory column; the $K$ lowest Ritz vectors become the fields and their images the sources ($K$ more products, no solve), as single sources at equal shares, the budget and $K$ kept. Where `recentreWalls!` rotates the sources within their own span, this reaches a wall direction that only the memory holds. It returns what moved: the Ritz values on the fields' span before and after (`ritzBefore`, `ritzAfter`), the largest angles between the old and new sources' spans and fields' spans (`angle`, `fieldAngle`, in degrees), the memory's own Ritz values (`memoryRitz`), and the `sources` and `products`.
-- `consolidateWalls!(L, k)` removes fields whose removal moves no point error past `feasTolerance` and neither the gap term nor $\mathbf{R}$ past `gapTolerance`·$\lvert\mathtt{D}\rvert$ (`truncateWalls!`), superposes sources whose fields no constraint can tell apart (`packWalls!`), and compresses a full memory by Rayleigh–Ritz (`consolidateMemory!`); `deflationReport` and `packingReport` say what the first two would do.
-- `observeWall!(L, k; direction)` is the update's second step alone, for a direction of the program's choosing; `observeStep!(L, kPrev, k)` measures the cluster dimension between accepted points; `barrierReport(L)` gathers the diagnostics, and a warning with a diagnosis is raised as the sources approach the memory's size.
+- `consolidateWalls!(L, k)` removes fields whose removal moves no point error past `feasTolerance` and neither the gap term nor $\mathbf{R}$ past `gapTolerance`·$\lvert\mathtt{D}\rvert$ (`truncateWalls!`), and compresses a full memory by Rayleigh–Ritz (`consolidateMemory!`); with `pack = true` it also superposes sources whose fields no constraint can tell apart (`packWalls!`), which is the compaction a full model tries by itself. `deflationReport` and `packingReport` say what truncation and packing would do.
+- `observeWall!(L, k; direction)` is the update's second step alone, for a direction of the program's choosing; `observeStep!(L, kPrev, k)` measures the cluster dimension between accepted points; `barrierReport(L)` gathers the diagnostics, among them the times the model grew and the sources it replaced when it was full (`growths`, `replacements`).
 - `wallRitz(L, k)` and `wallRitzVectors(L, k)` give the Ritz pairs of $\mathbf{A}_{\boldsymbol{\lambda}}$ on the span of the fields from inner products alone, and the warm start of the next definite check.
+
+**A full model.**
+A wall direction that is to become a source when the model holds `wallCapacity` of them already finds the model full, and the model makes room by the first of three means that does (`observeWall!`, and so the update):
+
+1. its compaction, at the anchor: `consolidateWalls!(L, k; pack = true)`, which drops what is negligible and packs the sources that no constraint couples;
+2. growth, where the option `growthLimit` allows it: the sources' capacity doubles, up to `growthLimit` (and to $n$ less the memory's reserve), and the memory grows in proportion, with a note in the log; this is `growWalls!(L, wallCapacity)`, which the program can call itself, and which keeps the sources, the fields, the memory and the packs;
+3. otherwise the alert, a warning given once until the model has room again, which says how to grow the model, and what `onFull` says: `:replaceWeakest`, the default, removes the source whose removal moves the least at the anchor, and `:error` throws.
+
+`growthLimit = 0`, the default, never grows: the model's size is the program's decision, and the alert is how the program learns that the size it chose is too small.
+A model that replaces sources is too small for its wall: each replacement drops a direction that neither truncation nor packing could spare, the multipliers run into that wall again, and a dual program stalls short of its tolerances or does not converge at all (developer notes §10, "A full model"). On the alert, grow the model.
 
 ```julia
 sw, vw = collect(1.0:8.0), 19.0
@@ -868,6 +880,10 @@ refresh.sources, Quad.barrierBudget(Lw)      # (1, 0.005): K and R⋆ kept
 refresh.ritzAfter[1] <= refresh.ritzBefore[1] * (1 + 1e-12)   # true: never worse
 Quad.setBarrierBudget!(Lw, 1e-2)             # a back-off: R⋆ raised in place
 Quad.certificates(Lw, 1).energy ≈ 1e-2       # true
+Quad.growWalls!(Lw, 4)                       # room for a fourth source
+report = Quad.barrierReport(Lw)
+report.wallCapacity, report.memoryCapacity   # (4, 7): the memory in proportion
+Quad.certificates(Lw, 1).energy ≈ 1e-2       # true: sources and fields kept
 ```
 
 A dual program's loop, in outline (the inner minimization and the restart are the program's; developer notes §10):
@@ -892,7 +908,7 @@ A dual program's loop, in outline (the inner minimization and the restart are th
 #                                    # only = :new) there
 #     c = Quad.certificates(L, k)    # R at the inner optimum, before
 #     c.energy <= εgap * abs(c.rawDual) && break   # re-centring resets it
-#     Quad.consolidateWalls!(L, k)   # truncate, pack; the memory
+#     Quad.consolidateWalls!(L, k)   # truncate; the memory
 #     Quad.recentreWalls!(L, k)      # equal shares, the indicators
 #     Quad.shrinkWalls!(L, ω)
 # end
@@ -906,11 +922,11 @@ A program that stalls may maintain the barrier where it would have shrunk it: `r
 - **!** `recentreWalls!`, `truncateWalls!` and `packWalls!` change the barrier without a solve: the slot stays solved, but its certificates change (and read `:recombined`, §6.5); compute them again. Read the bracket of an inner optimum before them, not after.
 - **!** `refreshWalls!` moves the sources' span: the other solved slots return to `:assembled`, as after `addWallSource!`, packs are dissolved into the re-formed sources, and no indicators are formed across it. With the fields in its trial space the Ritz values can only fall. Over the memory alone (`trial = :memory`) they can rise, because the memory holds the sources' span, not the fields': a source is $\mathbf{A}_{\boldsymbol{\lambda}}$ times its field, so the memory's Rayleigh quotients are those of a power step from the fields.
 - **!** Do not merge sources by adding them. Two sources with parallel fields double the moment along their common direction when added; `truncateWalls!` merges those, and `packWalls!` adds only sources whose fields no constraint sees together.
-- **!** A pack is exact to first order on coupled problems, and exactly on decoupled blocks; packs are re-examined at every consolidation and dissolved at their blind spot, a crash direction in the span of their constituents but orthogonal to the pack, which brings the constituents back as sources whose fields the next solve takes.
+- **!** A pack is exact to first order on coupled problems, and exactly on decoupled blocks, but it freezes its constituents' relative weights and gives the moment's factor one column for several, which costs a dual solve its last digits (developer notes §10, "Packs"): pack when the model is full, as its compaction does, not at every consolidation. A pack is dissolved at its blind spot, a crash direction that its constituents apart would see and the pack does not (in their span and orthogonal to the pack), which brings the constituents back as sources whose fields the next solve takes.
 - **!** The cluster dimension depends on the steps: near an inner optimum it reads 1. Read it at barrier reductions, representative updates and crashes.
-- **!** The memory lives on the host and holds `memoryCapacity` columns of length $n$ (26 GB at $n = 10^{8}$ in ComplexF64 for 16 columns, half that with `memoryType = ComplexF32`). Only `observeWall!` and `consolidateMemory!` touch it, the latter streaming it to the device at a product per column; nothing per step does. When the sources and the packs' constituents alone fill it, packs forget their constituents, largest first (`frozen` in the update's result): they keep their shares but can no longer be dissolved.
+- **!** The memory lives on the host and holds `memoryCapacity` columns of length $n$ (26 GB at $n = 10^{8}$ in ComplexF64 for 16 columns, half that with `memoryType = ComplexF32`). Only `observeWall!` and `consolidateMemory!` touch it, the latter streaming it to the device at a product per column; nothing per step does. When the sources and the packs' constituents alone fill it, the model grows where `growthLimit` allows, and otherwise packs forget their constituents, largest first, with the alert (`frozen` in the update's result): they keep their shares but can no longer be dissolved.
 - **!** Changes made to the sources without the model (`addWallSource!`, `removeWallSource!`, `recombineWallSources!`) are adopted at its next operation, as single sources: packs and the cluster test's history are reset.
-- **!** The warning prints Pataki's bound for the current aggregated dual as context; the model never caps the sources by it.
+- **!** The alert prints Pataki's bound for the current aggregated dual as context; the model never caps the sources by it.
 
 ## 7. Rule parts
 
@@ -1198,9 +1214,9 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `solve!`, `definiteCheck!` | §5.2 |
 | `sumPlan`, `SumPlan` | §5.3 |
 | `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `ScalarConstraint` | §6.1 |
-| `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallGrams`, `slotCrossGram` | §6.2 |
+| `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallCapacity`, `wallGrams`, `slotCrossGram` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `solve!` for a slot's right-hand sides, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
-| `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
+| `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `growWalls!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
 | `BarrierOptions`, `BarrierModel`, `BarrierReport`, `setBarrier!`, `barrierModel`, `updateBarrier!`, `recentreWalls!`, `refreshWalls!`, `shrinkWalls!`, `barrierBudget`, `setBarrierBudget!`, `observeWall!`, `consolidateWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |
 | `RuleTerm`, `RuleCouplingError` | §7.2 |

@@ -1591,11 +1591,15 @@ The state of a [`BarrierModel`](@ref) and its diagnosis
   `addedSinceConsolidation`: the sources added since the last consolidation;
   `outsideRitz`: the bottom Ritz values of the memory outside the sources at
   the last memory consolidation.
+- `growths`, `replacements`: what the model did when a wall direction found
+  it full after its compaction try ([`observeWall!`](@ref)), since it was
+  built: the times it grew, and the sources it replaced, each an unsafe
+  drop (a model that replaces sources is too small: grow it).
 - `diagnosis`: `:redundant` (d < K, with a droppable tail or packable pairs
-  at the last consolidation: consolidation should recover room),
-  `:genuineRank` (d ≥ K and a face count of at least K: the capacities
-  should grow), `:memoryFull` (the memory or the Lagrangian at capacity
-  without either explanation), or `:ok`.
+  at the last compaction: compaction should recover room), `:genuineRank`
+  (d ≥ K and a face count of at least K: the capacities should grow),
+  `:memoryFull` (the memory or the Lagrangian at capacity without either
+  explanation), or `:ok`.
 """
 struct BarrierReport
     sources::Int
@@ -1617,6 +1621,8 @@ struct BarrierReport
     slack::Float64
     addedSinceConsolidation::Int
     outsideRitz::Vector{Float64}
+    growths::Int
+    replacements::Int
     diagnosis::Symbol
 end
 
@@ -1638,7 +1644,7 @@ struct BarrierOptions
     budget::Real
     memoryCapacity::Int
     reserve::Int
-    warnFraction::Float64
+    growthLimit::Int
     feasTolerance::Union{Nothing, Real}
     gapTolerance::Union{Nothing, Real}
     packTolerance::Union{Nothing, Real}
@@ -1662,7 +1668,7 @@ end
 struct _BarrierOptions{R<:Real}
     memoryCapacity::Int
     reserve::Int
-    warnFraction::Float64
+    growthLimit::Int                     # the wallCapacity growth may reach
     feasTolerance::R
     gapTolerance::R
     packTolerance::R
@@ -1686,14 +1692,15 @@ end
 # the re-centring it entered at and its last Ritz value; the coordinates C of
 # the unit sources, Ŵ = EC (capacity × K, zero beyond the memory's columns);
 # the per-source states; the budget R⋆; what the cluster test, the
-# indicators, the reports and the warning keep; and the options as given.
-# Built by `setBarrier!` (src/qcqp/barrierModel.jl).
+# indicators, the reports and the alert keep; and the options as given. The
+# memory's arrays and the options are replaced when the model grows
+# (`growWalls!`). Built by `setBarrier!` (src/qcqp/barrierModel.jl).
 mutable struct BarrierModel{MT<:Number, RealT<:Real}
-    const memory::Matrix{MT}
+    memory::Matrix{MT}
     columns::Int                         # n_E
-    const origins::Vector{Symbol}        # :source, :crash or :ritz
-    const entered::Vector{Int}
-    const ritzValues::Vector{Float64}
+    origins::Vector{Symbol}              # :source, :crash or :ritz
+    entered::Vector{Int}
+    ritzValues::Vector{Float64}
     coordinates::Matrix{MT}              # C, capacity × K
     states::Vector{_WallState{Matrix{MT}}}
     budget::RealT                        # R⋆
@@ -1713,12 +1720,16 @@ mutable struct BarrierModel{MT<:Number, RealT<:Real}
     addedSinceConsolidation::Int
     outsideRitz::Vector{Float64}
     changes::Int                         # L.wallChanges after the last sync
+    # The alert that the model is full was given, and not yet withdrawn (K
+    # below the capacity again); what the model did when full, so far.
     warned::Bool
+    growths::Int
+    replacements::Int
     # The current slot of the last cluster test, with what its Ritz
     # coefficients were computed at, for the next test to reuse.
     lastStep::Union{Nothing, NamedTuple}
-    const configuration::Any             # the BarrierOptions given
-    const options::_BarrierOptions{RealT}
+    configuration::Any                   # the BarrierOptions given
+    options::_BarrierOptions{RealT}
 end
 
 # =============================================================================
@@ -1790,11 +1801,12 @@ end
 # One evaluation slot of a Lagrangian: its multipliers (λ, ν), its copies T_f
 # of the families' structures (nothing for scalar constraints, which enter by
 # their representative), the assembled quadratic and the plan of its sum, the
-# moment factor [x Ŷ] with Ŷ allocated for K_max sources, the wall direction,
-# the results of its last solve and definite check, its definiteness label and
-# its stage; the setup of its last direct solve, valid while it is solved, in
-# storage of its own, and the report of its last Hessian. Built and documented
-# in src/qcqp/lagrangian.jl.
+# moment factor [x Ŷ] with Ŷ allocated for K_max sources (replaced when the
+# capacity grows, `growWalls!`), the wall direction, the results of its last
+# solve and definite check, its definiteness label and its stage; the setup
+# of its last direct solve, valid while it is solved, in storage of its own,
+# and the report of its last Hessian. Built and documented in
+# src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
     # λ family by family, instance by instance (M entries), then ν family by
@@ -1804,7 +1816,7 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     const quadratic::Q
     const plan::SumPlan
     const x::V
-    const Ŷ::M
+    Ŷ::M
     const wall::V
     hasWall::Bool
     # The wall direction holds the last one found by a check or a solve of
@@ -1863,7 +1875,8 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const workspaces::Vector{Workspace}
     const scratch::Vector{Union{Nothing, _WorkspaceScratch}}
     const directionScratch::Vector{Union{Nothing, _WorkspaceScratch}}
-    const Ŵ::M                           # unit directions, n × K_max
+    # Unit directions, n × K_max; replaced when the capacity grows.
+    Ŵ::M
     const μ::Vector{RealT}               # magnitudes of the K active sources
     const solveMethod::SM
     const eigenMethod::EM
