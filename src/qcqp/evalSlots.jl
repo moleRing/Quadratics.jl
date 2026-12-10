@@ -1087,11 +1087,16 @@ end
 # z̃ ≈ A⁻¹r by a solve in working precision with `method`, and r₂ = r − Az̃ in
 # the extended type. Then a = ‖r‖_{A⁻¹} satisfies a² ≤ Re(rᴴz̃) + aβ with
 # β = ‖r₂‖/√λ_lower, so a ≤ (β + √(β² + 4γ))/2, γ = max(Re(rᴴz̃), 0), and
-# ‖x⊛ − x̃‖ = ‖A⁻¹r‖ ≤ ‖z̃‖ + ‖r₂‖/λ_lower. Returns (a², that displacement),
-# each no larger than the plain bound from the extended residual,
-# ‖r‖²/λ_lower and ‖r‖/λ_lower, and the solve's `SolveResult`. On the
-# host, for a quadratic without rule parts, whose products the extended
-# type reaches exactly.
+# ‖x⊛ − x̃‖ = ‖A⁻¹r‖ ≤ ‖z̃‖ + ‖r₂‖/λ_lower. Where that solve's own residual
+# sets the bound (β² above γ: a λ_lower far below the rounding of the
+# solve's products, as at a wall's corner) and the method is conjugate
+# gradients, the solve runs once more on r in the extended type, the
+# iteration's vectors with it, so that the products round at that type.
+# Returns (a², that displacement), each the smallest found and no larger
+# than the plain bound from the extended residual, ‖r‖²/λ_lower and
+# ‖r‖/λ_lower, and the last solve's `SolveResult` with the iterations and
+# products of both. On the host, for a quadratic without rule parts, whose
+# products the extended type reaches exactly.
 function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
                         method::SolveMethod)::Tuple where {T}
     host = adapt(Array, q)
@@ -1099,15 +1104,33 @@ function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
     RE = real(TE)
     r = _solveErrors!(zeros(TE, q.n, 1), host,
                       reshape(TE.(Array(x)), :, 1), nothing)
+    λ, ρ = RE(lower), norm(r)
+    # What a solution z̃ of Az = r certifies: a², the displacement, and
+    # whether its own residual sets a².
+    function certified(z̃)::Tuple
+        z = TE.(Array(z̃))
+        r₂ = _solveErrors!(zeros(TE, q.n, 1), host, reshape(z, :, 1), r)
+        β = norm(r₂) / sqrt(λ)
+        γ = max(real(dot(r, z)), zero(RE))
+        a = (β + sqrt(β^2 + 4γ)) / 2
+        return a^2, norm(z) + norm(r₂) / λ, β^2 > γ
+    end
+    # The smaller of two bounds, the first where the second is not a number.
+    smaller(a, b) = b < a ? b : a
     result = solve(host, T.(r); method)
-    z = TE.(Array(result.x))
-    r₂ = _solveErrors!(zeros(TE, q.n, 1), host, reshape(z, :, 1), r)
-    λ = RE(lower)
-    β = norm(r₂) / sqrt(λ)
-    γ = max(real(dot(r, z)), zero(RE))
-    a = (β + sqrt(β^2 + 4γ)) / 2
-    ρ = norm(r)
-    return min(ρ^2 / λ, a^2), min(ρ / λ, norm(z) + norm(r₂) / λ), result
+    correction, distance, limited = certified(result.x)
+    if limited && method isa ConjugateGradient && TE !== T
+        extended = solve(host, r; method)
+        correctionE, distanceE, _ = certified(extended.x)
+        correction = smaller(correction, correctionE)
+        distance = smaller(distance, distanceE)
+        result = SolveResult(extended.x, extended.status, extended.residual,
+                             result.iterations + extended.iterations,
+                             result.products + extended.products,
+                             extended.direction, extended.negativeCount,
+                             extended.factorizationError, extended.coreRank)
+    end
+    return smaller(ρ^2 / λ, correction), smaller(ρ / λ, distance), result
 end
 
 # The energy in its second-order form, refined: R̂ = Σₖ μₖ² (2Re(ŵₖᴴŷₖ) −
