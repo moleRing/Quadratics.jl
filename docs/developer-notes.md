@@ -1330,7 +1330,7 @@ Where things stood after the third round (one core, a reused workspace):
 | L1random, $3\times 10^{5}$ coordinates | `definiteCheck` (direct / Lanczos) | 0.48 s / 2.65 s |
 | L2mock, $n = 100$ | `traceInner(q, q)` | 0.61 s (1.89 s before) |
 
-**Direct and iterative at scale** (2026-12-11, on 8e7b4cf's code, the main of then; subSetSum-playground's `experiments/benchmarks.jl`, `results/benchmarks-499ffef.csv`, which times the split certificate and conjugate gradients on the direct solve's four sources too, and its `experiments/solveAccuracy.jl`, `results/solveAccuracy-499ffef.txt`, the forward errors $`\max\lvert\mathbf{x} - \mathbf{x}_{64}\rvert/\max\lvert\mathbf{x}_{64}\rvert`$ against the direct solve in Double64; one core, a reused workspace).
+**Direct and iterative at scale** (2026-12-11, on main at 4ac0a59, whose results the streamlining of 8e7b4cf keeps bit for bit; subSetSum-playground's `experiments/benchmarks.jl`, `results/benchmarks-499ffef.csv`, which times the split certificate and conjugate gradients on the direct solve's four sources too, and its `experiments/solveAccuracy.jl`, `results/solveAccuracy-499ffef.txt`, the forward errors $`\max\lvert\mathbf{x} - \mathbf{x}_{64}\rvert/\max\lvert\mathbf{x}_{64}\rvert`$ against the direct solve in Double64; one core, a reused workspace).
 On the benchmark's Lagrangians that are positive definite, with $\lVert\mathbf{A}\rVert/\lambda_{\min}$ from $2\times 10^{13}$ (L2mock) to $4\times 10^{31}$ (graded L0 at $\kappa = 1$), the direct methods are the faster wherever there is structure to factor, L2mock apart, and the only ones exact to rounding:
 
 | instance | `solve(q)`, direct / CG | forward error, direct / CG | `definiteCheck`, direct / Lanczos / split |
