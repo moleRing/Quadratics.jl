@@ -135,7 +135,7 @@ function wallRitzVectors(L::Lagrangian{T, RealT}, evalSlot::Integer;
     s = _evalSlot(L, evalSlot)
     (; C) = wallRitz(L, evalSlot; sources, workspace, dependenceTolerance)
     K = length(L.μ)
-    Q = fill!(similar(L.Ŵ, T, L.objective.n, size(C, 2)), 0)
+    Q = _zerosLike(L.Ŵ, T, L.objective.n, size(C, 2))
     K == 0 || size(C, 2) == 0 ||
         multiply!(Q, view(s.Ŷ, :, 1:K),
                   _onDeviceOf(L.Ŵ, _padRows(C, sources, K)))
@@ -356,10 +356,7 @@ function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
     # (A residual that is not finite is never lower.)
     better = after .< residuals
     Ŷ .= ifelse.(_deviceRow(L.Ŵ, better), candidate, Ŷ)
-    refined = SolveResult(Δ, result.status, result.residual,
-                          result.iterations, result.products + K,
-                          result.direction, result.negativeCount,
-                          result.factorizationError, result.coreRank)
+    refined = _withCounts(_withSolution(result, Δ), 0, K)
     return ifelse.(better, after, residuals), refined
 end
 

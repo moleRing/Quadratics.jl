@@ -79,7 +79,7 @@ the model is built.
 - `blindSpotFraction`: a pack is dissolved when a crash direction has at
   least this blind weight: its weight in the span of the pack's
   constituents, times the part of their sight of it that the pack lacks
-  (developer notes §10, "Packs").
+  (developer notes §10, "A full model").
 - `coveredFraction`: a wall direction with at least this much of its weight
   in the span of the sources and of the packs' constituents, less the
   packs' blind weights, is one the barrier sees already: the step overshot,
@@ -185,11 +185,11 @@ function setBarrier!(L::Lagrangian{T, RealT},
         options.coveredFraction, eigenMethod)
     bm = BarrierModel{MT, RealT}(
         zeros(MT, n, memoryCapacity), 0, fill(:none, memoryCapacity),
-        zeros(Int, memoryCapacity), fill(NaN, memoryCapacity),
-        zeros(MT, memoryCapacity, 0), _WallState{Matrix{MT}}[],
-        RealT(options.budget), 0, 0, Float64[], Float64[], Float64[], 1.0,
-        false, Float64[], Float64[], -1, NaN, 0, 0, 0, Float64[],
-        L.wallChanges, false, 0, 0, nothing, options, resolved)
+        fill(NaN, memoryCapacity), zeros(MT, memoryCapacity, 0),
+        _WallState{Matrix{MT}}[], RealT(options.budget), 0, Float64[],
+        Float64[], Float64[], 1.0, false, Float64[], Float64[], -1, NaN, 0,
+        0, 0, Float64[], L.wallChanges, false, 0, 0, nothing, options,
+        resolved)
     _adoptSources!(bm, L)
     L.barrier = bm
     return L
@@ -545,7 +545,6 @@ function refreshWalls!(L::Lagrangian{T, RealT}, evalSlot::Integer;
     if nE > room
         _transformMemory!(bm, U[:, 1:room])
         bm.origins[1:room] .= :ritz
-        bm.entered[1:room] .= bm.iteration
         bm.ritzValues[1:room] .= real.(θE[1:room])
     end
     _adoptSources!(bm, L)
@@ -886,9 +885,9 @@ program calls it between inner solves, before [`recentreWalls!`](@ref),
 without packing: a pack takes a column from every solve, but it freezes its
 constituents' weights and narrows the moment's factor, so packing is the
 compaction that a full model tries ([`observeWall!`](@ref), which calls
-this with `pack = true`; developer notes §10, "Packs"). Returns a named
-tuple of the reports: `truncation`, `packing` (`nothing` without it) and
-`memory` (`nothing` when the memory was not consolidated).
+this with `pack = true`; developer notes §1, "Two merges"). Returns a
+named tuple of the reports: `truncation`, `packing` (`nothing` without it)
+and `memory` (`nothing` when the memory was not consolidated).
 """
 function consolidateWalls!(L::Lagrangian, evalSlot::Integer;
                            pack::Bool = false,
@@ -945,7 +944,6 @@ function consolidateMemory!(L::Lagrangian{T}, evalSlot::Integer;
     _transformMemory!(bm, X)
     bm.origins[1:rk] .= :source
     bm.origins[rk+1:rk+mkeep] .= :ritz
-    bm.entered[1:rk+mkeep] .= bm.iteration
     bm.ritzValues[1:rk] .= NaN
     bm.ritzValues[rk+1:rk+mkeep] .= θ[1:mkeep]
     bm.outsideRitz = Float64.(θ[1:mkeep])
@@ -1055,7 +1053,9 @@ function _observeWall!(bm::BarrierModel, L::Lagrangian{T, RealT},
     if outside && bm.columns >= room()
         if size(_aggregateBasis(bm), 2) > room()
             target = _growthTarget(bm, L)
-            target !== nothing && target[2] > bm.options.memoryCapacity &&
+            target !== nothing &&
+                _grownMemoryCapacity(bm, L, target, nothing) >
+                bm.options.memoryCapacity &&
                 (grown = _growWhenFull!(
                     bm, L, "a wall direction found the memory full of the " *
                            "sources and the packs' constituents " *
@@ -1085,36 +1085,32 @@ function _observeWall!(bm::BarrierModel, L::Lagrangian{T, RealT},
     return (; appended, replaced, grown, dissolved, frozen, consolidated)
 end
 
-# The capacities a full model would grow to by itself: the sources' doubled,
-# up to growthLimit and to n − reserve (the memory holds at most n
-# directions), and the memory's in proportion, at least the reserve above
-# the sources'. `nothing` when the options allow no growth.
+# The capacity of the sources that a full model would grow to by itself:
+# the current one doubled, up to growthLimit and to n − reserve (the memory
+# holds at most n directions); its memory grows in proportion
+# (`_grownMemoryCapacity`). `nothing` when the options allow no growth.
 function _growthTarget(bm::BarrierModel,
-                       L::Lagrangian)::Union{Nothing, Tuple{Int, Int}}
+                       L::Lagrangian)::Union{Nothing, Int}
     options = bm.options
     n, capacity = L.objective.n, size(L.Ŵ, 2)
     limit = min(options.growthLimit, n - options.reserve)
     limit > capacity || return nothing
-    grown = min(limit, max(2 * capacity, capacity + 1))
-    memory = min(n, max(grown + options.reserve,
-                        cld(options.memoryCapacity * grown,
-                            max(capacity, 1))))
-    return grown, memory
+    return min(limit, max(2 * capacity, capacity + 1))
 end
 
 # A full model grown by itself, where its options allow (`_growthTarget`,
-# growWalls!), with a note in the log that says what was `found` full.
-# Returns the new wallCapacity, or 0 when the model may not grow.
+# growWalls! with the memory in proportion), with a note in the log that
+# says what was `found` full. Returns the new wallCapacity, or 0 when the
+# model may not grow.
 function _growWhenFull!(bm::BarrierModel, L::Lagrangian,
                         found::String)::Int
-    target = _growthTarget(bm, L)
-    target === nothing && return 0
-    capacity, memory = target
-    growWalls!(L, capacity; memoryCapacity = memory)
+    capacity = _growthTarget(bm, L)
+    capacity === nothing && return 0
+    growWalls!(L, capacity)
     bm.growths += 1
     @info "BarrierModel: $found; grown to wallCapacity = $capacity " *
-          "(memory: $memory columns), of at most growthLimit = " *
-          "$(bm.options.growthLimit)."
+          "(memory: $(bm.options.memoryCapacity) columns), of at most " *
+          "growthLimit = $(bm.options.growthLimit)."
     return capacity
 end
 
@@ -1157,7 +1153,6 @@ function _growMemory!(bm::BarrierModel{MT},
     view(memory, :, 1:current) .= bm.memory
     bm.memory = memory
     bm.origins = vcat(bm.origins, fill(:none, added))
-    bm.entered = vcat(bm.entered, zeros(Int, added))
     bm.ritzValues = vcat(bm.ritzValues, fill(NaN, added))
     rows(C::AbstractMatrix)::Matrix{MT} =
         vcat(C, zeros(MT, added, size(C, 2)))
@@ -1201,8 +1196,8 @@ end
 # the pack lacks, 1 − |ĉᴴx|²/Σⱼaⱼ²|ĉⱼᴴx|² (at least 0), with ĉ = Σⱼaⱼĉⱼ the
 # pack's direction on its constituents' (`_packWeights`). The barrier sees a
 # wall direction v through the pack w = Σⱼwⱼ with the strength |wᴴv|², where
-# its constituents apart would with Σⱼ|wⱼᴴv|² (developer notes §10,
-# "Packs"). 0 for a single source and for a frozen pack.
+# its constituents apart would with Σⱼ|wⱼᴴv|² (developer notes §1, "Two
+# merges"). 0 for a single source and for a frozen pack.
 function _blindWeight(bm::BarrierModel, k::Integer,
                       x::AbstractVector)::Float64
     state = bm.states[k]
@@ -1411,7 +1406,6 @@ function _absorb!(bm::BarrierModel{MT}, v::AbstractVector,
     coordinates[nE + 1] = ρ
     bm.columns = nE + 1
     bm.origins[nE + 1] = origin
-    bm.entered[nE + 1] = bm.iteration
     bm.ritzValues[nE + 1] = NaN
     return coordinates, true
 end
@@ -1801,7 +1795,6 @@ function _recordRecentring!(bm::BarrierModel, θ::Vector{Float64},
     bm.lastRitz, bm.lastSingular = θ, σ
     bm.shrinkSince = 1.0
     bm.comparable = true
-    bm.iteration += 1
     return nothing
 end
 

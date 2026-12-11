@@ -1303,13 +1303,18 @@ certificates:
   at `lower` and at least 1 at `upper`, so lower ≤ λ_min < upper to the
   rounding of the counts (λ itself, twice, for the trivial structures).
   `PreconditionedLanczos`: below, the shift of the confirming run, under
-  which it found no eigenvalue (−Inf without a confirmed fixed point); above,
-  λ, a Rayleigh quotient. `InertiaCount`: ±singularTolerance·d_max, as its
-  counts place λ_min. `ShiftInvertDavidson`: above, λ; below, the count
-  that closed it when every rule has a factorization (or there are none),
-  −Inf otherwise.
+  which it found no eigenvalue, or the converged shift less the rounding of
+  that run's Ritz values where that is lower (developer notes §7; −Inf
+  without a confirmed fixed point); above, λ, a Rayleigh quotient.
+  `SplitLanczos` and `CarriedSplit`: (ℓ, λ), the split's bound and the
+  bottom Ritz value. `TwoPathDavidson`: (−Inf, λ). `InertiaCount`:
+  ±singularTolerance·d_max, as its counts place λ_min.
+  `ShiftInvertDavidson`: above, λ; below, the count that closed it when
+  every rule has a factorization (or there are none), −Inf otherwise.
 - `details`: a method's counts of its own work, which certify nothing (an
-  empty NamedTuple for most methods). `ShiftInvertDavidson`: `shifts`,
+  empty NamedTuple for most methods), and the split certificates' split,
+  `details.split`, by which [`certificates`](@ref) bounds the dual's
+  correction ([`SplitLanczos`](@ref)). `ShiftInvertDavidson`: `shifts`,
   `factorizations`, `counts`, `innerIterations`, `borderIterations`,
   `ruleProducts` and `portProducts`. `TwoPathDavidson`, where it verified
   the rule side under a vector of the other blocks alone:
@@ -1717,23 +1722,21 @@ end
 
 # The barrier model of a Lagrangian's wall sources, which the Lagrangian
 # holds (its option `barrier`): the memory E of wall directions on the host
-# (n × capacity, the first `columns` orthonormal), with per column its origin,
-# the re-centring it entered at and its last Ritz value; the coordinates C of
-# the unit sources, Ŵ = EC (capacity × K, zero beyond the memory's columns);
-# the per-source states; the budget R⋆; what the cluster test, the
-# indicators, the reports and the alert keep; and the options as given. The
-# memory's arrays and the options are replaced when the model grows
-# (`growWalls!`). Built by `setBarrier!` (src/qcqp/barrierModel.jl).
+# (n × capacity, the first `columns` orthonormal), with per column its origin
+# and its last Ritz value; the coordinates C of the unit sources, Ŵ = EC
+# (capacity × K, zero beyond the memory's columns); the per-source states;
+# the budget R⋆; what the cluster test, the indicators, the reports and the
+# alert keep; and the options as given. The memory's arrays and the options
+# are replaced when the model grows (`growWalls!`). Built by `setBarrier!`
+# (src/qcqp/barrierModel.jl).
 mutable struct BarrierModel{MT<:Number, RealT<:Real}
     memory::Matrix{MT}
     columns::Int                         # n_E
     origins::Vector{Symbol}              # :source, :crash or :ritz
-    entered::Vector{Int}
     ritzValues::Vector{Float64}
     coordinates::Matrix{MT}              # C, capacity × K
     states::Vector{_WallState{Matrix{MT}}}
     budget::RealT                        # R⋆
-    iteration::Int                       # full re-centrings so far
     dimension::Int                       # the last d (0: none yet)
     angles::Vector{Float64}
     lastRitz::Vector{Float64}            # θ at the last re-centring

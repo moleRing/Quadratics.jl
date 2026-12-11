@@ -38,20 +38,7 @@ function _ruleShiftedSystems(q::Quadratic{T}, method,
                              workspace::Workspace)::_ShiftedSystems where {T}
     RealT = real(T)
     _checkComposable(q, "the direct methods")
-    for term in q.rules
-        # The direct solve takes a rule without a factorization through
-        # MINRES (src/rules/iterative.jl); the counting methods cannot.
-        (!(method isa Union{DirectEigen, InertiaCount}) ||
-         hasRuleFactorization(term.rule)) ||
-            throw(RuleUnsupportedError(
-            nameof(typeof(method)) |> string,
-            "the rule on block $(term.block) " *
-            "($(nameof(typeof(term.rule)))) provides no factorization; the " *
-            "direct counts need one. Solve with DirectSolve (it then " *
-            "eliminates the package side and solves the rule block by " *
-            "preconditioned MINRES), and check definiteness with " *
-            "TwoPathDavidson"))
-    end
+    _checkCountable(q, method)
     pairs = q.pointwise === nothing ? nothing : _pairEigen(q, workspace)
     onPairs = q.pointwise === nothing ? nothing :
               _groupsOnPairs(q, pairs, workspace)
@@ -441,6 +428,27 @@ end
 # =============================================================================
 # Helpers
 # =============================================================================
+
+# The counting methods (DirectEigen, InertiaCount) need every rule's
+# factorization: throws for a rule without one, which the direct solve takes
+# through MINRES instead (src/rules/iterative.jl). Called wherever shifted
+# systems are built for a method, from the quadratic or from a solve's.
+function _checkCountable(q::Quadratic, method)::Nothing
+    method isa Union{DirectEigen, InertiaCount} || return nothing
+    for term in q.rules
+        hasRuleFactorization(term.rule) || throw(RuleUnsupportedError(
+            nameof(typeof(method)) |> string,
+            "the rule on block $(term.block) " *
+            "($(nameof(typeof(term.rule)))) provides no factorization; the " *
+            "direct counts need one. Solve with DirectSolve (it then " *
+            "eliminates the package side and solves the rule block by " *
+            "preconditioned MINRES), and check definiteness by products: " *
+            "SplitLanczos and PreconditionedLanczos bound λ_min below, " *
+            "TwoPathDavidson finds a negative eigenvalue but certifies no " *
+            "definiteness"))
+    end
+    return nothing
+end
 
 # A vector or matrix with a zero row appended, in workspace storage: the
 # target of gathers through the sentinel index n + 1.

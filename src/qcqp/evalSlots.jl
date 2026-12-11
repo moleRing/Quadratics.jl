@@ -195,9 +195,7 @@ end
 function solve!(z::AbstractVector, L::Lagrangian, evalSlot::Integer,
                 g::AbstractVector; options...)::SolveResult
     r = solve!(reshape(z, :, 1), L, evalSlot, reshape(g, :, 1); options...)
-    return SolveResult(z, r.status, r.residual, r.iterations, r.products,
-                       r.direction, r.negativeCount, r.factorizationError,
-                       r.coreRank)
+    return _withSolution(r, z)
 end
 
 """
@@ -207,11 +205,10 @@ end
 The definite check of the evaluation slot's assembled quadratic, the only
 operation that sets the labels `:verified` and `:singular`. Returns the
 `EigenResult` and keeps it. With an eigenpair method (`DirectEigen`,
-`PreconditionedLanczos`, `SplitLanczos`, `TwoPathDavidson`,
+`PreconditionedLanczos`, `SplitLanczos`, `CarriedSplit`, `TwoPathDavidson`,
 `ShiftInvertDavidson`) the eigenvector goes into the evaluation slot's wall
-direction; with
-`InertiaCount` there is none, and the wall direction is marked absent. It
-needs the evaluation slot assembled.
+direction; with `InertiaCount` there is none, and the wall direction is
+marked absent. It needs the evaluation slot assembled.
 
 `warmStart` starts the iterative methods (the direct ones take no start). By
 default (`:auto`) the Davidson methods start from the slot's last wall
@@ -241,10 +238,11 @@ The label follows from the result:
 
 `DirectEigen` certifies by its bisection bracket and its count at zero,
 `PreconditionedLanczos` bounds λ_min above by the Rayleigh quotient of its
-vector and, at a confirmed fixed point, below by the confirming run's shift,
-`SplitLanczos` below by its split (tight relative to λ_min, where Lanczos's
-shift is resolved only relative to ‖A‖),
-and `InertiaCount` by its counts. `TwoPathDavidson` (with rule parts,
+vector and, at a confirmed fixed point, below by the confirming run's shift
+(less the rounding of its Ritz values where that is larger: `EigenResult`),
+`SplitLanczos` and `CarriedSplit` below by a split (tight relative to
+λ_min, where Lanczos's shift is resolved only relative to ‖A‖), and
+`InertiaCount` by its counts. `TwoPathDavidson` (with rule parts,
 developer notes §11) bounds λ_min only above: a negative λ labels the slot
 `:violated`, and a positive one leaves it `:unverified`;
 `ShiftInvertDavidson` does the same, unless every rule has a factorization
@@ -1025,9 +1023,10 @@ _startBlockSize(method::ShiftInvertDavidson)::Int =
 # check's bracket: the residuals r = b − Ax̃ and rₖ = ŵₖ − Aŷₖ computed in the
 # factored form, the displacements ‖r‖/λ_lower ≥ ‖x⊛ − x̃‖ and
 # μₖ‖rₖ‖/λ_lower ≥ ‖yₖ − ỹₖ‖, the correction ‖r‖²/λ_lower ≥ rᴴA⁻¹r of the
-# dual (or the split's bound of it after a `SplitLanczos` check, where that
-# is smaller), and the first-order bounds on the gradient and on R that
-# follow. Each is Inf without a positive λ_lower, and 0 for a zero residual.
+# dual (or the split's bound of it after a split certificate, `SplitLanczos`
+# or `CarriedSplit`, where that is smaller), and the first-order bounds on
+# the gradient and on R that follow. Each is Inf without a positive
+# λ_lower, and 0 for a zero residual.
 function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                          Y::AbstractMatrix, workspace::Workspace,
                          refineMethod, refineRounds::Integer
@@ -1136,11 +1135,7 @@ function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
     for _ in 1:(extended ? rounds : 0)
         limited || break
         step = solve(host, r₂; method)
-        result = SolveResult(step.x, step.status, step.residual,
-                             result.iterations + step.iterations,
-                             result.products + step.products,
-                             step.direction, step.negativeCount,
-                             step.factorizationError, step.coreRank)
+        result = _withCounts(step, result.iterations, result.products)
         zNext = z .+ reshape(TE.(Array(step.x)), :, 1)
         correctionNext, distanceNext, limited, r₂Next = certified(zNext)
         correctionNext < correction || break

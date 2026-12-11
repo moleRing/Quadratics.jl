@@ -314,6 +314,38 @@ end
     end
 end
 
+@testset "rule Lagrangian: a rule without a factorization, its counts \
+          refused on a solved slot as on an assembled one ($(B.name), $T)" for
+          B in BACKENDS, T in B.eltypes
+    # A solved slot keeps its solve's setup, which holds such a rule by
+    # MINRES: the counting methods refuse it there as from the quadratic,
+    # naming the routes that work (until 2026-12-11 the kept route threw a
+    # MethodError inside the counts).
+    L, = localLagrangians(720, T, B.to; forms = (true,),
+                          factorization = false)
+    m = multipliers(L, 1)
+    m[1:4] .= real(T)[0.25, -0.15, 0.6, 0.1]
+    setMultipliers!(L, 1, m)
+    assemble!(L, 1)
+    for solved in (false, true)
+        solved && solve!(L, 1)
+        for method in (L.eigenMethod, InertiaCount(T))
+            err = try definiteCheck!(L, 1; method) catch caught; caught end
+            @test err isa RuleUnsupportedError &&
+                  occursin("SplitLanczos", sprint(showerror, err))
+        end
+    end
+    # The checks by products it names label the slot, far from the wall.
+    λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+        adapt(Array, quadratic(L, 1))))))
+    @test abs(λmin) > 1e-2
+    for method in (PreconditionedLanczos(), SplitLanczos())
+        check = definiteCheck!(L, 1; method)
+        @test definiteness(L, 1) === (λmin > 0 ? :verified : :violated)
+        @test check.bracket[1] - 1e-10 <= λmin <= check.bracket[2] + 1e-8
+    end
+end
+
 @testset "rule Lagrangian: the Davidson methods start from the slot's last \
           wall direction ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # definiteCheck!'s default start (warmStart = :auto) is the eigenvector
