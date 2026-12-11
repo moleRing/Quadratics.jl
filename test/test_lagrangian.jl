@@ -10,7 +10,8 @@
 # internal names are reached as Quadratics._name.
 
 using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
-    DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates, assemble!,
+    DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates,
+    assemble!,
     certificates, gradient!, errors!, hessian!, hessianTimes!, setMultipliers!,
     hessianColumns!, directionQuadratic!,
     updateRepresentative!, compress!, addWallSource!, removeWallSource!,
@@ -931,46 +932,51 @@ end
     end
 end
 
-@testset "level two: a Lagrangian on n + 1 blocks, point errors one by one, \
-          and the host and the device agree" begin
-    rng = Xoshiro(322)
-    n = 3
-    s = Float64.(rand(rng, 1:9, n))
-    objective, families, references = levelTwo(rng, Float64, s, sum(s) / 2)
-    F = length(families)
-    # n_c = n³ + 5n²/2 + 3n/2 underlying constraints.
-    @test F == 1 + n + 1 + n + n^2 &&
-          sum(f -> f.count, families) == n^3 + (5n^2 + 3n) ÷ 2
-    start = [fill(4.0, n + 1); 0.01; fill(0.001, n + n^2)]
-    source = randn(rng, n * (n + 1))
-    function life(to)
-        L = Lagrangian(to(objective), families; multipliers = start,
-                       evalSlots = 1, wallCapacity = 1)
-        addWallSource!(L, to(source); μ = 0.2)
-        c = solved!(L, 1)
-        definiteCheck!(L, 1; method = InertiaCount(Float64))
-        x, Ŷ = moments(L, 1)
-        E = [Array(errors!(to(zeros(f.count, 2)), L, 1, k))
-             for (k, f) in enumerate(families)]
-        return (; c, x = Array(x), Y = 0.2 .* Array(Ŷ), E,
-                label = definiteness(L, 1))
+# A level-two Lagrangian whole, on its own structure: compiled for it alone,
+# minutes of the default tier, so in the extended tier (nightly).
+if EXTENDED
+    @testset "level two: a Lagrangian on n + 1 blocks, point errors one by \
+              one, and the host and the device agree" begin
+        rng = Xoshiro(322)
+        n = 3
+        s = Float64.(rand(rng, 1:9, n))
+        objective, families, references = levelTwo(rng, Float64, s, sum(s) / 2)
+        F = length(families)
+        # n_c = n³ + 5n²/2 + 3n/2 underlying constraints.
+        @test F == 1 + n + 1 + n + n^2 &&
+              sum(f -> f.count, families) == n^3 + (5n^2 + 3n) ÷ 2
+        start = [fill(4.0, n + 1); 0.01; fill(0.001, n + n^2)]
+        source = randn(rng, n * (n + 1))
+        function life(to)
+            L = Lagrangian(to(objective), families; multipliers = start,
+                           evalSlots = 1, wallCapacity = 1)
+            addWallSource!(L, to(source); μ = 0.2)
+            c = solved!(L, 1)
+            definiteCheck!(L, 1; method = InertiaCount(Float64))
+            x, Ŷ = moments(L, 1)
+            E = [Array(errors!(to(zeros(f.count, 2)), L, 1, k))
+                 for (k, f) in enumerate(families)]
+            return (; c, x = Array(x), Y = 0.2 .* Array(Ŷ), E,
+                    label = definiteness(L, 1))
+        end
+        host = life(identity)
+        @test host.c.status === :converged && host.label === :verified
+        for (E, reference) in zip(host.E, references), i in eachindex(reference)
+            @test E[i, 1] ≈ evaluate(reference[i], host.x) atol = 1e-12
+            @test E[i, 1] + E[i, 2] ≈
+                  pair(reference[i], host.x, host.Y) atol = 1e-12
+        end
+        device = life(q -> adapt(JLArray, q))
+        scale = abs(host.c.rawDual) + abs(host.c.shor) + abs(host.c.gap) +
+                host.c.energy
+        for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
+                     :pointErrors)
+            @test getfield(device.c, name) ≈
+                  getfield(host.c, name) rtol = 1e-12 atol = 1e-12 * scale
+        end
+        @test all(device.E .≈ host.E)
+        @test device.x ≈ host.x rtol = 1e-12
     end
-    host = life(identity)
-    @test host.c.status === :converged && host.label === :verified
-    for (E, reference) in zip(host.E, references), i in eachindex(reference)
-        @test E[i, 1] ≈ evaluate(reference[i], host.x) atol = 1e-12
-        @test E[i, 1] + E[i, 2] ≈
-              pair(reference[i], host.x, host.Y) atol = 1e-12
-    end
-    device = life(q -> adapt(JLArray, q))
-    scale = abs(host.c.rawDual) + abs(host.c.shor) + abs(host.c.gap) +
-            host.c.energy
-    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
-        @test getfield(device.c, name) ≈
-              getfield(host.c, name) rtol = 1e-12 atol = 1e-12 * scale
-    end
-    @test all(device.E .≈ host.E)
-    @test device.x ≈ host.x rtol = 1e-12
 end
 
 # =============================================================================
