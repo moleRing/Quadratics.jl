@@ -19,7 +19,6 @@ The plan's measurements, on the instances of `instances.jl` and the photonic toy
 ## Not built
 
 - **The rotation across a representative update.** `observeStep!` needs both slots solved, and a representative update resets every slot, so the test resets there; the plan wanted the rotation across the update reported, since it is informative. It needs the previous fields (or their Ritz vectors) kept on the device across the update: $n\times K$ more storage.
-- **The lock-in** in $\mathrm{span}\lbrace\mathbf{x}, \mathbf{Y}\rbrace$ of developer notes §1, which the default loop ends with, belongs to the dual programs.
 - **Re-centring inside a pack.** A pack's internal weights are frozen at packing. Its constituents' energies are readable as inner products of the constituent sources with the packed field where the objective's cross pairings are small; is it worth it?
 
 ## Open questions (the plan's)
