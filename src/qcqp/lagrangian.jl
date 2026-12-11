@@ -82,7 +82,8 @@ notes §10).
   with magnitudes μ and shared by the evaluation slots; an evaluation slot
   holds the fields of the unit sources, Ŷ = A_λ⁻¹Ŵ, and pairings use
   Y = Ŷ diag(μ), so shrinking μ solves nothing again
-  ([`addWallSource!`](@ref)).
+  ([`addWallSource!`](@ref)). The capacity can grow later
+  ([`growWalls!`](@ref)).
 - **Methods.** `solveMethod` and `eigenMethod` are the defaults of
   [`solve!`](@ref) and [`definiteCheck!`](@ref) on an evaluation slot: by
   default a direct solve that checks nothing about definiteness beyond its own
@@ -365,6 +366,14 @@ wallSources(L::Lagrangian)::Tuple{AbstractMatrix, Vector} =
     (view(L.Ŵ, :, 1:length(L.μ)), copy(L.μ))
 
 """
+    wallCapacity(L)
+
+The number of wall sources the Lagrangian has room for: its option
+`wallCapacity`, or what [`growWalls!`](@ref) has grown it to.
+"""
+wallCapacity(L::Lagrangian)::Int = size(L.Ŵ, 2)
+
+"""
     barrierModel(L)
 
 The Lagrangian's [`BarrierModel`](@ref), or `nothing` without one (the
@@ -470,7 +479,7 @@ Add a wall source: the unit direction w/‖w‖ (copied to the Lagrangian's
 device) with the magnitude μ ≥ 0. Every solved evaluation slot goes back to
 `:assembled`, since its fields are missing a column; A_λ does not depend on
 the sources, so no definiteness label changes. Throws when the capacity
-(`wallCapacity`) is reached. Serial.
+(`wallCapacity`) is reached ([`growWalls!`](@ref) raises it). Serial.
 """
 function addWallSource!(L::Lagrangian, w::AbstractVector;
                         μ::Real = norm(w))::Lagrangian
@@ -517,6 +526,57 @@ function removeWallSource!(L::Lagrangian, k::Integer)::Lagrangian
     L.wallChanges += 1
     # Without wall sources a slot has no fields' solve to report.
     K == 1 && foreach(s -> s.fields = nothing, L.evalSlots)
+    return L
+end
+
+"""
+    growWalls!(L, wallCapacity; memoryCapacity = …)
+
+Grow the room for wall sources to `wallCapacity`, at least the current one:
+Ŵ and every evaluation slot's fields are allocated anew on the device with
+their K columns copied, so the sources and the fields, and with them every
+stage, label and certificate, stay as they are. A Lagrangian with a barrier
+model grows its memory with them, to `memoryCapacity` columns: by default in
+proportion to the sources' capacity, at least `wallCapacity + reserve` and at
+most n, so that `wallCapacity` is at most n − `reserve`; the memory's
+directions, the sources' coordinates and the packs are kept. The model grows
+by itself up to its option `growthLimit` ([`BarrierOptions`](@ref)); this is
+the call of a program that was alerted that its model is full
+([`observeWall!`](@ref)). Returns `L`. Serial.
+"""
+function growWalls!(L::Lagrangian{T}, wallCapacity::Integer;
+                    memoryCapacity::Union{Nothing, Integer} = nothing
+                    )::Lagrangian where {T}
+    capacity, n = size(L.Ŵ, 2), L.objective.n
+    wallCapacity >= capacity || throw(ArgumentError(
+        "wallCapacity = $wallCapacity is below the current capacity, " *
+        "$capacity: the room for wall sources only grows"))
+    bm = L.barrier
+    bm === nothing && memoryCapacity !== nothing && throw(ArgumentError(
+        "memoryCapacity is a barrier model's, and the Lagrangian has none"))
+    memory = bm === nothing ? 0 :
+             _grownMemoryCapacity(bm, L, wallCapacity, memoryCapacity)
+    K = length(L.μ)
+    function grown(M::AbstractMatrix)::AbstractMatrix
+        larger = fill!(similar(M, T, n, wallCapacity), 0)
+        K > 0 && (view(larger, :, 1:K) .= view(M, :, 1:K))
+        return larger
+    end
+    if wallCapacity > capacity
+        L.Ŵ = grown(L.Ŵ)
+        for s in L.evalSlots
+            s.Ŷ = grown(s.Ŷ)
+            # The record of the fields' solve holds them: the new array's.
+            fields = s.fields
+            fields === nothing ||
+                (s.fields = SolveResult(
+                    view(s.Ŷ, :, axes(fields.x, 2)), fields.status,
+                    fields.residual, fields.iterations, fields.products,
+                    fields.direction, fields.negativeCount,
+                    fields.factorizationError, fields.coreRank))
+        end
+    end
+    bm === nothing || _growMemory!(bm, memory)
     return L
 end
 

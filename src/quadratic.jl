@@ -698,6 +698,90 @@ function _normBound(q::Quadratic{T}, pointwiseNorm::Real,
     return bound + _rulesNormBound(q, ruleNorms)
 end
 
+"""
+    spectrumBounds(q)
+
+Bounds (lower, upper) on the spectrum of A from its structure,
+lower·I ⪯ A ⪯ upper·I: the pointwise part by the Gershgorin intervals of
+its rows, minᵢ (dᵢ − Σ |ξ|) and maxᵢ (dᵢ + Σ |ξ|) over the couplings at i;
+the factored part by its extreme eigenvalues with zero between them, those
+of the core in an orthonormal basis of the stacked U, from the
+eigendecompositions of the stacked U's Gram matrix and of that core on the
+host, widened by their rounding; and the rule parts by their bounds, as in
+[`normBound`](@ref), on both sides (for a rule that gives no norm bound
+they are an estimate's, as there, and bound nothing).
+
+They are sharper than ∓`normBound(q)`, which multiplies the largest ‖C_g‖₂
+by ‖U‖₂² of every group together, where the factor groups differ in scale
+or the spectrum is far from symmetric about zero. For the change of an
+operator, such as a Lagrangian's `directionQuadratic!`, `-lower` bounds its
+largest decrease and `upper` its largest increase (developer notes §7,
+"The carried split").
+"""
+function spectrumBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
+    _checkRules(q, "spectrumBounds")
+    lower, upper = _pointwiseBounds(q)
+    factorLower, factorUpper = _factorBounds(q)
+    rules = q.rules === nothing ? zero(real(T)) : _rulesNormBound(q)
+    return lower + factorLower - rules, upper + factorUpper + rules
+end
+
+"""
+    hasNormBound(q)
+
+Whether [`normBound`](@ref) and [`spectrumBounds`](@ref) bound A: true
+without rule parts, and with them when every rule gives its bounds
+([`operatorNormBound`](@ref), [`portNormBound`](@ref) for each of its
+ports, or a [`ruleNormBound`](@ref) of its own). The norm of a rule that
+gives none is estimated from products, and the two are then scales: what
+must hold as a bound, such as the change a carried certificate allows for
+([`CarriedSplit`](@ref)), cannot be taken from them.
+"""
+hasNormBound(q::Quadratic)::Bool = q.rules === nothing || _rulesBounded(q)
+
+# Gershgorin bounds of the pointwise part D + Ξ: the least of dᵢ − Σ |ξ| and
+# the most of dᵢ + Σ |ξ| over the rows, the sums over the couplings at i
+# (those on a rule's port count with the rule); zeros for no rows.
+function _pointwiseBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
+    RealT = real(T)
+    (q.n == 0 || (q.D === nothing && q.couplings === nothing)) &&
+        return zero(RealT), zero(RealT)
+    d = q.D === nothing ? fill!(similar(_prototype(q), RealT, q.n), 0) :
+        real.(q.D.diag)
+    q.couplings === nothing && return RealT(minimum(d)), RealT(maximum(d))
+    rowSums = fill!(similar(d), 0)
+    for x in q.couplings
+        _isPlain(x) || continue
+        view(rowSums, x.globalRows) .+= abs.(x.ξ)
+        view(rowSums, x.globalCols) .+= abs.(x.ξ)
+    end
+    return RealT(minimum(d .- rowSums)), RealT(maximum(d .+ rowSums))
+end
+
+# The extreme eigenvalues of the factored part Σ_g U_gC_gU_gᴴ, with zero
+# between them: those of K = XᴴCX for the stacked U's Gram matrix
+# UᴴU = XXᴴ (X = WΛ^{1/2} from its eigendecomposition on the host), which
+# has the part's nonzero eigenvalues, widened by the rounding of the two
+# decompositions, of order rε‖C‖₂‖U‖₂²; zeros when the part is absent.
+function _factorBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
+    RealT = real(T)
+    (q.lowRank === nothing || _rank(q.lowRank) == 0) &&
+        return zero(RealT), zero(RealT)
+    Λ, W = hermitianEigen(_stackedGram(q.layout, q.lowRank))
+    Λ = max.(Λ, zero(RealT))
+    X = W .* transpose(sqrt.(Λ))
+    K = zeros(eltype(X), size(X, 2), size(X, 2))
+    for (group, columns) in zip(q.lowRank, _groupColumns(q.lowRank))
+        isempty(columns) && continue
+        K .+= X[columns, :]' * Array(group.C) * X[columns, :]
+    end
+    δ = hermitianEigen((K + K') / 2)[1]
+    rounding = 8 * length(Λ) * eps(RealT) * _coreNorm(q.lowRank, RealT) *
+               RealT(last(Λ))
+    return min(RealT(first(δ)), zero(RealT)) - rounding,
+           max(RealT(last(δ)), zero(RealT)) + rounding
+end
+
 # -----------------------------------------------------------------------------
 # Trace inner product
 # -----------------------------------------------------------------------------

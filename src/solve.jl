@@ -436,6 +436,14 @@ vectors. Why this is reliable:
   the same way rather than restarted; if the confirmed fixed point still
   misses the residual tolerance, the status is `:stagnated`: λ_min as far as
   products with A resolve it, the tolerance out of reach.
+- The test rounds as the run's Ritz values do, at 100ε‖N‖, which is
+  100ε‖N‖‖M_σ‖ for A − σ: the lower end of the bracket is σ less the
+  larger of that and resolvable. For M_σ of unit range it is the products'
+  rounding and resolvable holds it; an entry of M_σ at its floor under a
+  factored part that is not small there makes ‖N‖ ≈ 1/smallDiagonal, and
+  the lower end then lies far below what the eigenpair resolves
+  (`SplitLanczos`, whose bound comes from products with A alone, is tight
+  there). A lower end that the returned λ refutes is not reported: −Inf.
 - The returned λ is the Rayleigh quotient of the returned vector, from a
   product with A, and the residual is measured against it; the shifts steer
   the iteration but are not reported, as they round at ε‖A‖.
@@ -1154,6 +1162,8 @@ end
 # part of the solution along Z comes from the coarse matrix E = ZᴴAZ, and
 # every search direction is made A-orthogonal to Z, so the iteration runs on
 # the complement, where A is as well conditioned as its other parts. The
+# recurrence's inner products are those of the preconditioned residual
+# after that projection, the line search's along the direction. The
 # coarse correction is applied at every step: rounding in the products AP
 # leaves components of the errors along AZ, of size ε‖A‖, that the recursion
 # alone never removes. With stiff columns Z_s, solve(q) starts from x_p, the
@@ -1215,13 +1225,27 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
         Eadjoint === E ? coarseSolve(B) :
         all(isfinite, B) ? solveLU(Eadjoint, B) :
         fill!(similar(B, float(eltype(B))), NaN)
-    # A direction is the preconditioned residual V made A-orthogonal to Z.
-    # Where the coarse solve has left nothing outside Z, the two cancel to
-    # rounding, a direction that is no direction (its curvature is the stiff
-    # columns', so the curvature test would pass it, and its step would be
-    # the residual's rounding divided by its own): the column is spent.
-    spent(P, V)::Vector{Bool} =
-        _columnNorms(P) .<= _dependenceThreshold(RealT) .* _columnNorms(V)
+    # The preconditioned residual V made A-orthogonal to Z, in place: V̂ = ΠV,
+    # Π = I − Z E⁻ᴴ(AZ)ᴴ. The recurrence's inner products are eᴴV̂, which
+    # is eᴴV in exact arithmetic (Zᴴe = 0 after the coarse correction) and
+    # the step that minimizes along the direction in floating point: e
+    # keeps parts along Z at the products' rounding, which a
+    # preconditioner that is large there (|D|⁻¹ on the near-null
+    # coordinates of a wall's face, 10⁸ against 1) makes most of eᴴV, a
+    # step hundreds of times too long (developer notes §7).
+    project!(V)::AbstractMatrix =
+        multiply!(V, Z,
+                  _onDeviceOf(Z, projectionSolve(Array(multiply(AZ', V)))),
+                  -1, true)
+    # Where the coarse solve has left nothing outside Z, V and its part
+    # along Z cancel to rounding, a direction that is no direction (its
+    # curvature is the stiff columns', so the curvature test would pass it,
+    # and its step would be the residual's rounding divided by its own):
+    # the column is spent. So is one whose eᴴV̂ is not positive: what is
+    # left of its error lies along Z, to rounding.
+    spent(P, vNorms, ez)::Vector{Bool} =
+        (_columnNorms(P) .<= _dependenceThreshold(RealT) .* vNorms) .|
+        .!(ez .> 0)
 
     R = copyto!(_scratch(workspace, :recurrenceErrors, rhs, eltype(rhs),
                          size(rhs)...), rhs)
@@ -1262,16 +1286,16 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     end
     V = _precondition!(_scratch(workspace, :preconditioned, rhs, TZ,
                                 size(rhs)...), R, setup, q, workspace)
-    P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...), V)
-    multiply!(P, Z, _onDeviceOf(Z, projectionSolve(Array(multiply(AZ', V)))),
-              -1, true)
+    vNorms = _columnNorms(V)
+    P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...),
+                project!(V))
     ez = real.(_columnDots(R, V))
     # Relative to the errors left after the coarse solve, which the iteration
     # works on: the stationarity error at x_p carries the rounding of the
     # stiff arguments along Z, which the coarse solve removes exactly, and
     # measured against it every column would stop at once.
     targetNorms = _columnNorms(R)
-    active = (targetNorms .> rounding) .& .!spent(P, V)
+    active = (targetNorms .> rounding) .& .!spent(P, vNorms, ez)
     status = any(active) ? :maxIterations : :converged
     direction = nothing
     iterations = 0
@@ -1298,15 +1322,14 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
             break
         end
         _precondition!(V, R, setup, q, workspace)
+        vNorms = _columnNorms(V)
+        project!(V)
         ezNext = real.(_columnDots(R, V))
         conjugation = [active[k] ? ezNext[k] / ez[k] : zero(RealT)
                        for k in 1:m]
         P .= V .+ P .* _deviceRow(X, conjugation)
-        multiply!(P, Z,
-                  _onDeviceOf(Z, projectionSolve(Array(multiply(AZ', V)))),
-                  -1, true)
         ez = ezNext
-        active .&= .!spent(P, V)
+        active .&= .!spent(P, vNorms, ez)
         if !any(active)
             status = :converged
             break
@@ -1911,7 +1934,7 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
             F = _Congruence(q, nothing, scaling, σRun)
         end
 
-        θ₁, x̃, Nx̃, ritzVectors, runProducts =
+        θ₁, x̃, Nx̃, ritzVectors, runProducts, normN =
             _lanczosRun(X̃ -> _applyN(F, X̃, workspace), _toTilde(F, start),
                         method, workspace; exhaustive = confirming)
         products += runProducts
@@ -1948,7 +1971,17 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
             # eigenvalue as converged.
             residual <= target && ((best, bestResidual) = (xNext, residual))
             status = bestResidual <= target ? :converged : :stagnated
-            lowerBound = σRun
+            # The test is exact to the rounding of the run's Ritz values,
+            # δ = 100ε‖N‖, and x̃ᴴNx̃ ≥ −δ‖x̃‖² is xᴴ(A − σRun)x ≥ −δ‖F⁻¹x‖²:
+            # no eigenvalue of A lies below σRun − δ‖F⁻¹‖². For a congruence
+            # of unit range that is the products' rounding, which
+            # `resolvable` holds; one of large range (a diagonal entry at
+            # the floor under a factored part that is not small there)
+            # raises it above, and the lower end is then σ less that
+            # rounding (developer notes §7).
+            rounding = _dependenceThreshold(RealT) * RealT(normN) *
+                       _congruenceNorm(F, RealT)
+            lowerBound = min(σRun, σ - rounding)
             break
         end
         # The new vector replaces the best one even when λNext ≥ σ: that is
@@ -1989,6 +2022,11 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
     bracket, negativeCount, coreRank =
         _lanczosSign(method, q, (lowerBound, λ), pointwiseNorm, normA,
                      workspace)
+    # A lower end above λ, a Rayleigh quotient, is refuted by it (a rounding
+    # beyond the one allowed for at the confirmation): where no count
+    # decided, none is certified then.
+    negativeCount === nothing && bracket[1] > bracket[2] &&
+        (bracket = (RealT(-Inf), bracket[2]))
     return EigenResult(λ, vec(best), residual, status, iterations,
                        products + 1, negativeCount, factorizationError,
                        coreRank, bracket)
@@ -3686,6 +3724,24 @@ _residualMap(F::_Congruence, Ỹ)::AbstractMatrix =
     F.factor === nothing ? _unscaled(F.scaling, Ỹ) :
     _applyT(F.factor, F.q, Ỹ ./ F.scaling)
 
+# ‖F⁻¹‖², which turns a bound on N into one on A − σ (xᴴ(A − σ)x = x̃ᴴNx̃
+# with x̃ = F⁻¹x): 1 for M = I, the largest entry of M = scaling⁻² without
+# couplings, and with them the norm of F⁻ᴴF⁻¹ = T max(|D_T|, floor) Tᴴ, 1.1
+# times a power estimate from `iterations` applications from a start of its
+# own (the run's random numbers are not drawn on).
+function _congruenceNorm(F::_Congruence, ::Type{RealT};
+                         iterations::Integer = 20)::RealT where {RealT}
+    F.scaling === nothing && return one(RealT)
+    F.factor === nothing && return RealT(inv(minimum(F.scaling))^2)
+    v = _randomBlock(Xoshiro(0), _prototype(F.q), eltype(F.q), F.q.n, 1)
+    estimate = zero(RealT)
+    for iteration in 1:iterations
+        v = _residualMap(F, _toTilde(F, v ./ norm(v)))
+        estimate = RealT(norm(v))
+    end
+    return RealT(1.1) * estimate
+end
+
 # N X̃ = Fᴴ(A − σ)F X̃ (one product with A per column). The intermediate blocks
 # live in the workspace; the result is new, as it joins the basis's image NV.
 function _applyN(F::_Congruence, X̃, workspace::Workspace)::AbstractMatrix
@@ -3734,12 +3790,13 @@ end
 # rounding level), when the Krylov space is invariant (the next block
 # vanishes to the rounding level), or at krylovDimension; with `exhaustive`,
 # only the last two end it. Returns the lowest Ritz pair (θ, x̃, Nx̃), the
-# lowest blockSize Ritz vectors, and the number of products. V and NV grow
-# in workspace buffers, exactly as `hcat` would form them.
+# lowest blockSize Ritz vectors, the number of products, and the largest
+# magnitude of the Ritz values, ‖N‖ on the run's space. V and NV grow in
+# workspace buffers, exactly as `hcat` would form them.
 function _lanczosRun(applyN, X̃₀, method::PreconditionedLanczos,
                      workspace::Workspace = Workspace(); exhaustive::Bool
                      )::Tuple{Real, AbstractMatrix, AbstractMatrix,
-                              AbstractMatrix, Int}
+                              AbstractMatrix, Int, Real}
     RealT = real(eltype(X̃₀))
     V = _orthonormalize(X̃₀)
     NV = applyN(V)
@@ -3777,7 +3834,7 @@ function _lanczosRun(applyN, X̃₀, method::PreconditionedLanczos,
             x̃ === nothing && ((x̃, Nx̃) = _lowestRitzPair(V, NV, G))
             keep = min(method.blockSize, size(G, 2))
             ritzVectors = multiply(V, _onDeviceOf(V, G[:, 1:keep]))
-            return θ₁, x̃, Nx̃, ritzVectors, products
+            return θ₁, x̃, Nx̃, ritzVectors, products, maximum(abs, values)
         end
         Nnext = applyN(next)
         products += size(next, 2)

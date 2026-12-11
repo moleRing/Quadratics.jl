@@ -19,7 +19,7 @@
 
 """
     BarrierOptions(; budget, memoryCapacity = 16, reserve = 2,
-                   warnFraction = 0.75, feasTolerance = √ε, gapTolerance = √ε,
+                   growthLimit = 0, feasTolerance = √ε, gapTolerance = √ε,
                    packTolerance = feasTolerance, rigidAngle = 15,
                    tapiaThreshold = 0.5, memoryType = T, panelColumns = 4,
                    onFull = :replaceWeakest, slack = false, proactive = false,
@@ -42,7 +42,12 @@ the model is built.
   (n × `memoryCapacity` on the host), at least `wallCapacity + reserve`, and
   those kept free for crash directions, at least one (the memory is
   consolidated when only the reserve is left).
-- `warnFraction`: warn when K reaches this fraction of `memoryCapacity`.
+- `growthLimit`: the `wallCapacity` up to which the model grows by itself
+  when a wall direction finds it full and its compaction try has recovered
+  no room ([`observeWall!`](@ref)): each growth doubles the sources'
+  capacity, the memory's in proportion ([`growWalls!`](@ref)), with a note
+  in the log. 0, the default, never grows: the model then alerts the
+  program that it is full, and applies `onFull`.
 - `feasTolerance`, `gapTolerance` (ε_feas, ε_gap; a program passes its own):
   a source or direction is droppable when removing it moves no point error
   by more than ε_feas, and neither the gap term nor R by more than
@@ -56,12 +61,13 @@ the model is built.
   this fraction of its norm lies in it.
 - `panelColumns`: memory columns per transfer to the device in
   [`consolidateMemory!`](@ref).
-- `onFull`: at a crash with K still at `wallCapacity` after consolidation,
-  `:replaceWeakest` (the source whose removal moves the least, with the
-  warning) or `:error`; and when the sources and the packs' constituents
-  alone fill the memory, `:replaceWeakest` freezes packs (their
-  constituents forgotten, largest first, with the warning) and `:error`
-  throws.
+- `onFull`: what a full model does at a wall direction once its compaction
+  try has recovered no room and it may not grow: `:replaceWeakest` removes
+  the source whose removal moves the least for the new one, an unsafe drop,
+  with the alert that tells the program to grow the model, and `:error`
+  throws; and when the sources and the packs' constituents alone fill the
+  memory, `:replaceWeakest` freezes packs (their constituents forgotten,
+  largest first, with the alert) and `:error` throws.
 - `slack`: compute the majorizer's slack at each re-centring (K products);
   `proactive`: rank up when the cluster dimension exceeds K, without waiting
   for a crash (the memory's Rayleigh–Ritz).
@@ -71,18 +77,20 @@ the model is built.
   refines a field whose normwise residual it raised above this many times
   the fields' before, by one solve ([`recombineWallSources!`](@ref)).
 - `blindSpotFraction`: a pack is dissolved when a crash direction has at
-  least this much of its weight in the span of the pack's constituents but
-  orthogonal to the pack itself.
+  least this blind weight: its weight in the span of the pack's
+  constituents, times the part of their sight of it that the pack lacks
+  (developer notes §10, "Packs").
 - `coveredFraction`: a wall direction with at least this much of its weight
-  in the span of the sources is one the barrier sees already: the step
-  overshot, and the update adds no source ([`updateBarrier!`](@ref)); 1
-  ranks up at every crash.
+  in the span of the sources and of the packs' constituents, less the
+  packs' blind weights, is one the barrier sees already: the step overshot,
+  and the update adds no source ([`updateBarrier!`](@ref)); 1 ranks up at
+  every crash.
 - `eigenMethod`: the update's minimal eigenpair routine: the Lagrangian's
   `eigenMethod` by default, or `DirectEigen` where that is `InertiaCount`,
   which gives no eigenvector.
 """
 function BarrierOptions(; budget::Real, memoryCapacity::Integer = 16,
-                        reserve::Integer = 2, warnFraction::Real = 0.75,
+                        reserve::Integer = 2, growthLimit::Integer = 0,
                         feasTolerance::Union{Nothing, Real} = nothing,
                         gapTolerance::Union{Nothing, Real} = nothing,
                         packTolerance::Union{Nothing, Real} = nothing,
@@ -103,8 +111,9 @@ function BarrierOptions(; budget::Real, memoryCapacity::Integer = 16,
     reserve >= 1 || throw(ArgumentError(
         "reserve is at least 1, the column a crash direction takes after a " *
         "consolidation; got $reserve"))
-    0 < warnFraction <= 1 || throw(ArgumentError(
-        "warnFraction lies in (0, 1]; got $warnFraction"))
+    growthLimit >= 0 || throw(ArgumentError(
+        "growthLimit is a wallCapacity, or 0 for a model that does not " *
+        "grow by itself; got $growthLimit"))
     all(t -> t === nothing || (isfinite(t) && t >= 0),
         (feasTolerance, gapTolerance, packTolerance, memoryTolerance,
          dependenceTolerance)) || throw(ArgumentError(
@@ -128,7 +137,7 @@ function BarrierOptions(; budget::Real, memoryCapacity::Integer = 16,
     eigenMethod isa InertiaCount && throw(ArgumentError(
         "the update's eigenMethod gives the wall direction; InertiaCount " *
         "gives no eigenvector"))
-    return BarrierOptions(budget, memoryCapacity, reserve, warnFraction,
+    return BarrierOptions(budget, memoryCapacity, reserve, growthLimit,
                           feasTolerance, gapTolerance, packTolerance,
                           rigidAngle, tapiaThreshold, memoryType,
                           panelColumns, onFull, slack, proactive,
@@ -165,7 +174,7 @@ function setBarrier!(L::Lagrangian{T, RealT},
                             L.eigenMethod isa InertiaCount ? DirectEigen(T) :
                                                              L.eigenMethod)
     resolved = _BarrierOptions{RealT}(
-        memoryCapacity, reserve, options.warnFraction, feas,
+        memoryCapacity, reserve, options.growthLimit, feas,
         RealT(something(options.gapTolerance, sqrt(eps(RealT)))),
         RealT(something(options.packTolerance, feas)), options.rigidAngle,
         options.tapiaThreshold, options.panelColumns, options.onFull,
@@ -180,7 +189,7 @@ function setBarrier!(L::Lagrangian{T, RealT},
         zeros(MT, memoryCapacity, 0), _WallState{Matrix{MT}}[],
         RealT(options.budget), 0, 0, Float64[], Float64[], Float64[], 1.0,
         false, Float64[], Float64[], -1, NaN, 0, 0, 0, Float64[],
-        L.wallChanges, false, nothing, options, resolved)
+        L.wallChanges, false, 0, 0, nothing, options, resolved)
     _adoptSources!(bm, L)
     L.barrier = bm
     return L
@@ -203,7 +212,10 @@ Its operations take the Lagrangian: the update at a wall
 ([`updateBarrier!`](@ref)), [`recentreWalls!`](@ref),
 [`refreshWalls!`](@ref), [`shrinkWalls!`](@ref) and
 [`setBarrierBudget!`](@ref), [`consolidateWalls!`](@ref) and the reports
-(manual §6.6); when to call each is the program's decision.
+(manual §6.6); when to call each is the program's decision. A model that a
+wall direction finds full tries its compaction, grows where its options
+allow, and otherwise alerts the program, which grows it
+([`observeWall!`](@ref), [`growWalls!`](@ref)).
 
 The model sees changes the program makes to the sources without it
 (`addWallSource!`, `removeWallSource!`, `recombineWallSources!`): at its next
@@ -231,15 +243,17 @@ update:
    eigenpair. If the slot is neither `:violated` nor `:singular` after it,
    there is no wall, and nothing more is done.
 2. **The barrier model, from the eigenvector**, the wall direction: when at
-   least `coveredFraction` of its weight lies in the span of the sources, the
+   least `coveredFraction` of its weight lies in the span of the sources
+   and of the packs' constituents, less the packs' blind weights, the
    barrier sees this wall already (the step overshot) and nothing changes
-   (`covered`). Otherwise the direction enters the memory, packs whose blind
+   (`covered`). Otherwise a full model makes room (its compaction try,
+   growth, `onFull`), the direction enters the memory, packs whose blind
    spot it is are dissolved, the direction becomes a source, and every
    share goes to R⋆/P for the new P = Σₖpₖ ([`observeWall!`](@ref)).
 3. **The Lagrangian's wall sources and fields, from the new model**, at the
    anchor: the current slot when it is solved and not past the wall (not
    `:violated`), else the first such slot. The decisions that read fields
-   are made there (the consolidation at capacity, the weakest source); the
+   are made there (a full model's compaction, the weakest source); the
    anchor is solved again with the new sources, and their shares are set
    there (`recentreWalls!(…; only = :new)`) when their unit energies are
    finite and positive. The other slots return to `:assembled`, as with
@@ -249,7 +263,8 @@ update:
 
 Returns a named tuple: whether there was a `wall`, whether it was `covered`,
 whether the direction was `appended` to the memory, the source `replaced`
-(0 for none), the packs `dissolved` and `frozen`, the consolidation's report
+(0 for none), the `wallCapacity` the model has `grown` to (0 when it did not
+grow), the packs `dissolved` and `frozen`, the compaction's report
 (`consolidated`), the `anchor` (0 for none), and the slot's `check`. Serial.
 """
 function updateBarrier!(L::Lagrangian, evalSlot::Integer;
@@ -261,8 +276,8 @@ function updateBarrier!(L::Lagrangian, evalSlot::Integer;
     (s.check === nothing || s.check.w === nothing) &&
         definiteCheck!(L, evalSlot; workspace,
                        method = bm.options.eigenMethod)
-    none = (; appended = false, replaced = 0, dissolved = 0, frozen = 0,
-            consolidated = nothing, anchor = 0)
+    none = (; appended = false, replaced = 0, grown = 0, dissolved = 0,
+            frozen = 0, consolidated = nothing, anchor = 0)
     (s.definiteness in (:violated, :singular) && s.hasWall) ||
         return (; wall = false, covered = false, none..., check = s.check)
     direction = copy(s.wall)
@@ -756,22 +771,26 @@ The barrier model's update from a wall direction, step 2 of
 the fields again (developer notes §10). The evaluation slot is where the
 model decides, the anchor of `updateBarrier!`:
 
-1. when K is at `wallCapacity`, consolidate first ([`consolidateWalls!`](@ref),
-   when the slot is solved and not past the wall) and, if K is still there,
-   apply `onFull`: remove the source whose removal moves the least at the
-   slot (which must then be solved inside the wall), with the warning, or
-   throw;
+1. when K is at `wallCapacity` the model is full, and makes room by the
+   first of three means that does: its compaction,
+   [`consolidateWalls!`](@ref) with packing, when the slot is solved and not
+   past the wall; growth, when the options allow it (`growthLimit`: the
+   capacity doubles, [`growWalls!`](@ref), with a note in the log); and
+   `onFull`: the source whose removal moves the least at the slot (which
+   must then be solved inside the wall) is removed, an unsafe drop, with
+   the alert that tells the program to grow the model, or the call throws;
 2. the direction is copied to the host and orthogonalized against the memory
    by classical Gram–Schmidt twice, and appended unless it lies in its span
    (the memory consolidated first when it must be appended and only the
    reserve is left; when the sources and the packs' constituents alone
-   leave no room, packs are frozen first, as `onFull` says: a frozen pack
-   keeps its share and its direction, but forgets its constituents and can
-   no longer be dissolved);
-3. every pack whose blind spot it is, a direction with at least
-   `blindSpotFraction` of its weight in the span of the pack's constituents
-   but orthogonal to the pack itself, is dissolved: its constituents return
-   as sources, whose fields the next solve takes;
+   leave no room, the model grows where it may, and else packs are frozen
+   first, as `onFull` says: a frozen pack keeps its share and its
+   direction, but forgets its constituents and can no longer be dissolved);
+3. every pack whose blind spot it is, a direction with a blind weight of at
+   least `blindSpotFraction` (its weight in the span of the pack's
+   constituents, times the part of their sight of it that the pack lacks),
+   is dissolved, room permitting: its constituents return as sources, whose
+   fields the next solve takes;
 4. the direction becomes a source with magnitude zero, whose share
    `recentreWalls!(…; only = :new)` sets once a solve has found its field,
    and every other share goes from R⋆/P₀ to R⋆/P, the magnitudes scaled by
@@ -781,8 +800,9 @@ model decides, the anchor of `updateBarrier!`:
    [`addWallSource!`](@ref).
 
 Needs the slot assembled. Returns a named tuple: whether the direction was
-`appended` to the memory, the source `replaced` (0 for none), the numbers
-of packs `dissolved` and `frozen`, and the consolidation's report
+`appended` to the memory, the source `replaced` (0 for none), the
+`wallCapacity` the model has `grown` to (0 when it did not grow), the
+numbers of packs `dissolved` and `frozen`, and the compaction's report
 (`consolidated`, `nothing` without one). Serial.
 """
 function observeWall!(L::Lagrangian, evalSlot::Integer;
@@ -856,25 +876,31 @@ function observeStep!(L::Lagrangian{T, RealT}, previous::Integer,
 end
 
 """
-    consolidateWalls!(L, evalSlot; workspace = 1)
+    consolidateWalls!(L, evalSlot; pack = false, workspace = 1)
 
-The merges, at a solved evaluation slot: [`truncateWalls!`](@ref), then
-[`packWalls!`](@ref), then [`consolidateMemory!`](@ref) when the memory has
-used its reserve; then the warning's check. The program calls it between
-inner solves, before [`recentreWalls!`](@ref). Returns a named tuple of the
-reports: `truncation`, `packing`, `memory` (`nothing` when the memory was
-not consolidated).
+The merges, at a solved evaluation slot: [`truncateWalls!`](@ref), which
+drops what is negligible; with `pack = true` then [`packWalls!`](@ref),
+which superposes sources that no constraint couples; then
+[`consolidateMemory!`](@ref) when the memory has used its reserve. The
+program calls it between inner solves, before [`recentreWalls!`](@ref),
+without packing: a pack takes a column from every solve, but it freezes its
+constituents' weights and narrows the moment's factor, so packing is the
+compaction that a full model tries ([`observeWall!`](@ref), which calls
+this with `pack = true`; developer notes §10, "Packs"). Returns a named
+tuple of the reports: `truncation`, `packing` (`nothing` without it) and
+`memory` (`nothing` when the memory was not consolidated).
 """
 function consolidateWalls!(L::Lagrangian, evalSlot::Integer;
+                           pack::Bool = false,
                            workspace::Integer = 1)::NamedTuple
     bm = _barrier(L)
     truncation = truncateWalls!(L, evalSlot; workspace)
-    packing = packWalls!(L, evalSlot; workspace)
+    packing = pack ? packWalls!(L, evalSlot; workspace) : nothing
     options = bm.options
     memory = bm.columns > options.memoryCapacity - options.reserve ?
              consolidateMemory!(L, evalSlot; workspace) : nothing
     bm.addedSinceConsolidation = 0
-    _checkWarning!(bm, L)
+    _withdrawAlert!(bm, L)
     return (; truncation, packing, memory)
 end
 
@@ -935,8 +961,9 @@ budget and share, the energies and the fields' singular values at the
 current evaluation slot when it is solved, the last cluster dimension and its
 angles, the indicators and the face count, Pataki's p for the current number
 of active multipliers, the packs, the slack, the sources added since the last
-consolidation, the memory's last bottom Ritz values outside the sources, and
-the diagnosis.
+consolidation, the memory's last bottom Ritz values outside the sources, the
+times the model grew and the sources it replaced when full, and the
+diagnosis.
 """
 function barrierReport(L::Lagrangian{T, RealT}
                        )::BarrierReport where {T, RealT}
@@ -960,15 +987,16 @@ function barrierReport(L::Lagrangian{T, RealT}
         copy(bm.singularIndicators), bm.faceCount,
         _patakiRank(m, T <: Complex), [st.packSize for st in bm.states],
         bm.slack, bm.addedSinceConsolidation, copy(bm.outsideRitz),
-        _diagnosis(bm, L))
+        bm.growths, bm.replacements, _diagnosis(bm, L))
 end
 
 # =============================================================================
 # Helpers
 # =============================================================================
 
-# The model's update from a wall direction (observeWall!, checked): the
-# capacity, the memory, the blind spots, the rank-up with the shares.
+# The model's update from a wall direction (observeWall!, checked): a full
+# model's room (its compaction try, growth, the alert and onFull), the
+# memory, the blind spots, the rank-up with the shares.
 function _observeWall!(bm::BarrierModel, L::Lagrangian{T, RealT},
                        evalSlot::Integer, direction::AbstractVector,
                        workspace::Integer)::NamedTuple where {T, RealT}
@@ -977,51 +1005,75 @@ function _observeWall!(bm::BarrierModel, L::Lagrangian{T, RealT},
     _sync!(bm, L)
     # The shares at entry, R⋆/P₀, before any source is removed.
     P₀ = sum(st -> st.packSize, bm.states; init = 0)
-    options = bm.options
-    capacity = size(L.Ŵ, 2)
-    capacity >= 1 || throw(ArgumentError(
+    size(L.Ŵ, 2) >= 1 || throw(ArgumentError(
         "the Lagrangian holds no wall sources (wallCapacity = 0)"))
     v = _hostUnit(bm, direction)
     deviceDirection = copy(_movedTo(L.Ŵ, direction))
     bm.comparable = false
-    consolidated, replaced = nothing, 0
+    consolidated, replaced, grown = nothing, 0, 0
     # The decisions that read fields are made inside the wall only.
     inside = s.stage === :solved && s.definiteness !== :violated
-    if length(L.μ) >= capacity
-        _warnOnce!(bm, L, "a crash found the $capacity wall sources at " *
-                          "capacity")
-        inside && (consolidated = consolidateWalls!(L, evalSlot; workspace))
-        if length(L.μ) >= capacity
-            options.onFull === :error && throw(ArgumentError(
-                "a crash found the $capacity wall sources at capacity, and " *
-                "consolidation recovered no room (onFull = :error)"))
-            inside || throw(ArgumentError(
-                "at capacity the weakest source is chosen at a solved slot " *
-                "inside the wall; evaluation slot $evalSlot is " *
-                (s.stage === :solved ? "past it (:violated)" :
-                                       "at stage :$(s.stage)")))
-            replaced = _weakestSource(bm, L, s, evalSlot, ws)
-            _removeSource!(bm, L, replaced)
-        end
+    full()::Bool = length(L.μ) >= size(L.Ŵ, 2)
+    _withdrawAlert!(bm, L)
+    if full()
+        # The compaction try, where fields can be read; then growth, where
+        # the options allow it; then onFull.
+        inside && (consolidated = consolidateWalls!(L, evalSlot; pack = true,
+                                                    workspace))
+        full() && (grown = _growWhenFull!(
+            bm, L, "a wall direction found the $(size(L.Ŵ, 2)) wall " *
+                   "sources at capacity" *
+                   (inside ? ", and its compaction made no room" : "")))
+    end
+    if full()
+        capacity = size(L.Ŵ, 2)
+        bm.options.onFull === :error && throw(ArgumentError(
+            "a wall direction found the $capacity wall sources at " *
+            "capacity, and neither compaction nor growth made room " *
+            "(onFull = :error); grow the model (growWalls!, or the option " *
+            "growthLimit)"))
+        inside || throw(ArgumentError(
+            "at capacity the weakest source is chosen at a solved slot " *
+            "inside the wall; evaluation slot $evalSlot is " *
+            (s.stage === :solved ? "past it (:violated)" :
+                                   "at stage :$(s.stage)")))
+        replaced = _weakestSource(bm, L, s, evalSlot, ws)
+        _alertFull!(bm, L, "a wall direction found the $capacity wall " *
+                           "sources at capacity",
+                    "the weakest source is replaced, an unsafe drop")
+        _removeSource!(bm, L, replaced)
+        bm.replacements += 1
     end
     # The memory consolidated first when only the reserve is left and the
-    # direction must be appended (a direction in its span costs no product);
-    # packs frozen first when the aggregate alone leaves no room.
+    # direction must be appended (a direction in its span costs no product).
+    # When the sources and the packs' constituents alone leave no room, the
+    # model grows where it may, and else packs are frozen.
     outside = norm(last(_gramSchmidt(view(bm.memory, :, 1:bm.columns), v))) >
-              options.memoryTolerance
+              bm.options.memoryTolerance
     frozen = 0
-    if outside && bm.columns >= options.memoryCapacity - options.reserve
-        limit = options.memoryCapacity - options.reserve
-        if size(_aggregateBasis(bm), 2) > limit
-            options.onFull === :error && throw(ArgumentError(
-                "a crash found the memory full of the sources and the " *
-                "packs' constituents ($(options.memoryCapacity) columns) " *
-                "(onFull = :error)"))
-            _warnOnce!(bm, L, "a crash found the memory full of the " *
-                              "sources and the packs' constituents")
-            frozen = _freezePacks!(bm, limit)
+    room()::Int = bm.options.memoryCapacity - bm.options.reserve
+    if outside && bm.columns >= room()
+        if size(_aggregateBasis(bm), 2) > room()
+            target = _growthTarget(bm, L)
+            target !== nothing && target[2] > bm.options.memoryCapacity &&
+                (grown = _growWhenFull!(
+                    bm, L, "a wall direction found the memory full of the " *
+                           "sources and the packs' constituents " *
+                           "($(bm.options.memoryCapacity) columns)"))
         end
-        consolidateMemory!(L, evalSlot; workspace)
+        if size(_aggregateBasis(bm), 2) > room()
+            columns = bm.options.memoryCapacity
+            bm.options.onFull === :error && throw(ArgumentError(
+                "a wall direction found the memory full of the sources and " *
+                "the packs' constituents ($columns columns), and growth " *
+                "made no room (onFull = :error)"))
+            _alertFull!(bm, L, "a wall direction found the memory full of " *
+                               "the sources and the packs' constituents " *
+                               "($columns columns)",
+                        "packs are frozen, their constituents forgotten")
+            frozen = _freezePacks!(bm, room())
+        end
+        bm.columns >= room() && consolidateMemory!(L, evalSlot; workspace)
     end
     coordinates, appended = _absorb!(bm, v, :crash)
     dissolved = _dissolveBlindSpots!(bm, L, coordinates)
@@ -1030,24 +1082,153 @@ function _observeWall!(bm::BarrierModel, L::Lagrangian{T, RealT},
     _addSource!(bm, L, deviceDirection, coordinates)
     _rescaleShares!(bm, L, P₀)
     bm.addedSinceConsolidation += 1
-    _checkWarning!(bm, L)
-    return (; appended, replaced, dissolved, frozen, consolidated)
+    return (; appended, replaced, grown, dissolved, frozen, consolidated)
 end
 
+# The capacities a full model would grow to by itself: the sources' doubled,
+# up to growthLimit and to n − reserve (the memory holds at most n
+# directions), and the memory's in proportion, at least the reserve above
+# the sources'. `nothing` when the options allow no growth.
+function _growthTarget(bm::BarrierModel,
+                       L::Lagrangian)::Union{Nothing, Tuple{Int, Int}}
+    options = bm.options
+    n, capacity = L.objective.n, size(L.Ŵ, 2)
+    limit = min(options.growthLimit, n - options.reserve)
+    limit > capacity || return nothing
+    grown = min(limit, max(2 * capacity, capacity + 1))
+    memory = min(n, max(grown + options.reserve,
+                        cld(options.memoryCapacity * grown,
+                            max(capacity, 1))))
+    return grown, memory
+end
 
-# The weight of a unit direction in the span of the sources, from the
-# memory: ‖QᴴEᴴv‖² with Q an orthonormal basis of the sources' coordinates.
-function _coverage(bm::BarrierModel, L::Lagrangian,
-                   direction::AbstractVector)::Float64
+# A full model grown by itself, where its options allow (`_growthTarget`,
+# growWalls!), with a note in the log that says what was `found` full.
+# Returns the new wallCapacity, or 0 when the model may not grow.
+function _growWhenFull!(bm::BarrierModel, L::Lagrangian,
+                        found::String)::Int
+    target = _growthTarget(bm, L)
+    target === nothing && return 0
+    capacity, memory = target
+    growWalls!(L, capacity; memoryCapacity = memory)
+    bm.growths += 1
+    @info "BarrierModel: $found; grown to wallCapacity = $capacity " *
+          "(memory: $memory columns), of at most growthLimit = " *
+          "$(bm.options.growthLimit)."
+    return capacity
+end
+
+# The memory's capacity that growWalls! grows a model's memory to, for the
+# sources' new capacity: the one asked for, or by default the current one
+# in proportion to the sources', at least the reserve above them and at
+# most n; checked.
+function _grownMemoryCapacity(bm::BarrierModel, L::Lagrangian,
+                              wallCapacity::Integer,
+                              memoryCapacity::Union{Nothing, Integer})::Int
+    options = bm.options
+    n, capacity = L.objective.n, size(L.Ŵ, 2)
+    current, reserve = options.memoryCapacity, options.reserve
+    memory = memoryCapacity !== nothing ? Int(memoryCapacity) :
+             min(n, max(wallCapacity + reserve, capacity == 0 ? current :
+                        cld(current * wallCapacity, capacity)))
+    memory >= current || throw(ArgumentError(
+        "memoryCapacity = $memory is below the current capacity, " *
+        "$current: the memory only grows"))
+    memory <= n || throw(ArgumentError(
+        "memoryCapacity = $memory exceeds n = $n"))
+    memory >= wallCapacity + reserve || throw(ArgumentError(
+        "memoryCapacity = $memory has no room for wallCapacity = " *
+        "$wallCapacity sources and a reserve of $reserve (the memory " *
+        "holds at most n = $n directions)"))
+    return memory
+end
+
+# The memory grown to `memoryCapacity` columns (growWalls!): its directions,
+# the sources' coordinates and the packs' constituents kept, with zero rows
+# for the new columns, and the options, resolved and as given, at the new
+# capacity. The alert that the model is full is withdrawn.
+function _growMemory!(bm::BarrierModel{MT},
+                      memoryCapacity::Integer)::Nothing where {MT}
+    bm.warned = false
+    current = bm.options.memoryCapacity
+    memoryCapacity > current || return nothing
+    added = memoryCapacity - current
+    memory = zeros(MT, size(bm.memory, 1), memoryCapacity)
+    view(memory, :, 1:current) .= bm.memory
+    bm.memory = memory
+    bm.origins = vcat(bm.origins, fill(:none, added))
+    bm.entered = vcat(bm.entered, zeros(Int, added))
+    bm.ritzValues = vcat(bm.ritzValues, fill(NaN, added))
+    rows(C::AbstractMatrix)::Matrix{MT} =
+        vcat(C, zeros(MT, added, size(C, 2)))
+    bm.coordinates = rows(bm.coordinates)
+    bm.states = [_WallState(st.packSize, rows(st.constituents), st.fresh)
+                 for st in bm.states]
+    bm.options = _withFields(bm.options; memoryCapacity)
+    bm.configuration = _withFields(bm.configuration; memoryCapacity)
+    return nothing
+end
+
+# A copy of an options struct with the named fields replaced.
+function _withFields(options::O; changes...)::O where {O}
+    return O((get(changes, name, getfield(options, name))
+              for name in fieldnames(O))...)
+end
+
+# The weight of a unit direction that the barrier sees, from the memory: its
+# weight in the span of the sources and of the packs' constituents,
+# ‖QᴴEᴴv‖² with Q an orthonormal basis of their coordinates, less the packs'
+# blind weights (`_blindWeight`).
+function _coverage(bm::BarrierModel{MT}, L::Lagrangian,
+                   direction::AbstractVector)::Float64 where {MT}
     _sync!(bm, L)
     nE = bm.columns
     (nE == 0 || isempty(bm.states)) && return 0.0
     v = _hostUnit(bm, direction)
-    h = multiply(view(bm.memory, :, 1:nE)', v)
-    Q = _orthonormalBasis(bm.coordinates[1:nE, :],
-                          bm.options.memoryTolerance)
+    x = zeros(MT, bm.options.memoryCapacity)
+    x[1:nE] .= multiply(view(bm.memory, :, 1:nE)', v)
+    Q = _aggregateBasis(bm)
     size(Q, 2) == 0 && return 0.0
-    return Float64(sum(abs2, multiply(Q', h)))
+    seen = Float64(sum(abs2, multiply(Q', x[1:nE])))
+    blind = sum(k -> _blindWeight(bm, k, x), eachindex(bm.states);
+                init = 0.0)
+    return max(seen - blind, 0.0)
+end
+
+# The blind weight of a unit direction, with the coordinates x in the
+# memory, for source k: for a pack that keeps its constituents, the
+# direction's weight in their span times the part of their sight of it that
+# the pack lacks, 1 − |ĉᴴx|²/Σⱼaⱼ²|ĉⱼᴴx|² (at least 0), with ĉ = Σⱼaⱼĉⱼ the
+# pack's direction on its constituents' (`_packWeights`). The barrier sees a
+# wall direction v through the pack w = Σⱼwⱼ with the strength |wᴴv|², where
+# its constituents apart would with Σⱼ|wⱼᴴv|² (developer notes §10,
+# "Packs"). 0 for a single source and for a frozen pack.
+function _blindWeight(bm::BarrierModel, k::Integer,
+                      x::AbstractVector)::Float64
+    state = bm.states[k]
+    C = state.constituents
+    (state.packSize > 1 && size(C, 2) > 0) || return 0.0
+    basis = _orthonormalBasis(C, bm.options.memoryTolerance)
+    inSpan = Float64(sum(abs2, multiply(basis', x)))
+    inSpan > 0 || return 0.0
+    pack = bm.coordinates[:, k]
+    apart = sum(abs2, _packWeights(C, pack) .* multiply(C', x))
+    apart > 0 || return 0.0
+    together = abs2(dot(pack, x))
+    return inSpan * max(1 - Float64(together / apart), 0.0)
+end
+
+# The coefficients a of a pack's direction on its constituents' unit
+# directions, ĉ = Σⱼaⱼĉⱼ (aⱼ = μⱼ/‖Σⱼμⱼŵⱼ‖ at packing), from the normal
+# equations in the memory's coordinates; the Gram's eigenvalues below √ε
+# times its largest, of dependent constituents, are left out.
+function _packWeights(C::AbstractMatrix{MT},
+                      pack::AbstractVector)::Vector{MT} where {MT}
+    gram = multiply(C', C)
+    λ, V = hermitianEigen((gram .+ gram') ./ 2)
+    floor = sqrt(eps(real(MT))) * maximum(real, λ)
+    inverse = [real(l) > floor ? inv(real(l)) : zero(real(MT)) for l in λ]
+    return multiply(V, inverse .* multiply(V', multiply(C', pack)))
 end
 
 # Whether the new sources' shares can be set at a solved slot: their unit
@@ -1075,15 +1256,7 @@ end
 function _carriedBarrier(L::Lagrangian)::Union{Nothing, BarrierOptions}
     bm = L.barrier
     bm === nothing && return nothing
-    o = bm.configuration
-    return BarrierOptions(bm.budget, o.memoryCapacity, o.reserve,
-                          o.warnFraction, o.feasTolerance, o.gapTolerance,
-                          o.packTolerance, o.rigidAngle, o.tapiaThreshold,
-                          o.memoryType, o.panelColumns, o.onFull, o.slack,
-                          o.proactive, o.memoryTolerance,
-                          o.dependenceTolerance, o.refineFactor,
-                          o.blindSpotFraction, o.coveredFraction,
-                          o.eigenMethod)
+    return _withFields(bm.configuration::BarrierOptions; budget = bm.budget)
 end
 
 # r = R⋆/Σₖpₖ, the share of one constituent (R⋆ without sources).
@@ -1160,35 +1333,38 @@ function _diagnosis(bm::BarrierModel, L::Lagrangian)::Symbol
     return :ok
 end
 
-# The warning, once until K falls back below both of its thresholds: the
-# fraction warnFraction of the memory's capacity, and the Lagrangian's
-# capacity (a crash that finds K there warns too).
-function _checkWarning!(bm::BarrierModel, L::Lagrangian)::Nothing
-    K = length(L.μ)
-    threshold = bm.options.warnFraction * bm.options.memoryCapacity
-    if K >= threshold
-        _warnOnce!(bm, L, "$K wall sources reach $(bm.options.warnFraction) " *
-                          "of the memory's capacity " *
-                          "($(bm.options.memoryCapacity))")
-    elseif K < min(threshold, size(L.Ŵ, 2))
-        bm.warned = false
-    end
+# The alert that the model is full is withdrawn once K is below the
+# capacity again, so that the next time it is full it alerts again.
+function _withdrawAlert!(bm::BarrierModel, L::Lagrangian)::Nothing
+    length(L.μ) < size(L.Ŵ, 2) && (bm.warned = false)
     return nothing
 end
 
-function _warnOnce!(bm::BarrierModel, L::Lagrangian, reason::String)::Nothing
+# The alert that the model is full: neither its compaction try nor growth
+# made room, so it is too small for this wall, and what it does instead
+# (`action`) loses something. Given once, until the alert is withdrawn
+# (`_withdrawAlert!`, or the model grown). It says how to grow the model.
+function _alertFull!(bm::BarrierModel, L::Lagrangian, found::String,
+                     action::String)::Nothing
     bm.warned && return nothing
     bm.warned = true
+    options = bm.options
+    n, capacity = L.objective.n, size(L.Ŵ, 2)
+    limit = n - options.reserve
+    advice = capacity >= limit ?
+        "It cannot grow: wallCapacity is at most n − reserve = $limit." :
+        "Grow the model: growWalls!(L, wallCapacity) for more than its " *
+        "$capacity sources (memory: $(options.memoryCapacity) columns), " *
+        "or the option growthLimit to let it grow by itself" *
+        (options.growthLimit > 0 ?
+         " (growthLimit = $(options.growthLimit) is reached)." : ".")
     diagnosis = _diagnosis(bm, L)
-    advice = diagnosis === :redundant ?
-             "consolidation should recover room" :
-             diagnosis === :genuineRank ? "the capacities should grow" :
-             "see barrierReport"
     m = count(activeMultipliers(L))
     T = eltype(L.Ŵ)
-    @warn "BarrierModel: $reason; diagnosis :$diagnosis ($advice). " *
-          "Barvinok–Pataki's p = $(_patakiRank(m, T <: Complex)) for " *
-          "$m active multipliers (a diagnostic, never a cap)."
+    @warn "BarrierModel: $found, and neither compaction nor growth made " *
+          "room; $action. $advice Diagnosis :$diagnosis; Barvinok–Pataki's " *
+          "p = $(_patakiRank(m, T <: Complex)) for $m active multipliers " *
+          "(a diagnostic, never a cap)."
     return nothing
 end
 
@@ -1313,22 +1489,17 @@ function _addSource!(bm::BarrierModel, L::Lagrangian, direction::AbstractVector,
 end
 
 # Dissolve the packs whose blind spot a crash direction is (its coordinates
-# x, a unit vector): a share of at least blindSpotFraction of its weight in
-# the span of the constituents but orthogonal to the pack. The constituents
-# return as fresh sources, room permitting (one column is kept for the
-# direction itself). Returns the number dissolved.
+# x, a unit vector): a blind weight of at least blindSpotFraction
+# (`_blindWeight`). The constituents return as fresh sources, room
+# permitting (one column is kept for the direction itself). Returns the
+# number dissolved.
 function _dissolveBlindSpots!(bm::BarrierModel{MT}, L::Lagrangian,
                               x::AbstractVector)::Int where {MT}
     dissolved = 0
     for k in reverse(eachindex(bm.states))
         state = bm.states[k]
         state.packSize > 1 || continue
-        basis = _orthonormalBasis(state.constituents,
-                                  bm.options.memoryTolerance)
-        inSpan = sum(abs2, multiply(basis', x))
-        pack = view(bm.coordinates, :, k)
-        alongPack = abs2(dot(pack, x)) / sum(abs2, pack)
-        inSpan - alongPack >= bm.options.blindSpotFraction || continue
+        _blindWeight(bm, k, x) >= bm.options.blindSpotFraction || continue
         length(L.μ) - 1 + size(state.constituents, 2) + 1 <=
             size(L.Ŵ, 2) || continue
         constituents = state.constituents
@@ -1572,7 +1743,6 @@ function _proactiveRankUp!(bm::BarrierModel, L::Lagrangian{T},
     _addSource!(bm, L, _onDeviceOf(L.Ŵ, T.(direction)), coordinates)
     _rescaleShares!(bm, L, P₀)
     bm.addedSinceConsolidation += 1
-    _checkWarning!(bm, L)
     return nothing
 end
 

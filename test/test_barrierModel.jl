@@ -13,7 +13,8 @@ using Quadratics: BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
     wallRitzVectors, slotCrossGram, crossPairings!, recentreWalls!,
     refreshWalls!, shrinkWalls!, barrierBudget, setBarrierBudget!,
     deflationReport, truncateWalls!, packingReport, packWalls!, observeWall!,
-    observeStep!, consolidateWalls!, consolidateMemory!, barrierReport
+    observeStep!, consolidateWalls!, consolidateMemory!, barrierReport,
+    growWalls!, wallCapacity
 
 # -----------------------------------------------------------------------------
 # Instances and references
@@ -643,7 +644,7 @@ end
         updateBarrier!(L, 3))
     @test full.consolidated.truncation.tail == 0 &&
           length(bm.states) == 3
-    @test full.replaced == weakest && full.anchor == 1
+    @test full.replaced == weakest && full.anchor == 1 && full.grown == 0
     @test L.evalSlots[1].stage === :solved && definiteness(L, 1) === :verified
     @test L.evalSlots[2].stage === :assembled
     @test certificates(L, 1).energy ≈ 1e-2 rtol = 1e2 * tol
@@ -894,18 +895,45 @@ end
     G, _, _ = wallGrams(L, 1)
     @test wallSources(L)[2] .^ 2 .* real.(diag(G)) ≈ fill(1e-2 / 3, 3) rtol =
         1e-12
-    # A crash along the pack itself would not have dissolved it.
-    L2 = Lagrangian(B.to(objective), families; multipliers = [9.0, 8.0],
-                    evalSlots = 1, wallCapacity = 3)
-    addWallSource!(L2, B.to(w₁); μ = 0.3)
-    addWallSource!(L2, B.to(w₂); μ = 0.2)
-    solved!(L2, 1)
-    definiteCheck!(L2, 1)
-    bm2 = attach!(L2; budget = 1e-2, memoryCapacity = 6)
-    recentreWalls!(L2, 1)
-    packWalls!(L2, 1)
+    # A crash along the pack itself would not have dissolved it, nor one
+    # along a constituent: the pack sees each constituent's direction as
+    # the constituent would, whatever its weight in the pack. Such a wall is
+    # one the barrier sees already.
+    function packedPair()
+        L2 = Lagrangian(B.to(objective), families; multipliers = [9.0, 8.0],
+                        evalSlots = 1, wallCapacity = 3)
+        addWallSource!(L2, B.to(w₁); μ = 0.3)
+        addWallSource!(L2, B.to(w₂); μ = 0.2)
+        solved!(L2, 1)
+        definiteCheck!(L2, 1)
+        bm2 = attach!(L2; budget = 1e-2, memoryCapacity = 6)
+        recentreWalls!(L2, 1)
+        packWalls!(L2, 1)
+        return L2, bm2
+    end
+    L2, bm2 = packedPair()
     along = Array(wallSources(L2)[1])[:, 1]
+    # The pack's coefficients on its constituents: ĉ = a₁u₁ + a₂u₂, unequal.
+    a = Quadratics._packWeights(bm2.states[1].constituents,
+                                bm2.coordinates[:, 1])
+    @test sort(abs.(a)) ≈ sort(abs.([dot(u₁, along), dot(u₂, along)])) rtol =
+        1e-10
+    @test abs(abs2(a[1]) - abs2(a[2])) > 0.01
+    coordinates(v) = (x = zeros(size(bm2.coordinates, 1));
+                      x[1:bm2.columns] .= bm2.memory[:, 1:bm2.columns]' * v; x)
+    for (direction, blindWeight, coverage) in
+        ((along, 0, 1), (u₁, 0, 1), (u₂, 0, 1), (blind ./ norm(blind), 1, 0))
+        @test Quadratics._blindWeight(bm2, 1, coordinates(direction)) ≈
+              blindWeight atol = 1e-10
+        @test Quadratics._coverage(bm2, L2, B.to(direction)) ≈ coverage atol =
+            1e-10
+    end
     @test observeWall!(L2, 1; direction = B.to(along)).dissolved == 0
+    for u in (u₁, u₂)
+        L2, bm2 = packedPair()
+        out = observeWall!(L2, 1; direction = B.to(u))
+        @test out.dissolved == 0 && barrierReport(L2).packSizes == [2, 1]
+    end
 end
 
 @testset "a memory full of the packs' constituents: the largest pack \
@@ -1043,13 +1071,13 @@ end
     E = bm.memory[:, 1:bm.columns]
     @test E * bm.coordinates[1:bm.columns, :] ≈
           Array(wallSources(L)[1]) atol = 1e2 * tol
-    # At capacity, :error throws; :replaceWeakest replaces, with the warning.
+    # At capacity with nothing to compact, :error throws, and
+    # :replaceWeakest replaces, with the alert.
     definiteCheck!(L, 1)
     attach!(L; budget = 1e-2, memoryCapacity = 6, onFull = :error)
     recentreWalls!(L, 1)
-    @test_logs (:warn, r"at capacity") match_mode = :any (
-        @test_throws ArgumentError observeWall!(
-            L, 1; direction = B.to(rnd(rng, T, n))))
+    @test_logs (@test_throws ArgumentError observeWall!(
+        L, 1; direction = B.to(rnd(rng, T, n))))
     bm = attach!(L; budget = 1e-2, memoryCapacity = 6)
     recentreWalls!(L, 1)
     out = @test_logs (:warn, r"at capacity") match_mode = :any observeWall!(
@@ -1066,6 +1094,254 @@ end
     out = observeWall!(L, 1; direction = B.to(Ŵ[:, 3]))
     @test !out.appended && bm.columns == columns
     @test_throws ArgumentError observeWall!(L, 1; direction = nothing)
+end
+
+@testset "a full model: its compaction try, then growth, then the alert \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(531)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    # Sources on decoupled blocks, at capacity. Between inner solves the
+    # consolidation packs nothing; at a wall direction the full model's
+    # compaction try packs them, and the direction takes the room, without
+    # a word.
+    m = 4
+    families = [DiagonalFamily{T}(zeros(m), fill(1 // 2, m), ones(m);
+                                  label = :equality, into = [b])
+                for b in 1:2]
+    objective = Quadratic{T}(2m; D = rand(rng, 2m) .+ 1, b = rnd(rng, T, 2m),
+                             blockSizes = [m, m])
+    L = Lagrangian(B.to(objective), families; multipliers = [9.0, 8.0],
+                   evalSlots = 1, wallCapacity = 2)
+    addWallSource!(L, B.to(vcat(rnd(rng, T, m), zeros(T, m))); μ = 0.3)
+    addWallSource!(L, B.to(vcat(zeros(T, m), rnd(rng, T, m))); μ = 0.2)
+    solved!(L, 1)
+    definiteCheck!(L, 1)
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 5)
+    recentreWalls!(L, 1)
+    @test consolidateWalls!(L, 1).packing === nothing &&
+          length(wallSources(L)[2]) == 2
+    out = @test_logs observeWall!(L, 1; direction = B.to(rnd(rng, T, 2m)))
+    @test out.consolidated.packing.packable == 1
+    @test out.replaced == 0 && out.grown == 0 && !bm.warned
+    r = barrierReport(L)
+    @test r.packSizes == [2, 1] && r.replacements == 0 && r.growths == 0
+    # With pack = true the consolidation packs between inner solves too.
+    L = Lagrangian(B.to(objective), families; multipliers = [9.0, 8.0],
+                   evalSlots = 1, wallCapacity = 2)
+    addWallSource!(L, B.to(vcat(rnd(rng, T, m), zeros(T, m))); μ = 0.3)
+    addWallSource!(L, B.to(vcat(zeros(T, m), rnd(rng, T, m))); μ = 0.2)
+    solved!(L, 1)
+    definiteCheck!(L, 1)
+    attach!(L; budget = 1e-2, memoryCapacity = 5)
+    recentreWalls!(L, 1)
+    @test consolidateWalls!(L, 1; pack = true).packing.packable == 1 &&
+          barrierReport(L).packSizes == [2]
+
+    # Coupled sources at capacity: nothing to compact.
+    n = 9
+    function coupled(; options...)
+        Lc, _, _ = wallInstance(rng, T, B.to; n, K = 3, capacity = 3)
+        model = attach!(Lc; budget = 1e-2, memoryCapacity = 6, options...)
+        recentreWalls!(Lc, 1)
+        return Lc, model
+    end
+    crash!(Lc) = observeWall!(Lc, 1; direction = B.to(rnd(rng, T, n)))
+    again!(Lc) = (solve!(Lc, 1); recentreWalls!(Lc, 1; only = :new);
+                  definiteCheck!(Lc, 1))
+    shares(Lc) = wallSources(Lc)[2] .^ 2 .* real.(diag(wallGrams(Lc, 1)[1]))
+    # Without growth the model alerts the program, once, and replaces its
+    # weakest source each time; the report counts the replacements.
+    L, bm = coupled()
+    out = @test_logs (:warn, r"made room.*Grow the model"s) crash!(L)
+    @test out.replaced in 1:3 && out.grown == 0
+    @test out.consolidated.truncation.tail == 0
+    @test bm.warned && barrierReport(L).replacements == 1
+    again!(L)
+    out = @test_logs crash!(L)
+    @test out.replaced in 1:3 && barrierReport(L).replacements == 2
+    # The alert is withdrawn once K is below the capacity, and given again
+    # the next time the model is full.
+    again!(L)
+    removeWallSource!(L, 1)
+    out = @test_logs crash!(L)
+    @test out.replaced == 0 && !bm.warned
+    again!(L)
+    @test_logs (:warn, r"at capacity") crash!(L)
+    @test barrierReport(L).replacements == 3
+    # With onFull = :error the full model throws, without the alert.
+    L, bm = coupled(onFull = :error)
+    @test_logs (@test_throws ArgumentError crash!(L))
+
+    # With a growth limit the model grows instead: the capacity doubles, up
+    # to the limit, the memory in proportion (at most n columns), with a
+    # note in the log, and nothing is replaced: the sources, the anchor's
+    # fields and its certificates are those before.
+    L, bm = coupled(growthLimit = 5)
+    before = certificates(L, 1)
+    Ŵ₀, Y₀ = Array(wallSources(L)[1]), Array(moments(L, 1)[2])
+    out = @test_logs (:info, r"grown to wallCapacity = 5") crash!(L)
+    @test out.grown == 5 && out.replaced == 0 && !bm.warned
+    @test out.consolidated.truncation.tail == 0
+    r = barrierReport(L)
+    @test r.wallCapacity == 5 && r.memoryCapacity == 9 && r.sources == 4
+    @test r.growths == 1 && r.replacements == 0
+    @test Array(wallSources(L)[1])[:, 1:3] == Ŵ₀
+    @test Array(moments(L, 1)[2])[:, 1:3] == Y₀
+    again!(L)
+    @test shares(L) ≈ fill(RealT(1e-2) / 4, 4) rtol = 1e2 * tol
+    @test certificates(L, 1).rawDual ≈ before.rawDual rtol = 1e2 * tol
+    # At the limit the model is full for good, and the alert says so.
+    @test (@test_logs crash!(L)).grown == 0
+    again!(L)
+    out = @test_logs (:warn, r"growthLimit = 5 is reached") crash!(L)
+    @test out.replaced in 1:5 && out.grown == 0 &&
+          barrierReport(L).replacements == 1
+    # The update at a wall grows the model alike.
+    L, bm = coupled(growthLimit = 6)
+    trial = multipliers(L, 1)
+    trial[1] = -3
+    setMultipliers!(L, 2, trial)
+    assemble!(L, 2)
+    solve!(L, 2)
+    update = @test_logs (:info, r"grown to wallCapacity = 6") (
+        updateBarrier!(L, 2))
+    @test update.wall && !update.covered && update.grown == 6 &&
+          update.replaced == 0 && update.anchor == 1
+    @test shares(L) ≈ fill(RealT(1e-2) / 4, 4) rtol = 1e2 * tol
+    # A limit beyond n − reserve stops there: 3 → 6 → 7 sources for n = 9
+    # and a reserve of 2, and then the alert says that the model cannot
+    # grow.
+    L, bm = coupled(growthLimit = 100)
+    @test (@test_logs (:info, r"wallCapacity = 6") crash!(L)).grown == 6
+    for _ in 1:2
+        again!(L)
+        @test (@test_logs crash!(L)).grown == 0
+    end
+    again!(L)
+    @test (@test_logs (:info, r"wallCapacity = 7") crash!(L)).grown == 7
+    again!(L)
+    out = @test_logs (:warn, r"It cannot grow") crash!(L)
+    @test out.replaced in 1:7 && barrierReport(L).growths == 2
+    # At a slot past the wall nothing can be compacted or chosen: the model
+    # grows where it may, and else the call throws.
+    L, bm = coupled(growthLimit = 4)
+    setMultipliers!(L, 1, trial)
+    solved!(L, 1)
+    @test definiteness(L, 1) === :violated
+    out = @test_logs (:info, r"grown") crash!(L)
+    @test out.grown == 4 && out.consolidated === nothing
+    @test_throws ArgumentError crash!(L)
+end
+
+@testset "growing the room for wall sources keeps the sources, the fields \
+          and the model ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    RealT = real(T)
+    n = 9
+    # Without a model: a Lagrangian grown from two sources' room to four,
+    # against one built with that room, the same data, to the last bit.
+    L, _, _ = wallInstance(Xoshiro(532), T, B.to; n, K = 2, capacity = 2)
+    reference, _, _ = wallInstance(Xoshiro(532), T, B.to; n, K = 2,
+                                   capacity = 4)
+    w = rnd(Xoshiro(533), T, n)
+    @test_throws ArgumentError addWallSource!(L, B.to(w))
+    @test_throws ArgumentError growWalls!(L, 1)
+    @test_throws ArgumentError growWalls!(L, 4; memoryCapacity = 6)
+    before = certificates(L, 1)
+    m₂ = length(multipliers(L, 1))
+    g = gradient!(zeros(RealT, m₂), L, 1)
+    Y = Array(moments(L, 1)[2])
+    @test wallCapacity(L) == 2
+    @test growWalls!(L, 4) === L
+    @test wallCapacity(L) == 4 && wallCapacity(reference) == 4
+    after = certificates(L, 1)
+    @test L.evalSlots[1].stage === :solved && definiteness(L, 1) === :verified
+    @test after.penalizedDual == before.penalizedDual &&
+          after.energy == before.energy &&
+          after.pointErrors == before.pointErrors
+    @test Array(moments(L, 1)[2]) == Y && Array(after.fields.x) == Y
+    @test gradient!(zeros(RealT, m₂), L, 1) == g
+    @test growWalls!(L, 4) === L                      # nothing to grow
+    for built in (L, reference)
+        addWallSource!(built, B.to(w); μ = 0.25)
+        solved!(built, 1)
+    end
+    @test Array(wallSources(L)[1]) == Array(wallSources(reference)[1])
+    @test certificates(L, 1).penalizedDual ==
+          certificates(reference, 1).penalizedDual
+    @test Array(moments(L, 1)[2]) == Array(moments(reference, 1)[2])
+
+    # With a model: its memory grows with the sources' room, in proportion
+    # and at most to n columns, and keeps its directions, the sources'
+    # coordinates and the shares.
+    rng = Xoshiro(534)
+    L, _, _ = wallInstance(rng, T, B.to; n, K = 3, capacity = 3)
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 6)
+    recentreWalls!(L, 1)
+    E₀ = bm.memory[:, 1:bm.columns]
+    C₀ = bm.coordinates[1:bm.columns, :]
+    before = certificates(L, 1)
+    @test_throws ArgumentError growWalls!(L, 8)      # n − reserve = 7 at most
+    @test_throws ArgumentError growWalls!(L, 4; memoryCapacity = 5)
+    @test_throws ArgumentError growWalls!(L, 5; memoryCapacity = 6)
+    @test_throws ArgumentError growWalls!(L, 5; memoryCapacity = 10)
+    bm.warned = true                                 # as after an alert
+    growWalls!(L, 5)
+    r = barrierReport(L)
+    @test barrierModel(L) === bm && !bm.warned
+    @test r.wallCapacity == 5 && r.memoryCapacity == 9 && r.sources == 3
+    @test size(bm.memory, 2) == 9 && size(bm.coordinates) == (9, 3)
+    @test bm.memory[:, 1:bm.columns] == E₀ &&
+          bm.coordinates[1:bm.columns, :] == C₀
+    @test all(iszero, bm.memory[:, bm.columns+1:end])
+    @test certificates(L, 1).penalizedDual == before.penalizedDual
+    @test r.energies ≈ fill(1e-2 / 3, 3) rtol = 1e-10
+    # The room is real: two more sources, no replacement and no alert.
+    for K in 4:5
+        out = @test_logs observeWall!(L, 1; direction = B.to(rnd(rng, T, n)))
+        @test out.replaced == 0 && out.grown == 0
+        solve!(L, 1)
+        recentreWalls!(L, 1; only = :new)
+        definiteCheck!(L, 1)
+        @test length(wallSources(L)[2]) == K
+    end
+    E = bm.memory[:, 1:bm.columns]
+    @test E * bm.coordinates[1:bm.columns, :] ≈ Array(wallSources(L)[1]) atol =
+        1e5 * eps(RealT)
+    # The memory alone can grow, and an embedding carries the capacities
+    # the model has reached.
+    growWalls!(L, 5; memoryCapacity = 9)
+    embedded = embed(L, [n, 2], [1])
+    re = barrierReport(embedded)
+    @test re.wallCapacity == 5 && re.memoryCapacity == 9
+
+    # A pack keeps its constituents through a growth: its blind spot still
+    # dissolves it.
+    m = 4
+    families = [DiagonalFamily{T}(zeros(m), fill(1 // 2, m), ones(m);
+                                  label = :equality, into = [b])
+                for b in 1:2]
+    objective = Quadratic{T}(2m; D = rand(rng, 2m) .+ 1, b = rnd(rng, T, 2m),
+                             blockSizes = [m, m])
+    L = Lagrangian(B.to(objective), families; multipliers = [9.0, 8.0],
+                   evalSlots = 1, wallCapacity = 2)
+    w₁ = vcat(rnd(rng, T, m), zeros(T, m))
+    w₂ = vcat(zeros(T, m), rnd(rng, T, m))
+    addWallSource!(L, B.to(w₁); μ = 0.3)
+    addWallSource!(L, B.to(w₂); μ = 0.2)
+    solved!(L, 1)
+    definiteCheck!(L, 1)
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 4)
+    recentreWalls!(L, 1)
+    packWalls!(L, 1)
+    growWalls!(L, 4)
+    @test barrierReport(L).packSizes == [2] &&
+          size(bm.states[1].constituents) == (8, 2)
+    pack = Array(wallSources(L)[1])[:, 1]
+    u₁, u₂ = w₁ ./ norm(w₁), w₂ ./ norm(w₂)
+    blind = u₁ .* dot(u₂, pack) .- u₂ .* dot(u₁, pack)
+    out = observeWall!(L, 1; direction = B.to(blind))
+    @test out.dissolved == 1 && barrierReport(L).packSizes == [1, 1, 1]
 end
 
 @testset "the memory's consolidation keeps the sources and ranks the rest \
@@ -1605,7 +1881,7 @@ end
     @test bm.angles ≈ fresh
 end
 
-@testset "reports, the warning and checks" begin
+@testset "reports and checks" begin
     rng = Xoshiro(512)
     L, _, _ = wallInstance(rng, Float64, identity; K = 3, capacity = 4)
     @test_throws ArgumentError attach!(L; budget = 0)
@@ -1613,8 +1889,8 @@ end
     @test_throws ArgumentError attach!(L; budget = 1, memoryCapacity = 8)
     @test_throws ArgumentError attach!(L; budget = 1, onFull = :ignore)
     @test_throws ArgumentError attach!(L; budget = 1, rigidAngle = 90)
-    @test_throws ArgumentError attach!(L; budget = 1, warnFraction = 0)
-    bm = attach!(L; budget = 1e-2, memoryCapacity = 6, warnFraction = 0.6)
+    @test_throws ArgumentError attach!(L; budget = 1, growthLimit = -1)
+    bm = attach!(L; budget = 1e-2, memoryCapacity = 6)
     @test occursin("BarrierModel{Float64}(3 wall sources, memory 3 of 6",
                    sprint(show, bm))
     recentreWalls!(L, 1)
@@ -1630,11 +1906,11 @@ end
           Quadratics._patakiRank(3, true) == 2 &&
           Quadratics._patakiRank(0, false) == 1
     @test r.diagnosis === :ok && occursin(":ok", sprint(show, r))
-    # The warning: once at 0.6·6 = 3.6, i.e. at the fourth source, and again
-    # only after K has fallen back below.
-    out = @test_logs (:warn, r"reach 0.6") observeWall!(
-        L, 1; direction = randn(rng, 7))
-    @test bm.warned
+    @test r.growths == 0 && r.replacements == 0
+    # A source that fills the model says nothing: the alert waits for a
+    # wall direction that finds it full.
+    out = @test_logs observeWall!(L, 1; direction = randn(rng, 7))
+    @test !bm.warned && length(wallSources(L)[2]) == 4
     solved!(L, 1)
     recentreWalls!(L, 1; only = :new)
     @test_logs consolidateWalls!(L, 1)

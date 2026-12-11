@@ -595,6 +595,55 @@ end
     end
 end
 
+@testset "certificates: the refinement's rounds in the extended type \
+          ($(B.name), $T)" for B in BACKENDS, T in precisionTypes(B)
+    # A stiff column beside a near-null direction, as at a wall's corner
+    # (developer notes §1, "Before reporting a dual value"): A = I −
+    # (1 − δ)vvᴴ + uuᴴ/δ with u ⊥ v. The solution of Az = r is long along
+    # v, the stiff column's product rounds at that length, and under a
+    # lower end of 100εδ, the counts' window, the working precision's solve
+    # certifies nothing. The rounds in the extended type certify rᴴA⁻¹r
+    # itself and the displacement, against the stored parts in BigFloat.
+    RealT = real(T)
+    ε = eps(RealT)
+    rng = Xoshiro(5)
+    n = 8
+    v = normalize(rnd(rng, T, n))
+    u = rnd(rng, T, n)
+    u .-= v .* dot(v, u)
+    normalize!(u)
+    δ = ε^(5 // 8)
+    U, C = hcat(v, u), Matrix(Diagonal(RealT[-(1 - δ), 1 / δ]))
+    b = rnd(rng, T, n)
+    q = Quadratic{T}(n; b, D = ones(RealT, n), lowRank = LowRank(U, C))
+    x = Array(solve(q).x)
+    lower = 100ε * δ
+    method = ConjugateGradient(T; tolerance = 100ε)
+    exact, zNorm = exactly(T) do
+        A = I + big.(U) * big.(C) * big.(U)'
+        r = big.(b) - A * big.(x)
+        z = A \ r
+        real(dot(r, z)), norm(z)
+    end
+    correction, displacement, result =
+        Quadratics._refinedBounds(B.to(q), B.to(x), lower, method, 3)
+    single, _, first =
+        Quadratics._refinedBounds(B.to(q), B.to(x), lower, method, 0)
+    # Bounds either way, to the rounding of their own sums.
+    slack = 1 + sqrt(ε)
+    @test exact <= correction * slack && exact <= single * slack
+    @test zNorm <= displacement * slack
+    @test correction <= single
+    # Where the package has a wider type, the rounds reach the correction
+    # itself; the working precision's solve alone is orders above it.
+    if Quadratics._extendedType(T) !== T
+        @test correction <= 2 * exact
+        @test single > 1000 * exact
+        @test result.iterations > first.iterations &&
+              result.products > first.products
+    end
+end
+
 # =============================================================================
 # Derivatives and weak duality
 # =============================================================================
@@ -1722,6 +1771,96 @@ end
     counted = definiteness(L, 1)
     definiteCheck!(L, 1)
     @test definiteness(L, 1) === counted === :verified
+end
+
+@testset "definite checks on evaluation slots: a split certificate \
+          carried from slot to slot ($(B.name))" for B in REAL_BACKENDS
+    # Level one on a ray to its wall, m(t) = m₀ − t·e₁ (the binary family's
+    # multiplier lowered), with the wall t⋆ by bisection on the direct
+    # check's λ_min. One slot is certified by the split at 2·10⁻³ of t⋆
+    # inside; its certificate then certifies the other slot's point, a
+    # third of the margin further, and the first one's again from there,
+    # by one product per cluster vector, with the move bounded by the
+    # lower end of the spectrum of the direction quadratic between the two
+    # points (spectrumBounds: its normBound is 7000 times its norm here)
+    # and the rounding of the two assemblies.
+    rng = Xoshiro(314)
+    n = 12
+    s = Float64.(rand(rng, 1:16, n))
+    objective, families = levelOne(rng, Float64, s, floor(sum(s) / 2) + 1;
+                                   l = 3.0, u = 7.0)
+    m₀ = [3.0, 0.01, 0.02, 0.01, 0.03, 0.001]
+    L = Lagrangian(B.to(objective), families; multipliers = m₀,
+                   evalSlots = 2, workspaces = 2)
+    layout = length(multipliers(L, 1))
+    ray(t) = (m = zeros(layout); m[1:6] .= m₀; m[1] -= t; m)
+    at!(slot, t) = (setMultipliers!(L, slot, ray(t)); assemble!(L, slot))
+    bottom(t) = (at!(1, t); definiteCheck!(L, 1; method = DirectEigen()).λ)
+    inside, beyond = 0.0, 6.0
+    @test bottom(inside) > 0 > bottom(beyond)
+    for _ in 1:50
+        t = (inside + beyond) / 2
+        bottom(t) > 0 ? (inside = t) : (beyond = t)
+    end
+    wall = inside
+    exactBottom(slot) = Float64(exactEigen(quadratic(L, slot))[1][1])
+    function moved(from, to)
+        d = multipliers(L, to) .- multipliers(L, from)
+        rounding = 4 * layout * eps() * (normBound(quadratic(L, from)) +
+                                         normBound(quadratic(L, to)))
+        change = directionQuadratic!(L, d; workspace = 2)
+        return max(0, -spectrumBounds(change)[1]) + rounding
+    end
+    function stands(check, slot, from)
+        exact = exactBottom(slot)
+        @test check.details.split.start === :carried
+        @test check.products == size(from.details.split.Q, 2)
+        @test definiteness(L, slot) === :verified
+        @test 0 < check.bracket[1] <= exact <= check.bracket[2]
+        @test check.bracket[1] >= exact / 2
+        @test norm(Array(wallDirection(L, slot))) ≈ 1
+    end
+    method = SplitLanczos(Float64)
+    at!(1, wall * (1 - 2e-3))
+    fresh = definiteCheck!(L, 1; method)
+    @test definiteness(L, 1) === :verified
+    @test fresh.bracket[1] > 0
+    at!(2, wall * (1 - 1.4e-3))
+    first = definiteCheck!(L, 2;
+                           method = CarriedSplit(method, fresh, moved(1, 2)))
+    stands(first, 2, fresh)
+    @test first.products < fresh.products ÷ 4
+    # The dual's certificates divide by the carried bracket's lower end, as
+    # by a fresh check's: a certified bound of the same point.
+    solve!(L, 2)
+    carriedDual = certificates(L, 2)
+    second = definiteCheck!(L, 1;
+                            method = CarriedSplit(method, first, moved(2, 1)))
+    stands(second, 1, first)
+    definiteCheck!(L, 2; method)
+    freshDual = certificates(L, 2)
+    @test carriedDual.certified && freshDual.certified
+    @test carriedDual.rawDual == freshDual.rawDual
+    @test carriedDual.dual >= carriedDual.rawDual
+    @test carriedDual.dual ≈ freshDual.dual rtol = 1e-9
+    # Beyond the wall the carried cluster certifies the negative eigenvalue,
+    # by its products again: the bracket holds on either side of zero. With
+    # a claimed move of zero, which the operator's exceeds, the lower end is
+    # no certificate; the sign still is, by the upper end, a Rayleigh
+    # quotient of the slot's own operator.
+    at!(2, wall * (1 + 2e-3))
+    exact = exactBottom(2)
+    @test exact < 0
+    for claimed in (moved(1, 2), 0.0)
+        check = definiteCheck!(L, 2; method = CarriedSplit(method, second,
+                                                           claimed))
+        @test definiteness(L, 2) === :violated
+        @test exact <= check.bracket[2] < 0
+        claimed > 0 || continue
+        @test check.details.split.start === :carried
+        @test check.products == size(second.details.split.Q, 2)
+        @test 2 * exact <= check.bracket[1] <= exact
+    end
 end
 
 @testset "evaluation slots and stages: stale use throws, \
