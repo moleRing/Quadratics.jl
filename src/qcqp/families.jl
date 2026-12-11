@@ -130,22 +130,33 @@ function (::Type{DiagonalFamily})(c₀::AbstractVector, b₀::AbstractVector,
 end
 
 """
-    ProductFamily(s, t, a, α; label, into = nothing, weights = nothing)
-    ProductFamily{T}(s, t, a, α; label, into = nothing, weights = nothing)
+    ProductFamily(s, t, a, α; label, into = nothing, weights = nothing,
+                  blockSizes = nothing, written = nothing)
+    ProductFamily{T}(s, t, a, α; label, into = nothing, weights = nothing,
+                     blockSizes = nothing, written = nothing)
 
-The family of n constraints on one block of n coordinates, each a
-coordinate's affine form times one fixed affine form of the block,
+The family of constraints each a coordinate's affine form times one fixed
+affine form of the family's variable x,
 
-    qᵢ(x) = Re[conj(sᵢxᵢ + tᵢ)(aᴴx + α)],   i = 1, …, n.
+    qᵢ(x) = Re[conj(sᵢwᵢ + tᵢ)(aᴴx + α)],   i = 1, …, n,
+
+where w = x by default: one block of n coordinates. With `blockSizes` the
+variable has blocks of those sizes, and the coordinates w are those of the
+`written` blocks (consecutive ones, all by default) while the fixed side
+spans every block: `a` has the length of x, and `s` and `t` that of the
+written blocks. Level two of subset sum's pivots yⁱⱼ(yⁱₖ − xₖ) = 0, for
+example, are written on yⁱ with the fixed side on x and yⁱ: `blockSizes =
+[n, n]` and `written = [2]`.
 
 The representative for a real vector r is Σᵢ rᵢqᵢ = Re[conj(uᴴx + β)(aᴴx + α)]
-with the written side u = r ∘ conj(s) and β = rᵀt, built as
-`LowRank([((u, β), (a, α))]; weights = [-1])`: rank 2, the update writing one
-column of U (the first) and one offset, `weights` setting the first r (all
-ones by default). The combine rule forms that column and its offset from λ
-times the representative's and ν times the compressed constraint's, and
-copies the fixed side (a, α), the family's fixed column, and the core. Its
-point errors are E[i, 1] = qᵢ(x) and E[i, 1 + k] = Re[conj(sᵢyₖᵢ)(aᴴyₖ)].
+with the written side u = r ∘ conj(s) on the written rows (zero elsewhere)
+and β = rᵀt, built as `LowRank([((u, β), (a, α))]; weights = [-1])`: rank 2
+on every block, the update writing one column of U (the first) and one
+offset, `weights` setting the first r (all ones by default). The combine
+rule forms that column and its offset from λ times the representative's and
+ν times the compressed constraint's, and copies the fixed side (a, α), the
+family's fixed column, and the core. Its point errors are E[i, 1] = qᵢ(x)
+and E[i, 1 + k] = Re[conj(sᵢyₖᵢ)(aᴴyₖ)], yₖᵢ the field's entry at wᵢ.
 Families with equal fixed sides share one column in an evaluation slot.
 
 The interval families of subset sum (`subsetSum.tex`, level one), for
@@ -159,20 +170,31 @@ ProductFamily
 function (::Type{ProductFamily{T}})(s::AbstractVector, t::AbstractVector,
                                     a::AbstractVector, α::Number;
                                     label::Symbol, into = nothing,
-                                    weights = nothing
+                                    weights = nothing, blockSizes = nothing,
+                                    written = nothing
                                     )::ConstraintFamily where {T}
     n = length(s)
-    length(t) == n == length(a) || throw(DimensionMismatch(
+    length(t) == n || throw(DimensionMismatch(
+        "s and t have lengths $(length(s)) and $(length(t)); they must " *
+        "match"))
+    sizes = blockSizes === nothing ? [length(a)] : collect(Int, blockSizes)
+    rows = _writtenRows(sizes, written)
+    length(a) == sum(sizes) || throw(DimensionMismatch(
+        "a has length $(length(a)); the blocks hold $(sum(sizes))"))
+    length(rows) == n || throw(DimensionMismatch(
         "s, t and a have lengths $(length(s)), $(length(t)) and " *
-        "$(length(a)); they must match"))
+        "$(length(a)); s and t must have the length of the written " *
+        "blocks, $(length(rows))"))
     s, t, a, α = _inPrecision(T, s), _inPrecision(T, t), _inPrecision(T, a),
                  _inPrecision(T, α)                             # copies
     r = _familyWeights(weights, n, s, real(T))
-    u = r .* conj.(s)
-    representative = Quadratic{T}(n; lowRank = LowRank{T}(
+    u = fill!(similar(a, T, length(a)), 0)
+    view(u, rows) .= r .* conj.(s)
+    representative = Quadratic{T}(length(a); blockSizes, lowRank = LowRank{T}(
         [((u, sum(r .* t)), (a, α))]; weights = [-1]))
-    return _newFamily(representative, _ProductUpdate(s, t), _ProductCombine(),
-                      _ProductErrors(s, t, a, α), n, label, into, [2])
+    return _newFamily(representative, _ProductUpdate(s, t, rows),
+                      _ProductCombine(), _ProductErrors(s, t, a, α, rows), n,
+                      label, into, [2])
 end
 
 function (::Type{ProductFamily})(s::AbstractVector, t::AbstractVector,
@@ -183,6 +205,98 @@ function (::Type{ProductFamily})(s::AbstractVector, t::AbstractVector,
                            weights === nothing ? Bool : eltype(weights)))
     return ProductFamily{T}(s, t, a, α; weights, options...)
 end
+
+"""
+    DifferenceFamily(blockSizes, pairs; label = :equality, into = nothing,
+                     weights = nothing)
+    DifferenceFamily{T}(blockSizes, pairs; label = :equality, into = nothing,
+                        weights = nothing)
+
+The family of squared differences between coordinates of different blocks,
+
+    q_m(x) = −|xₖ[i] − xₗ[j]|²,   m = 1, …, M,
+
+one for each pair `((k, i), (l, j))` of `pairs`, k ≠ l, on a variable with
+blocks of sizes `blockSizes`: q_m = 0 holds where the two coordinates agree,
+the moment consistency of a lifting (two entries of the lifted variable that
+are the same monomial). As an inequality q_m ≥ 0 says the same. A
+coordinate may appear in several pairs, but two pairs between the same
+blocks may not share one (a pointwise coupling is one-to-one, §4.2 of the
+manual).
+
+The representative for a real vector r is Σ_m r_m q_m: the diagonal Σ r_m
+at the two ends of each pair and a pointwise coupling −r_m between them,
+one coupling per pair of blocks; `weights` sets the first r (all ones by
+default). The combine rule forms the diagonal and the couplings' values of
+λR + νQ, so its vector is λr + νr_Q; the family has no factored part, no
+linear part and no constant. Its point errors are E[m, 1] = q_m(x) and
+E[m, 1 + k] = −|yₖ[a_m] − yₖ[b_m]|².
+
+Level two of subset sum's duplicates (yⁱⱼ − yʲᵢ)² = 0 and (yⁱᵢ − xᵢ)² = 0,
+for example, are on the blocks x, y¹, …, yⁿ of n coordinates each the pairs
+((1 + i, j), (1 + j, i)) for i < j and ((1, i), (1 + i, i)). The element
+type is T with `{T}`, and otherwise that of the weights in floating point
+(Float64 without them).
+"""
+DifferenceFamily
+
+function (::Type{DifferenceFamily{T}})(blockSizes, pairs::AbstractVector;
+                                       label::Symbol = :equality,
+                                       into = nothing, weights = nothing
+                                       )::ConstraintFamily where {T}
+    sizes = collect(Int, blockSizes)
+    M = length(pairs)
+    M >= 1 || throw(ArgumentError("a family of differences needs a pair"))
+    offsets = cumsum([0; sizes[1:end-1]])
+    ends = map(pairs) do ((k, i), (l, j))
+        for (block, index) in ((k, i), (l, j))
+            1 <= block <= length(sizes) || throw(ArgumentError(
+                "a pair names block $block; there are $(length(sizes))"))
+            1 <= index <= sizes[block] || throw(ArgumentError(
+                "a pair names coordinate $index of block $block, of size " *
+                "$(sizes[block])"))
+        end
+        k == l && throw(ArgumentError(
+            "the ends of a pair are on different blocks; got two on " *
+            "block $k (put such coordinates in blocks of their own)"))
+        # Stored with the lower block first, as couplings are.
+        k < l ? (k, i, l, j) : (l, j, k, i)
+    end
+    RealT = real(T)
+    like = Vector{RealT}(undef, 0)
+    r = _familyWeights(weights, M, like, RealT)
+    aEnds = [offsets[k] + i for (k, i, _, _) in ends]
+    bEnds = [offsets[l] + j for (_, _, l, j) in ends]
+    # The couplings, one per pair of blocks in order of first appearance.
+    patterns = unique((k, l) for (k, _, l, _) in ends)
+    members = [findall(e -> (e[1], e[3]) == p, ends) for p in patterns]
+    couplings = [PointwiseCoupling(k, l, [ends[m][2] for m in group],
+                                   [ends[m][4] for m in group],
+                                   -T.(r[group]))
+                 for ((k, l), group) in zip(patterns, members)]
+    rounds = _differenceRounds(aEnds, bEnds)
+    D = zeros(RealT, sum(sizes))
+    for (coordinates, which) in rounds
+        view(D, coordinates) .+= view(r, which)
+    end
+    representative = Quadratic{T}(sum(sizes); D, blockSizes = sizes,
+                                  couplings)
+    [(x.k, x.l) for x in representative.couplings] == patterns ||
+        error("internal: the representative's couplings are reordered")
+    device(v) = _onDeviceOf(representative.D.diag, v)
+    update = _DifferenceUpdate(
+        [(device(c), device(w)) for (c, w) in rounds], device.(members))
+    errors = _DifferenceErrors(device(aEnds), device(bEnds))
+    return _newFamily(representative, update, _DifferenceCombine(), errors, M,
+                      label, into, nothing)
+end
+
+((::Type{DifferenceFamily})(blockSizes, pairs::AbstractVector;
+                            weights = nothing,
+                            options...)::ConstraintFamily) =
+    DifferenceFamily{weights === nothing ? Float64 :
+                     float(eltype(weights))}(blockSizes, pairs; weights,
+                                             options...)
 
 """
     ScalarConstraint(q; label, into = nothing)
@@ -218,6 +332,7 @@ end
 function Base.show(io::IO, family::ConstraintFamily)::Nothing
     kind = family isa DiagonalFamily ? "DiagonalFamily" :
            family isa ProductFamily ? "ProductFamily" :
+           family isa DifferenceFamily ? "DifferenceFamily" :
            family isa ScalarConstraint ? "ScalarConstraint" :
                                          "ConstraintFamily"
     print(io, kind, "{", eltype(family.representative), "}(", family.count,
@@ -266,7 +381,8 @@ end
 # written; column 2, the fixed side (a, α), and the core never are.
 function (update::_ProductUpdate)(R::Quadratic, r::AbstractVector)::Quadratic
     group = only(R.lowRank)
-    view(group.U, :, 1) .= r .* conj.(update.s)
+    # The other rows of the column stay zero.
+    view(group.U, update.rows, 1) .= r .* conj.(update.s)
     fill!(view(group.β, 1:1), sum(r .* update.t))
     return R
 end
@@ -289,15 +405,49 @@ end
 
 function (errors::_ProductErrors)(E::AbstractMatrix, x::AbstractVector,
                                   Y::AbstractMatrix)::AbstractMatrix
-    (; s, t, a, α) = errors
+    (; s, t, a, α, rows) = errors
     # The fixed side's values as sums of broadcasts (developer notes §9):
     # nothing of size n (or n × K) is formed for them on a device.
     fixedSide = _sumOf(_innerTerm, a, x) + α             # aᴴx + α
-    view(E, :, 1) .= real.(conj.(s .* x .+ t) .* fixedSide)
+    view(E, :, 1) .= real.(conj.(s .* view(x, rows) .+ t) .* fixedSide)
     if size(Y, 2) > 0
         fixedSides = _columnSums(_innerTerm, a, Y)       # aᴴyₖ, 1 × K
-        view(E, :, 2:size(E, 2)) .= real.(conj.(s .* Y) .* fixedSides)
+        view(E, :, 2:size(E, 2)) .= real.(conj.(s .* view(Y, rows, :)) .*
+                                          fixedSides)
     end
+    return E
+end
+
+# DifferenceFamily: the diagonal r at both ends of each pair, round by round,
+# and −r in the couplings.
+function (update::_DifferenceUpdate)(R::Quadratic,
+                                     r::AbstractVector)::Quadratic
+    fill!(R.D.diag, 0)
+    for (coordinates, which) in update.rounds
+        view(R.D.diag, coordinates) .+= view(r, which)
+    end
+    for (x, which) in zip(R.couplings, update.members)
+        x.ξ .= .-view(r, which)
+    end
+    return R
+end
+
+function (::_DifferenceCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real,
+                                Q::Quadratic)::Quadratic
+    T.c = λ * R.c + ν * Q.c      # reads Q.c before writing T.c, which may be it
+    T.D.diag .= λ .* R.D.diag .+ ν .* Q.D.diag
+    for (target, x, y) in zip(T.couplings, R.couplings, Q.couplings)
+        target.ξ .= λ .* x.ξ .+ ν .* y.ξ
+    end
+    return T
+end
+
+function (errors::_DifferenceErrors)(E::AbstractMatrix, x::AbstractVector,
+                                     Y::AbstractMatrix)::AbstractMatrix
+    (; aEnds, bEnds) = errors
+    view(E, :, 1) .= .-abs2.(view(x, aEnds) .- view(x, bEnds))
+    size(Y, 2) > 0 && (view(E, :, 2:size(E, 2)) .=
+        .-abs2.(view(Y, aEnds, :) .- view(Y, bEnds, :)))
     return E
 end
 
@@ -325,10 +475,16 @@ Adapt.adapt_structure(to, errors::_DiagonalErrors)::_DiagonalErrors =
     _DiagonalErrors(adapt(to, errors.c₀), adapt(to, errors.b₀),
                     adapt(to, errors.d₀))
 Adapt.adapt_structure(to, update::_ProductUpdate)::_ProductUpdate =
-    _ProductUpdate(adapt(to, update.s), adapt(to, update.t))
+    _ProductUpdate(adapt(to, update.s), adapt(to, update.t), update.rows)
 Adapt.adapt_structure(to, errors::_ProductErrors)::_ProductErrors =
     _ProductErrors(adapt(to, errors.s), adapt(to, errors.t),
-                   adapt(to, errors.a), errors.α)
+                   adapt(to, errors.a), errors.α, errors.rows)
+Adapt.adapt_structure(to, update::_DifferenceUpdate)::_DifferenceUpdate =
+    _DifferenceUpdate([(adapt(to, c), adapt(to, w))
+                       for (c, w) in update.rounds],
+                      [adapt(to, w) for w in update.members])
+Adapt.adapt_structure(to, errors::_DifferenceErrors)::_DifferenceErrors =
+    _DifferenceErrors(adapt(to, errors.aEnds), adapt(to, errors.bEnds))
 Adapt.adapt_structure(to, errors::_ScalarErrors)::_ScalarErrors =
     _ScalarErrors(adapt(to, errors.q))
 
@@ -393,7 +549,46 @@ _inPrecision(::Type, f)::Any = f
     _DiagonalErrors(_inPrecision(T, e.c₀), _inPrecision(T, e.b₀),
                     _inPrecision(T, e.d₀))
 (_inPrecision(::Type{T}, u::_ProductUpdate)::_ProductUpdate) where {T} =
-    _ProductUpdate(_inPrecision(T, u.s), _inPrecision(T, u.t))
+    _ProductUpdate(_inPrecision(T, u.s), _inPrecision(T, u.t), u.rows)
 (_inPrecision(::Type{T}, e::_ProductErrors)::_ProductErrors) where {T} =
     _ProductErrors(_inPrecision(T, e.s), _inPrecision(T, e.t),
-                   _inPrecision(T, e.a), _inPrecision(T, e.α))
+                   _inPrecision(T, e.a), _inPrecision(T, e.α), e.rows)
+
+# The rows of a product family's written blocks, consecutive ones (all by
+# default), in its variable with blocks of `sizes`.
+function _writtenRows(sizes::Vector{Int}, written)::UnitRange{Int}
+    written === nothing && return 1:sum(sizes)
+    blocks = collect(Int, written)
+    (!isempty(blocks) && blocks == first(blocks):last(blocks)) ||
+        throw(ArgumentError(
+            "the written blocks are consecutive and in order; got " *
+            "$blocks (place the family's blocks so that they are)"))
+    1 <= first(blocks) && last(blocks) <= length(sizes) ||
+        throw(ArgumentError(
+            "the written blocks $blocks are not among the " *
+            "$(length(sizes)) blocks"))
+    offset = sum(sizes[1:first(blocks)-1])
+    return offset+1 : offset+sum(sizes[blocks])
+end
+
+# The pairs of a family of differences in rounds, in each of which no
+# coordinate appears twice, so that scattering a round into the diagonal
+# never adds to one entry twice: greedily, each pair in the first round free
+# at both its ends. A round is (its coordinates, the pair of each), the a
+# ends then the b ends.
+function _differenceRounds(aEnds::Vector{Int}, bEnds::Vector{Int}
+                           )::Vector{Tuple{Vector{Int}, Vector{Int}}}
+    used = Set{Int}[]
+    members = Vector{Int}[]
+    for m in eachindex(aEnds)
+        ρ = findfirst(u -> !(aEnds[m] in u) && !(bEnds[m] in u), used)
+        if ρ === nothing
+            push!(used, Set{Int}())
+            push!(members, Int[])
+            ρ = length(used)
+        end
+        push!(used[ρ], aEnds[m], bEnds[m])
+        push!(members[ρ], m)
+    end
+    return [([aEnds[ms]; bEnds[ms]], [ms; ms]) for ms in members]
+end

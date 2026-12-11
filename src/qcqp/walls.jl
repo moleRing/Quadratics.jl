@@ -178,6 +178,7 @@ notes §10); the diagonal is the largest point error of each field alone,
 maxᵢ |yₖᴴA_{f,i}yₖ|. From the family's own `crossPairings!` when it has one;
 in closed form for the built-in structures (a `DiagonalFamily` from
 d₀ᵢRe(ȳₖᵢyₗᵢ), a `ProductFamily` from the inner products aᴴyₖ, a
+`DifferenceFamily` from the differences of the fields at each pair, a
 `ScalarConstraint` from one pairing); otherwise by the polarization of the
 family's point errors, (eₖ + eₗ − e_{k+l})/2, K(K − 1)/2 more columns of
 `errors!`, which rounds at ε times the fields' own pairings.
@@ -514,19 +515,39 @@ function _crossPairings!(P::AbstractMatrix, errors::_DiagonalErrors, family,
     return P
 end
 
-# ProductFamily: −yᴴA_{f,i}y = Re[conj(sᵢyᵢ)(aᴴy)], so the cross pairing is
+# ProductFamily: −yᴴA_{f,i}y = Re[conj(sᵢyᵢ)(aᴴy)], yᵢ on the written rows,
+# so the cross pairing is
 # −Re[conj(sᵢyₖᵢ)(aᴴyₗ) + conj(sᵢyₗᵢ)(aᴴyₖ)]/2, from the K inner products
 # aᴴyₖ and entrywise products.
 function _crossPairings!(P::AbstractMatrix, errors::_ProductErrors, family,
                          x::AbstractVector, Y::AbstractMatrix,
                          workspace::Workspace)::AbstractMatrix
-    K = size(Y, 2)
+    K, rows = size(Y, 2), errors.rows
     h = vec(Array(_columnSums(_innerTerm, errors.a, Y)))     # aᴴyₖ
     for k in 1:K
         maxima = vec(Array(_columnMaxima(_productCross, errors.s,
-                                         view(Y, :, k), h[k],
-                                         view(Y, :, k:K),
+                                         view(Y, rows, k), h[k],
+                                         view(Y, rows, k:K),
                                          _deviceRow(Y, h[k:K]))))
+        P[k, k:K] .= maxima
+        P[k:K, k] .= maxima
+    end
+    return P
+end
+
+# DifferenceFamily: A_{f,m} = (e_a − e_b)(e_a − e_b)ᴴ, so the pairing is
+# Re(conj(Δₖ)Δₗ) with Δₖ = yₖ[a_m] − yₖ[b_m], the M × K differences formed
+# once.
+function _crossPairings!(P::AbstractMatrix, errors::_DifferenceErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    K = size(Y, 2)
+    Δ = workspaceArray(workspace, (:walls, :differences), Y, eltype(Y),
+                       family.count, K)
+    Δ .= view(Y, errors.aEnds, :) .- view(Y, errors.bEnds, :)
+    for k in 1:K
+        maxima = vec(Array(_columnMaxima(_diagonalCross, true, view(Δ, :, k),
+                                         view(Δ, :, k:K))))
         P[k, k:K] .= maxima
         P[k:K, k] .= maxima
     end

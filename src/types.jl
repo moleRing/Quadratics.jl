@@ -1640,10 +1640,13 @@ struct _DiagonalErrors{C, B, D}
     d₀::D
 end
 
-# ProductFamily: qᵢ(x) = Re[conj(sᵢxᵢ + tᵢ)(aᴴx + α)].
+# ProductFamily: qᵢ(x) = Re[conj(sᵢxᵢ + tᵢ)(aᴴx + α)], i over the rows of
+# the written blocks, which are consecutive (`rows`, of the family's
+# variable; all of it by default).
 struct _ProductUpdate{S, T}
     s::S
     t::T
+    rows::UnitRange{Int}
 end
 struct _ProductCombine end
 struct _ProductErrors{S, T, A, N<:Number}
@@ -1651,6 +1654,22 @@ struct _ProductErrors{S, T, A, N<:Number}
     t::T
     a::A
     α::N
+    rows::UnitRange{Int}
+end
+
+# DifferenceFamily: q_m(x) = −|x[a_m] − x[b_m]|², the two ends of each pair
+# on different blocks. The update writes r into the diagonal at both ends,
+# one round of pairs at a time (no coordinate twice in a round, so that the
+# scatters never collide), and −r into the couplings' values, coupling c
+# taking the pairs `members[c]`. Index vectors live on the family's device.
+struct _DifferenceUpdate{I}
+    rounds::Vector{Tuple{I, I}}   # (coordinates, their pairs) per round
+    members::Vector{I}            # the pairs of each coupling, in its order
+end
+struct _DifferenceCombine end
+struct _DifferenceErrors{I}
+    aEnds::I                      # a_m, coordinates of the family's variable
+    bEnds::I                      # b_m
 end
 
 # ScalarConstraint: one constraint q, whose point errors pair q with each
@@ -1669,6 +1688,10 @@ const DiagonalFamily{T} = ConstraintFamily{<:Quadratic{T}, <:_DiagonalUpdate,
                                            _DiagonalCombine, <:_DiagonalErrors}
 const ProductFamily{T} = ConstraintFamily{<:Quadratic{T}, <:_ProductUpdate,
                                           _ProductCombine, <:_ProductErrors}
+const DifferenceFamily{T} = ConstraintFamily{<:Quadratic{T},
+                                             <:_DifferenceUpdate,
+                                             _DifferenceCombine,
+                                             <:_DifferenceErrors}
 const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
                                              Nothing, <:_ScalarErrors}
 

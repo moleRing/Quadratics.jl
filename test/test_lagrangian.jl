@@ -10,7 +10,7 @@
 # internal names are reached as Quadratics._name.
 
 using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
-    ScalarConstraint, StaleEvalSlotError, DualCertificates, assemble!,
+    DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates, assemble!,
     certificates, gradient!, errors!, hessian!, hessianTimes!, setMultipliers!,
     hessianColumns!, directionQuadratic!,
     updateRepresentative!, compress!, addWallSource!, removeWallSource!,
@@ -51,6 +51,62 @@ function levelOne(rng, T, s, v; l, u)
                                                       weights = [-1]));
                     label = :inequality)]
     return subsetSumObjective(T, s, v), families
+end
+
+# Level two of subset sum (subSetSum-playground's design notes §6): the
+# variable V = [x; y¹; …; yⁿ], n + 1 blocks of n, and the families of its
+# plans/liftedDualSolve.md: the binary family on x, the lifted binaries
+# (yⁱⱼ)² = yⁱⱼ on each yⁱ, the duplicates (yⁱⱼ − yʲᵢ)² = 0 and
+# (yⁱᵢ − xᵢ)² = 0, absorption (xᵢ − 1)yⁱⱼ = 0 and the pivots
+# yⁱⱼ(yⁱₖ − xₖ) = 0, the products written on yⁱ with their fixed sides on x
+# and yⁱ. Returns the objective on x, the families, and each family's
+# underlying constraints built one by one on the whole layout (the
+# reference).
+function levelTwo(rng, T, s, v)
+    n = length(s)
+    RealT = real(T)
+    sizes = fill(n, n + 1)
+    N = sum(sizes)
+    offset(k) = (k - 1) * n
+    unit(k, i) = (u = zeros(T, N); u[offset(k)+i] = 1; u)
+    weights(m) = RealT.(0.5 .+ rand(rng, m))
+    objective = Quadratic{T}(N; blockSizes = sizes, lowRank = LowRank(
+        T.(s), T(-v); support = [1]))
+    families, references = ConstraintFamily[], Vector{Vector{Any}}()
+    diagonal(k, i) = Quadratic{T}(N; b = unit(k, i) ./ 2,
+                                  D = real.(unit(k, i)))
+    # The binary family and the lifted binaries.
+    for k in 1:n+1
+        push!(families, DiagonalFamily(zeros(RealT, n), fill(T(1 // 2), n),
+                                       ones(RealT, n); label = :equality,
+                                       weights = weights(n), into = [k]))
+        push!(references, [diagonal(k, i) for i in 1:n])
+    end
+    # The duplicates.
+    pairs = vcat([((1 + i, j), (1 + j, i)) for i in 1:n for j in i+1:n],
+                 [((1, i), (1 + i, i)) for i in 1:n])
+    push!(families, DifferenceFamily{T}(sizes, pairs;
+                                        weights = weights(length(pairs))))
+    push!(references,
+          [Quadratic{T}(N; lowRank = LowRank(unit(a...) .- unit(b...)))
+           for (a, b) in pairs])
+    # Absorption, then the pivots: products written on yⁱ.
+    product(i, aₓ, aᵧ, α) = ProductFamily(
+        ones(T, n), zeros(T, n), [aₓ; aᵧ], α; label = :equality,
+        blockSizes = [n, n], written = [2], weights = weights(n),
+        into = [1, 1 + i])
+    side(i, aₓ, aᵧ, α, j) = Quadratic{T}(N; lowRank = LowRank(
+        [((unit(1 + i, j), zero(T)),
+          ([aₓ; zeros(T, (i - 1) * n); aᵧ; zeros(T, (n - i) * n)], α))];
+        weights = [-1]))
+    basis(j) = T.(1:n .== j)
+    for i in 1:n, (aₓ, aᵧ, α) in
+        vcat([(basis(i), zeros(T, n), T(-1))],
+             [(-basis(k), basis(k), zero(T)) for k in 1:n])
+        push!(families, product(i, aₓ, aᵧ, α))
+        push!(references, [side(i, aₓ, aᵧ, α, j) for j in 1:n])
+    end
+    return objective, families, references
 end
 
 # Solve the evaluation slot's quadratic and return the certificates.
@@ -745,6 +801,176 @@ end
                                              weights = [-1]))
         @test sum(errors!(zeros(1, 2), L, 1, 6)) ≈ pair(scalar, x, Y)
     end
+end
+
+@testset "families: written blocks and squared differences, \
+          construction and checks" begin
+    rng = Xoshiro(320)
+    n = 4
+    s, t, a = randn(rng, n), randn(rng, n), randn(rng, 2n)
+    r = rand(rng, n)
+    written = ProductFamily(s, t, a, 0.3; label = :equality,
+                            blockSizes = [n, n], written = [2], weights = r)
+    P = written.representative
+    group = only(P.lowRank)
+    @test written isa ProductFamily{Float64} &&
+          written.count == n &&
+          P.layout.sizes == [n, n] &&
+          group.support == [1, 2] &&
+          written.fixedColumns == [2]
+    @test group.U[1:n, 1] == zeros(n) && group.U[n+1:2n, 1] == r .* s
+    x = randn(rng, 2n)
+    @test evaluate(P, x) ≈
+          sum(r[i] * (s[i] * x[n+i] + t[i]) * (dot(a, x) + 0.3) for i in 1:n)
+    # Without blockSizes, the family on one block as before.
+    @test only(ProductFamily(s, t, a[1:n], 0.3; label = :equality
+                             ).representative.lowRank).support == [1]
+    @test_throws DimensionMismatch ProductFamily(s, t, a[1:n], 0.3;
+                                                 label = :equality,
+                                                 blockSizes = [n, n],
+                                                 written = [2])
+    @test_throws DimensionMismatch ProductFamily(s, t, a, 0.3;
+                                                 label = :equality,
+                                                 blockSizes = [n, n])
+    @test_throws ArgumentError ProductFamily(
+        [s; s; s], [t; t; t], [a; a], 0.3; label = :equality,
+        blockSizes = [n, n, n, n], written = [1, 3, 4])
+    @test_throws ArgumentError ProductFamily(s, t, a, 0.3; label = :equality,
+                                             blockSizes = [n, n],
+                                             written = [3])
+
+    # A coordinate in several pairs (x₁ with both copies), in two rounds.
+    pairs = [((1, 1), (2, 1)), ((1, 1), (3, 1)), ((3, 2), (2, 2))]
+    w = [1.0, 2.0, 4.0]
+    differences = DifferenceFamily([2, 2, 2], pairs; weights = w)
+    R = differences.representative
+    @test differences isa DifferenceFamily{Float64} &&
+          !(differences isa ProductFamily) &&
+          differences.count == 3 &&
+          differences.label === :equality &&
+          differences.fixedColumns === nothing
+    @test R.D.diag == [3.0, 0, 1, 4, 2, 4] &&
+          [(x.k, x.l, x.rows, x.cols, x.ξ) for x in R.couplings] ==
+          [(1, 2, [1], [1], [-1.0]), (1, 3, [1], [1], [-2.0]),
+           (2, 3, [2], [2], [-4.0])]
+    @test length(differences.update!.rounds) == 2
+    @test occursin("DifferenceFamily{Float64}(3 equality constraints",
+                   sprint(show, differences))
+    y = randn(rng, 6)
+    @test evaluate(R, y) ≈
+          -(1.0 * (y[1] - y[3])^2 + 2.0 * (y[1] - y[5])^2 +
+            4.0 * (y[6] - y[4])^2)
+    @test DifferenceFamily{Float32}([2, 2], [((1, 1), (2, 2))]) isa
+          DifferenceFamily{Float32}
+    @test_throws ArgumentError DifferenceFamily([2, 2], [((1, 1), (1, 2))])
+    @test_throws ArgumentError DifferenceFamily([2, 2], [((1, 3), (2, 2))])
+    @test_throws ArgumentError DifferenceFamily([2, 2], [((1, 1), (3, 2))])
+    # Two pairs between the same blocks share a coordinate: not one-to-one.
+    @test_throws ArgumentError DifferenceFamily([2, 2], [((1, 1), (2, 1)),
+                                                         ((1, 1), (2, 2))])
+    @test_throws ArgumentError DifferenceFamily([2, 2], Tuple[])
+end
+
+@testset "families: written blocks and squared differences, update, \
+          combine and point errors ($(B.name), $T)" for B in BACKENDS,
+                                                       T in B.eltypes
+    rng = Xoshiro(321)
+    n = 3
+    RealT = real(T)
+    s = Float64.(rand(rng, 1:9, n))
+    _, families, references = levelTwo(rng, T, s, sum(s) / 2)
+    # The duplicates, absorption of x₂ and a pivot: the new structures.
+    for f in (n + 2, n + 4, 2n + 5)
+        family, reference = families[f], references[f]
+        M = family.count
+        # The representative for r: Σ rᵢqᵢ over the underlying constraints.
+        rebuilt(r) = weightedSum(Array(r), reference)
+        N = n * (n + 1)
+        dense(q) = Array(homogeneousMatrix(
+            q.n == N ? q : embed(q, fill(n, n + 1), family.into)))
+        family = B.to(family)
+        R = family.representative
+        r₁, r₂ = B.to(RealT.(rand(rng, M))), B.to(RealT.(rand(rng, M)))
+        Rq = copy(R)
+        family.update!(R, r₁)
+        family.update!(Rq, r₂)
+        @test dense(R) ≈ dense(rebuilt(r₁)) rtol = 10 * eps(RealT)
+        λ, ν = rnd(rng, RealT), rnd(rng, RealT)
+        target = copy(R)
+        family.combine!(target, λ, R, ν, Rq)
+        @test dense(target) ≈
+              dense(weightedSum([λ, ν], [R, Rq])) rtol = 100 * eps(RealT)
+        family.combine!(Rq, λ, R, ν, Rq)
+        @test isequal(dense(Rq), dense(target))
+        # The point errors against the underlying constraints one by one, on
+        # the family's rows of a point of the whole layout.
+        x, Y = rnd(rng, T, N), rnd(rng, T, N, 2)
+        rows = family.into === nothing ? (1:N) :
+               reduce(vcat, [(k - 1) * n .+ (1:n) for k in family.into])
+        E = B.to(zeros(RealT, M, 3))
+        family.errors!(E, B.to(x[rows]), B.to(Y[rows, :]))
+        Ehost = Array(E)
+        tol = 1e3 * eps(RealT)
+        for i in 1:M
+            @test Ehost[i, 1] ≈ evaluate(reference[i], x) rtol = tol atol = tol
+            @test sum(Ehost[i, :]) ≈
+                  pair(reference[i], x, Y) rtol = tol atol = tol
+        end
+        # The closed-form cross pairings against the polarization of the point
+        # errors.
+        closed, polarized = zeros(RealT, 2, 2), zeros(RealT, 2, 2)
+        Quadratics._crossPairings!(closed, family.errors!, family,
+                                   B.to(x[rows]), B.to(Y[rows, :]),
+                                   Workspace())
+        Quadratics._crossPairings!(polarized, (E, x, Y) ->
+                                   family.errors!(E, x, Y), family,
+                                   B.to(x[rows]), B.to(Y[rows, :]),
+                                   Workspace())
+        @test closed ≈ polarized rtol = 1e3 * eps(RealT) atol =
+            1e3 * eps(RealT) * maximum(closed)
+    end
+end
+
+@testset "level two: a Lagrangian on n + 1 blocks, point errors one by one, \
+          and the host and the device agree" begin
+    rng = Xoshiro(322)
+    n = 3
+    s = Float64.(rand(rng, 1:9, n))
+    objective, families, references = levelTwo(rng, Float64, s, sum(s) / 2)
+    F = length(families)
+    # n_c = n³ + 5n²/2 + 3n/2 underlying constraints.
+    @test F == 1 + n + 1 + n + n^2 &&
+          sum(f -> f.count, families) == n^3 + (5n^2 + 3n) ÷ 2
+    start = [fill(4.0, n + 1); 0.01; fill(0.001, n + n^2)]
+    source = randn(rng, n * (n + 1))
+    function life(to)
+        L = Lagrangian(to(objective), families; multipliers = start,
+                       evalSlots = 1, wallCapacity = 1)
+        addWallSource!(L, to(source); μ = 0.2)
+        c = solved!(L, 1)
+        definiteCheck!(L, 1; method = InertiaCount(Float64))
+        x, Ŷ = moments(L, 1)
+        E = [Array(errors!(to(zeros(f.count, 2)), L, 1, k))
+             for (k, f) in enumerate(families)]
+        return (; c, x = Array(x), Y = 0.2 .* Array(Ŷ), E,
+                label = definiteness(L, 1))
+    end
+    host = life(identity)
+    @test host.c.status === :converged && host.label === :verified
+    for (E, reference) in zip(host.E, references), i in eachindex(reference)
+        @test E[i, 1] ≈ evaluate(reference[i], host.x) atol = 1e-12
+        @test E[i, 1] + E[i, 2] ≈
+              pair(reference[i], host.x, host.Y) atol = 1e-12
+    end
+    device = life(q -> adapt(JLArray, q))
+    scale = abs(host.c.rawDual) + abs(host.c.shor) + abs(host.c.gap) +
+            host.c.energy
+    for name in (:rawDual, :energy, :penalizedDual, :shor, :gap, :pointErrors)
+        @test getfield(device.c, name) ≈
+              getfield(host.c, name) rtol = 1e-12 atol = 1e-12 * scale
+    end
+    @test all(device.E .≈ host.E)
+    @test device.x ≈ host.x rtol = 1e-12
 end
 
 # =============================================================================

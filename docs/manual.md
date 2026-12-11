@@ -635,7 +635,8 @@ The multipliers are laid out family by family and instance by instance, $\lambda
 ### 6.1 Constraint families
 
 - `DiagonalFamily(c₀, b₀, d₀; label, into, weights)`: $n$ pointwise constraints $q_{i}(\mathbf{x}) = c_{0i} + 2\mathrm{Re}(\overline{b_{0i}}x_{i}) - d_{0i}\lvert x_{i}\rvert^{2}$ on one block; the representative for a real vector $\mathbf{r}$ is $\sum_{i}r_{i}q_{i}$ (`weights` sets the first $\mathbf{r}$, ones by default).
-- `ProductFamily(s, t, a, α; label, into, weights)`: $q_{i}(\mathbf{x}) = \mathrm{Re}[\overline{(s_{i}x_{i} + t_{i})}(\mathbf{a}^{\dagger}\mathbf{x} + \alpha)]$, each coordinate's affine form times one fixed affine form; the representative is a rank-2 outer product.
+- `ProductFamily(s, t, a, α; label, into, weights, blockSizes, written)`: $q_{i}(\mathbf{x}) = \mathrm{Re}[\overline{(s_{i}x_{i} + t_{i})}(\mathbf{a}^{\dagger}\mathbf{x} + \alpha)]$, each coordinate's affine form times one fixed affine form; the representative is a rank-2 outer product. With `blockSizes` the variable has several blocks, the coordinates $x_{i}$ are those of the `written` blocks (consecutive ones) and $\mathbf{a}$ spans them all: level two's pivots $`y^{i}_{j}(y^{i}_{k} - x_{k}) = 0`$ are written on $`\mathbf{y}^{i}`$ with the fixed side on $\mathbf{x}$ and $`\mathbf{y}^{i}`$.
+- `DifferenceFamily(blockSizes, pairs; label = :equality, into, weights)`: the squared differences $`q_{m}(\mathbf{x}) = -\lvert x_{k}[i] - x_{l}[j]\rvert^{2}`$, one for each pair `((k, i), (l, j))` of coordinates on different blocks $k\neq l$, the moment consistency of a lifting; the representative is a diagonal at both ends of each pair and a pointwise coupling between them (§4.2).
 - `ScalarConstraint(q; label, into)`: one constraint as a family of one, with no compressed constraint.
 - `ConstraintFamily(representative, update!, combine!, errors!; count, label, into, fixedColumns, crossPairings)`: any other structure, from its three functions (§7.5 has an example), and optionally a fourth, `crossPairings!(P, x, Y)`, the largest cross pairing $`\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert`$ of the fields with the underlying constraints, which the barrier model packs by (§6.6); without it the pairings come from `errors!`, and the built-in structures have closed forms.
 
@@ -647,10 +648,13 @@ binary = Quad.DiagonalFamily(zeros(n), fill(0.5, n), ones(n);
                              label = :equality)      # xᵢ(1 − xᵢ) = 0
 lower = Quad.ProductFamily(ones(n), zeros(n), ones(n), -1.0;
                            label = :inequality)      # xᵢ(1ᵀx − 1) ≥ 0
+duplicates = Quad.DifferenceFamily([n, n], [((1, i), (2, i)) for i in 1:n])
+                                                     # −(xᵢ − yᵢ)² = 0
 between = Quad.ScalarConstraint(Quad.Quadratic(n; lowRank = Quad.LowRank(
     [((ones(n), -1.0), (-ones(n), 2.0))]; weights = [-1]));
     label = :inequality)                             # (1ᵀx − 1)(2 − 1ᵀx) ≥ 0
 binary isa Quad.DiagonalFamily, binary.count         # (true, 3)
+duplicates.representative.couplings[1].ξ             # [-1.0, -1.0, -1.0]
 ```
 
 - **!** A `DiagonalFamily`'s constraint is $c_{0i} + 2b_{0i}x_{i} - d_{0i}x_{i}^{2}$, with the same doubled linear term as a quadratic: $x_{i}(1 - x_{i})$ is $b_{0i} = \tfrac{1}{2}$, $d_{0i} = 1$.
@@ -1248,7 +1252,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `Workspace`, `workspaceArray` | §5.1 |
 | `solve!`, `definiteCheck!` | §5.2 |
 | `sumPlan`, `SumPlan` | §5.3 |
-| `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `ScalarConstraint` | §6.1 |
+| `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `DifferenceFamily`, `ScalarConstraint` | §6.1 |
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallCapacity`, `wallGrams`, `slotCrossGram` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `solve!` for a slot's right-hand sides, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `growWalls!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
