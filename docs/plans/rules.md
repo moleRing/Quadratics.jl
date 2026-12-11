@@ -6,7 +6,7 @@ The review of 2026-11-28 found more on the rules, kept with its other findings i
 
 ## Certificates without a factorization
 
-Products cannot show that nothing lies below a Rayleigh quotient, so a rule known only by its products verifies no definite check today (`TwoPathDavidson` leaves the slot `:unverified`).
+`TwoPathDavidson` certifies a negative eigenvalue only, and leaves a definite slot `:unverified`. Lanczos's confirming run and the split certificate do verify a slot whose rules are known by their products (§7 and §11 of the developer notes; subSetSum-playground's T7, where the split certifies such an objective as it certifies a factored one), on their premise of a Krylov space carried to invariance from random directions; the routes below certify otherwise, with a stated probability or from bounds.
 The plan's four routes, in its order:
 
 - **The filtered one-sided certificate**, built 2026-11-26 without a preconditioner (`filteredCertificate`, developer notes §11). What remains:
@@ -33,6 +33,7 @@ The plan's four routes, in its order:
 
 - **The energy split of the coupled bordered system** for the Lagrangian's Hessian (§10): with rule parts the direct method takes the solve-based form (`:solve`), which can lose digits along dominant factored directions where the energy split does not; the split needs the rule block's energy $`\mathbf{x}^{\dagger}(\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma)\mathbf{x}`$ from the rule's solves, and its cancellation report.
 - **Counts from factorizations that perturb pivots.** Today they solve but give no count; a recount with a stricter pivot threshold, or the filtered certificate above, would give one.
+- **Defaults by structure** (raised in review on 2026-12-11). The defaults are `DirectSolve` and `DirectEigen` whatever the structure, a method the caller passes is never replaced, and with a rule known only by its products the default check refuses (`RuleUnsupportedError`, naming the routes). The review proposed defaults chosen by the structure where the caller passes none: the direct methods for direct constraints (diagonals, pointwise couplings and factor groups); with rules, the elimination solve (the package side eliminated exactly, the rule block by its factorization or by MINRES with the rule's preconditioner, as `DirectSolve` does now) and a check from the rules' products and preconditioners; for rule parts alone, conjugate gradients with the rule's preconditioner and Lanczos. To decide: which check by products, since the dual is certified only by one that bounds $\lambda_{\min}$ below (`SplitLanczos`, `PreconditionedLanczos`), which `TwoPathDavidson`, the review's proposal for the mixed case, does not; Lanczos's rule rows, scaled by a constant today rather than by the rule's preconditioner (§11); and the default for rules of both kinds in one Lagrangian.
 - **A cluster at the bottom of the package in `TwoPathDavidson`.** The root near the package's pole is bracketed and the pole itself deflated (§11, built 2026-11-26), one eigenvector deep: a package whose bottom eigenvalues cluster (λ₂(Q) next to λ₁(Q)) needs a block of them deflated, and until then hands over to Lanczos.
 
 ## Shift-and-invert Davidson: what is left

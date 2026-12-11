@@ -3271,6 +3271,9 @@ function _ShiftedSystems(systems::_ShiftedSystems, method,
     _sharesCompression(systems, method) || throw(ArgumentError(
         "the shifted systems were compressed with another coreTolerance"))
     (; q, pairs, onPairs, fixed, normA, scale, dMax, rules) = systems
+    # A solve's systems hold a rule without a factorization by MINRES,
+    # which counts nothing: refused as from the quadratic.
+    rules === nothing || _checkCountable(q, method)
     held = fixed !== nothing ? fixed :
            rules !== nothing ? rules.fixedPackage : nothing
     factorizationError, coreRank =

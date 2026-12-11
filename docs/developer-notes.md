@@ -2112,14 +2112,14 @@ The first update is per pixel because of the closure, which is why the rule's ow
   Refinement on the true residual follows as in §6.
 - **The error of a rule's solves.** The factorization's `backwardError` when it reports one; otherwise the residual of one random combination of the border's solves, from one product (`_ruleSolveError`), into the setup's factorization error.
 - **The eigenvalue methods.** `DirectEigen` bisects with these counts, factoring each rule at $`\boldsymbol{\vartheta}_{\text{eff}}(\sigma)`$ at every shift, from the bracket $`[-\lVert\mathbf{A}\rVert, \min(\text{the package's } d_{i} + (\mathbf{U}\mathbf{C}\mathbf{U}^{\dagger})_{ii}, \text{a random Rayleigh quotient})]`$ (`_ruleBracket`); `InertiaCount` counts at zero and $\pm$ its window.
-  Both need `hasRuleFactorization` and say so otherwise (`RuleUnsupportedError`, naming the route that works).
+  Both need `hasRuleFactorization` and say so otherwise (`RuleUnsupportedError`, naming the routes that work), on a Lagrangian's solved slot too, whose kept setup holds such a rule by MINRES: there the counts threw a `MethodError` until 2026-12-11, and `_checkCountable` now refuses in both routes.
 
 ### Without a factorization: MINRES in the rule's place
 
 - **The direct solve eliminates the package side exactly and solves the rule block by MINRES.**
   `_KrylovRuleSolve` stands in for the rule's factorization: preconditioned MINRES (Paige and Saunders, in the preconditioned form of Elman, Silvester and Wathen, Algorithm 2.4) on $`\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma`$ with `rulePreconditioner` at $`(\boldsymbol{\vartheta}_{\text{eff}}, \sigma)`$, each column its own recurrence and one block product per iteration (`_minres!`), to `ruleTolerance` ($\sqrt{\varepsilon}$) in the preconditioner's norm; the whole solve then takes up to `ruleRefinementSteps` steps of refinement on the true residual, and its status is `:converged` once the residual is at most `ruleTolerance`.
   MINRES because $`\mathbf{R}(\boldsymbol{\vartheta}_{\text{eff}}) - \sigma`$ is indefinite wherever the dual is interesting (near the wall), which breaks conjugate gradients, and because its preconditioner need only be positive definite, which is what `rulePreconditioner` promises.
-- **No counts.** Such a solve reports `negativeCount = nothing`, and the counting methods refuse; definiteness then comes from the two-path Davidson method.
+- **No counts.** Such a solve reports `negativeCount = nothing`, and the counting methods refuse; definiteness then comes from products: the split certificate and Lanczos's confirming run bound $\lambda_{\min}$ below (§7), and the two-path Davidson method (below) finds a negative eigenvalue but certifies no definiteness.
 - **The element type and the convergence test** (fixed 2026-11-28). The recurrence's vectors take the solution's element type (a copy of a real right-hand side for a complex block raised an `InexactError`), and a column counts as solved when its right-hand side is zero or it meets the tolerance, never when its right-hand side is not finite (such a column was reported converged).
 
 ### The minimum eigenvalue from products: the two-path Davidson method
