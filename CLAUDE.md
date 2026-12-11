@@ -129,6 +129,14 @@ before changing any solver, and keep both documents in step with the code.
   returns in the notation of the developer notes, then its options and
   certificates; the reasons behind the design go in the developer notes, cited
   by section, rather than in the docstring.
+- Inline math in the Markdown documents is `$…$`, written `` $`…`$ ``
+  (GitHub's code form, which its Markdown leaves alone) where it holds an
+  underscore after a brace or bracket (GitHub would pair it with another as
+  emphasis), a `*` or a backslash before punctuation (`\,`, `\{`), and also
+  inside single-star emphasis or where it ends in `)` right before a `)`; `<`
+  and `>` are `\lt` and `\gt`, and an opening `$` follows a space or `(`, a
+  closing one comes before no letter or digit. `docs/checkMath.jl` lists every
+  span GitHub would not typeset as written.
 
 ## Tests
 
@@ -163,9 +171,10 @@ before changing any solver, and keep both documents in step with the code.
   belongs in its generator (`stressQuadratic`) and its reference
   (`stressHomogeneous`).
 - `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
-  that stops running fails the tests; the values its comments quote are
-  checked by hand when the manual changes, with `docs/checkManual.jl`, which
-  prints each value beside its comment.
+  that stops running fails the tests, and checks the inline math of the manual
+  and the developer notes with `docs/checkMath.jl`; the values its comments
+  quote are checked by hand when the manual changes, with
+  `docs/checkManual.jl`, which prints each value beside its comment.
 - The default tier takes just under an hour in CI, on Julia 1.13 and on
   1.10 alike, mostly compilation (developer notes §9, "Compile time"). The
   test files share helpers defined by the files before them
