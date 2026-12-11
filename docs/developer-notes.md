@@ -2338,6 +2338,7 @@ The level-2 variable is stored as plain blocks, an $n\times(n+1)$ matrix $\mathb
 Its strength comes from the moment-consistency constraints (symmetric duplicates, idempotence $x_{i}^{2} = x_{i}$), which are couplings between blocks and structured families, and new moments enter a Lagrangian by `embed` (§10).
 What level 2 costs in the current machinery is measured on L2mock (§9): closures at block granularity are dense, the per-group and per-coupling loops launch $O(n)$ kernels, and the bordered system grows with the number of groups.
 Per-group plans, batched couplings and groups, and a sparse factorization of §6's $\mathbf{H}$ with the group columns as variables are the candidates, to be decided with those numbers.
+Measured against the number of groups on 2026-12-11 and planned the same day as a block plan with two paths, a block path for few large chunks and a grouped path (that sparse factorization) for many small ones: `docs/plans/blockDecomposition.md`.
 
 ### The photonic Hessian: what the experiments of 2026-11-18 found
 
