@@ -92,8 +92,7 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
                        workspace::Workspace,
                        plan::BlockPlan)::_ChunkedSetup where {T}
     RealT = real(T)
-    quadratics = _chunkQuadratics(q, plan)
-    scales = _chunkScales(q, quadratics)
+    quadratics, scales = _chunkQuadratics(q, plan)
     workspaces = [_subWorkspace(workspace, (:chunk, c))
                   for c in eachindex(plan.chunks)]
     setups = _inRuns(plan) do c
@@ -149,42 +148,46 @@ end
 # =============================================================================
 
 # InertiaCount by chunks: each count is the sum of the chunks' counts at the
-# same shift, with the whole quadratic's window.
+# same shift, with the whole quadratic's window. A chunk with no eigenvalue
+# below +window has none below −window either (counts grow with the shift),
+# so each chunk counts below −window only where it counts some below
+# +window, in one pass: a chunk's systems are built and used in its run,
+# whose workspace the run's chunks share.
 function _chunkedCheck(method::InertiaCount, q::Quadratic{T}, plan::BlockPlan,
                        rng::AbstractRNG,
                        workspace::Workspace)::EigenResult where {T}
     RealT = real(T)
-    quadratics = _chunkQuadratics(q, plan)
-    scales = _chunkScales(q, quadratics)
-    # A workspace per chunk: the systems keep storage there.
-    workspaces = [_subWorkspace(workspace, (:chunk, c))
-                  for c in eachindex(quadratics)]
-    systems = _inRuns(plan) do c
-        _ShiftedSystems(quadratics[c], method, workspaces[c],
-                        blockPlan(quadratics[c]; path = :whole); scales)
+    quadratics, scales = _chunkQuadratics(q, plan)
+    window = RealT(method.singularTolerance) * scales.dMax
+    runWorkspace = _runWorkspaces(plan, workspace)
+    chunks = _inRuns(plan) do c
+        systems = _ShiftedSystems(quadratics[c], method, runWorkspace[c],
+                                  blockPlan(quadratics[c]; path = :whole);
+                                  scales)
+        above = iszero(window) ? 0 : _countBelow(systems, window)
+        below = above > 0 ? _countBelow(systems, -window) : 0
+        (; above, below, error = systems.factorizationError[],
+         rank = max(systems.coreRank[], 0))
     end
-    countBelow(σ)::Int = sum(_inRuns(c -> _countBelow(systems[c], σ), plan))
-    factorizationError() = maximum(s -> s.factorizationError[], systems)
-    coreRank() = sum(s -> max(s.coreRank[], 0), systems)
+    factorizationError = maximum(chunk -> chunk.error, chunks)
+    coreRank = sum(chunk -> chunk.rank, chunks)
     if iszero(scales.dMax)               # A = 0: every eigenvalue is zero
         return EigenResult(nothing, nothing, NaN, :singular, 0, 0, 0,
-                           factorizationError(), coreRank(),
+                           factorizationError, coreRank,
                            (zero(RealT), zero(RealT)))
     end
-    window = RealT(method.singularTolerance) * scales.dMax
-    if countBelow(window) == 0
+    if sum(chunk -> chunk.above, chunks) == 0
         counts, negativeCount = 1, 0
         status, bracket = :definite, (window, RealT(Inf))
     else
-        negativeCount = countBelow(-window)
+        negativeCount = sum(chunk -> chunk.below, chunks)
         counts = 2
         status, bracket = negativeCount > 0 ?
                           (:notConcave, (RealT(-Inf), -window)) :
                           (:singular, (-window, window))
     end
     return EigenResult(nothing, nothing, NaN, status, counts, 0,
-                       negativeCount, factorizationError(), coreRank(),
-                       bracket)
+                       negativeCount, factorizationError, coreRank, bracket)
 end
 
 # DirectEigen by chunks: λ_min is the smallest of the chunks' λ_min, and the
@@ -196,33 +199,38 @@ end
 # start of its own (drawn from `rng` in chunk order, so that the results do
 # not depend on the tasks). The bracket is the smallest of the lower ends and
 # of the upper ends, the residual is the whole quadratic's, and the counts
-# and products add.
+# and products add. A chunk's systems are built in its run for each pass
+# (the brackets, then the checks), so that the run's chunks share its
+# workspace.
 function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
                        rng::AbstractRNG,
                        workspace::Workspace)::EigenResult where {T}
     RealT = real(T)
-    quadratics = _chunkQuadratics(q, plan)
-    scales = _chunkScales(q, quadratics)
+    quadratics, scales = _chunkQuadratics(q, plan)
     seeds = rand(rng, UInt64, length(quadratics))
-    workspaces = [_subWorkspace(workspace, (:chunk, c))
-                  for c in eachindex(quadratics)]
-    systems = _inRuns(plan) do c
-        _ShiftedSystems(quadratics[c], method, workspaces[c],
-                        blockPlan(quadratics[c]; path = :whole); scales)
+    runWorkspace = _runWorkspaces(plan, workspace)
+    systemsOf(c) = _ShiftedSystems(quadratics[c], method, runWorkspace[c],
+                                   blockPlan(quadratics[c]; path = :whole);
+                                   scales)
+    first₀ = _inRuns(plan) do c
+        systems = systemsOf(c)
+        (; bracket = _initialBracket(systems),
+         error = systems.factorizationError[],
+         rank = max(systems.coreRank[], 0))
     end
-    brackets = _inRuns(c -> _initialBracket(systems[c]), plan)
+    brackets = [chunk.bracket for chunk in first₀]
     tolerance = RealT(method.tolerance)
     highest = minimum(last, brackets)
     margin = 2 * tolerance * max(abs(highest), scales.dMax)
     candidate = [first(bracket) <= highest + margin for bracket in brackets]
     step = tolerance * scales.dMax
     results = _inRuns(plan) do c
-        candidate[c] &&
-            return _definiteCheck(method, quadratics[c], nothing,
-                                  Xoshiro(seeds[c]), workspaces[c],
-                                  systems[c])
-        # Not bisected: only its count at 0.
-        first(brackets[c]) - step > 0 ? 0 : _countBelow(systems[c], zero(RealT))
+        !candidate[c] && first(brackets[c]) - step > 0 && return 0
+        systems = systemsOf(c)
+        candidate[c] ||                 # not bisected: only its count at 0
+            return _countBelow(systems, zero(RealT))
+        return _definiteCheck(method, quadratics[c], nothing,
+                              Xoshiro(seeds[c]), runWorkspace[c], systems)
     end
     checked = findall(candidate)
     best = checked[argmin([results[c].λ for c in checked])]
@@ -237,13 +245,26 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
                                             results[c], eachindex(results))
     status = all(c -> results[c].status === :converged, checked) ?
              :converged : :maxIterations
+    factorizationError = max(maximum(chunk -> chunk.error, first₀),
+                             maximum(c -> results[c].factorizationError,
+                                     checked))
+    coreRank = sum(c -> candidate[c] ? results[c].coreRank : first₀[c].rank,
+                   eachindex(results))
     residual = _eigenResidual(q, w, chosen.λ, scales.normA)
     return EigenResult(chosen.λ, w, residual, status,
                        sum(c -> results[c].iterations, checked),
                        sum(c -> results[c].products, checked), negativeCount,
-                       maximum(s -> s.factorizationError[], systems),
-                       sum(s -> max(s.coreRank[], 0), systems),
-                       (RealT(lo), RealT(hi)))
+                       factorizationError, coreRank, (RealT(lo), RealT(hi)))
+end
+
+# The workspace of each chunk's run, made here (a workspace's table is not
+# for concurrent tasks to add to): each run's chunks share one, one after
+# another, where what a chunk keeps there is not needed after it.
+function _runWorkspaces(plan::BlockPlan,
+                        workspace::Workspace)::Vector{Workspace}
+    byRun = [_subWorkspace(workspace, (:chunkRun, r))
+             for r in eachindex(plan.runs)]
+    return [byRun[r] for (r, run) in enumerate(plan.runs) for _ in run]
 end
 
 # The initial bracket of a chunk's λ_min (`_bracket`), or for the trivial
@@ -434,47 +455,57 @@ function _inRuns(work, plan::BlockPlan)::Vector
     return [result for result in results]
 end
 
-# The quadratic of each chunk of the plan at this call: the template's
-# structure with q's values on the chunk, sharing q's arrays (the groups' U,
-# β and C, the couplings' ξ) and gathering its diagonal. Without linear part,
-# offsets or constant: the solves take their right-hand sides from q.
-function _chunkQuadratics(q::Quadratic{T},
-                          plan::BlockPlan)::Vector{Quadratic} where {T}
-    RealT = real(T)
-    quadratics = Vector{Quadratic}(undef, length(plan.chunks))
-    for (c, chunk) in enumerate(plan.chunks)
-        template = chunk.template
-        D = q.D === nothing ? nothing : Diagonal(q.D.diag[chunk.rows])
-        lowRank = template.lowRank === nothing ? nothing :
-                  [LowRank{T}(_GivenParts(), q.lowRank[g].U, q.lowRank[g].β,
-                              q.lowRank[g].C, planned.support)
-                   for (g, planned) in zip(chunk.groups, template.lowRank)]
-        couplings = template.couplings === nothing ? nothing :
-                    [_coupling(planned.k, planned.l, planned.rows,
-                               planned.cols, q.couplings[i].ξ,
-                               planned.globalRows, planned.globalCols,
-                               planned.ports)
-                     for (i, planned) in zip(chunk.couplings,
-                                             template.couplings)]
-        quadratics[c] = Quadratic{T}(template, zero(RealT), nothing, D,
-                                     lowRank, couplings, nothing, nothing)
+# The quadratic of each chunk of the plan at this call, in the plan's runs,
+# and the whole quadratic's scales from them (`_chunkScales`).
+function _chunkQuadratics(q::Quadratic, plan::BlockPlan)::Tuple
+    made = _inRuns(plan) do c
+        chunk = _chunkQuadratic(q, plan.chunks[c])
+        (chunk, _stackedNormU²(chunk))
     end
-    return quadratics
+    quadratics = Quadratic[first(pair) for pair in made]
+    return quadratics, _chunkScales(q, [last(pair) for pair in made])
 end
 
-# The whole quadratic's scales from its chunks', for every chunk's methods:
-# normBound(q) = ‖P‖ + ‖C‖‖U‖² with ‖U‖² the largest of the chunks' (the
-# Gram matrix of the stacked U is block diagonal over the chunks), the scale
-# of D + Ξ, and d_max, as `_ShiftedSystems` and the compression take them.
-function _chunkScales(q::Quadratic{T}, quadratics)::NamedTuple where {T}
+# The quadratic of a chunk at this call: the template's structure with q's
+# values on the chunk, sharing q's arrays (the groups' U, β and C, the
+# couplings' ξ) and gathering its diagonal. Without linear part, offsets or
+# constant: the solves take their right-hand sides from q.
+function _chunkQuadratic(q::Quadratic{T},
+                         chunk::_PlanChunk)::Quadratic where {T}
+    template = chunk.template
+    D = q.D === nothing ? nothing : Diagonal(q.D.diag[chunk.rows])
+    lowRank = template.lowRank === nothing ? nothing :
+              [LowRank{T}(_GivenParts(), q.lowRank[g].U, q.lowRank[g].β,
+                          q.lowRank[g].C, planned.support)
+               for (g, planned) in zip(chunk.groups, template.lowRank)]
+    couplings = template.couplings === nothing ? nothing :
+                [_coupling(planned.k, planned.l, planned.rows, planned.cols,
+                           q.couplings[i].ξ, planned.globalRows,
+                           planned.globalCols, planned.ports)
+                 for (i, planned) in zip(chunk.couplings, template.couplings)]
+    return Quadratic{T}(template, zero(real(T)), nothing, D, lowRank,
+                        couplings, nothing, nothing)
+end
+
+# ‖U‖₂² of a quadratic's stacked factored part: the largest eigenvalue of its
+# Gram matrix, zero without one.
+function _stackedNormU²(q::Quadratic{T})::real(T) where {T}
+    RealT = real(T)
+    q.lowRank === nothing && return zero(RealT)
+    return max(RealT(last(hermitianEigen(_stackedGram(q.layout,
+                                                      q.lowRank))[1])),
+               zero(RealT))
+end
+
+# The whole quadratic's scales from its chunks' ‖U_c‖₂², for every chunk's
+# methods: normBound(q) = ‖P‖ + ‖C‖‖U‖² with ‖U‖² the largest of the
+# chunks' (the Gram matrix of the stacked U is block diagonal over the
+# chunks), the scale of D + Ξ, and d_max, as `_ShiftedSystems` and the
+# compression take them.
+function _chunkScales(q::Quadratic{T}, normsU²)::NamedTuple where {T}
     RealT = real(T)
     pointwiseNorm = _pointwiseNorm(q)
-    normU² = zero(RealT)
-    for chunk in quadratics
-        chunk.lowRank === nothing && continue
-        gram = _stackedGram(chunk.layout, chunk.lowRank)
-        normU² = max(normU², RealT(last(hermitianEigen(gram)[1])))
-    end
+    normU² = maximum(normsU²; init = zero(RealT))
     normC = q.lowRank === nothing ? zero(RealT) : _coreNorm(q.lowRank, RealT)
     normA = _checkFinite(pointwiseNorm + normC * normU²)
     scale = q.pointwise === nothing ? zero(RealT) : pointwiseNorm
