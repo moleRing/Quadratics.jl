@@ -746,16 +746,23 @@ function _pointwiseBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     RealT = real(T)
     (q.n == 0 || (q.D === nothing && q.couplings === nothing)) &&
         return zero(RealT), zero(RealT)
-    d = q.D === nothing ? fill!(similar(_prototype(q), RealT, q.n), 0) :
+    d = q.D === nothing ? _zerosLike(_prototype(q), RealT, q.n) :
         real.(q.D.diag)
     q.couplings === nothing && return RealT(minimum(d)), RealT(maximum(d))
-    rowSums = fill!(similar(d), 0)
-    for x in q.couplings
+    radii = _couplingRadii(q)
+    return RealT(minimum(d .- radii)), RealT(maximum(d .+ radii))
+end
+
+# Σⱼ|Ξᵢⱼ| for every row i, over the couplings not on a rule's port (those
+# count with the rule): the Gershgorin radii of the pointwise part.
+function _couplingRadii(q::Quadratic{T})::AbstractVector{real(T)} where {T}
+    radii = _zerosLike(_prototype(q), real(T), q.n)
+    for x in something(q.couplings, ())
         _isPlain(x) || continue
-        view(rowSums, x.globalRows) .+= abs.(x.ξ)
-        view(rowSums, x.globalCols) .+= abs.(x.ξ)
+        view(radii, x.globalRows) .+= abs.(x.ξ)
+        view(radii, x.globalCols) .+= abs.(x.ξ)
     end
-    return RealT(minimum(d .- rowSums)), RealT(maximum(d .+ rowSums))
+    return radii
 end
 
 # The extreme eigenvalues of the factored part Σ_g U_gC_gU_gᴴ, with zero

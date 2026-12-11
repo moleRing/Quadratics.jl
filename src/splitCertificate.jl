@@ -204,7 +204,7 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
             (split = merge(found, (; start)))
         found.tight && break
     end
-    (; Q, AQ, θ, BB, G, γ, δE, B, ℓ, lifted, rounds) = split
+    (; Q, θ, γ, δE, B, ℓ, lifted, rounds) = split
     λ, w = θ[1], Q[:, 1]
     residual = Float64(norm(B[:, 1]) / normA)
     if lifted !== nothing && lifted.w !== nothing && lifted.λ < λ
@@ -243,8 +243,7 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
     factorizationError = max(first.factorizationError,
                              lifted === nothing ? 0.0 :
                                                   lifted.factorizationError)
-    details = (; Q, AQ, θ, BB, G, γ, δE, augmentations = rounds,
-               split.start)
+    details = _splitDetails(split, γ, rounds, split.start)
     return EigenResult(λ, vec(copy(w)), residual, status, iterations,
                        products, first.negativeCount, factorizationError,
                        first.coreRank, (lower, upper), (; split = details))
@@ -301,11 +300,7 @@ function _definiteCheck(method::CarriedSplit, q::Quadratic{T}, warmStart,
         products = refreshed.space.products
     end
     result = _definiteCheck(fresh, q, warmStart, rng, workspace)
-    return EigenResult(result.λ, result.w, result.residual, result.status,
-                       result.iterations + iterations,
-                       result.products + products, result.negativeCount,
-                       result.factorizationError, result.coreRank,
-                       result.bracket, result.details)
+    return _withCounts(result, iterations, products)
 end
 
 # =============================================================================
@@ -332,18 +327,9 @@ function _splitRounds(method::SplitLanczos, q::Quadratic{T}, Q::AbstractMatrix,
         θ, Q, AQ = _ritzPairs(Q, AQ)
         # The cluster: the bottom Ritz values, the rest left to C.
         cluster = findall(<=(RealT(method.clusterRatio) * max(θ[1], unit)), θ)
-        θ = θ[cluster]
-        Q = Q[:, _indexSet(Q, cluster)]
-        AQ = AQ[:, _indexSet(AQ, cluster)]
-        k = length(θ)
-        δE = unit * sqrt(RealT(k))
-        B = AQ .- Q .* _deviceRow(Q, θ)
-        G = Array(multiply(Q', Q))
-        BB = Array(multiply(B', B))
-        BB = (BB + BB') / 2
-        δB = 2 * δE
-        BB += (2 * sqrt(max(_largestEigenvalue(BB), zero(RealT))) * δB +
-               δB^2) * I
+        (; Q, AQ, θ, B, BB, G, δE) =
+            _splitBlocks(θ[cluster], Q[:, _indexSet(Q, cluster)],
+                         AQ[:, _indexSet(AQ, cluster)], unit)
         if θ[1] <= δE
             # A Ritz value within the allowance: no positive bound, and the
             # lifted run is not made; below it, A is indefinite.
@@ -461,13 +447,12 @@ function _carryStages(method::CarriedSplit, q::Quadratic{T},
     ritz = _onDeviceOf(S, Z[:, 1:kept])
     cluster = _clusterBound(multiply(S, ritz), multiply(AS, ritz), γkept,
                             RealT(unit))
-    (; Q, AQ, θ, B, BB, G, δE) = cluster
+    (; Q, θ, B) = cluster
     # The bound: the space's, or the cluster's own as a split's where that
     # is the better (both hold).
     ℓ = max(bound.ℓ, cluster.ℓ)
     λ = θ[1]
-    details = (; Q, AQ, θ, BB, G, γ = γkept, δE, augmentations = rounds,
-               start = label)
+    details = _splitDetails(cluster, γkept, rounds, label)
     result = EigenResult(λ, vec(Q[:, 1]), Float64(norm(B[:, 1]) / normA),
                          :converged, iterations + rounds, products, nothing,
                          0.0, nothing, (min(ℓ, λ), λ), (; split = details))
@@ -558,14 +543,33 @@ end
 # bound γ (−Inf for a bottom Ritz value within the allowance).
 function _clusterBound(X::AbstractMatrix, AX::AbstractMatrix, γ::RealT,
                        unit::RealT)::NamedTuple where {RealT <: Real}
-    θ, Q, AQ = _ritzPairs(X, AX)
-    δE = unit * sqrt(RealT(length(θ)))
+    blocks = _splitBlocks(_ritzPairs(X, AX)..., unit)
+    (; θ, G, BB, δE) = blocks
+    ℓ = θ[1] > δE ? _splitBound(θ .- δE, G, BB, γ) : RealT(-Inf)
+    return (; blocks..., ℓ)
+end
+
+# The blocks of a cluster's split from its Ritz pairs (θ ascending, Q, AQ on
+# the device): the residual B = AQ − Qθ, the Gram G = QᴴQ (the identity to
+# rounding), and BᴴB with the products' allowance (`_allowedGram`) for
+# δE = unit·√k.
+function _splitBlocks(θ::AbstractVector, Q::AbstractMatrix,
+                      AQ::AbstractMatrix, unit::Real)::NamedTuple
+    δE = unit * sqrt(oftype(unit, length(θ)))
     B = AQ .- Q .* _deviceRow(Q, θ)
     G = Array(multiply(Q', Q))
     BB = _allowedGram(Array(multiply(B', B)), δE)
-    ℓ = θ[1] > δE ? _splitBound(θ .- δE, G, BB, γ) : RealT(-Inf)
-    return (; Q, AQ, θ, B, BB, G, δE, ℓ)
+    return (; Q, AQ, θ, B, BB, G, δE)
 end
+
+# The split certificate of a check's details (`details.split`, which a
+# `CarriedSplit` carries): the cluster's blocks (`_splitBlocks`), the bound
+# γ of A on the cluster's complement, the augmentations and how the split
+# started.
+_splitDetails(blocks::NamedTuple, γ::Real, rounds::Integer,
+              start::Symbol)::NamedTuple =
+    (; blocks.Q, blocks.AQ, blocks.θ, blocks.BB, blocks.G, γ, blocks.δE,
+     augmentations = rounds, start)
 
 # A residual's Gram BᴴB with the allowance for the products' rounding, δE
 # on the cluster's Ritz values and 2δE on a residual's norm (developer
@@ -591,9 +595,7 @@ function _outsideColumns(S::AbstractMatrix, W::AbstractMatrix
     isempty(nonzero) && return nothing
     W = W[:, _indexSet(W, nonzero)] ./ _deviceRow(W, norms[nonzero])
     size(S, 2) == 0 && return _orthonormalColumns(W)
-    for pass in 1:2
-        W = W .- multiply(S, multiply(S', W))
-    end
+    W = _projectOut(W, S)
     outside = findall(>(sqrt(eps(RealT))), _columnNorms(W))
     isempty(outside) && return nothing
     N = _orthonormalColumns(W[:, _indexSet(W, outside)])
@@ -639,8 +641,7 @@ end
 # The Ritz pairs of A on the span of the orthonormal columns Q, from AQ:
 # their values θ (ascending) and the rotated Q and AQ.
 function _ritzPairs(Q::AbstractMatrix, AQ::AbstractMatrix)::Tuple
-    EQ = Array(multiply(Q', AQ))
-    θ, V = hermitianEigen((EQ + EQ') / 2)
+    θ, V = _rayleighRitz(Q, AQ)
     Vd = _onDeviceOf(Q, V)
     return θ, multiply(Q, Vd), multiply(AQ, Vd)
 end

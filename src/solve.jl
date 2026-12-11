@@ -1102,12 +1102,24 @@ function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     end
 
     # Certificates from the true errors, not the recurrence.
+    return _cgResult(Xout, X, q, Wmatrix, normA, rhsNorms, status,
+                     iterations, products, direction, factor, workspace)
+end
+
+# The result of a conjugate-gradient solve (`_cgSolve!`,
+# `_deflatedCGSolve!`) with its certificates from the true errors of X,
+# not the recurrence's, which cost a product per column; a converged
+# solution that is not finite (an overflow on the way) solves nothing.
+function _cgResult(Xout::AbstractVecOrMat, X::AbstractMatrix,
+                   q::Quadratic{T}, Wmatrix, normA::Real, rhsNorms,
+                   status::Symbol, iterations::Integer, products::Integer,
+                   direction, factor, workspace::Workspace
+                   )::SolveResult where {T}
     errors = _solveErrors!(_scratch(workspace, :errors, X,
                                     promote_type(T, eltype(X)), size(X)...),
                            q, X, Wmatrix)
     residuals = _residuals(errors, X, normA, rhsNorms)
-    products += m
-    # A solution that is not finite (an overflow on the way) solves nothing.
+    products += size(X, 2)
     status === :converged && any(!isfinite, residuals) && (status = :singular)
     return SolveResult(Xout, status, Float64(maximum(residuals)), iterations,
                        products, direction, nothing,
@@ -1337,17 +1349,8 @@ function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
     end
 
     # Certificates from the true errors of x_p + y, not the recurrence.
-    errors = _solveErrors!(_scratch(workspace, :errors, X,
-                                    promote_type(T, eltype(X)), size(X)...),
-                           q, X, Wmatrix)
-    residuals = _residuals(errors, X, normA, rhsNorms)
-    products += m
-    # A solution that is not finite (an overflow on the way) solves nothing.
-    status === :converged && any(!isfinite, residuals) && (status = :singular)
-    return SolveResult(Xout, status, Float64(maximum(residuals)), iterations,
-                       products, direction, nothing,
-                       factor === nothing ? 0.0 : factor.backwardError,
-                       nothing)
+    return _cgResult(Xout, X, q, Wmatrix, normA, rhsNorms, status,
+                     iterations, products, direction, factor, workspace)
 end
 
 # The space conjugate gradients deflate (`_deflatedCGSolve!`; developer
@@ -1427,8 +1430,7 @@ function _callerDirections(method::ConjugateGradient, q::Quadratic{T},
     Q === nothing && return nothing
     AQ = applyA!(similar(Q), q, Q)
     products = size(Q, 2)
-    EQ = Array(multiply(Q', AQ))
-    θ, V = hermitianEigen((EQ + EQ') / 2)
+    θ, V = _rayleighRitz(Q, AQ)
     flat = RealT(method.curvatureTolerance) * RealT(scale)
     negative = nothing
     if θ[1] < -flat                         # ascending: the most negative
@@ -1910,7 +1912,8 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
     best, bestResidual = start[:, 1:1], RealT(Inf)
     status = :maxIterations
     confirming = false
-    # The shift of a confirming run that found nothing below.
+    # The lower end a confirming run that found nothing below certifies: its
+    # shift, or lower by its rounding (the exit test below).
     lowerBound = RealT(-Inf)
     iterations = 0
     while iterations < method.maxIterations
@@ -2032,18 +2035,19 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
                        coreRank, bracket)
 end
 
-# The sign of λ_min where Lanczos's bracket (its confirming shift, λ) does
-# not resolve it (developer notes §7): where a confirmed bracket meets the
-# window ±singularTolerance·d_max, the structured counts of `InertiaCount`
-# decide, one below +window and, if it finds eigenvalues, one below −window.
-# The upper end λ is a Rayleigh quotient from products, right to their
-# rounding 100ε‖A‖ only (normA is the run's ‖A‖), so it meets the window
-# wherever it lies within that rounding of it; the lower end, the confirming
-# shift, lies `resolvable` (at least that rounding) below the run's shift
-# already. Returns the bracket, narrowed by the counts, the count of
-# negative eigenvalues below −window (0 when none lies below +window) and the
-# core's rank; the bracket as it is and nothing for both counts where no
-# count was needed or possible (rule parts, no diagonal, or
+# The sign of λ_min where Lanczos's bracket (its lower end from the
+# confirming run, λ) does not resolve it (developer notes §7): where a
+# confirmed bracket meets the window ±singularTolerance·d_max, the
+# structured counts of `InertiaCount` decide, one below +window and, if it
+# finds eigenvalues, one below −window. The upper end λ is a Rayleigh
+# quotient from products, right to their rounding 100ε‖A‖ only (normA is
+# the run's ‖A‖), so it meets the window wherever it lies within that
+# rounding of it; the lower end, the confirming shift or the run's rounding
+# below the converged one, lies `resolvable` (at least that rounding) below
+# the converged shift already. Returns the bracket, narrowed by the counts,
+# the count of negative eigenvalues below −window (0 when none lies below
+# +window) and the core's rank; the bracket as it is and nothing for both
+# counts where no count was needed or possible (rule parts, no diagonal, or
 # `signCounts = false`).
 function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
                       bracket::Tuple, pointwiseNorm::Real, normA::Real,
@@ -2217,6 +2221,19 @@ _withEigenvector(r::EigenResult, w)::EigenResult =
     EigenResult(r.λ, w, r.residual, r.status, r.iterations, r.products,
                 r.negativeCount, r.factorizationError, r.coreRank, r.bracket,
                 r.details)
+
+# A result with `iterations` and `products` more counted: the work of the
+# stages or rounds around the solve or check that gave it.
+_withCounts(r::SolveResult, iterations::Integer,
+            products::Integer)::SolveResult =
+    SolveResult(r.x, r.status, r.residual, r.iterations + iterations,
+                r.products + products, r.direction, r.negativeCount,
+                r.factorizationError, r.coreRank)
+_withCounts(r::EigenResult, iterations::Integer,
+            products::Integer)::EigenResult =
+    EigenResult(r.λ, r.w, r.residual, r.status, r.iterations + iterations,
+                r.products + products, r.negativeCount, r.factorizationError,
+                r.coreRank, r.bracket, r.details)
 
 # =============================================================================
 # Shared helpers (GPU safe)
@@ -3180,16 +3197,6 @@ _applyT(factor::_PointwiseFactor, q, Z)::AbstractVecOrMat =
     _transform(factor, q.pointwise, Z, :multiply)
 _applyTAdjoint(factor::_PointwiseFactor, q, X)::AbstractVecOrMat =
     _transform(factor, q.pointwise, X, :adjoint)
-
-# Σⱼ|Ξᵢⱼ| for every row: the Gershgorin radii of the pointwise part.
-function _couplingRadii(q::Quadratic{T})::AbstractVector{real(T)} where {T}
-    radii = fill!(similar(_prototype(q), real(T), q.n), 0)
-    for x in something(q.couplings, ())
-        view(radii, x.globalRows) .+= abs.(x.ξ)
-        view(radii, x.globalCols) .+= abs.(x.ξ)
-    end
-    return radii
-end
 
 # =============================================================================
 # The shifted systems of the direct methods

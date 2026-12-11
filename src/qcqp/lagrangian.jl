@@ -173,7 +173,7 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     evalSlotList = [_newEvalSlot(q₀, families, firsts, into, layout,
                                  copy(start), wallCapacity, like)
                     for _ in 1:evalSlots]
-    Ŵ = fill!(similar(like, T, objective.n, wallCapacity), 0)
+    Ŵ = _zerosLike(like, T, objective.n, wallCapacity)
     L = Lagrangian{T, RealT, typeof(q₀), eltype(evalSlotList), typeof(Ŵ),
                    typeof(solveMethod), typeof(eigenMethod)}(
         q₀, families, counts, offsets, representatives, written, storeCounts,
@@ -558,7 +558,7 @@ function growWalls!(L::Lagrangian{T}, wallCapacity::Integer;
              _grownMemoryCapacity(bm, L, wallCapacity, memoryCapacity)
     K = length(L.μ)
     function grown(M::AbstractMatrix)::AbstractMatrix
-        larger = fill!(similar(M, T, n, wallCapacity), 0)
+        larger = _zerosLike(M, T, n, wallCapacity)
         K > 0 && (view(larger, :, 1:K) .= view(M, :, 1:K))
         return larger
     end
@@ -568,12 +568,8 @@ function growWalls!(L::Lagrangian{T}, wallCapacity::Integer;
             s.Ŷ = grown(s.Ŷ)
             # The record of the fields' solve holds them: the new array's.
             fields = s.fields
-            fields === nothing ||
-                (s.fields = SolveResult(
-                    view(s.Ŷ, :, axes(fields.x, 2)), fields.status,
-                    fields.residual, fields.iterations, fields.products,
-                    fields.direction, fields.negativeCount,
-                    fields.factorizationError, fields.coreRank))
+            fields === nothing || (s.fields = _withSolution(
+                fields, view(s.Ŷ, :, axes(fields.x, 2))))
         end
     end
     bm === nothing || _growMemory!(bm, memory)
@@ -875,11 +871,11 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                       like)::_EvalSlot where {T}
     copies, plan, quadratic =
         _evalSlotStructure(q₀, families, representatives, into, layout)
-    zerosLike(dims...) = fill!(similar(like, T, dims...), 0)
-    return _EvalSlot(multipliers, copies, quadratic, plan, zerosLike(q₀.n),
-                     zerosLike(q₀.n, wallCapacity), zerosLike(q₀.n), false,
-                     false, nothing, nothing, nothing, :unverified,
-                     :multipliers,
+    return _EvalSlot(multipliers, copies, quadratic, plan,
+                     _zerosLike(like, T, q₀.n),
+                     _zerosLike(like, T, q₀.n, wallCapacity),
+                     _zerosLike(like, T, q₀.n), false, false, nothing,
+                     nothing, nothing, :unverified, :multipliers,
                      Workspace(), nothing, nothing, 0)
 end
 
