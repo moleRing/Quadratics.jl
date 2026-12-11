@@ -34,8 +34,8 @@
 # the rules as vectors, the scales, and the package's compression when it
 # holds at every shift. Throws when the parts do not compose or a rule has no
 # factorization.
-function _ruleShiftedSystems(q::Quadratic{T}, method,
-                             workspace::Workspace)::_ShiftedSystems where {T}
+function _ruleShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
+                             plan::BlockPlan)::_ShiftedSystems where {T}
     RealT = real(T)
     _checkComposable(q, "the direct methods")
     _checkCountable(q, method)
@@ -54,7 +54,7 @@ function _ruleShiftedSystems(q::Quadratic{T}, method,
                      factorizationError, coreRank)
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, nothing,
                            normA, scale, dMax, factorizationError, coreRank,
-                           base)
+                           base, plan)
 end
 
 # What does not depend on the shift: the rule rows and their mask, the

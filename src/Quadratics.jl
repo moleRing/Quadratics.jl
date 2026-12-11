@@ -53,6 +53,7 @@ include("rules/products.jl")        # their products in the operations,
 include("rules/reference.jl")       # the reference rules
 include("placement.jl")
 include("pointwise.jl")
+include("blockPlan.jl")            # how the direct methods split blocks
 include("solve.jl")
 include("splitCertificate.jl")       # the split certificate of λ_min
 include("rules/coupled.jl")         # the direct methods with rule parts,
@@ -128,6 +129,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   PointwiseFactorization (an option of every method)     src/pointwise.jl
 #   Workspace, workspaceArray (storage reused across calls) src/workspace.jl
 @compat public solve, solve!, definiteCheck, definiteCheck!
+#   blockPlan, BlockPlan (how the direct methods split a quadratic's blocks
+#   into chunks, an option of every call)               src/blockPlan.jl
+@compat public blockPlan, BlockPlan
 @compat public DirectSolve, ConjugateGradient, DirectEigen,
                PreconditionedLanczos, InertiaCount, PointwiseFactorization
 #   SplitLanczos (the split certificate), CarriedSplit (that certificate

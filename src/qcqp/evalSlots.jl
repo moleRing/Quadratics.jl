@@ -1292,7 +1292,8 @@ function _slotSetup(s::_EvalSlot, method::DirectSolve,
                                     false, method.ruleTolerance,
                                     method.ruleIterations,
                                     method.ruleRefinementSteps),
-                        s.quadratic, workspace)
+                        s.quadratic, workspace,
+                        blockPlan(s.quadratic; path = :whole))
 end
 
 _sameSetup(a::DirectSolve, b::DirectSolve)::Bool =

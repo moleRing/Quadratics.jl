@@ -529,6 +529,28 @@ Quad.embed(objective, [2, 3], [2]).layout.sizes        # [2, 3]
 
 - **!** `into` must be injective, and each placed block must have the size of its target block; the sizes are checked when the sum is formed, not by `place`.
 
+### 4.5 Block plans: `blockPlan`, `BlockPlan`
+
+The direct methods split a quadratic's blocks into chunks, the connected components of the blocks that its factor groups and couplings join, and solve and check each chunk as a quadratic of its own (developer notes §6, "Block plans").
+`blockPlan(q; path)` works this out once from the structure alone, as a `BlockPlan`, and `solve`, `solve!` and `definiteCheck` take it as `plan`; a call without one makes one.
+`path` is `:auto` (the default: chunks where there are several and no rule parts), `:blocks` or `:whole` (the whole quadratic as one chunk).
+The chunks run in concurrent tasks, each with the whole quadratic's scales, and every certificate (the residual, the eigenpair's residual) is the whole quadratic's.
+
+```julia
+qs = Quad.Quadratic(5; b = ones(5), D = [2.0, 2, 2, 1, 1],
+                    blockSizes = [3, 2],
+                    lowRank = [Quad.LowRank(ones(3), 0.0; support = [1]),
+                               Quad.LowRank([1.0, 1.0], 0.0; support = [2])])
+split = Quad.blockPlan(qs)                    # two chunks, blocks 1 and 2
+whole = Quad.blockPlan(qs; path = :whole)
+Quad.solve(qs; plan = split).x ≈ Quad.solve(qs; plan = whole).x    # true
+Quad.definiteCheck(qs; plan = split).λ ≈
+    Quad.definiteCheck(qs; plan = whole).λ                          # true
+```
+
+- **!** A plan is made for one structure (the layout, the groups' supports, the couplings' patterns): pass it to quadratics of that structure only, whatever their values; another structure is refused.
+- **!** The iterative methods ignore the plan, and a Lagrangian's evaluation slots solve on the path `:whole`.
+
 ## 5. What a dual step needs
 
 ### 5.1 Workspaces

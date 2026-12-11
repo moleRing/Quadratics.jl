@@ -36,8 +36,8 @@
 
 """
     solve(q; method = DirectSolve(eltype(q)), workspace = Workspace(),
-          deflation = nothing)
-    solve(q, W; method, workspace, deflation)
+          deflation = nothing, plan = nothing)
+    solve(q, W; method, workspace, deflation, plan)
 
 `solve(q)` is the stationary point x⊛ = A⁻¹(b − UCβ) of q, its maximizer when
 A ≻ 0; `solve(q, W)` is A⁻¹W, the fields yₖ = A⁻¹wₖ of the wall sources wₖ,
@@ -55,22 +55,26 @@ point (developer notes §7). It changes how fast the iteration converges, not
 what it converges to, except that a direction of negative curvature among
 them ends the solve as the iteration's own would; the direct methods ignore
 it. One elsewhere than the quadratic is copied there, with a warning.
+
+`plan`, a [`BlockPlan`](@ref) of q's structure ([`blockPlan`](@ref)), says
+how the direct methods split q's blocks into chunks; a call without one
+makes one. The iterative methods ignore it.
 """
 function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
                workspace::Workspace = Workspace(),
-               deflation::Union{Nothing, AbstractVecOrMat} = nothing
-               )::SolveResult
+               deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+               plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve")
     deflation = _checkDeflation(q, deflation, "solve")
     return _solve!(method, q, similar(_prototype(q), eltype(q), q.n),
-                   nothing, workspace; deflation)
+                   nothing, workspace; deflation, plan)
 end
 
 function solve(q::Quadratic, W::AbstractVecOrMat;
                method::SolveMethod = DirectSolve(eltype(q)),
                workspace::Workspace = Workspace(),
-               deflation::Union{Nothing, AbstractVecOrMat} = nothing
-               )::SolveResult
+               deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+               plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve")
     size(W, 1) == q.n || throw(DimensionMismatch(
         "W has $(size(W, 1)) rows; expected n = $(q.n)"))
@@ -78,14 +82,14 @@ function solve(q::Quadratic, W::AbstractVecOrMat;
     deflation = _checkDeflation(q, deflation, "solve")
     return _solve!(method, q,
                    similar(W, promote_type(eltype(q), eltype(W)), size(W)),
-                   W, workspace; deflation)
+                   W, workspace; deflation, plan)
 end
 
 """
     solve!(x, q; method = DirectSolve(eltype(q)), workspace = Workspace(),
-           deflation = nothing)
-    solve!(Y, q, W; method, workspace, deflation)
-    solve!(x, Y, q, W; method, workspace, deflation)
+           deflation = nothing, plan = nothing)
+    solve!(Y, q, W; method, workspace, deflation, plan)
+    solve!(x, Y, q, W; method, workspace, deflation, plan)
 
 [`solve`](@ref) into the caller's arrays: `solve!(x, q)` writes x⊛ into the
 vector `x` and `solve!(Y, q, W)` writes A⁻¹W into `Y`, of the shape of `W`,
@@ -110,29 +114,29 @@ copy of the solution, formed there, with a warning.
 function solve!(x::AbstractVector, q::Quadratic;
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace(),
-                deflation::Union{Nothing, AbstractVecOrMat} = nothing
-                )::SolveResult
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     _checkUnaliased(q, nothing, x)
     deflation = _checkDeflation(q, deflation, "solve!")
     return _intoCallerArrays(q, "solve!", x) do X
-        _solve!(method, q, X, nothing, workspace; deflation)
+        _solve!(method, q, X, nothing, workspace; deflation, plan)
     end
 end
 
 function solve!(Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat;
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace(),
-                deflation::Union{Nothing, AbstractVecOrMat} = nothing
-                )::SolveResult
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve!")
     _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, Y)
     W = _matchDevice(_deviceArray(q), W, "solve!", "W")
     deflation = _checkDeflation(q, deflation, "solve!")
     return _intoCallerArrays(q, "solve!", Y) do X
-        _solve!(method, q, X, W, workspace; deflation)
+        _solve!(method, q, X, W, workspace; deflation, plan)
     end
 end
 
@@ -140,7 +144,8 @@ function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
                 W::AbstractVecOrMat;
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace(),
-                deflation::Union{Nothing, AbstractVecOrMat} = nothing
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+                plan::Union{Nothing, BlockPlan} = nothing
                 )::Tuple{SolveResult, SolveResult}
     _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
@@ -149,13 +154,13 @@ function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
     W = _matchDevice(_deviceArray(q), W, "solve!", "W")
     deflation = _checkDeflation(q, deflation, "solve!")
     return _intoCallerArrays(q, "solve!", x, Y) do X, Z
-        _solveBoth!(method, q, X, Z, W, workspace; deflation)
+        _solveBoth!(method, q, X, Z, W, workspace; deflation, plan)
     end
 end
 
 """
     definiteCheck(q; method = DirectEigen(eltype(q)), warmStart = nothing,
-                  rng = Xoshiro(0), workspace = Workspace())
+                  rng = Xoshiro(0), workspace = Workspace(), plan = nothing)
 
 The minimum eigenvalue of A and a unit eigenvector, with the convention that
 a positive definite A has positive eigenvalues (q is concave exactly when
@@ -169,18 +174,24 @@ block size (a larger block is first reduced by Rayleigh–Ritz); the direct
 method starts inverse iteration from a random vector and ignores it. A
 [`Workspace`](@ref) reuses storage across calls. The eigenvector lives on the
 quadratic's device, and a warm start elsewhere is copied there, with a
-warning.
+warning. `plan`, a [`BlockPlan`](@ref) of q's structure, says how the
+direct methods ([`DirectEigen`](@ref), [`InertiaCount`](@ref)) split q's
+blocks into chunks; a call without one makes one, and the other methods
+ignore it.
 """
 function definiteCheck(q::Quadratic;
                        method::EigenMethod = DirectEigen(eltype(q)),
                        warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
-                       workspace::Workspace = Workspace())::EigenResult
-    return _checkedDefiniteCheck(q, method, warmStart, rng, workspace, nothing)
+                       workspace::Workspace = Workspace(),
+                       plan::Union{Nothing, BlockPlan} = nothing
+                       )::EigenResult
+    return _checkedDefiniteCheck(q, method, warmStart, rng, workspace, nothing;
+                                 plan)
 end
 
 """
     definiteCheck!(w, q; method = DirectEigen(eltype(q)), warmStart = nothing,
-                   rng = Xoshiro(0), workspace = Workspace())
+                   rng = Xoshiro(0), workspace = Workspace(), plan = nothing)
 
 [`definiteCheck`](@ref) with the unit eigenvector written into the caller's
 vector `w`, of length n and element type `eltype(q)`, and returned as the
@@ -191,9 +202,11 @@ than the quadratic, `w` receives a copy, with a warning.
 function definiteCheck!(w::AbstractVector, q::Quadratic;
                         method::EigenMethod = DirectEigen(eltype(q)),
                         warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
-                        workspace::Workspace = Workspace())::EigenResult
+                        workspace::Workspace = Workspace(),
+                        plan::Union{Nothing, BlockPlan} = nothing
+                        )::EigenResult
     return _definiteCheckInto!(w, q, method, warmStart, rng, workspace,
-                               nothing)
+                               nothing; plan)
 end
 
 # =============================================================================
@@ -590,15 +603,17 @@ end
 # solution in the shape the caller asked for; or both, from one setup.
 # (A deflation space is a hint for the iterative methods: ignored here.)
 function _solve!(method::DirectSolve, q::Quadratic, X, W,
-                 workspace::Workspace; deflation = nothing)::SolveResult
-    return _directSolve!(X, _directSetup(method, q, workspace), method, q, W,
-                         workspace)
+                 workspace::Workspace; deflation = nothing,
+                 plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+    return _directSolve!(X, _directSetup(method, q, workspace, plan), method,
+                         q, W, workspace)
 end
 
 function _solveBoth!(method::DirectSolve, q::Quadratic, x, Y, W,
-                     workspace::Workspace; deflation = nothing
+                     workspace::Workspace; deflation = nothing,
+                     plan::Union{Nothing, BlockPlan} = nothing
                      )::Tuple{SolveResult, SolveResult}
-    setup = _directSetup(method, q, workspace)
+    setup = _directSetup(method, q, workspace, plan)
     return _directSolve!(x, setup, method, q, nothing, workspace),
            _directSolve!(Y, setup, method, q, W, workspace)
 end
@@ -615,7 +630,9 @@ function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
     _checkSolution(q, x, nothing, "x")
     Y === nothing || _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, (Y === nothing ? (x,) : (x, Y))...)
-    setup = _directSetup(method, q, setupWorkspace)
+    # The slot's Hessian and checks read the whole quadratic's setup.
+    setup = _directSetup(method, q, setupWorkspace,
+                         blockPlan(q; path = :whole))
     stationary = _directSolve!(x, setup, method, q, nothing, workspace)
     fields = Y === nothing ? nothing :
              _directSolve!(Y, setup, method, q, W, workspace)
@@ -627,10 +644,17 @@ end
 # factorization and compression, the partition and the bordered system that
 # the solves use, the count of negative eigenvalues and the status from the
 # counts.
+# `scales`, when given, are a larger quadratic's (a block plan's chunk takes
+# the whole quadratic's).
 function _directSetup(method::DirectSolve, q::Quadratic{T},
-                      workspace::Workspace)::_DirectSetup where {T}
+                      workspace::Workspace,
+                      plan::Union{Nothing, BlockPlan} = nothing;
+                      scales::Union{Nothing, NamedTuple} = nothing
+                      )::Union{_DirectSetup, _ChunkedSetup} where {T}
     RealT = real(T)
-    systems = _ShiftedSystems(q, method, workspace)
+    plan = _planOf(q, plan)
+    _isChunked(plan) && return _chunkedSetup(method, q, workspace, plan)
+    systems = _ShiftedSystems(q, method, workspace, plan; scales)
     factor, compressed, _ = _shifted(systems, zero(RealT))
     systems.rules === nothing ||
         return _ruleDirectSetup(method, systems, factor, compressed)
@@ -667,11 +691,13 @@ end
 
 # The solve of one right-hand side from the setup, into Xout (a vector for x⊛
 # or a vector W, otherwise a matrix), with its own refinement.
-function _directSolve!(Xout::AbstractVecOrMat, setup::_DirectSetup,
+function _directSolve!(Xout::AbstractVecOrMat,
+                       setup::Union{_DirectSetup, _ChunkedSetup},
                        method::DirectSolve, q::Quadratic{T}, W,
                        workspace::Workspace)::SolveResult where {T}
     RealT = real(T)
-    (; systems, factor, compressed, system, negativeCount) = setup
+    (; negativeCount) = setup
+    normA = _setupNormA(setup)
     status = setup.status
     Wmatrix = _columns(q, W)
     if W === nothing                     # rhs b, the offsets β kept apart
@@ -689,35 +715,33 @@ function _directSolve!(Xout::AbstractVecOrMat, setup::_DirectSetup,
 
     X = _asMatrix(Xout)          # the caller's array, the only one returned
     try
-        _shiftedSolve!(X, factor, compressed, system, q, rhs, offsets,
-                       workspace)
+        _setupSolve!(X, setup, q, rhs, offsets, workspace)
     catch err
         err isa SingularException || rethrow()
         fill!(X, NaN)
         return SolveResult(Xout, :singular, Inf, 0, 0, nothing, negativeCount,
-                           systems.factorizationError[],
-                           length(compressed.Λhost))
+                           _setupFactorizationError(setup),
+                           _setupCoreRank(setup))
     end
 
     # Iterative refinement, column by column, keeping only improvements. The
     # errors come from the raw q in x, so refinement also corrects the
     # rounding of the factorization. A rule block solved by MINRES (no
     # factorization) takes the rule's steps of refinement.
-    inexact = setup.system isa _CoupledSystem && !setup.system.counted
+    inexact = _setupInexact(setup)
     TE = promote_type(T, eltype(X))
     E = _solveErrors!(_scratch(workspace, :errors, X, TE, size(X)...), q, X,
                       Wmatrix)
-    residuals = _residuals(E, X, compressed.normA, rhsNorms)
+    residuals = _residuals(E, X, normA, rhsNorms)
     products = size(X, 2)
     steps = 0
     for step in 1:(inexact ? method.ruleRefinementSteps :
                              method.refinementSteps)
         maximum(residuals) <= eps(RealT) && break   # at the rounding level
         correction = _scratch(workspace, :correction, E,
-                              _shiftedEltype(factor, compressed, E), size(E)...)
+                              _setupEltype(setup, E), size(E)...)
         try                                         # A·correction = E
-            _shiftedSolve!(correction, factor, compressed, system, q, E, false,
-                           workspace)
+            _setupSolve!(correction, setup, q, E, false, workspace)
         catch err
             err isa SingularException || rethrow()
             break                                   # keep the solution we have
@@ -728,7 +752,7 @@ function _directSolve!(Xout::AbstractVecOrMat, setup::_DirectSetup,
         candidate .= X .+ correction
         candidateE = _solveErrors!(_scratch(workspace, :candidateErrors, X, TE,
                                             size(X)...), q, candidate, Wmatrix)
-        candidateResiduals = _residuals(candidateE, candidate, compressed.normA,
+        candidateResiduals = _residuals(candidateE, candidate, normA,
                                         rhsNorms)
         products += size(X, 2)
         steps += 1
@@ -745,8 +769,28 @@ function _directSolve!(Xout::AbstractVecOrMat, setup::_DirectSetup,
                                                               :maxIterations)
     return SolveResult(Xout, status, Float64(maximum(residuals)), steps,
                        products, nothing, negativeCount,
-                       systems.factorizationError[], length(compressed.Λhost))
+                       _setupFactorizationError(setup), _setupCoreRank(setup))
 end
+
+# What _directSolve! reads of a setup: ‖A‖, the largest backward error of the
+# pointwise factorizations, the rank of the compressed core, whether a rule
+# block is solved inexactly (by MINRES), the element type of a solve with
+# the right-hand side E, and the solve (A − 0)X = rhs itself (with the
+# offsets β for solve(q)). A block plan's chunked setup has its own
+# (src/blockPlan.jl).
+_setupNormA(setup::_DirectSetup)::Real = setup.compressed.normA
+_setupFactorizationError(setup::_DirectSetup)::Float64 =
+    setup.systems.factorizationError[]
+_setupCoreRank(setup::_DirectSetup)::Int = length(setup.compressed.Λhost)
+_setupInexact(setup::_DirectSetup)::Bool =
+    setup.system isa _CoupledSystem && !setup.system.counted
+_setupEltype(setup::_DirectSetup, E::AbstractArray)::Type =
+    _shiftedEltype(setup.factor, setup.compressed, E)
+_setupSolve!(X::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
+             rhs::AbstractMatrix, offsets::Bool,
+             workspace::Workspace)::AbstractMatrix =
+    _shiftedSolve!(X, setup.factor, setup.compressed, setup.system, q, rhs,
+                   offsets, workspace)
 
 # =============================================================================
 # The energy split: A⁻¹ read through given columns
@@ -1000,8 +1044,10 @@ end
 # Conjugate gradients
 # =============================================================================
 
+# (A block plan is the direct methods': ignored here.)
 function _solve!(method::ConjugateGradient, q::Quadratic, X, W,
-                 workspace::Workspace; deflation = nothing)::SolveResult
+                 workspace::Workspace; deflation = nothing,
+                 plan = nothing)::SolveResult
     return _cgSolve!(X, _cgSetup(method, q, workspace; deflation), method, q,
                      W, workspace)
 end
@@ -1010,7 +1056,7 @@ end
 # factorization, with couplings) and the deflation space, and run one after
 # the other.
 function _solveBoth!(method::ConjugateGradient, q::Quadratic, x, Y, W,
-                     workspace::Workspace; deflation = nothing
+                     workspace::Workspace; deflation = nothing, plan = nothing
                      )::Tuple{SolveResult, SolveResult}
     setup = _cgSetup(method, q, workspace; deflation)
     return _cgSolve!(x, setup, method, q, nothing, workspace),
@@ -1863,10 +1909,10 @@ end
 function _generalizedCount(compressed::_Compressed, m::AbstractVector,
                            σ::Real, threshold::Real,
                            workspace::Workspace)::Int
-    (; layout, d, prototype, groups, Λ, Λhost, gram₊, normA, dMax,
+    (; layout, d, prototype, groups, pairs, Λ, Λhost, gram₊, normA, dMax,
        remainder) = compressed
-    shifted = _Compressed(layout, d .- σ .* m, prototype, groups, Λ, Λhost,
-                          gram₊, normA, dMax, remainder)
+    shifted = _Compressed(layout, d .- σ .* m, prototype, groups, pairs, Λ,
+                          Λhost, gram₊, normA, dMax, remainder)
     return _inertiaCount(shifted, 0, threshold, workspace)
 end
 
@@ -2177,7 +2223,9 @@ end
 # (`_ShiftedSystems(systems, method, workspace)`; built here when nothing).
 function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
                                rng::AbstractRNG, workspace::Workspace,
-                               systems)::EigenResult
+                               systems;
+                               plan::Union{Nothing, BlockPlan} = nothing
+                               )::EigenResult
     _checkRules(q, "definiteCheck")
     q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
     warmStart === nothing || size(warmStart, 1) == q.n ||
@@ -2186,6 +2234,14 @@ function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
             "n = $(q.n)"))
     warmStart = _matchDevice(_deviceArray(q), warmStart, "definiteCheck",
                              "warmStart")
+    # The direct methods follow the plan: by chunks, or through the shifted
+    # systems of the whole quadratic.
+    if systems === nothing && method isa Union{DirectEigen, InertiaCount}
+        plan = _planOf(q, plan)
+        _isChunked(plan) &&
+            return _chunkedCheck(method, q, plan, rng, workspace)
+        systems = _ShiftedSystems(q, method, workspace, plan)
+    end
     systems === nothing &&
         return _definiteCheck(method, q, warmStart, rng, workspace)
     return _definiteCheck(method, q, warmStart, rng, workspace, systems)
@@ -2193,14 +2249,16 @@ end
 
 function _definiteCheckInto!(w::AbstractVector, q::Quadratic,
                              method::EigenMethod, warmStart, rng::AbstractRNG,
-                             workspace::Workspace, systems)::EigenResult
+                             workspace::Workspace, systems;
+                             plan::Union{Nothing, BlockPlan} = nothing
+                             )::EigenResult
     length(w) == q.n || throw(DimensionMismatch(
         "w has length $(length(w)); expected n = $(q.n)"))
     eltype(w) == eltype(q) || throw(ArgumentError(
         "w has element type $(eltype(w)); the eigenvector has the " *
         "quadratic's, $(eltype(q))"))
     result = _checkedDefiniteCheck(q, method, warmStart, rng, workspace,
-                                   systems)
+                                   systems; plan)
     result.w === nothing && return result
     like = _deviceArray(q)
     like === nothing || _sameDevice(like, w) || _warnDeviceCopy(
@@ -2451,17 +2509,22 @@ end
 # columns scaled to unit norm, to the accuracy of its entries
 # (`_balancedComponent`). Every decision is relative to the scale of what it
 # is about, never to the other groups' or components' (developer notes §6).
+# `normA` and `dMax`, when given, are a larger quadratic's (a block plan's
+# chunk takes the whole quadratic's scales).
 function _compress(q::Quadratic{T}, coreTolerance::Real;
-                   bracket::Bool = true)::_Compressed where {T}
+                   bracket::Bool = true,
+                   pairs = _defaultPairs(q.layout, q.lowRank),
+                   normA = nothing, dMax = nothing)::_Compressed where {T}
     RealT = real(T)
     d = q.D === nothing ? _zerosLike(_prototype(q), RealT, q.n) :
                           q.D.diag                    # read only
     # The compressed groups live where the factored part does.
     like = q.lowRank === nothing ? _prototype(q) : first(q.lowRank).U
-    dMax = _maxAbs(d)
-    return _compress(q.layout, d, q.lowRank, dMax, coreTolerance,
-                     _zerosLike(like, T, q.n, 0);
-                     dMax = dMax > 0 ? dMax : nothing, bracket)
+    largest = _maxAbs(d)
+    dMax === nothing && largest > 0 && (dMax = largest)
+    return _compress(q.layout, d, q.lowRank, largest, coreTolerance,
+                     _zerosLike(like, T, q.n, 0); normA, dMax, bracket,
+                     pairs)
 end
 
 # The structure of q in the factor basis of P − σ = T D_T Tᴴ: the diagonal is
@@ -2475,7 +2538,11 @@ function _compress(q::Quadratic{T}, coreTolerance::Real,
                    factor::_PointwiseFactor, normA, scale,
                    onPairs = _groupsOnPairs(q, factor.pairs),
                    workspace::Workspace = Workspace();
-                   bracket::Bool = true)::_Compressed where {T}
+                   bracket::Bool = true,
+                   pairs = _defaultPairs(q.layout,
+                                         q.pointwise === nothing ? nothing :
+                                         q.pointwise.closures)
+                   )::_Compressed where {T}
     like = q.lowRank === nothing ? _prototype(q) : first(q.lowRank).U
     groups = q.lowRank === nothing ? nothing :
              [(U = _groupInFactorBasis(factor, closure, rows, workspace, g),
@@ -2484,12 +2551,15 @@ function _compress(q::Quadratic{T}, coreTolerance::Real,
                   enumerate(zip(q.lowRank, q.pointwise.closures, onPairs))]
     return _compress(q.layout, factor.d, groups, scale, coreTolerance,
                      _zerosLike(like, T, q.n, 0); normA,
-                     dMax = scale > 0 ? scale : normA, workspace, bracket)
+                     dMax = scale > 0 ? scale : normA, workspace, bracket,
+                     pairs)
 end
 
 # The compression of the groups (anything with fields U, β, C and support)
-# next to the real diagonal d. `pointwiseNorm` is the bound on the pointwise
-# part that enters normBound(q). `normA` and `dMax`, when given, replace the
+# next to the real diagonal d; `pairs` lists the pairs (g, h), g ≤ h, of
+# groups that may share a block (every pair that does: a block plan's).
+# `pointwiseNorm` is the bound on the pointwise part that enters
+# normBound(q). `normA` and `dMax`, when given, replace the
 # values computed here (in the factor basis the Gram matrix of the
 # transformed groups is not that of the raw ones, and d_max is the scale of
 # D + Ξ), and are then not computed. The Gram matrix of U₊, which only
@@ -2498,7 +2568,8 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
                    coreTolerance::Real, prototype::AbstractMatrix{T};
                    normA = nothing, dMax = nothing,
                    workspace::Union{Nothing, Workspace} = nothing,
-                   bracket::Bool = true)::_Compressed where {T}
+                   bracket::Bool = true,
+                   pairs = _defaultPairs(layout, groups))::_Compressed where {T}
     RealT = real(T)
     TU = typeof(prototype)
     TB = typeof(_zerosLike(prototype, T, 0))
@@ -2507,10 +2578,11 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
         normA = something(normA, pointwiseNorm)
         dMax = something(dMax, normA)
         return _Compressed(layout, d, prototype, _CompressedGroup{TU, TB}[],
-                           _zerosLike(prototype, RealT, 0), RealT[],
+                           Tuple{Int, Int}[], _zerosLike(prototype, RealT, 0),
+                           RealT[],
                            zeros(T, 0, 0), normA, dMax, nothing)
     end
-    gram = _stackedGram(layout, groups)
+    gram = _stackedGram(layout, groups, pairs)
     # normBound(q), with the Gram matrix of the stacked U formed once.
     normA === nothing &&
         (normA = pointwiseNorm + _coreNorm(groups, RealT) *
@@ -2569,13 +2641,22 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
         push!(kept, g)
     end
     p = length(Λhost)
+    # The pairs of the groups kept, numbered as they are kept.
+    position = zeros(Int, length(groups))
+    position[kept] .= eachindex(kept)
+    keptPairs = Tuple{Int, Int}[(position[g], position[h])
+                                for (g, h) in pairs
+                                if position[g] > 0 && position[h] > 0]
     bracket || return _Compressed(layout, d, prototype, compressedGroups,
-                                  _onDeviceOf(prototype, Λhost), Λhost,
-                                  nothing, normA, dMax, remainder)
+                                  keptPairs, _onDeviceOf(prototype, Λhost),
+                                  Λhost, nothing, normA, dMax, remainder)
     # The Gram matrix of the stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block (Q₊ is
-    # block diagonal: a selection of columns for a diagonal core).
+    # block diagonal: a selection of columns for a diagonal core), over the
+    # pairs that may share a block and their mirrors; the other blocks are
+    # zero.
     gram₊ = zeros(eltype(gram), p, p)
-    for (g, gk) in enumerate(kept), (h, hk) in enumerate(kept)
+    for (a, b) in keptPairs, (g, h) in (a == b ? ((a, b),) : ((a, b), (b, a)))
+        gk, hk = kept[g], kept[h]
         block = gram[rawColumns[gk], rawColumns[hk]]
         _, Qh, keepH = decompositions[hk]
         block = Qh === nothing ? block[:, keepH] : multiply(block, Qh)
@@ -2584,7 +2665,7 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
         gram₊[compressedGroups[g].columns, compressedGroups[h].columns] .=
             block
     end
-    return _Compressed(layout, d, prototype, compressedGroups,
+    return _Compressed(layout, d, prototype, compressedGroups, keptPairs,
                        _onDeviceOf(prototype, Λhost), Λhost, gram₊, normA,
                        dMax, remainder)
 end
@@ -2935,8 +3016,8 @@ function _localRows(layout::BlockLayout, support,
 end
 
 # U₊ᴴ diag(w) U₊ over the stacked groups, on the host (p × p), from the
-# scratch blocks work_h = w .* U_h; blocks of groups with disjoint supports
-# are zero.
+# scratch blocks work_h = w .* U_h, over the compression's pairs of groups
+# that may share a block; the blocks of the others are zero.
 function _weightedGram(compressed::_Compressed, work)::Matrix
     (; layout, groups, d) = compressed
     if length(groups) == 1 && size(only(groups).U, 1) == length(d)
@@ -2944,7 +3025,7 @@ function _weightedGram(compressed::_Compressed, work)::Matrix
     end
     p = length(compressed.Λhost)
     G = zeros(eltype(compressed.prototype), p, p)
-    for g in eachindex(groups), h in g:length(groups)
+    for (g, h) in compressed.pairs
         runs = _sharedRuns(layout, groups[g].support, groups[h].support)
         isempty(runs) && continue
         block = fill!(similar(work[h], size(groups[g].U, 2), size(work[h], 2)),
@@ -3221,24 +3302,29 @@ _applyTAdjoint(factor::_PointwiseFactor, q, X)::AbstractVecOrMat =
 # couplings) and the compression. `method` is a DirectSolve, DirectEigen or
 # InertiaCount, for smallDiagonal, coreTolerance and pointwise; `workspace`
 # holds the storage of the bordered systems and solves.
-function _ShiftedSystems(q::Quadratic{T}, method,
-                         workspace::Workspace)::_ShiftedSystems where {T}
+function _ShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
+                         plan::BlockPlan = blockPlan(q; path = :whole);
+                         scales::Union{Nothing, NamedTuple} = nothing
+                         )::_ShiftedSystems where {T}
     RealT = real(T)
     # With rule parts: the coupled systems (src/rules/coupled.jl).
     q.rules === nothing ||
-        return _checkFinite(_ruleShiftedSystems(q, method, workspace))
+        return _checkFinite(_ruleShiftedSystems(q, method, workspace, plan))
     if q.pointwise === nothing
-        compressed = _compress(q, method.coreTolerance)
+        compressed = scales === nothing ?
+                     _compress(q, method.coreTolerance; pairs = plan.pairs) :
+                     _compress(q, method.coreTolerance; pairs = plan.pairs,
+                               scales.normA, scales.dMax)
         _checkFinite(compressed.normA)
         return _ShiftedSystems(q, method, workspace, nothing, nothing,
                                (nothing, compressed), compressed.normA,
                                zero(RealT), compressed.dMax, Ref(0.0),
-                               Ref(length(compressed.Λhost)), nothing)
+                               Ref(length(compressed.Λhost)), nothing, plan)
     end
     pairs = _pairEigen(q, workspace)
     onPairs = _groupsOnPairs(q, pairs, workspace)
-    scale = _pointwiseNorm(q)
-    normA = _normBound(q, scale)
+    scale = scales === nothing ? _pointwiseNorm(q) : scales.scale
+    normA = scales === nothing ? _normBound(q, scale) : scales.normA
     _checkFinite(normA)
     factorizationError = Ref(0.0)
     fixed = nothing
@@ -3248,12 +3334,14 @@ function _ShiftedSystems(q::Quadratic{T}, method,
                                   workspace)
         factorizationError[] = factor.backwardError
         fixed = (factor, _compress(q, method.coreTolerance, factor, normA,
-                                   scale, onPairs, workspace))
+                                   scale, onPairs, workspace;
+                                   pairs = plan.pairs))
         coreRank[] = length(last(fixed).Λhost)
     end
+    dMax = scales === nothing ? (scale > 0 ? scale : normA) : scales.dMax
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, fixed, normA,
-                           scale, scale > 0 ? scale : normA,
-                           factorizationError, coreRank, nothing)
+                           scale, dMax, factorizationError, coreRank, nothing,
+                           plan)
 end
 
 # The shifted systems of a later direct call at the same quadratic, from those
@@ -3270,7 +3358,7 @@ function _ShiftedSystems(systems::_ShiftedSystems, method,
                          workspace::Workspace)::_ShiftedSystems
     _sharesCompression(systems, method) || throw(ArgumentError(
         "the shifted systems were compressed with another coreTolerance"))
-    (; q, pairs, onPairs, fixed, normA, scale, dMax, rules) = systems
+    (; q, pairs, onPairs, fixed, normA, scale, dMax, rules, plan) = systems
     # A solve's systems hold a rule without a factorization by MINRES,
     # which counts nothing: refused as from the quadratic.
     rules === nothing || _checkCountable(q, method)
@@ -3282,7 +3370,7 @@ function _ShiftedSystems(systems::_ShiftedSystems, method,
          length(last(held).Λhost))
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, fixed, normA,
                            scale, dMax, Ref(factorizationError),
-                           Ref(coreRank), rules)
+                           Ref(coreRank), rules, plan)
 end
 
 # Whether `method` compresses as `systems` did where the compression is shared
@@ -3314,7 +3402,7 @@ function _shifted(systems::_ShiftedSystems, σ,
                                        factor.backwardError)
     compressed = _compress(q, method.coreTolerance, factor, systems.normA,
                            systems.scale, systems.onPairs, workspace;
-                           bracket = false)
+                           bracket = false, pairs = systems.plan.pairs)
     systems.coreRank[] = length(compressed.Λhost)
     return factor, compressed, zero(σ)
 end

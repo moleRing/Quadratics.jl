@@ -91,8 +91,11 @@ function stressSizes(rng, n)
 end
 
 # A random quadratic on blocks of the given sizes, every part multiplied by
-# `scale` where it enters A linearly.
-function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true)
+# `scale` where it enters A linearly. With `spread`, many groups on one or
+# two blocks each and few couplings, so that the blocks fall into several
+# chunks of a block plan (developer notes §6, "Block plans").
+function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true,
+                         spread = false)
     n, K = sum(sizes), length(sizes)
     mode = rand(rng, 1:7)
     d = mode == 1 ? randn(rng, n) :
@@ -107,8 +110,8 @@ function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true)
                      OffsetDiagonal(scale .* abs.(randn(rng, n)),
                                     rnd(rng, T, n))] : scale .* d
     groups = LowRank[]
-    for _ in 1:rand(rng, 0:3)
-        support = sort(unique(rand(rng, 1:K, rand(rng, 1:K))))
+    for _ in 1:rand(rng, spread ? (2:2K) : (0:3))
+        support = sort(unique(rand(rng, 1:K, rand(rng, 1:(spread ? 2 : K)))))
         rows = sum(sizes[support])
         r = rand(rng, 1:3)
         U = rnd(rng, T, rows, r)
@@ -139,7 +142,7 @@ function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true)
     couplings = PointwiseCoupling[]
     if couple && K >= 2
         for k in 1:K, l in k+1:K
-            rand(rng) < 0.5 || continue
+            rand(rng) < (spread ? 0.1 : 0.5) || continue
             m = rand(rng, 1:min(sizes[k], sizes[l]))
             rows = randperm(rng, sizes[k])[1:m]
             cols = randperm(rng, sizes[l])[1:m]
@@ -406,6 +409,56 @@ end
     findings = stressCampaign(seed -> stressProbe(seed, T; options...),
                               1:count)
     printFindings(findings, label)
+    @test isempty(findings)
+end
+
+# Many groups on many blocks: the block path, which the default plan takes
+# where the blocks fall into several chunks, against the dense reference
+# (`solverProbe!`) and against the whole quadratic as one chunk: the counts
+# and statuses the same where λ_min is resolved, λ_min and the stationary
+# point within rounding.
+function blockStressProbe(seed, T)
+    rng = Xoshiro(seed)
+    K = rand(rng, 3:8)
+    sizes = rand(rng, 1:4, K)
+    q = stressQuadratic(rng, T, sizes; spread = true)
+    findings = StressFinding[]
+    report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
+    solverProbe!(findings, seed, q, T)
+    plan, whole = blockPlan(q), blockPlan(q; path = :whole)
+    ε = eps(real(T))
+    normA = normBound(q)
+    eigen, reference = definiteCheck(q; plan), definiteCheck(q; plan = whole)
+    abs(eigen.λ - reference.λ) <= 1e3 * ε * normA || report(
+        "the block path's λ_min", detail("%.17g for %.17g, ‖A‖ %.3e",
+                                          eigen.λ, reference.λ, normA))
+    resolved = abs(reference.λ) > 1e6 * ε * normA
+    resolved && eigen.negativeCount != reference.negativeCount && report(
+        "the block path's negativeCount",
+        "$(eigen.negativeCount) for $(reference.negativeCount)")
+    counts = definiteCheck(q; method = InertiaCount(T), plan)
+    wholeCounts = definiteCheck(q; method = InertiaCount(T), plan = whole)
+    resolved && counts.status !== wholeCounts.status && report(
+        "the block path's InertiaCount", "$(counts.status) for " *
+                                         "$(wholeCounts.status)")
+    x, y = solve(q; plan), solve(q; plan = whole)
+    if resolved && y.status === :converged
+        x.status === :converged ||
+            report("the block path's solve status", string(x.status))
+        condition = normA / abs(reference.λ)
+        error = norm(Array(x.x) - Array(y.x)) / max(norm(Array(y.x)), 1e-300)
+        error <= 1e4 * ε * condition || report(
+            "the block path's solve", detail("%.3e at condition %.3e",
+                                              error, condition))
+    end
+    return findings
+end
+
+@testset "stress: many groups on many blocks, $T" for T in (Float64,
+                                                            ComplexF64)
+    count = STRESS_EXTENDED || T <: Real ? STRESS_COUNT : STRESS_COUNT ÷ 2
+    findings = stressCampaign(seed -> blockStressProbe(seed, T), 1:count)
+    printFindings(findings, "many groups on many blocks, $T")
     @test isempty(findings)
 end
 

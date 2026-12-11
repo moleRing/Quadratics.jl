@@ -503,6 +503,12 @@ end
 # 5. Quadratics (src/quadratic.jl)
 # =============================================================================
 
+# Internal: marks the inner constructors that take their parts as given: of
+# Quadratic, the keyword constructor's arguments by position, and of LowRank,
+# parts that are already checked and of type T, shared rather than copied
+# (a block plan's chunks, src/blockPlan.jl).
+struct _GivenParts end
+
 # A factored part, −(Uᴴx + β)ᴴ C (Uᴴx + β): the directions U (the rows of the
 # support's blocks only), one offset per direction β, the Hermitian core C,
 # and the support, a list of blocks (nothing for every block). Constructors
@@ -518,6 +524,11 @@ struct LowRank{T<:Number, TU<:AbstractMatrix{T}, TB<:AbstractVector{T},
                         support = nothing)::LowRank{T} where {T<:Number}
         # Checked and copied as T, on one device (src/quadratic.jl).
         (; U, β, C, support) = _lowRankParts(T, U, β, C, support)
+        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support)
+    end
+    function LowRank{T}(::_GivenParts, U::AbstractMatrix{T},
+                        β::AbstractVector{T}, C::AbstractMatrix{T},
+                        support::Vector{Int})::LowRank{T} where {T<:Number}
         return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support)
     end
 end
@@ -570,10 +581,6 @@ end
 # −x_bᴴR(ϑ)x_b on its block, with the structure of how they meet the other
 # parts (`nothing` without rules). Constructors and documentation:
 # src/quadratic.jl.
-# Internal: marks the inner constructor of Quadratic that takes the keyword
-# constructor's arguments by position (below).
-struct _GivenParts end
-
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
@@ -886,7 +893,59 @@ struct _PointwiseFactor{TV, TP, TS}
 end
 
 # =============================================================================
-# 8. Solve and definiteCheck (src/solve.jl, src/rules/)
+# 8. Block plans (src/blockPlan.jl)
+# =============================================================================
+
+# A chunk of a block plan: its blocks (sorted), the factor groups and
+# couplings that lie on them (indices into the quadratic's), its number of
+# coordinates, an estimate of its work (`_chunkWork`) and its path (:whole or
+# :blocks); for the block path, the template of its quadratic (the chunk's
+# layout, labels and pointwise structure, which the quadratic of the chunk at
+# each call shares) and its rows in the flat x, as a device index set
+# (src/blockPlan.jl).
+struct _PlanChunk
+    blocks::Vector{Int}
+    groups::Vector{Int}
+    couplings::Vector{Int}
+    rowCount::Int
+    work::Float64
+    path::Symbol
+    template::Union{Nothing, Quadratic}
+    rows::Any
+end
+
+"""
+    BlockPlan
+
+How the direct methods split a quadratic's structure into chunks, worked out
+once on the host from the structure alone (the blocks, the factor groups'
+supports, the couplings' patterns and the rule blocks), never from values:
+the sharing graph of the factor groups, the chunks it falls into and the
+path each chunk takes. Made by [`blockPlan`](@ref), which documents it, and
+passed to [`solve`](@ref), [`solve!`](@ref) and [`definiteCheck`](@ref) as
+`plan`; a call without one makes one (developer notes §6, "Block plans").
+"""
+struct BlockPlan
+    layout::BlockLayout
+    # Each factor group's support and its closure, the blocks it reaches in
+    # the factor basis of the pointwise part (the support itself without
+    # couplings).
+    supports::Vector{Vector{Int}}
+    closures::Vector{Vector{Int}}
+    # The pairs (g, h), g ≤ h, of groups whose closures share a block: the
+    # nonzero blocks of the groups' Gram matrices, sorted.
+    pairs::Vector{Tuple{Int, Int}}
+    # The chunks: the connected components of the sharing graph (blocks
+    # joined by a group's closure or a coupling, the blocks of neither in one
+    # chunk of their own), or one chunk of every block for the path :whole;
+    # and the runs of chunks, consecutive and of about equal work, that run
+    # as concurrent tasks.
+    chunks::Vector{_PlanChunk}
+    runs::Vector{UnitRange{Int}}
+end
+
+# =============================================================================
+# 9. Solve and definiteCheck (src/solve.jl, src/rules/)
 # =============================================================================
 
 """
@@ -1350,6 +1409,9 @@ struct _Compressed{RealT, TD, TP, TG, TL, TGU, TR}
     d::TD                    # n, real
     prototype::TP            # n × 0, on the device, of the factored eltype
     groups::Vector{TG}       # the groups that keep columns
+    # The pairs (g, h), g ≤ h, of those groups whose supports may share a
+    # block (sorted): every pair that does, from the block plan's pairs.
+    pairs::Vector{Tuple{Int, Int}}
     Λ::TL                    # p, real, on the device
     Λhost::Vector{RealT}     # the same, on the host
     # The Gram matrix of the stacked U₊, p × p on the host, from which
@@ -1406,6 +1468,9 @@ struct _ShiftedSystems{Q, M, P, G, F, RealT, RS}
     factorizationError::Base.RefValue{Float64}
     coreRank::Base.RefValue{Int}
     rules::RS            # nothing, or the _RuleBase of q's rule parts
+    # The block plan: the pairs of groups that may share rows, which the
+    # compressions take (src/blockPlan.jl).
+    plan::BlockPlan
 end
 
 # Internal: what the coupled direct methods share at every shift of one call
@@ -1505,6 +1570,21 @@ struct _DirectSetup{SS<:_ShiftedSystems, F, C<:_Compressed, P<:_Partition,
     status::Symbol
 end
 
+# What every right-hand side of a direct solve by a block plan's chunks
+# shares (src/blockPlan.jl): the plan, each chunk's quadratic, setup and
+# workspace (a workspace per chunk, since a setup keeps storage in its
+# workspace), the whole quadratic's ‖A‖, and the count of negative
+# eigenvalues and the status, composed from the chunks'.
+struct _ChunkedSetup{RealT}
+    plan::BlockPlan
+    quadratics::Vector{Quadratic}
+    setups::Vector{_DirectSetup}
+    workspaces::Vector{Workspace}
+    normA::RealT
+    negativeCount::Union{Nothing, Int}
+    status::Symbol
+end
+
 # Internal: preconditioned Lanczos.
 
 # The congruence F of one Lanczos run at the shift σ: x = F x̃ and
@@ -1517,7 +1597,7 @@ struct _Congruence{Q, F, S, RealT}
 end
 
 # =============================================================================
-# 9. Constraint families (src/qcqp/families.jl)
+# 10. Constraint families (src/qcqp/families.jl)
 # =============================================================================
 
 # A collection of underlying constraints that share one structure: the
@@ -1593,7 +1673,7 @@ const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
                                              Nothing, <:_ScalarErrors}
 
 # =============================================================================
-# 10. The barrier model (src/qcqp/barrierModel.jl)
+# 11. The barrier model (src/qcqp/barrierModel.jl)
 # =============================================================================
 
 """
@@ -1765,7 +1845,7 @@ mutable struct BarrierModel{MT<:Number, RealT<:Real}
 end
 
 # =============================================================================
-# 11. The Lagrangian (src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl)
+# 12. The Lagrangian (src/qcqp/lagrangian.jl, src/qcqp/evalSlots.jl)
 # =============================================================================
 
 """
