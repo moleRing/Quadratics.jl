@@ -1052,13 +1052,18 @@ end
                           lanczos = PreconditionedLanczos(; signCounts = true))
     window = method.lanczos.singularTolerance * 4e-19
     fellBack = 0
-    for trial in 1:6
-        result = definiteCheck(q; method, warmStart = randn(rng, n, 3),
-                               rng = Xoshiro(trial))
+    # Six warm starts, and one from a sweep of 200 (on Julia 1.13) whose
+    # cluster's smallest Ritz value, 2.6·10⁻¹⁹, lies between the counts'
+    # lower end and λ_min, below the first run's upper end: a count finds
+    # nothing below it, and the first run's ends stand.
+    starts = [(randn(rng, n, 3), Xoshiro(trial)) for trial in 1:6]
+    push!(starts, (randn(Xoshiro(10_054), n, 3), Xoshiro(54)))
+    for (warmStart, trialRng) in starts
+        result = definiteCheck(q; method, warmStart, rng = trialRng)
         lower, upper = result.bracket
-        # Both ends are the counts', to their window: the upper one a run's
-        # quotient where a count confirms it, the structure's bound where
-        # a count contradicts it (λ_min above it).
+        # Both ends hold λ_min to the counts' window: the upper one the
+        # cluster's where the first run's upper end or a count confirms it,
+        # and the first run's where a count contradicts it.
         @test window <= lower && lower - window <= λexact <= upper + window
         @test lower <= result.λ <= upper
         fellBack += result.details.split.θ[1] < lower
@@ -1834,6 +1839,11 @@ end
     bracket, negativeCount, _ = sign(violated, (window / 2, 1e-17))
     @test negativeCount == 1 && bracket[2] == -window
     @test bracket[1] <= λexact <= bracket[2]
+    # Below −window too a quotient stands only where a count finds an
+    # eigenvalue below it; −window, which the counts certify, takes the
+    # place of one below λ_min (−9.9·10⁻²⁰ here).
+    @test sign(violated, (-26206.0, λexact / 2))[1] == (-26206.0, λexact / 2)
+    @test sign(violated, (-26206.0, 2λexact))[1] == (-26206.0, -window)
     d[1] = d[2] = 0                  # λ_min = 0 exactly, by interlacing
     atWall = Quadratic(n; D = d, lowRank = LowRank(s, 0.0))
     bracket, negativeCount, _ = sign(atWall, (window / 2, window / 4))

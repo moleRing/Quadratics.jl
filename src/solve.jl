@@ -470,10 +470,11 @@ vectors. Why this is reliable:
   end there, and otherwise the bracket closes on the window;
   `negativeCount` and `coreRank` then come from those counts.
   An end the products gave that contradicts a count (λ below a certified
-  lower end, or above it with no eigenvalue below it: it is right to its
-  product's rounding only) gives way to the direct methods' bound from the
-  structure, so that both ends hold λ_min to the window, and λ can lie
-  outside the bracket by that rounding.
+  lower end, or with no eigenvalue below it: it is right to its product's
+  rounding only) gives way to a bound the counts certify: −window where
+  they found an eigenvalue below it, and otherwise the direct methods'
+  bound from the structure. Both ends then hold λ_min to the window, and λ
+  can lie outside the bracket by that rounding.
 
 The structure enters through the preconditioner. With `:diagonal`,
 M_σ = |D − σ|, so N_σ = sign(D − σ) + (rank r) has at most 2r + 2 distinct
@@ -2117,10 +2118,11 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
     # the products': the confirming shift below and λ, a Rayleigh quotient,
     # above, each right to a product's rounding only, which in this regime
     # (d_max ≪ ‖A‖) exceeds the window. An end that contradicts a count is
-    # that rounding, and the direct methods' bound from the structure
-    # (`_bracket`) takes its place: below the lower end, or above it with no
-    # eigenvalue below it, which one count more finds. Both ends then hold
-    # λ_min to the window.
+    # that rounding: λ below the lower end, or with no eigenvalue below it,
+    # which one count more finds. A bound the counts certify takes its
+    # place, −window where they found an eigenvalue below it, and otherwise
+    # the direct methods' bound from the structure (`_bracket`). Both ends
+    # then hold λ_min to the window.
     if _countBelow(systems, window) == 0             # λ_min ≥ +window
         lo, negativeCount = max(lo, window), 0
         (hi < lo || (isfinite(hi) && _countBelow(systems, hi) == 0)) &&
@@ -2128,7 +2130,7 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
     else
         negativeCount = _countBelow(systems, -window)
         if negativeCount > 0                         # λ_min < −window
-            hi = min(hi, -window)
+            (hi < -window && _countBelow(systems, hi) > 0) || (hi = -window)
             lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
         else                                         # in the window
             lo, hi = max(lo, -window), min(hi, window)
