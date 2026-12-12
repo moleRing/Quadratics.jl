@@ -53,17 +53,11 @@ function innerProduct(::FaerBackend, a::AbstractArray,
     return out[1]
 end
 
-function solveLU(::FaerBackend, A::AbstractMatrix,
-                 B::AbstractVecOrMat)::AbstractVecOrMat
-    _checkSquare(A)
-    _checkRightHandSide(A, B)
-    _requireFaer()
-    isempty(B) && return _solutionLike(A, B)
-    return solveLU(factorLU(FaerBackend(), A), B)
-end
-
 # faer's partial pivoting in storage that Julia owns: the factors, and for
-# pivots the row permutation and its inverse, counted from zero.
+# pivots the row permutation and its inverse, counted from zero. faer does
+# not report a zero pivot; it stays on U's diagonal (the multipliers below it
+# become NaN), so `info` is the first exactly zero entry there, the step
+# LAPACK's getrf reports.
 function factorLU(::FaerBackend, A::AbstractMatrix)::LUFactorization
     n = _checkSquare(A)
     _requireFaer()
@@ -74,7 +68,9 @@ function factorLU(::FaerBackend, A::AbstractMatrix)::LUFactorization
                                                      permutation, inverse)
         _checkFaerStatus(status, "factorLU")
     end
-    return LUFactorization(FaerBackend(), factors, (permutation, inverse), 0)
+    info = something(findfirst(k -> iszero(factors[k, k]), 1:n), 0)
+    return LUFactorization(FaerBackend(), factors, (permutation, inverse),
+                           info)
 end
 
 function _substitute!(::FaerBackend, F::LUFactorization,

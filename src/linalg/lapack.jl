@@ -34,14 +34,6 @@ end
 innerProduct(::LapackBackend, a::AbstractArray, b::AbstractArray)::Number =
     (_checkSameSize(a, b); dot(_asColumn(a), _asColumn(b)))
 
-function solveLU(::LapackBackend, A::AbstractMatrix,
-                 B::AbstractVecOrMat)::AbstractVecOrMat
-    _checkSquare(A)
-    _checkRightHandSide(A, B)
-    isempty(A) && return _solutionLike(A, B)
-    return solveLU(factorLU(LapackBackend(), A), B)
-end
-
 function factorLU(::LapackBackend, A::AbstractMatrix)::LUFactorization
     _checkSquare(A)
     F = lu(A; check = false)                    # getrf

@@ -151,6 +151,15 @@ end
           isequal(solveLU(F, b), solveLU(backend, M, b))
     @test_throws SingularException solveLU(factorLU(backend, T[1 2; 2 4]),
                                            T[1, 1])
+    # The zero pivot decides, whatever the right-hand side: an empty one
+    # throws on every backend too (faer's returned before it factored), and
+    # every backend reports the step of the zero pivot.
+    @test factorLU(backend, T[1 2; 2 4]).info == 2
+    @test_throws SingularException solveLU(backend, T[1 2; 2 4],
+                                           zeros(T, 2, 0))
+    @test_throws SingularException solveLU(factorLU(backend, T[1 2; 2 4]),
+                                           zeros(T, 2, 0))
+    @test size(solveLU(backend, M, zeros(T, n, 0))) == (n, 0)
     @test_throws DimensionMismatch solveLU(F, rnd(rng, T, n + 1))
     T <: Real && @test_throws ArgumentError solveLU(F, complex.(b))
 

@@ -124,14 +124,25 @@ innerProduct(a::AbstractArray, b::AbstractArray)::Number =
 
 `A⁻¹B` for a square `A`, by LU factorization with partial pivoting, in a new
 array; with a factorization `F` kept by [`factorLU`](@ref), without factoring
-again. Throws `SingularException` on an exactly zero pivot or a solution that
-is not finite; it estimates no condition number, so a matrix singular only to
-working precision gives a large, inaccurate solution. With `F`, the entries
-of `B` must convert to the factorization's element type without loss, and a
-`B` on a device is solved on the host.
+again. Throws `SingularException` on an exactly zero pivot, whatever `B` (an
+empty one too), or a solution that is not finite; it estimates no condition
+number, so a matrix singular only to working precision gives a large,
+inaccurate solution. With `F`, the entries of `B` must convert to the
+factorization's element type without loss, and a `B` on a device is solved
+on the host.
 """
 solveLU(A::AbstractMatrix, B::AbstractVecOrMat)::AbstractVecOrMat =
     solveLU(linearAlgebraBackend(A, B), A, B)
+
+# faer and LAPACK alike: the shared checks, then a factorization and its
+# substitutions, so that both report a zero pivot as the reference does.
+function solveLU(backend::Union{FaerBackend, LapackBackend}, A::AbstractMatrix,
+                 B::AbstractVecOrMat)::AbstractVecOrMat
+    _checkSquare(A)
+    _checkRightHandSide(A, B)
+    isempty(A) && return _solutionLike(A, B)
+    return solveLU(factorLU(backend, A), B)
+end
 
 function solveLU(F::LUFactorization{T},
                  B::AbstractVecOrMat)::AbstractVecOrMat where {T}
