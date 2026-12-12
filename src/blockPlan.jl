@@ -523,7 +523,8 @@ function _planOf(q::Quadratic, plan::Union{Nothing, BlockPlan})::BlockPlan
 end
 
 # A plan must have been made from a quadratic of q's structure: its layout,
-# its groups' supports and closures, and its couplings' blocks.
+# its groups' supports and closures, and its couplings' patterns (their
+# blocks, coordinates and ports).
 function _checkPlan(plan::BlockPlan, q::Quadratic)::Nothing
     layout = q.layout
     groups = q.lowRank === nothing ? () : q.lowRank
