@@ -1641,9 +1641,9 @@ end
 # column taking its place (`_leaveBlock!`; developer notes §10). Z, the
 # caller's array, holds each column's iterate in its own place. Returns the
 # status, the iterations and products, each column's ℓ and b (Inf without a
-# bound), the true residuals G − AZ in workspace storage (not for
-# :negativeCurvature, where the iteration stops), and the number of columns
-# active at each iteration.
+# bound), the true residuals G − AZ in workspace storage (not where a
+# curvature stops the iteration, :negativeCurvature or :unresolvedCurvature),
+# and the number of columns active at each iteration.
 function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
                            method::ConjugateGradient, q::Quadratic{T},
                            G::AbstractMatrix, μ::Real,
@@ -1695,10 +1695,15 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
         curvature = real.(_columnDots(Pb, APb))
         # With a certified node (flat = 0) the test is the sign alone, and
         # the lengths cost a reduction and a transfer for nothing.
+        lengths² = iszero(flat) ? nothing : _columnNorms(Pb) .^ 2
         breakdown = iszero(flat) ? any(curvature .<= 0) :
-                    any(curvature .<= flat .* _columnNorms(Pb) .^ 2)
+                    any(curvature .<= flat .* lengths²)
         if breakdown
-            status = :negativeCurvature
+            # A negative curvature proves A indefinite, one within rounding
+            # of zero proves nothing (`_curvatureStop`, as in the solves).
+            stopLengths² = something(lengths², _columnNorms(Pb) .^ 2)
+            status, _ = _curvatureStop(curvature, stopLengths², trues(a), Pb,
+                                       flat)
             break
         end
         α = ez[columns] ./ curvature
@@ -1747,7 +1752,7 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
             Zblock = _blockColumns(Z, order, a)
         end
     end
-    if status !== :negativeCurvature
+    if !(status in (:negativeCurvature, :unresolvedCurvature))
         applyA!(E, q, Z)
         E .= G .- E
         products += c

@@ -1397,9 +1397,9 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
     groups = [mod1(j, m) for j in axes(G, 2)]
     result = _quadratureSolve!(Z, setup, method, q, G, μ, groups, tolerance,
                                workspace)
-    if result.status === :negativeCurvature
+    if result.status in (:negativeCurvature, :unresolvedCurvature)
         return fill(RealT(NaN), m, m),
-               HessianReport(:quadrature, :negativeCurvature, NaN, NaN, NaN,
+               HessianReport(:quadrature, result.status, NaN, NaN, NaN,
                              fill(NaN, multipliers), Float64(μ),
                              result.iterations)
     end

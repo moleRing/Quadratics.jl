@@ -1760,6 +1760,37 @@ end
     end
 end
 
+@testset "conjugate gradients with quadrature bounds: the curvature split \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # Without a certified node (μ = 0) a stop on the curvature tells a
+    # negative one, which proves A indefinite, from one within rounding of
+    # zero, which proves nothing (`_curvatureStop`), as the solves do. With
+    # v = (1, 1)/√2 and w = (1, −1)/√2: A = I − vvᵀ is singular along v,
+    # where the second direction from G = (1, 0) points, and
+    # A = I + 2wwᵀ − 2vvᵀ is indefinite along v, G's direction. Both have a
+    # unit diagonal, so the Jacobi preconditioner changes nothing.
+    RealT = real(T)
+    v = RealT[1, 1] ./ sqrt(RealT(2))
+    w = RealT[1, -1] ./ sqrt(RealT(2))
+    singular = Quadratic{T}(2; D = Diagonal(ones(RealT, 2)),
+                            lowRank = LowRank(T.(reshape(v, 2, 1)),
+                                              zeros(T, 1), -ones(RealT, 1, 1)))
+    indefinite = Quadratic{T}(2; D = Diagonal(ones(RealT, 2)),
+                              lowRank = LowRank(T.([w v]), zeros(T, 2),
+                                                RealT[2 0; 0 -2]))
+    method = ConjugateGradient(T)
+    for (q, g, status) in ((singular, T[1, 0], :unresolvedCurvature),
+                           (indefinite, T[1, 1], :negativeCurvature))
+        q, G = B.to(q), B.to(reshape(g, 2, 1))
+        workspace = Workspace()
+        setup = Quadratics._cgSetup(method, q, workspace; deflate = false)
+        result = Quadratics._quadratureSolve!(B.to(zeros(T, 2, 1)), setup,
+                                              method, q, G, 0, [1], 1e-10,
+                                              workspace)
+        @test result.status === status
+    end
+end
+
 @testset "conjugate gradients with quadrature bounds: the block of active \
           columns ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # Only the active columns are multiplied: a column that stops leaves the
