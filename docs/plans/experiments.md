@@ -148,20 +148,6 @@ a change keeps the certificates. Related lists: `review.md` (the review of
     per rule and keep it with the Lagrangian (an explicit object, as the
     notes' ground rules ask), thirty products saved per call and rule.
 
-## The barrier model
-
-15. **What a refresh should span.** `refreshWalls!` takes the memory and the
-    fields (§10). Variants to compare on the dual policy tests: a candidate
-    block larger than K, the surplus kept in the memory; the memory's
-    products reused from the last `consolidateMemory!` when nothing changed
-    since (the refresh then costs K products); and repeated refreshes
-    against solves (three refreshes brought the bottom Ritz value from 0.59
-    to 0.50000003 for λ_min = 0.5 on the tests' Max-Cut instance, each
-    n_E + K products and no solve).
-16. **The back-off.** After `setBarrierBudget!` raises the budget: equal
-    shares again by `recentreWalls!`, a `refreshWalls!`, or the old shares
-    scaled. Which recovers in the fewest solves is the harness's question.
-
 ## Constants that are not yet options
 
 Budgets and thresholds written into the code, each to become a documented

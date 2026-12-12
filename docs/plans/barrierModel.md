@@ -7,8 +7,6 @@ This file keeps the rest of the plan until each item is built or decided; its de
 
 The plan's measurements, on the instances of `instances.jl` and the photonic toy, each reporting solves, products, crashes, $K$ along the run, the final certified dual, $\mathbf{R}$ at the stop, and time:
 
-1. `barrierWeights.jl`: energy-proportional weights against the central ones, on the separable model, on L0's negative branch and on level one: outer iterations, crashes, solves.
-   The package's tests check the central weights' algebra (equal shares, the majorizer's tangency and slack); the separable toy's alternation under energy-proportional reweighting (gain $-\tfrac{1}{2}$) was checked in NumPy during the discussion and is not in the package's tests.
 2. `barrierRank.jl`: $K$ along the run against the cluster dimension $d$, the face count and Pataki's $p$, with and without truncation and packing; solves per outer iteration.
    The tests' Max-Cut run (developer notes §10) is a first instance: the indicators counted the optimal face exactly, and $K$ stayed at 4 where 3 suffice.
 3. The photonic toy (developer notes §11) with a barrier model: what packing saves in solves, what `crossPairings!` costs with port rules (they take the polarization of `errors!` until a rule family gives a closed form), $d$ along the run.
