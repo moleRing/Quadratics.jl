@@ -158,11 +158,9 @@ function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
             "weightedSum!",
             "the plan's terms are on another device than dest, so they are " *
             "copied to " * _deviceName(like))
-        plan = SumPlan(plan.layout,
-                       Quadratic[_movedTo(like, q) for q in plan.terms],
-                       plan.maps, plan.onContainer, plan.hasLinear,
-                       plan.hasDiagonal, plan.groups, plan.merges,
-                       plan.couplings, plan.offsets, plan.rules)
+        plan = _withParts(plan;
+                          terms = Quadratic[_movedTo(like, q)
+                                            for q in plan.terms])
     end
     return _weightedSum!(dest, α, plan)
 end
@@ -219,9 +217,7 @@ function sumPlan(terms; blockSizes = nothing,
     merges = Union{Nothing, _ColumnMerge}[
         _columnMerge(plan, support, members, fixed)
         for (support, members) in plan.groups]
-    return SumPlan(plan.layout, plan.terms, plan.maps, plan.onContainer,
-                   plan.hasLinear, plan.hasDiagonal, plan.groups, merges,
-                   plan.couplings, plan.offsets, plan.rules)
+    return _withParts(plan; merges)
 end
 
 function Base.show(io::IO, plan::SumPlan)::Nothing
@@ -394,7 +390,7 @@ function _rulePlan(quadratics, maps
             length(plan)
         end
         lead = isempty(plan[i][2]) ? term.rule :
-               quadratics[plan[i][2][1][1]].rules[plan[i][2][1][2]].rule
+               _ruleTerm(quadratics, first(plan[i][2])).rule
         _sameRule(lead, term.rule) || throw(ArgumentError(
             "the terms put different rules on block $block of the sum; " *
             "terms on one block must share their rule (the same object, " *
@@ -410,6 +406,16 @@ end
 _checkWeights(α, plan::SumPlan)::Nothing =
     length(α) == length(plan.terms) ? nothing : throw(DimensionMismatch(
         "$(length(α)) weights for a plan of $(length(plan.terms)) terms"))
+
+# The plan with other terms (the same terms on another device) or merges.
+_withParts(plan::SumPlan; terms = plan.terms, merges = plan.merges)::SumPlan =
+    SumPlan(plan.layout, terms, plan.maps, plan.onContainer, plan.hasLinear,
+            plan.hasDiagonal, plan.groups, merges, plan.couplings,
+            plan.offsets, plan.rules)
+
+# The rule term of a member (term, rule term) of a sum's rule part; the
+# first member's is the lead, whose rule the sum's term shares.
+_ruleTerm(terms, (t, r)::Tuple{Int, Int})::RuleTerm = terms[t].rules[r]
 
 # The rank of group g of the sum: its members' columns, merged columns once.
 function _planRank(plan::SumPlan, g::Integer)::Int
@@ -558,7 +564,7 @@ end
 function _weightedSum(α, plan::SumPlan)::Quadratic
     α = collect(α)
     T = mapreduce(eltype, promote_type, plan.terms)
-    c = sum(α[t] * plan.terms[t].c for t in eachindex(plan.terms))
+    c = _sumConstant(α, plan)
     b = _sumVectors(α, plan, _linearPart)
     if isempty(plan.offsets)
         d = _sumVectors(α, plan, _diagonalPart)
@@ -580,6 +586,49 @@ end
 
 function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     α = collect(α)
+    _checkDestination(dest, plan)
+
+    # Every part is summed in the element type `_weightedSum` forms it in,
+    # directly into dest where dest has that type and shares no storage
+    # with a term, and otherwise in fresh storage copied over (`_freshSum`):
+    # the result is then weightedSum's, rounded once to dest's type.
+    T = mapreduce(eltype, promote_type, plan.terms)
+    aliased = any(q -> q === dest, plan.terms)
+    c = _sumConstant(α, plan)
+    _sumVectors!(dest.b, α, plan, _linearPart)
+    if isempty(plan.offsets)
+        _sumVectors!(dest.D === nothing ? nothing : dest.D.diag, α, plan,
+                     _diagonalPart)
+    else                                 # each part, then D as their sum
+        fresh = aliased || eltype(dest) != T
+        sums = [fresh ? _sumOffsetPart(α, plan, members, T) :
+                        _sumOffsetPart!(part.d, part.o, α, plan, members)
+                for (part, (_, members)) in zip(dest.offsets, plan.offsets)]
+        if fresh
+            foreach(((part, (d, o)),) -> (copyto!(part.d, d);
+                                          copyto!(part.o, o)),
+                    zip(dest.offsets, sums))
+        end
+        _sumEntries!(dest.D.diag, dest.offsets)
+    end
+    _sumGroups!(dest.lowRank, α, plan, aliased)
+    _sumCouplings!(dest.couplings, α, plan)
+    for (term, (_, members)) in zip(something(dest.rules, ()), plan.rules)
+        if _freshParameter(term.ϑ, T)
+            ϑ = _parameterAs(T, _ruleTerm(plan.terms, first(members)).ϑ,
+                             nothing)
+            _copyParameter!(term.ϑ, _combineMembers!(ϑ, α, plan, members))
+        else
+            _combineMembers!(term.ϑ, α, plan, members)
+        end
+    end
+    dest.c = c
+    return dest
+end
+
+# Whether dest has the structure of the plan's sum, and can hold it: every
+# check of weightedSum! before anything is written.
+function _checkDestination(dest::Quadratic, plan::SumPlan)::Nothing
     dest.layout == plan.layout || throw(DimensionMismatch(
         "dest has block sizes $(dest.layout.sizes); the sum has " *
         "$(plan.layout.sizes)"))
@@ -608,8 +657,7 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
         "dest's coupling patterns differ from the sum's (blocks, rows, " *
         "columns and ports, in order of first appearance)"))
     destRules = [(term.block, term.rule) for term in something(dest.rules, ())]
-    sumRules = [(block, plan.terms[first(members)[1]].rules[
-                            first(members)[2]].rule)
+    sumRules = [(block, _ruleTerm(plan.terms, first(members)).rule)
                 for (block, members) in plan.rules]
     (length(destRules) == length(sumRules) &&
      all(((a, b),) -> a[1] == b[1] && _sameRule(a[2], b[2]),
@@ -619,45 +667,12 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
         mapreduce(eltype, promote_type, plan.terms) <: Complex &&
         throw(ArgumentError(
             "dest is real, but the sum is complex; use a complex dest"))
-
-    # Every part is summed in the element type `_weightedSum` forms it in,
-    # directly into dest where dest has that type and shares no storage
-    # with a term, and otherwise in fresh storage copied over (`_freshSum`):
-    # the result is then weightedSum's, rounded once to dest's type.
-    T = mapreduce(eltype, promote_type, plan.terms)
-    aliased = any(q -> q === dest, plan.terms)
-    c = sum(α[t] * plan.terms[t].c for t in eachindex(plan.terms))
-    _sumVectors!(dest.b, α, plan, _linearPart)
-    if isempty(plan.offsets)
-        _sumVectors!(dest.D === nothing ? nothing : dest.D.diag, α, plan,
-                     _diagonalPart)
-    else                                 # each part, then D as their sum
-        fresh = aliased || eltype(dest) != T
-        sums = [fresh ? _sumOffsetPart(α, plan, members, T) :
-                        _sumOffsetPart!(part.d, part.o, α, plan, members)
-                for (part, (_, members)) in zip(dest.offsets, plan.offsets)]
-        if fresh
-            foreach(((part, (d, o)),) -> (copyto!(part.d, d);
-                                          copyto!(part.o, o)),
-                    zip(dest.offsets, sums))
-        end
-        _sumEntries!(dest.D.diag, dest.offsets)
-    end
-    _sumGroups!(dest.lowRank, α, plan, aliased)
-    _sumCouplings!(dest.couplings, α, plan)
-    for (term, (_, members)) in zip(something(dest.rules, ()), plan.rules)
-        weights = [α[t] for (t, _) in members]
-        sources = [plan.terms[t].rules[r].ϑ for (t, r) in members]
-        if _freshParameter(term.ϑ, T)
-            ϑ = _parameterAs(T, first(sources), nothing)
-            _copyParameter!(term.ϑ, combineParameters!(ϑ, weights, sources))
-        else
-            combineParameters!(term.ϑ, weights, sources)
-        end
-    end
-    dest.c = c
-    return dest
+    return nothing
 end
+
+# The constant of the sum, Σₜ αₜcₜ.
+_sumConstant(α, plan::SumPlan)::Real =
+    sum(α[t] * plan.terms[t].c for t in eachindex(plan.terms))
 
 # Whether an in-place sum forms a part in fresh storage of the element type
 # T in which a new sum forms it, and copies it over: when dest's array has
@@ -930,12 +945,18 @@ function _sumRules(α, plan::SumPlan,
                    ::Type{T})::Union{Nothing, Vector{<:RuleTerm}} where {T}
     isempty(plan.rules) && return nothing
     return map(plan.rules) do (block, members)
-        lead = plan.terms[first(members)[1]].rules[first(members)[2]]
+        lead = _ruleTerm(plan.terms, first(members))
         ϑ = _parameterAs(T, lead.ϑ, nothing)
-        combineParameters!(ϑ, [α[t] for (t, _) in members],
-                           [plan.terms[t].rules[r].ϑ for (t, r) in members])
-        RuleTerm(block, lead.rule, ϑ)
+        RuleTerm(block, lead.rule, _combineMembers!(ϑ, α, plan, members))
     end
+end
+
+# ϑ = Σₜ αₜϑₜ over the members (term, rule term) of a rule part of the sum,
+# by the parameter's own combineParameters!; returns ϑ.
+function _combineMembers!(ϑ, α, plan::SumPlan, members)::Any
+    combineParameters!(ϑ, [α[t] for (t, _) in members],
+                       [_ruleTerm(plan.terms, member).ϑ for member in members])
+    return ϑ
 end
 
 # Into the couplings of dest, directly where no term's values share storage

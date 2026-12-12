@@ -80,9 +80,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   `_applyStored!`); `davidson.jl` writes the package's solve at a shift three
   times and the Newton resolution twice; the wrapper does not forward
   `ruleWitnesses`.
-- **Placement**: the lead rule term found three times, the combine call and
-  the constant's sum twice, the `SumPlan` rebuilt positionally twice, and
-  `_weightedSum!`'s 40 lines of checks (one `_checkDestination`).
 - **The Lagrangian**: `assemble!` and `hessianTimes!` run the same loop (one
   `_assembleInto!`); `L.representatives` and `L.into` are redundant fields;
   `_slotSetup` rebuilds a `DirectSolve` positionally (a
