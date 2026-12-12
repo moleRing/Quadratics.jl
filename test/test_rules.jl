@@ -482,6 +482,76 @@ end
     end
 end
 
+@testset "weighted sums in place into a narrower type: the sum, rounded \
+          once: $(B.name), $T" for B in BACKENDS, T in machineTypes(B)
+    # Part by part, weightedSum! into a destination of a narrower type gives
+    # weightedSum's sum rounded once: b, the diagonal's parts with offsets,
+    # the factor groups (merged columns accumulate their cores), the
+    # couplings and the rule parameters. Until 2026-12-12 the offsets, the
+    # merged cores and the parameters accumulated in the destination's type,
+    # rounding at every term (docs/plans/review.md).
+    rng = Xoshiro(405)
+    S = T <: Complex ? ComplexF32 : Float32
+    narrowed(q) = Quadratic{S}(q.n; c = q.c, b = q.b,
+                               D = something(q.offsets, Some(q.D)),
+                               lowRank = q.lowRank, couplings = q.couplings,
+                               blockSizes = q.layout.sizes, rules = q.rules,
+                               completeSquares = false)
+    host(a) = Array(a)
+    for kind in (:operator, :ports)
+        q1 = onBackend(B, ruleQuadratic(rng, T; kind))
+        rule = only(q1.rules).rule
+        x = first(q1.couplings)
+        sizes = q1.layout.sizes
+        # The same group as q1's first (merged as fixed columns), a coupling
+        # of the same pattern, offsets on block 2, and another parameter.
+        q2 = Quadratic{T}(q1.n; blockSizes = sizes,
+            D = OffsetDiagonal(B.to(rand(rng, q1.n)), B.to(rnd(rng, T, q1.n));
+                               support = [2]),
+            lowRank = first(q1.lowRank),
+            couplings = PointwiseCoupling(x.k, x.l, x.rows, x.cols,
+                                          B.to(rnd(rng, T, length(x.ξ)))),
+            rules = RuleTerm(1, rule, B.to(kind === :operator ?
+                DiagonalParameter(-0.5, randn(rng, sizes[1])) :
+                PortParameter(randomPortBlocks(rng, T, sizes[1], 2)))))
+        # A plain diagonal, whose part merges with q1's (both without
+        # offsets), so that its entries accumulate.
+        q3 = Quadratic{T}(q1.n; blockSizes = sizes,
+                          D = B.to(randn(rng, q1.n)))
+        terms = [q1, q2, q3]
+        plan = sumPlan(terms; fixedColumns = fill(:all, 3))
+        α = [0.7, -1.3, 2.1]
+        fresh = weightedSum(α, plan)
+        @test size(first(fresh.lowRank).U, 2) <
+              size(first(q1.lowRank).U, 2) + size(first(q2.lowRank).U, 2)
+        dest = narrowed(fresh)
+        @test weightedSum!(dest, α, plan) === dest
+        @test dest.c == S(fresh.c)
+        @test host(dest.b) == S.(host(fresh.b))
+        @test length(dest.offsets) == length(fresh.offsets) == 2
+        for (part, f) in zip(dest.offsets, fresh.offsets)
+            @test host(part.d) == real(S).(host(f.d))
+            @test host(part.o) == S.(host(f.o))
+        end
+        @test host(dest.D.diag) ≈ host(fresh.D.diag) rtol = 4 * eps(Float32)
+        for (group, f) in zip(dest.lowRank, fresh.lowRank)
+            @test host(group.U) == S.(host(f.U)) &&
+                  host(group.β) == S.(host(f.β)) &&
+                  host(group.C) == S.(host(f.C))
+        end
+        for (coupling, f) in zip(dest.couplings, fresh.couplings)
+            @test host(coupling.ξ) == S.(host(f.ξ))
+        end
+        ϑ, ϑf = only(dest.rules).ϑ, only(fresh.rules).ϑ
+        if kind === :operator
+            @test ϑ.weight == Float32(ϑf.weight) &&
+                  host(ϑ.d) == Float32.(host(ϑf.d))
+        else
+            @test host(ϑ.blocks) == S.(host(ϑf.blocks))
+        end
+    end
+end
+
 @testset "placement of rule parts and port couplings: $(B.name), $T" for
         B in BACKENDS, T in B.eltypes
     rng = Xoshiro(405)

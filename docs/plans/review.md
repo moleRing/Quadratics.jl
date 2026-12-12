@@ -12,17 +12,6 @@ moves (§9).
 
 ## Correctness and interface
 
-- **An empty right-hand side**: faer's `solveLU` returns before it factors
-  (no `SingularException` for a singular A), where LAPACK and the reference
-  throw. One generic CPU solve for faer and LAPACK, with the shared checks
-  first, would make them agree.
-- **`weightedSum!` into a narrower element type** rounds once only for
-  **b**, D's entries and the couplings; the parts with offsets
-  (`_sumOffsetPart!`), the merged cores (`_fillGroup!`) and the rule
-  parameters (`combineParameters!`) accumulate in the destination's type, at
-  every term (notes §4). One predicate for every part (fresh, then rounded
-  once, whenever the destination's type differs from the sum's) moves only
-  such sums.
 - **`embed` of a Lagrangian with a Float32 objective** leaves the compressed
   constraints in Float64, and the wall directions are copied across devices
   without conversion (found by the review, not yet reproduced in a test).

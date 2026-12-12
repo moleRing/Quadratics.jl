@@ -119,8 +119,10 @@ Overwrite `dest` with `Σₜ αₜ qₜ`, reusing its storage: the in-place vers
 has one, the same factor groups (supports and ranks, in order) and the same
 coupling patterns in order; parts that no term has are zero-filled. `dest`
 may be one of the terms. Every check runs before anything is written, so a
-failed call leaves `dest` unchanged. Terms on another device than `dest` are
-copied to its device, with a warning.
+failed call leaves `dest` unchanged. The result is `weightedSum`'s rounded
+once to `dest`'s element type: a part that `dest` holds in another type, or
+in storage a term shares, is summed in fresh storage first. Terms on another
+device than `dest` are copied to its device, with a warning.
 """
 function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
                       terms)::Quadratic
@@ -618,32 +620,51 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
         throw(ArgumentError(
             "dest is real, but the sum is complex; use a complex dest"))
 
+    # Every part is summed in the element type `_weightedSum` forms it in,
+    # directly into dest where dest has that type and shares no storage
+    # with a term, and otherwise in fresh storage copied over (`_freshSum`):
+    # the result is then weightedSum's, rounded once to dest's type.
+    T = mapreduce(eltype, promote_type, plan.terms)
+    aliased = any(q -> q === dest, plan.terms)
     c = sum(α[t] * plan.terms[t].c for t in eachindex(plan.terms))
     _sumVectors!(dest.b, α, plan, _linearPart)
     if isempty(plan.offsets)
         _sumVectors!(dest.D === nothing ? nothing : dest.D.diag, α, plan,
                      _diagonalPart)
     else                                 # each part, then D as their sum
-        aliased = any(q -> q === dest, plan.terms)
-        sums = [aliased ? _sumOffsetPart(α, plan, members, eltype(dest)) :
-                          _sumOffsetPart!(part.d, part.o, α, plan, members)
+        fresh = aliased || eltype(dest) != T
+        sums = [fresh ? _sumOffsetPart(α, plan, members, T) :
+                        _sumOffsetPart!(part.d, part.o, α, plan, members)
                 for (part, (_, members)) in zip(dest.offsets, plan.offsets)]
-        if aliased
+        if fresh
             foreach(((part, (d, o)),) -> (copyto!(part.d, d);
                                           copyto!(part.o, o)),
                     zip(dest.offsets, sums))
         end
         _sumEntries!(dest.D.diag, dest.offsets)
     end
-    _sumGroups!(dest.lowRank, α, plan, any(q -> q === dest, plan.terms))
+    _sumGroups!(dest.lowRank, α, plan, aliased)
     _sumCouplings!(dest.couplings, α, plan)
     for (term, (_, members)) in zip(something(dest.rules, ()), plan.rules)
-        combineParameters!(term.ϑ, [α[t] for (t, _) in members],
-                           [plan.terms[t].rules[r].ϑ for (t, r) in members])
+        weights = [α[t] for (t, _) in members]
+        sources = [plan.terms[t].rules[r].ϑ for (t, r) in members]
+        if _freshParameter(term.ϑ, T)
+            ϑ = _parameterAs(T, first(sources), nothing)
+            _copyParameter!(term.ϑ, combineParameters!(ϑ, weights, sources))
+        else
+            combineParameters!(term.ϑ, weights, sources)
+        end
     end
     dest.c = c
     return dest
 end
+
+# Whether an in-place sum forms a part in fresh storage of the element type
+# T in which a new sum forms it, and copies it over: when dest's array has
+# another element type (the copy rounds once, where summing in place would
+# round at every term) or may share memory with one of the terms' arrays.
+(_freshSum(dst::AbstractArray, ::Type{T}, sources)::Bool) where {T} =
+    eltype(dst) != T || any(v -> Base.mightalias(dst, v), sources)
 
 # Σₜ αₜ partₜ for a part over the flat x (b, or the entries of D), each term's
 # blocks added into their target ranges; nothing if no term has the part.
@@ -680,10 +701,8 @@ function _sumVectors!(dst, α, plan::SumPlan,
                       part)::Union{Nothing, AbstractVector}
     dst === nothing && return nothing
     parts = [v for v in (part(q) for q in plan.terms) if v !== nothing]
-    if !any(v -> Base.mightalias(dst, v), parts) &&
-       eltype(dst) == mapreduce(eltype, promote_type, parts; init = Bool)
-        return _accumulate!(dst, α, plan, part)
-    end
+    T = mapreduce(eltype, promote_type, parts; init = Bool)
+    _freshSum(dst, T, parts) || return _accumulate!(dst, α, plan, part)
     total = _sumVectors(α, plan, part)
     total === nothing ? fill!(dst, 0) : copyto!(dst, total)
     return dst
@@ -831,19 +850,20 @@ function _fillGroup!(U, β, C, α, plan::SumPlan, members, ::Nothing = nothing
 end
 
 # The same, into the groups of dest (whose structure the caller has checked).
-# A core of dest that may be one of the terms' is built first, in an array
-# of its own, and when dest is itself a term U and β are built fresh too;
-# otherwise the sum is written where it goes (an evaluation slot's
-# quadratic shares nothing with its terms, and a core is r × r: n × n for
-# an objective stored by its eigendecomposition).
+# A core of dest that may be one of the terms' or has another element type
+# than the sum's is built first, in an array of the sum's type (`_freshSum`),
+# and when dest is itself a term U and β are built fresh too; otherwise the
+# sum is written where it goes (an evaluation slot's quadratic shares
+# nothing with its terms, and a core is r × r: n × n for an objective stored
+# by its eigendecomposition).
 function _sumGroups!(groups, α, plan::SumPlan,
                      aliased::Bool)::Union{Nothing, Vector{<:LowRank}}
     groups === nothing && return nothing
     for (group, (_, members), merge) in zip(groups, plan.groups, plan.merges)
-        shared = aliased || any(members) do (t, g, _)
-            Base.mightalias(group.C, plan.terms[t].lowRank[g].C)
-        end
-        C = shared ? similar(group.C) : group.C
+        cores = [plan.terms[t].lowRank[g].C for (t, g, _) in members]
+        T = mapreduce(eltype, promote_type, cores)
+        shared = aliased || _freshSum(group.C, T, cores)
+        C = shared ? similar(group.C, T) : group.C
         if aliased
             U, β = similar(group.U), similar(group.β)
             _fillGroup!(U, β, C, α, plan, members, merge)
@@ -882,6 +902,28 @@ _sumCouplings(α, plan::SumPlan)::Union{Nothing, Vector{<:PointwiseCoupling}} =
                        ports = pattern[5])
      for (pattern, members) in plan.couplings]
 
+# Whether an in-place sum forms a built-in parameter in fresh storage of the
+# element type a new sum of type T forms it in (`_sumRules`: T, real on a
+# diagonal) and copies it over, rounded once (`_copyParameter!`); a
+# parameter of one's own is combined into dest by its own method, since the
+# package cannot convert it.
+(_freshParameter(ϑ::DiagonalParameter, ::Type{T})::Bool) where {T} =
+    typeof(ϑ.weight) != real(T)
+(_freshParameter(ϑ::PortParameter, ::Type{T})::Bool) where {T} =
+    eltype(ϑ.blocks) != T
+_freshParameter(ϑ, ::Type)::Bool = false
+
+# A built-in parameter's values copied into one of its kind (another element
+# type's, rounded once).
+function _copyParameter!(dest::DiagonalParameter,
+                         ϑ::DiagonalParameter)::DiagonalParameter
+    dest.weight = ϑ.weight
+    copyto!(dest.d, ϑ.d)
+    return dest
+end
+_copyParameter!(dest::PortParameter, ϑ::PortParameter)::PortParameter =
+    (copyto!(dest.blocks, ϑ.blocks); dest)
+
 # The rule terms of the sum: on each block the shared rule with the
 # parameter Σₜ αₜϑₜ, formed in the sum's element type T.
 function _sumRules(α, plan::SumPlan,
@@ -897,18 +939,22 @@ function _sumRules(α, plan::SumPlan,
 end
 
 # Into the couplings of dest, directly where no term's values share storage
-# with them and the element types agree (otherwise through fresh arrays, all
-# summed before anything is written).
+# with them and each has the element type its pattern's sum is formed in
+# (otherwise through fresh arrays, all summed before anything is written).
 function _sumCouplings!(couplings, α,
                         plan::SumPlan)::Union{Nothing,
                                               Vector{<:PointwiseCoupling}}
     couplings === nothing && return nothing
-    values = [plan.terms[t].couplings[j].ξ
-              for (_, members) in plan.couplings for (t, j, _) in members]
-    storage = Set(id for v in values for id in Base.dataids(v))
-    T = mapreduce(eltype, promote_type, values)
-    direct = all(x -> eltype(x.ξ) == T &&
-                      !any(in(storage), Base.dataids(x.ξ)), couplings)
+    # `_freshSum`'s test, with the terms' storage gathered once (a sum at
+    # level two has hundreds of patterns).
+    storage = Set(id for (_, members) in plan.couplings
+                     for (t, j, _) in members
+                     for id in Base.dataids(plan.terms[t].couplings[j].ξ))
+    direct = all(zip(couplings, plan.couplings)) do (x, (_, members))
+        T = mapreduce(((t, j, _),) -> eltype(plan.terms[t].couplings[j]),
+                      promote_type, members)
+        eltype(x.ξ) == T && !any(in(storage), Base.dataids(x.ξ))
+    end
     if direct
         foreach(((x, (_, members)),) ->
                     _sumCouplingValues!(x.ξ, α, plan, members),
