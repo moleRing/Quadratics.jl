@@ -1052,11 +1052,19 @@ end
                           lanczos = PreconditionedLanczos(; signCounts = true))
     window = method.lanczos.singularTolerance * 4e-19
     fellBack = 0
-    for trial in 1:6
-        result = definiteCheck(q; method, warmStart = randn(rng, n, 3),
-                               rng = Xoshiro(trial))
+    # Six warm starts, and one from a sweep of 200 (on Julia 1.13) whose
+    # cluster's smallest Ritz value, 2.6·10⁻¹⁹, lies between the counts'
+    # lower end and λ_min, below the first run's upper end: a count finds
+    # nothing below it, and the first run's ends stand.
+    starts = [(randn(rng, n, 3), Xoshiro(trial)) for trial in 1:6]
+    push!(starts, (randn(Xoshiro(10_054), n, 3), Xoshiro(54)))
+    for (warmStart, trialRng) in starts
+        result = definiteCheck(q; method, warmStart, rng = trialRng)
         lower, upper = result.bracket
-        @test window <= lower <= λexact <= upper
+        # Both ends hold λ_min to the counts' window: the upper one the
+        # cluster's where the first run's upper end or a count confirms it,
+        # and the first run's where a count contradicts it.
+        @test window <= lower && lower - window <= λexact <= upper + window
         @test lower <= result.λ <= upper
         fellBack += result.details.split.θ[1] < lower
     end
@@ -1809,6 +1817,11 @@ end
     bracket, negativeCount, _ = sign(definite, (-1.0, 0.0))
     @test bracket == (window, 4e-19) && negativeCount == 0
     @test sign(definite, (-1.0, 1e-17))[1] == (window, 1e-17)   # no conflict
+    # An upper end above the lower one but below λ_min, which no count had
+    # checked: a run from one warm start in eleven gave 2.71·10⁻¹⁹ for
+    # λ_min = 4·10⁻¹⁹. A count at that end finds nothing below it, and the
+    # structure's bound takes its place.
+    @test sign(definite, (-1.0, 2.710505431213761e-19))[1] == (window, 4e-19)
     # A quotient below −window but within a product's rounding of it
     # (100ε‖A‖ ≈ 16 here) is that rounding as well: Julia 1.10's start gave
     # −2.2·10⁻¹⁹ for λ_min = 4·10⁻¹⁹, the counts were skipped, and the
@@ -1826,6 +1839,11 @@ end
     bracket, negativeCount, _ = sign(violated, (window / 2, 1e-17))
     @test negativeCount == 1 && bracket[2] == -window
     @test bracket[1] <= λexact <= bracket[2]
+    # Below −window too a quotient stands only where a count finds an
+    # eigenvalue below it; −window, which the counts certify, takes the
+    # place of one below λ_min (−9.9·10⁻²⁰ here).
+    @test sign(violated, (-26206.0, λexact / 2))[1] == (-26206.0, λexact / 2)
+    @test sign(violated, (-26206.0, 2λexact))[1] == (-26206.0, -window)
     d[1] = d[2] = 0                  # λ_min = 0 exactly, by interlacing
     atWall = Quadratic(n; D = d, lowRank = LowRank(s, 0.0))
     bracket, negativeCount, _ = sign(atWall, (window / 2, window / 4))

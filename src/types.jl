@@ -897,17 +897,15 @@ end
 # =============================================================================
 
 # A chunk of a block plan: its blocks (sorted), the factor groups and
-# couplings that lie on them (indices into the quadratic's), its number of
-# coordinates, an estimate of its work (`_chunkWork`) and its path (:whole or
-# :blocks); for the block path, the template of its quadratic (the chunk's
-# layout, labels and pointwise structure, which the quadratic of the chunk at
-# each call shares) and its rows in the flat x, as a device index set
-# (src/blockPlan.jl).
+# couplings that lie on them (indices into the quadratic's), an estimate of
+# its work (`_chunkWork`) and its path (:whole or :blocks); for the block
+# path, the template of its quadratic (the chunk's layout, labels and
+# pointwise structure, which the quadratic of the chunk at each call shares)
+# and its rows in the flat x, as a device index set (src/blockPlan.jl).
 struct _PlanChunk
     blocks::Vector{Int}
     groups::Vector{Int}
     couplings::Vector{Int}
-    rowCount::Int
     work::Float64
     path::Symbol
     template::Union{Nothing, Quadratic}
@@ -1884,13 +1882,14 @@ what it can say about its accuracy ([`hessianReport`](@ref)):
   §11): exact to the solve's accuracy, but it can lose digits along dominant
   factored directions, where the energy split does not.
 - `status`: `:converged`; `:singular` when the bordered system or A is
-  singular, or `:negativeCurvature` when conjugate gradients find A not
-  positive definite (H is then NaN); `:maxIterations` when conjugate
-  gradients stop before the bounds meet the tolerance; `:stagnated` when
-  they met it but rounding along stiff factored directions stalled the
-  iterates above it, so that the drift between the recurrence and the true
-  residuals exceeds the tolerance (developer notes §10). H is then the
-  estimate reached.
+  singular, `:negativeCurvature` when conjugate gradients find A indefinite,
+  or `:unresolvedCurvature` when they meet a curvature within rounding of
+  zero, which proves nothing either way (H is then NaN); `:maxIterations`
+  when conjugate gradients stop before the bounds meet the tolerance;
+  `:stagnated` when they met it but rounding along stiff factored
+  directions stalled the iterates above it, so that the drift between the
+  recurrence and the true residuals exceeds the tolerance (developer notes
+  §10). H is then the estimate reached.
 - `cancellation`: the factor by which rounding is amplified, the entries'
   rounding errors being about `cancellation`·ε on the scale of the diagonal.
   For the energy split, its largest cancellation factor over the active

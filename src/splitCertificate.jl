@@ -72,10 +72,11 @@ Q and AQ on the device, θ, BᴴB and QᴴQ (k × k, with the allowance in BᴴB
 γ, the allowance on E, the augmentations made and the cluster's `start`
 (`:seeded` or `:lanczos`), from which
 [`certificates`](@ref) bounds the dual's correction by the split rather than
-by ℓ alone. Where the Lanczos run's lower end lies above θ₁ (its structured
-counts certified a sign below the products' resolution, of which θ₁ is
-rounding), its estimate, vector and upper end are the result's. Without a
-positive ‖A‖ it is the Lanczos check.
+by ℓ alone. Where the Lanczos run's structured counts certified a sign
+below the products' resolution, of which θ₁ is rounding, and λ lies below
+the run's lower end, or below its upper end with no eigenvalue below λ by
+a count, the run's estimate, vector and upper end are the result's.
+Without a positive ‖A‖ it is the Lanczos check.
 """
 SplitLanczos(T::Type{<:Number} = Float64;
              lanczos = PreconditionedLanczos(T; signCounts = false),
@@ -231,11 +232,18 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
     lower = max(min(ℓ, λ), firstLower)
     upper = λ
     # Below the products' resolution (a subset-sum corner, whose sign only
-    # the first run's counts decide) the cluster's Ritz values are rounding,
-    # and the smallest can fall below a lower end that the counts certified:
-    # the first run's ends and estimate then stand, as Lanczos's own do
-    # against its counts (`_lanczosSign`).
-    if λ < lower
+    # the first run's counts decide) the cluster's Ritz values are rounding:
+    # the smallest can fall below a lower end that the counts certified, or
+    # between it and λ_min. The first run's upper end holds λ_min to the
+    # window (`_lanczosSign`), so only a value below it is in doubt, and a
+    # count settles that, the counts set up once more (a compression). The
+    # first run's ends and estimate stand where the value lies below the
+    # lower end or the count finds nothing below it, as Lanczos's own do
+    # against its counts.
+    if λ < lower || (first.negativeCount !== nothing &&
+                     λ < first.bracket[2] &&
+                     _countBelow(_signSystems(method.lanczos, q, workspace),
+                                 λ) == 0)
         upper = max(lower, RealT(first.bracket[2]))
         λ, w = clamp(RealT(first.λ), lower, upper), first.w
         residual = first.residual

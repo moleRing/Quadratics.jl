@@ -77,6 +77,11 @@ function hermitianEigen(::LapackBackend,
     return F.values, F.vectors
 end
 
+function hermitianEigenvalues(::LapackBackend, A::AbstractMatrix)::Vector
+    _checkSquare(A) == 0 && return Vector{real(eltype(A))}(undef, 0)
+    return eigvals(Hermitian(A, :L))            # syevr / heevr, no vectors
+end
+
 function hermitianInertia(::LapackBackend, A::AbstractMatrix)::NTuple{3, Int}
     n = _checkSquare(A)
     n == 0 && return (0, 0, 0)

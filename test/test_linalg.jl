@@ -190,6 +190,13 @@ end
     garbage = copy(H)
     garbage[1, end] = T(NaN)
     @test hermitianEigen(backend, garbage)[1] ≈ values rtol = tol
+    # The eigenvalues alone: the decomposition's to rounding, in the Julia
+    # pipeline bit for bit, and from the lower triangle too.
+    eigenvalues = hermitianEigenvalues(backend, H)
+    @test eigenvalues isa Vector{real(T)} && issorted(eigenvalues)
+    @test eigenvalues ≈ values rtol = tol
+    backend isa JuliaBackend && @test eigenvalues == values
+    @test hermitianEigenvalues(backend, garbage) ≈ values rtol = tol
     # Diagonals whose product overflows still rotate (the Jacobi reference
     # had skipped every pair).
     huge, off = floatmax(real(T)) / 4, real(T)(0.1)
@@ -242,6 +249,8 @@ end
         B = rnd(rng, T, 8, 2)
         @test hermitianEigen(backend, H)[1] ≈
               hermitianEigen(JuliaBackend(), H)[1] rtol = tol
+        @test hermitianEigenvalues(backend, H) ≈
+              hermitianEigenvalues(JuliaBackend(), H) rtol = tol
         @test choleskySolve(backend, H, B) ≈
               choleskySolve(JuliaBackend(), H, B) rtol = tol
         @test solveLU(backend, H, B) ≈ solveLU(JuliaBackend(), H, B) rtol = tol

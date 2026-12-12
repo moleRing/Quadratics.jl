@@ -253,7 +253,8 @@ On a solved evaluation slot the direct methods start from the setup its
 direct solve kept (the compression, the pairs' eigendecompositions, and
 where they hold at every shift the factorization of the pointwise part),
 when they compress with the same `coreTolerance`; their results are those of
-a fresh start, bit for bit.
+a fresh start, bit for bit, which takes the whole quadratic as the slot's
+solve does.
 """
 function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                         workspace::Integer = 1,
@@ -268,8 +269,12 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
     # written into the wall direction, which it may be.
     warmStart === :auto && (warmStart = _automaticStart(
         L, s, method, ws, rng, startPerturbation))
+    # Without a kept setup the direct methods take the path of the slot's
+    # solve, the whole quadratic (`_slotSetup`), so that a fresh start gives
+    # what the kept setup gives.
     result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart, rng,
-                                 ws, _keptSystems(s, method, ws))
+                                 ws, _keptSystems(s, method, ws);
+                                 plan = blockPlan(s.quadratic; path = :whole))
     s.hasWall = result.w !== nothing
     s.hasLastWall |= s.hasWall
     s.check = result
@@ -322,16 +327,16 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
                       )::DualCertificates where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    _needStage(L, evalSlot, :solved, "certificates")
-    F, K = length(L.families), length(L.μ)
-    Y = _scaledFields(L, s, ws)
     refine && s.quadratic.rules !== nothing && throw(ArgumentError(
         "certificates(…; refine = true): the refinement computes residuals " *
         "in twice the working precision, which a rule's products need not " *
         "take; it is for quadratics without rule parts (developer notes §1)"))
-    rawDual = RealT(evaluate(s.quadratic, s.x))
     refineRounds >= 0 || throw(ArgumentError(
         "refineRounds is at least 0; got $refineRounds"))
+    _needStage(L, evalSlot, :solved, "certificates")
+    F, K = length(L.families), length(L.μ)
+    Y = _scaledFields(L, s, ws)
+    rawDual = RealT(evaluate(s.quadratic, s.x))
     bounds = _residualBounds(L, s, Y, ws, refine ? refineMethod : nothing,
                              refineRounds)
     energy, energyError = refine && K > 0 && s.check !== nothing &&
@@ -1392,9 +1397,9 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
     groups = [mod1(j, m) for j in axes(G, 2)]
     result = _quadratureSolve!(Z, setup, method, q, G, μ, groups, tolerance,
                                workspace)
-    if result.status === :negativeCurvature
+    if result.status in (:negativeCurvature, :unresolvedCurvature)
         return fill(RealT(NaN), m, m),
-               HessianReport(:quadrature, :negativeCurvature, NaN, NaN, NaN,
+               HessianReport(:quadrature, result.status, NaN, NaN, NaN,
                              fill(NaN, multipliers), Float64(μ),
                              result.iterations)
     end

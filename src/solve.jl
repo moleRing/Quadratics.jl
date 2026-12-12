@@ -470,9 +470,11 @@ vectors. Why this is reliable:
   end there, and otherwise the bracket closes on the window;
   `negativeCount` and `coreRank` then come from those counts.
   An end the products gave that contradicts a count (λ below a certified
-  lower end, say: it is right to its product's rounding only) gives way to
-  the direct methods' bound from the structure, so λ can lie outside the
-  bracket by that rounding.
+  lower end, or with no eigenvalue below it: it is right to its product's
+  rounding only) gives way to a bound the counts certify: −window where
+  they found an eigenvalue below it, and otherwise the direct methods'
+  bound from the structure. Both ends then hold λ_min to the window, and λ
+  can lie outside the bracket by that rounding.
 
 The structure enters through the preconditioner. With `:diagonal`,
 M_σ = |D − σ|, so N_σ = sign(D − σ) + (rank r) has at most 2r + 2 distinct
@@ -500,8 +502,9 @@ Defaults (ε = `eps(real(T))`):
   factored.
 - `signCounts = true`: decide the sign by structured counts where the bracket
   meets the window, its upper end to within 100ε‖A‖, the rounding of a
-  quotient from products (not with rule parts, nor without a diagonal,
-  where the counts would be dense).
+  quotient from products, and certify both of its ends to the window there
+  (not with rule parts, nor without a diagonal, where the counts would be
+  dense).
 - `singularTolerance = 100ε`: the window ±singularTolerance·d_max, as for
   `InertiaCount`.
 """
@@ -1641,9 +1644,9 @@ end
 # column taking its place (`_leaveBlock!`; developer notes §10). Z, the
 # caller's array, holds each column's iterate in its own place. Returns the
 # status, the iterations and products, each column's ℓ and b (Inf without a
-# bound), the true residuals G − AZ in workspace storage (not for
-# :negativeCurvature, where the iteration stops), and the number of columns
-# active at each iteration.
+# bound), the true residuals G − AZ in workspace storage (not where a
+# curvature stops the iteration, :negativeCurvature or :unresolvedCurvature),
+# and the number of columns active at each iteration.
 function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
                            method::ConjugateGradient, q::Quadratic{T},
                            G::AbstractMatrix, μ::Real,
@@ -1695,10 +1698,15 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
         curvature = real.(_columnDots(Pb, APb))
         # With a certified node (flat = 0) the test is the sign alone, and
         # the lengths cost a reduction and a transfer for nothing.
+        lengths² = iszero(flat) ? nothing : _columnNorms(Pb) .^ 2
         breakdown = iszero(flat) ? any(curvature .<= 0) :
-                    any(curvature .<= flat .* _columnNorms(Pb) .^ 2)
+                    any(curvature .<= flat .* lengths²)
         if breakdown
-            status = :negativeCurvature
+            # A negative curvature proves A indefinite, one within rounding
+            # of zero proves nothing (`_curvatureStop`, as in the solves).
+            stopLengths² = something(lengths², _columnNorms(Pb) .^ 2)
+            status, _ = _curvatureStop(curvature, stopLengths², trues(a), Pb,
+                                       flat)
             break
         end
         α = ez[columns] ./ curvature
@@ -1747,7 +1755,7 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
             Zblock = _blockColumns(Z, order, a)
         end
     end
-    if status !== :negativeCurvature
+    if !(status in (:negativeCurvature, :unresolvedCurvature))
         applyA!(E, q, Z)
         E .= G .- E
         products += c
@@ -2105,22 +2113,24 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
     (method.signCounts && q.rules === nothing && pointwiseNorm > 0 &&
      -Inf < lo < window && hi > -window - rounding) ||
         return bracket, nothing, nothing
-    counter = InertiaCount(RealT; singularTolerance = method.singularTolerance,
-                           pointwise = method.pointwise)
-    systems = _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
+    systems = _signSystems(method, q, workspace)
     # The counts certify their side of the window. The ends they leave are
     # the products': the confirming shift below and λ, a Rayleigh quotient,
     # above, each right to a product's rounding only, which in this regime
     # (d_max ≪ ‖A‖) exceeds the window. An end that contradicts a count is
-    # that rounding, and the direct methods' bound from the structure
-    # (`_bracket`) takes its place.
+    # that rounding: λ below the lower end, or with no eigenvalue below it,
+    # which one count more finds. A bound the counts certify takes its
+    # place, −window where they found an eigenvalue below it, and otherwise
+    # the direct methods' bound from the structure (`_bracket`). Both ends
+    # then hold λ_min to the window.
     if _countBelow(systems, window) == 0             # λ_min ≥ +window
         lo, negativeCount = max(lo, window), 0
-        hi < lo && (hi = max(lo, RealT(last(_bracket(systems)))))
+        (hi < lo || (isfinite(hi) && _countBelow(systems, hi) == 0)) &&
+            (hi = max(lo, RealT(last(_bracket(systems)))))
     else
         negativeCount = _countBelow(systems, -window)
         if negativeCount > 0                         # λ_min < −window
-            hi = min(hi, -window)
+            (hi < -window && _countBelow(systems, hi) > 0) || (hi = -window)
             lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
         else                                         # in the window
             lo, hi = max(lo, -window), min(hi, window)
@@ -2128,6 +2138,16 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
         end
     end
     return (lo, hi), negativeCount, systems.coreRank[]
+end
+
+# The structured counts that decide the sign below the products' resolution:
+# `InertiaCount`'s shifted systems at the run's tolerance and factorization.
+function _signSystems(method::PreconditionedLanczos, q::Quadratic,
+                      workspace::Workspace)::_ShiftedSystems
+    counter = InertiaCount(real(eltype(q));
+                           singularTolerance = method.singularTolerance,
+                           pointwise = method.pointwise)
+    return _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
 end
 
 # =============================================================================
@@ -2586,8 +2606,7 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     # normBound(q), with the Gram matrix of the stacked U formed once.
     normA === nothing &&
         (normA = pointwiseNorm + _coreNorm(groups, RealT) *
-                                 max(RealT(last(hermitianEigen(gram)[1])),
-                                     zero(RealT)))
+                                 RealT(_gramNorm²(gram)))
     if dMax === nothing
         largest = _maxAbs(d)
         dMax = largest > 0 ? largest : normA
@@ -2650,10 +2669,31 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     bracket || return _Compressed(layout, d, prototype, compressedGroups,
                                   keptPairs, _onDeviceOf(prototype, Λhost),
                                   Λhost, nothing, normA, dMax, remainder)
-    # The Gram matrix of the stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block (Q₊ is
-    # block diagonal: a selection of columns for a diagonal core), over the
-    # pairs that may share a block and their mirrors; the other blocks are
-    # zero.
+    gram₊ = _compressedGram(gram, p, keptPairs, kept, rawColumns,
+                            decompositions, compressedGroups)
+    return _Compressed(layout, d, prototype, compressedGroups, keptPairs,
+                       _onDeviceOf(prototype, Λhost), Λhost, gram₊, normA,
+                       dMax, remainder)
+end
+
+# ‖U₊‖₂² of the stacked U₊ of a compression made with `bracket`: the largest
+# eigenvalue of its Gram matrix. Only the bracket of λ_min reads it, so it
+# is found when a bracket is asked for, not with every compression: a solve
+# never pays for its eigenvalues (developer notes §6).
+function _normU²(compressed::_Compressed{RealT})::RealT where {RealT}
+    gram₊ = compressed.gram₊
+    return RealT(_gramNorm²((gram₊ + gram₊') / 2))
+end
+
+# The Gram matrix of a compression's stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block
+# (Q₊ is block diagonal: a selection of columns for a diagonal core), over
+# the pairs that may share a block and their mirrors; the other blocks are
+# zero. A function of its own so that its loop, G² steps where every pair of
+# groups shares a block, is compiled for the type of the Gram matrix, which
+# `_reduceColumns` leaves to run time.
+function _compressedGram(gram::AbstractMatrix, p::Integer, keptPairs,
+                         kept::AbstractVector{<:Integer}, rawColumns,
+                         decompositions, compressedGroups)::Matrix
     gram₊ = zeros(eltype(gram), p, p)
     for (a, b) in keptPairs, (g, h) in (a == b ? ((a, b),) : ((a, b), (b, a)))
         gk, hk = kept[g], kept[h]
@@ -2665,20 +2705,7 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
         gram₊[compressedGroups[g].columns, compressedGroups[h].columns] .=
             block
     end
-    return _Compressed(layout, d, prototype, compressedGroups, keptPairs,
-                       _onDeviceOf(prototype, Λhost), Λhost, gram₊, normA,
-                       dMax, remainder)
-end
-
-# ‖U₊‖₂² of the stacked U₊ of a compression made with `bracket`: the largest
-# eigenvalue of its Gram matrix. Only the bracket of λ_min reads it, so it
-# is found when a bracket is asked for, not with every compression: a solve
-# never pays its eigendecomposition (developer notes §6).
-function _normU²(compressed::_Compressed{RealT})::RealT where {RealT}
-    gram₊ = compressed.gram₊
-    isempty(gram₊) && return zero(RealT)
-    return max(RealT(last(hermitianEigen((gram₊ + gram₊') / 2)[1])),
-               zero(RealT))
+    return gram₊
 end
 
 # Each group's core over the columns it keeps (`_reduceGroup`), as

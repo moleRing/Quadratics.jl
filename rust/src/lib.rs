@@ -31,7 +31,7 @@ fn guard(f: impl FnOnce() -> i32) -> i32 {
 macro_rules! bridge {
     ($T:ty, $R:ty, $fromReal:expr, $realPart:expr,
      $matmulName:ident, $luFactorName:ident, $luSolveName:ident, $llt:ident,
-     $eigName:ident, $lbltName:ident) => {
+     $eigName:ident, $eigvalsName:ident, $lbltName:ident) => {
         /// dst = alpha * op(lhs) * op(rhs), or dst += … when `accumulate`;
         /// op conjugates when the matching flag is set. lhs is m × k, rhs is
         /// k × n and dst is m × n.
@@ -149,6 +149,28 @@ macro_rules! bridge {
             })
         }
 
+        /// Eigenvalues of a self-adjoint a (lower triangle read), without
+        /// eigenvectors, in nondecreasing order into `values` (length n).
+        #[no_mangle]
+        pub unsafe extern "C" fn $eigvalsName(
+            a: *const $T, n: usize, aRowStride: isize, aColStride: isize,
+            values: *mut $R,
+        ) -> i32 {
+            guard(|| {
+                let a = MatRef::<$T>::from_raw_parts(
+                    a, n, n, aRowStride, aColStride);
+                match a.self_adjoint_eigenvalues(Side::Lower) {
+                    Ok(s) => {
+                        for i in 0..n {
+                            *values.add(i) = s[i];
+                        }
+                        OK
+                    }
+                    Err(_) => NO_CONVERGENCE,
+                }
+            })
+        }
+
         /// Bunch–Kaufman factorization P a Pᵀ = L B Lᴴ of a self-adjoint a
         /// (lower triangle read), returning only the block diagonal B, which
         /// is all its inertia needs: its (real) diagonal into `diag` and its
@@ -176,16 +198,16 @@ macro_rules! bridge {
 
 bridge!(f32, f32, |a: f32| a, |x: f32| x,
         faerMatmulF32, faerLuFactorF32, faerLuFactoredSolveF32, faerCholeskySolveF32,
-        faerHermitianEigenF32, faerLbltF32);
+        faerHermitianEigenF32, faerHermitianEigenvaluesF32, faerLbltF32);
 bridge!(f64, f64, |a: f64| a, |x: f64| x,
         faerMatmulF64, faerLuFactorF64, faerLuFactoredSolveF64, faerCholeskySolveF64,
-        faerHermitianEigenF64, faerLbltF64);
+        faerHermitianEigenF64, faerHermitianEigenvaluesF64, faerLbltF64);
 bridge!(c32, f32, |a: f32| c32::new(a, 0.0), |x: c32| x.re,
         faerMatmulC32, faerLuFactorC32, faerLuFactoredSolveC32, faerCholeskySolveC32,
-        faerHermitianEigenC32, faerLbltC32);
+        faerHermitianEigenC32, faerHermitianEigenvaluesC32, faerLbltC32);
 bridge!(c64, f64, |a: f64| c64::new(a, 0.0), |x: c64| x.re,
         faerMatmulC64, faerLuFactorC64, faerLuFactoredSolveC64, faerCholeskySolveC64,
-        faerHermitianEigenC64, faerLbltC64);
+        faerHermitianEigenC64, faerHermitianEigenvaluesC64, faerLbltC64);
 
 /// Approximate minimum degree ordering for the pattern of A + Aᵀ, where A is
 /// n × n in compressed sparse column form: 0-based column pointers (n + 1) and

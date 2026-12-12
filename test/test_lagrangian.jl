@@ -1760,6 +1760,37 @@ end
     end
 end
 
+@testset "conjugate gradients with quadrature bounds: the curvature split \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # Without a certified node (μ = 0) a stop on the curvature tells a
+    # negative one, which proves A indefinite, from one within rounding of
+    # zero, which proves nothing (`_curvatureStop`), as the solves do. With
+    # v = (1, 1)/√2 and w = (1, −1)/√2: A = I − vvᵀ is singular along v,
+    # where the second direction from G = (1, 0) points, and
+    # A = I + 2wwᵀ − 2vvᵀ is indefinite along v, G's direction. Both have a
+    # unit diagonal, so the Jacobi preconditioner changes nothing.
+    RealT = real(T)
+    v = RealT[1, 1] ./ sqrt(RealT(2))
+    w = RealT[1, -1] ./ sqrt(RealT(2))
+    singular = Quadratic{T}(2; D = Diagonal(ones(RealT, 2)),
+                            lowRank = LowRank(T.(reshape(v, 2, 1)),
+                                              zeros(T, 1), -ones(RealT, 1, 1)))
+    indefinite = Quadratic{T}(2; D = Diagonal(ones(RealT, 2)),
+                              lowRank = LowRank(T.([w v]), zeros(T, 2),
+                                                RealT[2 0; 0 -2]))
+    method = ConjugateGradient(T)
+    for (q, g, status) in ((singular, T[1, 0], :unresolvedCurvature),
+                           (indefinite, T[1, 1], :negativeCurvature))
+        q, G = B.to(q), B.to(reshape(g, 2, 1))
+        workspace = Workspace()
+        setup = Quadratics._cgSetup(method, q, workspace; deflate = false)
+        result = Quadratics._quadratureSolve!(B.to(zeros(T, 2, 1)), setup,
+                                              method, q, G, 0, [1], 1e-10,
+                                              workspace)
+        @test result.status === status
+    end
+end
+
 @testset "conjugate gradients with quadrature bounds: the block of active \
           columns ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # Only the active columns are multiplied: a column that stops leaves the
@@ -2095,6 +2126,30 @@ end
     end
 end
 
+@testset "a slot's definite check takes the path of its solve" begin
+    # A slot quadratic of three chunks, a group on each block and a binary
+    # family's diagonal in each, joining none. Without a kept setup the
+    # check takes the whole quadratic, as the slot's solve does
+    # (`_slotSetup`), so that it gives what the check from the kept setup
+    # gives, bit for bit; it took the block path before.
+    rng = Xoshiro(2213)
+    groups = [LowRank(randn(rng, 3, 1), randn(rng, 1), -ones(1, 1);
+                      support = [k]) for k in 1:3]
+    objective = Quadratic{Float64}(9; lowRank = groups,
+                                   blockSizes = [3, 3, 3])
+    binary = Tuple(binaryFamily(Float64, 3; into = [k]) for k in 1:3)
+    L = Lagrangian(objective, binary; multipliers = fill(20.0, 3))
+    for method in (DirectEigen(Float64), InertiaCount(Float64))
+        assemble!(L, 1)
+        @test length(blockPlan(quadratic(L, 1)).chunks) == 3
+        fresh = definiteCheck!(L, 1; method)
+        solve!(L, 1)
+        kept = definiteCheck!(L, 1; method)
+        @test isequal((fresh.λ, fresh.bracket, fresh.status),
+                      (kept.λ, kept.bracket, kept.status))
+    end
+end
+
 @testset "evaluation slots and stages: stale use throws, \
           labels reset, accept! moves an index" begin
     rng = Xoshiro(313)
@@ -2117,6 +2172,8 @@ end
     assemble!(L, 1)
     @test stale(() -> certificates(L, 1)) &&
           stale(() -> gradient!(zeros(12), L, 1))
+    # Argument errors come before the stage's (developer notes §10).
+    @test_throws ArgumentError certificates(L, 1; refineRounds = -1)
     @test stale(() -> errors!(zeros(n, 1), L, 1, 1)) &&
           stale(() -> hessian!(zeros(12, 12), L, 1))
     @test stale(() -> hessianTimes!(zeros(12), L, 1, zeros(12)))

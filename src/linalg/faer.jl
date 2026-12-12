@@ -120,6 +120,19 @@ function hermitianEigen(::FaerBackend, A::AbstractMatrix)::Tuple{Vector, Matrix}
     return values, vectors
 end
 
+function hermitianEigenvalues(::FaerBackend, A::AbstractMatrix)::Vector
+    n = _checkSquare(A)
+    _requireFaer()
+    values = Vector{real(eltype(A))}(undef, n)
+    n == 0 && return values
+    A = _factorizable(A)
+    status = GC.@preserve A _faerEigenvalues!(_faerView(A), values)
+    status == _faerNoConvergence &&
+        error("faer's Hermitian eigensolver did not converge")
+    _checkFaerStatus(status, "hermitianEigenvalues")
+    return issorted(values) ? values : sort!(values)
+end
+
 function hermitianInertia(::FaerBackend, A::AbstractMatrix)::NTuple{3, Int}
     n = _checkSquare(A)
     n == 0 && return (0, 0, 0)
@@ -198,6 +211,7 @@ for (T, suffix) in ((Float32, "F32"), (Float64, "F64"), (ComplexF32, "C32"),
     luSolveName = Symbol("faerLuFactoredSolve", suffix)
     choleskyName = Symbol("faerCholeskySolve", suffix)
     eigenName = Symbol("faerHermitianEigen", suffix)
+    eigenvaluesName = Symbol("faerHermitianEigenvalues", suffix)
     lbltName = Symbol("faerLblt", suffix)
     @eval begin
         function _faerMatmul!(C::_FaerView{$T}, A::_FaerView{$T},
@@ -253,6 +267,13 @@ for (T, suffix) in ((Float32, "F32"), (Float64, "F64"), (ComplexF32, "C32"),
                    Ptr{$RealT}, Ptr{$T}, Cssize_t, Cssize_t),
                   A.pointer, A.rows, A.rowStride, A.colStride,
                   values, V.pointer, V.rowStride, V.colStride)
+        end
+
+        function _faerEigenvalues!(A::_FaerView{$T},
+                                   values::Vector{$RealT})::Cint
+            ccall(($(QuoteNode(eigenvaluesName)), _faerLibrary), Cint,
+                  (Ptr{$T}, Csize_t, Cssize_t, Cssize_t, Ptr{$RealT}),
+                  A.pointer, A.rows, A.rowStride, A.colStride, values)
         end
 
         function _faerLblt!(A::_FaerView{$T}, diagonal::Vector{$RealT},

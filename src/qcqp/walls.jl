@@ -342,15 +342,13 @@ function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
                         workspace::Workspace)::Tuple where {T}
     K = length(L.μ)
     Ŷ, Ŵ = view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K)
-    selection = zeros(T, K, length(stale))
-    foreach(((j, k),) -> selection[k, j] = one(T), enumerate(stale))
-    S = _onDeviceOf(L.Ŵ, selection)
-    G = multiply(errors, S)
+    # The stale columns gathered, solved and added back where they were.
+    columns = _indexSet(L.Ŵ, stale)
+    G = errors[:, columns]
     Δ = similar(G)
     result = _slotSolve!(Δ, s, G, L.solveMethod, workspace, nothing)
     candidate = copyto!(similar(Ŷ), Ŷ)
-    multiply!(candidate, Δ, _onDeviceOf(L.Ŵ, Matrix(transpose(selection))),
-              true, true)
+    view(candidate, :, columns) .+= Δ
     _solveErrors!(errors, s.quadratic, candidate, Ŵ)
     after = _residuals(errors, candidate, normBound(s.quadratic),
                        ones(real(T), K))

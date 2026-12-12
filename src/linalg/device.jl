@@ -45,6 +45,9 @@ function hermitianEigen(::DeviceBackend, A::AbstractMatrix
     return _onDeviceOf(A, values), _onDeviceOf(A, vectors)
 end
 
+hermitianEigenvalues(::DeviceBackend, A::AbstractMatrix)::AbstractVector =
+    _onDeviceOf(A, hermitianEigenvalues(Array(A)))
+
 # =============================================================================
 # Helpers: copies between host and device
 # =============================================================================
