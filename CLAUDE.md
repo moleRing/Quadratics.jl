@@ -153,6 +153,15 @@ before changing any solver, and keep both documents in step with the code.
   conformance kit's checks of itself. CI runs it nightly; before merging a
   change to how the code dispatches on element types or devices, run the
   files it touches in this tier.
+- `QUADRATICS_CUDA=true` adds CuArray to the backends, on a machine with an
+  NVIDIA GPU. CUDA.jl is not a test dependency, so those runs go through an
+  environment that has it (the README says how), not `Pkg.test()`. Each
+  backend names its array type, `B.array`: a check that a result stays on the
+  device reads `B.name == "CPU" || x isa B.array`, never `x isa JLArray`, so
+  that it holds on every device. `B.fuses` marks a backend whose kernels may
+  fuse a multiply and an add (CuArray): an exact comparison with the host
+  holds only where it is false, and allows that rounding where it is true
+  (developer notes §9, the test suites on a GPU).
 - Test time is compilation, one specialization per element type, device and
   structure: a battery costs by the combinations it runs on, hardly by its
   assertions. A new battery loops over `BACKENDS` and `B.eltypes` (or the

@@ -1179,7 +1179,7 @@ Evidence is marked as measured (Float64, one core, the best of several runs unle
 ### Devices
 
 Every array is a type parameter, and every operation is a broadcast, a reduction or a matrix product, with no scalar indexing; `adapt(CuArray, q)` moves a quadratic (Adapt.jl's `adapt`, reachable as `Quadratics.adapt`, with methods for every type here, a Lagrangian's families included).
-The tests run every operation on JLArrays (GPUArrays' CPU-hosted reference backend) with scalar indexing disabled.
+The tests run every operation on JLArrays (GPUArrays' CPU-hosted reference backend) with scalar indexing disabled, and on CuArrays where there is a GPU (`QUADRATICS_CUDA=true`, README).
 Products and inner products stay on the device; the small factorizations go to the host and back (§8).
 
 **Arguments on another device** (2026-11-21).
@@ -1455,7 +1455,8 @@ Read from the sources of CUDA.jl 6.5.1, GPUArrays 12.2.0, AcceleratedKernels (AK
   The emulation gives `sum` of a lazy broadcast on JLArrays bit for bit, in 60 of 60 cases on Julia 1.13 (Float64, Float32 and ComplexF64; energies and inner products; $n$ from 2 to $4\times 10^{6}$) and 36 of 36 on 1.10 ($n$ to $10^{5}$).
 - **Precision.** Beyond $n\approx 5\times 10^{5}$ each thread adds about $n/65536$ entries in sequence before 16 levels of trees, so the bound grows like $(n/65536 + 16)\thinspace\varepsilon\sum\lvert\text{terms}\rvert$; measured against BigFloat it stays within 0.66 units of $\varepsilon\sum\lvert\text{terms}\rvert$ up to $n = 10^{7}$, as Base's pairwise sum on the host does, where a sequential sum reaches 144 units in Float64 and $1.5\times 10^{5}$ in Float32 (a relative error of 1.8%).
 - **What can still differ on a GPU.** GPUCompiler compiles with FMA contraction on, so a summand fused into the kernel, such as $d\lvert y\rvert^{2}$ added to the accumulator, may round once where the formed array rounds twice; PoCL, under JLArrays, does not contract.
-  `deviceSums.jl --cuda`, in an environment with CUDA.jl, checks the emulation and the allocations on a GPU; it has not been run here (no GPU).
+  The test suites' first run on a GPU confirms it for merged offset diagonals (2026-12-11, below).
+  `deviceSums.jl --cuda`, in an environment with CUDA.jl, checks the emulation and the allocations on a GPU; it has not been run yet.
   `Double64` is not commutative for GPUArrays and takes AK's ordered kernels, another order.
   A host `Vector` cannot index a view inside a kernel (the package passes device indices, `_indexSet`), and CUDA's `dot` of wrapped arrays combines blocks with atomics (the package does not call it on device arrays).
 - **Costs per sum:** a device array of the partials, one or two launches, and a blocking read of the result (a synchronization), against the formed array's $n$ entries and one more launch.
@@ -1504,6 +1505,19 @@ On a Lagrangian at level zero with four wall sources `solve!` takes 66 / 17, `ce
 
 Two findings of 2026-11-23 are resolved: `_columnDots` reduces without its $n\times m$ temporary on a device (2026-11-25, above), and Lanczos computes its confirming shift in the problem's precision, so a Float32 problem confirms in Float32 (2026-11-28, §7).
 
+### The test suites on a GPU (2026-12-11)
+
+The first runs on a real GPU, measured: an RTX 3090 Ti, Julia 1.13.5, CUDACore 6.6.0 (CUDA.jl 6.6), GPUArrays 12.4.0 and the CUDA 13.5 runtime, with the default tier and CuArrays as a third backend in Float64 and ComplexF64 (`QUADRATICS_CUDA=true`, README), on main at cb3bd9f: 31998 checks passed and 2 errored, in 59 minutes with two threads; subset sum's suite (subSetSum-playground's `test/`, at b4dcebf) passed 2928 and errored 1.
+
+- **What a fused multiply-add moves**, the contraction foreseen above (*What can still differ on a GPU*).
+  Merged offset diagonals (`weightedSum` and `weightedSum!` of two offset parts with weights 2 and 3, `test_quadratic.jl`) are on the GPU $\mathrm{fma}(3, d_{2}, 2d_{1})$, rounded once, where the host rounds $3d_{2}$ first: the two differ in 26% of $10^{4}$ random entries, by at most $1.0\thinspace\varepsilon(\lvert 2d_{1}\rvert + \lvert 3d_{2}\rvert)$, against a bound of $1.5$ (measured at e94ff1a; the merge has not changed since).
+  The offsets are copied exactly, and the merge in place agrees with the one into a new quadratic bit for bit.
+  Subset sum's level-zero dual of the notes' example ended one unit in the last place from $-16$ there, not traced to an operation.
+  The tests mark the backends whose kernels may fuse (`fuses`, true for CuArray only): there an exact comparison with the host allows the rounding the fusion moves (twice $\varepsilon$ of the terms' size for the merged entries), and on the host and JLArrays it stays exact; so these checks pass.
+- **What does not compile on CUDA** (open).
+  The three errors are one kernel, AcceleratedKernels' reduction along `dims` (`gpu_by_block_vector_kernel!`), which takes a pointer of its input: `_columnNorms` reduces a row range of a device matrix, a view that has none, and the error path that formats its type is code GPUCompiler refuses (`strlen`, `memchr`); JLArrays compiles it, so no test had seen it.
+  It stops `certificates` on a device slot (`_residualBounds`): the refresh's testset "the fields by products" of `test_barrierModel.jl`, and subset sum's dual solve on CuArrays (the same kernel's error).
+  A contiguous copy of a device view before the reduction, or the lazy column sums of the iterative methods (`_columnSums`), would avoid it; either may move JLArrays' results within rounding, which the bit-identity harness records.
 ### Levers measured and not taken, and what is open
 
 - **Small components diagonalized once per call** (declined 2026-11-20): a component of $k$ coordinates diagonalized as a pair is, $`\mathbf{P}_{c} = \mathbf{Q}_{c}\boldsymbol{\Lambda}_{c}\mathbf{Q}_{c}^{\dagger}`$, makes $\mathbf{T}$ unitary at every shift, counts free of factorizations and the Lanczos congruence spectral.

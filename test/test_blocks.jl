@@ -325,7 +325,7 @@ end
         @test agree(hPair(q, F̂), real(tr(Q * Fd * Fd')), scaleQ * norm(Fd)^2, T)
         Ĝ = hMul(q, F̂)
         @test dense(Ĝ) ≈ Q * Fd rtol = tol
-        @test B.name == "CPU" || Ĝ.body isa JLArray
+        @test B.name == "CPU" || Ĝ.body isa B.array
         V = rnd(rng, T, n, 2)
         AV = applyA(q, B.to(V))
         @test Array(AV) ≈ A * V rtol = tol
@@ -356,7 +356,7 @@ end
         expectedSupports = unique([g.support
                                    for g in vcat(qc.lowRank, q2c.lowRank)])
         @test [g.support for g in s.lowRank] == expectedSupports
-        @test B.name == "CPU" || first(s.lowRank).U isa JLArray
+        @test B.name == "CPU" || first(s.lowRank).U isa B.array
         dest = weightedSum([1.0, 1.0], [q, q2])
         @test weightedSum!(dest, α, [q, q2]) === dest
         @test Array(homogeneousMatrix(dest)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
@@ -466,7 +466,7 @@ end
     lowRank = LowRank(pairs; weights = α)
     # u1, (v2, l), u3
     @test lowRank.support == [1, 2, 3] && size(lowRank.U) == (n, 3)
-    @test B.name == "CPU" || lowRank.U isa JLArray
+    @test B.name == "CPU" || lowRank.U isa B.array
     onlyTwo = LowRank([(1 => u1, 3 => u3)])
     @test onlyTwo.support == [1, 3] && size(onlyTwo.U) == (7, 2)
     # (Uᴴx + β)ᴴ C (Uᴴx + β) = Σₖ αₖ Re[conj(aₖ) bₖ] for the affine forms aₖ,
@@ -676,7 +676,7 @@ end
         # which serve any device.
         @test B.name == "CPU" ||
               qc.couplings === nothing ||
-              all(x -> x.globalRows isa Union{JLArray,UnitRange{Int}},
+              all(x -> x.globalRows isa Union{B.array,UnitRange{Int}},
                   q.couplings)
 
         @test Array(homogeneousMatrix(q)) ≈ Q rtol = tol
@@ -788,7 +788,7 @@ end
         e = embed(term, container.sizes, map)
         @test e.layout == container
         @test Array(homogeneousMatrix(e)) ≈ Q rtol = tol
-        @test B.name == "CPU" || first(e.lowRank).U isa JLArray
+        @test B.name == "CPU" || first(e.lowRank).U isa B.array
     end
     e1 = embed(terms[1], container.sizes, maps[1])
     # Block 1 (size 3) went to container block 2 and block 2 (size 2) to block

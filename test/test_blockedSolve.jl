@@ -63,7 +63,7 @@ end
         separated = minimum(abs, λexact) > 1e6 * ε(T) * normBound(q)
 
         result = solve(q)
-        @test B.name == "CPU" || result.x isa JLArray
+        @test B.name == "CPU" || result.x isa B.array
         @test relativeError(result.x, A \ rhs) <= 1e3 * condition * ε(T)
         @test result.residual <= 100 * ε(T)
         @test 0 < result.factorizationError <= 100 * ε(T)
@@ -137,7 +137,7 @@ end
                   lanczos.λ - eigen.λ <=
                   10 * method.tolerance * normBound(q)
             @test lanczos.residual <= 10 * method.tolerance
-            @test B.name == "CPU" || lanczos.w isa JLArray
+            @test B.name == "CPU" || lanczos.w isa B.array
         end
         # Indefinite: the iterative check finds the negative minimum too.
         qi = B.to(build(rng, T, -1.0))

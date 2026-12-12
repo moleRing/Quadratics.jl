@@ -29,10 +29,22 @@ using Test
 # slow or illegal on a real GPU throws.
 JLArrays.allowscalar(false)
 
+# A real GPU, opted into with QUADRATICS_CUDA=true: CUDA's CuArray joins the
+# backends (test_quadratic.jl), with scalar indexing disallowed by the line
+# above (the switch is GPUArrays', shared by every backend). CUDA.jl is not a
+# test dependency, so that CI never installs it: run the tests from an
+# environment that has it besides Quadratics and the test dependencies,
+#     QUADRATICS_CUDA=true julia --project=ENV test/runtests.jl
+const CUDA_TESTS = get(ENV, "QUADRATICS_CUDA", "false") == "true"
+CUDA_TESTS && @eval using CUDA
+CUDA_TESTS && !CUDA.functional() &&
+    error("QUADRATICS_CUDA=true, but CUDA is not functional here")
+
 @info "Test tier: " *
       (get(ENV, "QUADRATICS_EXTENDED", "false") == "true" ? "extended" :
                                                             "default") *
       " (set QUADRATICS_EXTENDED=true for the extended tier)"
+CUDA_TESTS && @info "CuArray backend on $(CUDA.name(CUDA.device()))"
 
 @testset "Quadratics" begin
     include("test_quadratic.jl")       # defines the shared helpers (rnd, …)

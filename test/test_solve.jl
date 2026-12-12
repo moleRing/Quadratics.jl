@@ -88,7 +88,7 @@ end
         Vc = rnd(rng, T, n, 3)
         V = B.to(Vc)
         AV = applyA(q, V)
-        @test B.name == "CPU" || AV isa JLArray
+        @test B.name == "CPU" || AV isa B.array
         @test Array(AV) ≈ A * Vc rtol = tolerance(T)
         out = B.to(fill(T(NaN), n, 3))
         # overwritten without being read
@@ -156,7 +156,7 @@ end
         condition = Float64(maximum(abs, λexact) / minimum(abs, λexact))
 
         result = solve(q)
-        @test B.name == "CPU" || result.x isa JLArray
+        @test B.name == "CPU" || result.x isa B.array
         @test result.x isa AbstractVector && length(result.x) == n
         @test relativeError(result.x, A \ rhs) <= 1e3 * condition * ε(T)
         @test result.residual <= 100 * ε(T)
@@ -348,7 +348,7 @@ end
         result = definiteCheck(q)
         @test result.status === :converged
         @test result.λ isa real(T)
-        @test B.name == "CPU" || result.w isa JLArray
+        @test B.name == "CPU" || result.w isa B.array
         @test abs(result.λ - values[1]) <= 1e3 * ε(T) * normBound(q)
         @test norm(Array(result.w)) ≈ 1 rtol = 10 * ε(T)
         @test result.residual <= 1e3 * ε(T)
@@ -547,7 +547,7 @@ end
         result = solve(q; method)
         @test result.status === :converged
         @test result.negativeCount === nothing && result.direction === nothing
-        @test B.name == "CPU" || result.x isa JLArray
+        @test B.name == "CPU" || result.x isa B.array
         @test relativeError(result.x, A \ rhs) <=
               10 * condition * method.tolerance
         @test result.residual <= 10 * method.tolerance
@@ -579,7 +579,7 @@ end
     result = solve(qi; method = ConjugateGradient(T; preconditioner = :none))
     @test result.status === :negativeCurvature
     @test norm(Array(result.direction)) ≈ 1 rtol = 10 * ε(T)
-    @test B.name == "CPU" || result.direction isa JLArray
+    @test B.name == "CPU" || result.direction isa B.array
     @test rayleigh(qi, result.direction) <= 100 * ε(T) * normBound(qi)
     # the direct method agrees
     @test solve(qi).status === :notConcave
@@ -638,7 +638,7 @@ end
         @test relativeError(fields.x, A \ big.(W)) <= tolerance
         @test x.iterations <= 20 && fields.iterations <= 20
         @test x.residual <= 10 * method.tolerance
-        @test B.name == "CPU" || (x.x isa JLArray && fields.x isa JLArray)
+        @test B.name == "CPU" || (x.x isa B.array && fields.x isa B.array)
         if bits == 30 && real(T) == Float64
             plain = solve(q, B.to(W);
                           method = ConjugateGradient(T; stiffness = Inf))
@@ -696,7 +696,7 @@ end
             @test fields.iterations <= plain.iterations
             # The setup's products: the space's two columns.
             @test fields.products == 2 + 3 * (fields.iterations + 1)
-            @test B.name == "CPU" || (x.x isa JLArray && fields.x isa JLArray)
+            @test B.name == "CPU" || (x.x isa B.array && fields.x isa B.array)
         end
         # In Float64 the iteration takes half the steps: it no longer
         # resolves the bottom of the spectrum by rounding (8 to 13 plain, 4
@@ -767,7 +767,7 @@ end
         @test relativeError(x.x, A \ rhs) <= tolerance
         @test relativeError(fields.x, A \ big.(W)) <= tolerance
         @test fields.iterations <= stiffOnly.iterations
-        @test B.name == "CPU" || (x.x isa JLArray && fields.x isa JLArray)
+        @test B.name == "CPU" || (x.x isa B.array && fields.x isa B.array)
     end
 end
 
@@ -824,7 +824,7 @@ end
             # relative error of ε‖A‖/(δ/2) in the solution.
             @test relativeError(result.x, A \ big.(G)) <=
                   20 * ε(T) * normBound(q) / δ + 1e3 * ε(T)
-            @test B.name == "CPU" || result.x isa JLArray
+            @test B.name == "CPU" || result.x isa B.array
             result
         end
         @test results[1].iterations <= results[2].iterations
@@ -877,7 +877,7 @@ const ITERATIVE_METHODS = [
     result = definiteCheck(q; method)
     @test result.status === :converged
     @test result.negativeCount === nothing
-    @test B.name == "CPU" || result.w isa JLArray
+    @test B.name == "CPU" || result.w isa B.array
     # Ritz values lie above λ_min, by at most the residual.
     @test -100 * ε(T) * normBound(q) <=
           result.λ - direct.λ <=
@@ -960,8 +960,8 @@ end
             split = result.details.split
             @test split.γ <= values[2] && split.γ > 0.5 * values[2]
             @test length(split.θ) == size(split.Q, 2) >= 1
-            @test B.name == "CPU" || (result.w isa JLArray &&
-                                      split.Q isa JLArray)
+            @test B.name == "CPU" || (result.w isa B.array &&
+                                      split.Q isa B.array)
         end
         if real(T) == Float64 && θ == 1e-9
             plain = definiteCheck(q; method = PreconditionedLanczos(
@@ -1182,8 +1182,8 @@ end
         # and a bound of the new operator on the cluster's complement.
         @test split.γ <= first.details.split.γ - moved
         @test split.γ <= exactComplementBottom(q, split.Q)
-        @test B.name == "CPU" || (result.w isa JLArray &&
-                                  split.Q isa JLArray)
+        @test B.name == "CPU" || (result.w isa B.array &&
+                                  split.Q isa B.array)
     end
     # A move as large as the complement's bound carries nothing: the
     # certificate is refreshed, by one lifted run for the cluster, without

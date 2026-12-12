@@ -413,7 +413,7 @@ end
         Ĝ = hMul(q, lift(B.to(x)))
         @test vec(Array(Ĝ.body)) ≈ denseLinear(qc) - A * x rtol = tolerance(T)
         @test normBound(q) >= opnorm(A) * (1 - 1e-12)
-        @test B.name == "CPU" || Ĝ.body isa JLArray
+        @test B.name == "CPU" || Ĝ.body isa B.array
     end
 end
 

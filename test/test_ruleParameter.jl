@@ -247,8 +247,8 @@ end
         q = B.to(qc)                            # adapt, rule and parameter
         term = only(q.rules)
         @test term.ϑ isa OwnParameter
-        @test B.name == "CPU" || (term.ϑ.d isa JLArray &&
-                                  term.rule.R₀ isa JLArray)
+        @test B.name == "CPU" || (term.ϑ.d isa B.array &&
+                                  term.rule.R₀ isa B.array)
         A = denseRuleA(qc)
         n = qc.n
         x, Y = rnd(rng, T, n), rnd(rng, T, n, 3)
@@ -539,7 +539,7 @@ end
                     for form in (true, false))
     @test only(quadratic(own, 1).rules).ϑ isa OwnParameter
     @test B.name == "CPU" ||
-          only(own.representatives[1].rules).ϑ.d isa JLArray
+          only(own.representatives[1].rules).ϑ.d isa B.array
     c, cᵇ = solved!(own, 1), solved!(builtin, 1)
     @test c.status === cᵇ.status === :converged
     tolerance = 1e4 * eps(real(T))

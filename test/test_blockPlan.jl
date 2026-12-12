@@ -86,7 +86,7 @@ end
 
         # The stationary point and the fields.
         byChunks, byWhole = solve(q; plan = blocks), solve(q; plan = whole)
-        @test B.name == "CPU" || byChunks.x isa JLArray
+        @test B.name == "CPU" || byChunks.x isa B.array
         @test byChunks.status === byWhole.status
         @test byChunks.negativeCount == byWhole.negativeCount
         @test byChunks.coreRank == byWhole.coreRank
@@ -124,7 +124,7 @@ end
         @test eigen.coreRank == reference.coreRank
         @test eigen.residual <= 1e3 * ε(T)
         @test norm(Array(eigen.w)) ≈ 1 rtol = 100 * ε(T)
-        @test B.name == "CPU" || eigen.w isa JLArray
+        @test B.name == "CPU" || eigen.w isa B.array
         separated && @test eigen.negativeCount == count(<(0), λexact)
         counts = definiteCheck(q; method = InertiaCount(T), plan = blocks)
         @test counts.status ===

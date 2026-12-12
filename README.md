@@ -112,6 +112,17 @@ element type on both kinds of array, and the full precision grids), which CI
 runs nightly. Where the Julia package server is unreachable,
 `JULIA_PKG_SERVER=""` makes Pkg use the git registry instead.
 
+On a machine with an NVIDIA GPU, `QUADRATICS_CUDA=true` runs every device
+test on CuArrays as well, in Float64 and ComplexF64. CUDA.jl is not a test
+dependency (CI has no GPU), so these runs go through an environment that has
+CUDA.jl, JLArrays, Adapt and Test besides this checkout of Quadratics
+(`Pkg.develop(path = …)`), rather than through `Pkg.test()`:
+
+```bash
+QUADRATICS_CUDA=true julia --project=path/to/that/environment \
+    --check-bounds=yes --threads=2 test/runtests.jl
+```
+
 ## Layout
 
 - `src/`: the module `Quadratics` (`src/Quadratics.jl`), which exports nothing
