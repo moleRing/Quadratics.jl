@@ -15,7 +15,6 @@ moves (§9).
 - **`embed` of a Lagrangian with a Float32 objective** leaves the compressed
   constraints in Float64, and the wall directions are copied across devices
   without conversion (found by the review, not yet reproduced in a test).
-- `show(::HessianReport)` prints NaN fields for the form `:solve`.
 
 ## Performance
 

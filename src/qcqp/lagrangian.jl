@@ -219,15 +219,20 @@ function Base.show(io::IO, c::DualCertificates)::Nothing
           " residual ", c.residual, ")")
 end
 
+# Each form's fields: the energy split's cancellation; the solve-based
+# form's, with its solve's residual and iterations; and the quadrature's
+# bounds besides.
 function Base.show(io::IO, report::HessianReport)::Nothing
     print(io, "HessianReport(form = :", report.form, ", status = :",
           report.status)
-    report.form === :energy ?
-        print(io, ", cancellation = ", report.cancellation) :
-        print(io, ", errorBound = ", report.errorBound, ", cancellation = ",
-              report.cancellation, ", iterations = ", report.iterations,
-              ", eigenvalueBound = ", report.eigenvalueBound, ", residual = ",
-              report.residual)
+    report.form === :quadrature &&
+        print(io, ", errorBound = ", report.errorBound)
+    print(io, ", cancellation = ", report.cancellation)
+    report.form === :energy ||
+        print(io, ", iterations = ", report.iterations)
+    report.form === :quadrature &&
+        print(io, ", eigenvalueBound = ", report.eigenvalueBound)
+    report.form === :energy || print(io, ", residual = ", report.residual)
     print(io, ")")
 end
 

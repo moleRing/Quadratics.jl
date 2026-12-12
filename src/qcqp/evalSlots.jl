@@ -1417,8 +1417,6 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
     drift = abs.(result.lower .- own)
     δ = [2 * sum(view(drift, columns(i))) for i in 1:m]
     β = [2 * sum(view(result.upper, columns(i))) + δ[i] for i in 1:m]
-    magnitudes = _columnAbsDots(Z, G)
-    condition = [2 * sum(view(magnitudes, columns(i))) for i in 1:m]
     relative(x, i) = iszero(x) ? zero(RealT) :
                      Hm[i, i] > 0 ? x / Hm[i, i] : RealT(Inf)
     status = result.status === :converged && μ > 0 &&
@@ -1429,18 +1427,32 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
     residual = maximum(_residuals(R, Z, setup.normA, _columnNorms(G));
                        init = zero(RealT))
     return Hm, HessianReport(:quadrature, status,
-                             Float64(maximum(i -> relative(condition[i], i),
-                                             1:m; init = one(RealT))),
-                             residual,
+                             _diagonalCondition(Hm, Z, G, m), residual,
                              Float64(maximum(i -> relative(β[i], i), 1:m;
                                              init = zero(RealT))),
                              bounds, Float64(μ), result.iterations)
 end
 
+# The largest condition of the inner products that form H's diagonal from
+# the solves Z = A⁻¹G of its columns (m multipliers, column km + i for field
+# k): Σ|z|ᴴ|ĝ| over multiplier i's columns, twice, relative to Hᵢᵢ (0 where
+# every product is zero, Inf where Hᵢᵢ is not positive), and at least 1.
+function _diagonalCondition(Hm::AbstractMatrix{RealT}, Z::AbstractMatrix,
+                            G::AbstractMatrix,
+                            m::Integer)::Float64 where {RealT<:Real}
+    magnitudes = _columnAbsDots(Z, G)
+    condition = [2 * sum(view(magnitudes, i:m:size(G, 2))) for i in 1:m]
+    relative(x, i) = iszero(x) ? zero(RealT) :
+                     Hm[i, i] > 0 ? x / Hm[i, i] : RealT(Inf)
+    return Float64(maximum(i -> relative(condition[i], i), 1:m;
+                           init = one(RealT)))
+end
+
 # The solve-based form: every column solved, Z = A⁻¹G, and Σₖ 2 Re GₖᴴZₖ, with
-# the solve's status and residual in a report of form :solve. It is hessian!'s
-# form for a direct method with rule parts (developer notes §11), and the
-# reference of the tests and experiments.
+# the solve's status, residual and iterations and the inner products'
+# condition in a report of form :solve. It is hessian!'s form for a direct
+# method with rule parts (developer notes §11), and the reference of the
+# tests and experiments.
 function _solvedHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
                         K::Integer, method::SolveMethod, workspace::Workspace
                         )::Tuple{Matrix, HessianReport} where {T}
@@ -1452,8 +1464,10 @@ function _solvedHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
         Hm .+= 2 .* real.(Array(multiply(view(G, :, columns)',
                                          view(Z, :, columns))))
     end
-    return Hm, HessianReport(:solve, result.status, NaN, result.residual, NaN,
-                             Float64[], NaN, result.iterations)
+    cancellation = all(isfinite, Hm) ? _diagonalCondition(Hm, Z, G, m) : NaN
+    return Hm, HessianReport(:solve, result.status, cancellation,
+                             result.residual, NaN, Float64[], NaN,
+                             result.iterations)
 end
 
 # Workspace k's structure for the sums Q(w) = Σⱼ wⱼqⱼ of the Lagrangian's

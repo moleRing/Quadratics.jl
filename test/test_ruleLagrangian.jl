@@ -221,6 +221,14 @@ end
             hessian!(zeros(real(T), 6, 6), grouped, 1)
     @test hessianReport(ruled, 1).form === :solve
     @test hessianReport(grouped, 1).form === :energy
+    # The solve-based form reports the inner products' condition, as the
+    # quadrature does, and shows what it has: no NaN fields.
+    report = hessianReport(ruled, 1)
+    @test isfinite(report.cancellation) && report.cancellation >= 1
+    @test isfinite(report.residual)
+    @test isnan(report.errorBound) && isempty(report.bounds)
+    @test !occursin("NaN", sprint(show, report))
+    @test occursin("HessianReport(form = :solve", sprint(show, report))
     @test norm(H - Hᵍ) <= tolerance * norm(Hᵍ)
     @test H == H'
     active = findall(activeMultipliers(ruled))

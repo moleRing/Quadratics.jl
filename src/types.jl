@@ -1896,27 +1896,31 @@ what it can say about its accuracy ([`hessianReport`](@ref)):
   terms, Σ|energies| / |Σ energies| ≥ 1 for each term's diagonal entry, 1
   when D, Λ and so A are positive definite; it does not see the bordered
   system's own conditioning, which dependent factored columns can spoil. For
-  the quadrature, the largest condition of the inner products that form the
-  diagonal, Σ|z|ᴴ|ĝ| / Σ zᴴĝ, large for columns along stiff factored
-  directions, where the solves' z is nearly orthogonal to ĝ; sums of n
-  terms, they round to about √n times it (developer notes §10).
+  the quadrature and the solve-based form, the largest condition of the
+  inner products that form the diagonal, Σ|z|ᴴ|ĝ| / Σ zᴴĝ, large for columns
+  along stiff factored directions, where the solves' z is nearly orthogonal
+  to ĝ (the digits `:solve` can lose there); sums of n terms, they round to
+  about √n times it (developer notes §10). `NaN` for a Hessian that is not
+  finite.
 - `residual`: the largest residual of the solves of the Hessian's columns
   ĝ, ‖ĝ − A_λz‖/(‖A_λ‖‖z‖ + ‖ĝ‖) from the true residuals; `NaN` for
   `:energy`, which solves nothing beyond the bordered system.
 - `errorBound`: the relative accuracy of H, τ̂ = maxᵢ βᵢ/Hᵢᵢ, so that
   |Hᵢⱼ − H⋆ᵢⱼ| ≤ τ̂·√(HᵢᵢHⱼⱼ) for the exact Hessian H⋆, to which the rounding
   of the inner products adds about √n·`cancellation`·ε; `Inf` when no bound
-  was certified; `NaN` for `:energy`. A bound with `:converged` and
+  was certified; `NaN` for `:energy` and `:solve`. A bound with `:converged` and
   `:maxIterations`; with `:stagnated`, an estimate of the accuracy reached
   (within a factor of three of the errors measured, developer notes §10).
 - `bounds`: the vector β on the multipliers' layout (zero for inactive ones):
   |H⋆ᵢⱼ − Hᵢⱼ| ≤ √(βᵢβⱼ), so |H⋆ᵢᵢ − Hᵢᵢ| ≤ βᵢ, in the same sense as
   `errorBound`; H is below H⋆ on the diagonal in exact arithmetic. Empty
-  for `:energy`.
+  for `:energy` and `:solve`.
 - `eigenvalueBound`: the lower bound μ on the smallest eigenvalue of the
   preconditioned A_λ that the bounds rest on, certified by an inertia count;
-  0 when none was (the bounds are then `Inf`); `NaN` for `:energy`.
-- `iterations`: the conjugate gradients' iterations; 0 for `:energy`.
+  0 when none was (the bounds are then `Inf`); `NaN` for `:energy` and
+  `:solve`.
+- `iterations`: the conjugate gradients' iterations, or for `:solve` the
+  solve's (`SolveResult`'s `iterations`); 0 for `:energy`.
 
 No certificate depends on the Hessian: it chooses the next multipliers, and
 the dual's certificates are recomputed wherever the step lands.
