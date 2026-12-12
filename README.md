@@ -145,7 +145,7 @@ QUADRATICS_CUDA=true julia --project=path/to/that/environment \
   quadratic's constructors, its evaluations and the operator A; its variable
   splits into blocks (`blocks.jl`), smaller quadratics are placed into larger
   ones by weighted sums (`placement.jl`), and `pointwise.jl` factors the
-  pointwise part D + Ξ at the shifts the solvers need. `solve.jl` holds the
+  pointwise part D + Ξ at the shifts the solvers need. `solve/` holds the
   solves and definiteness checks, direct and iterative, `blockPlan.jl` the
   chunks of blocks the direct methods split their work into,
   `splitCertificate.jl` the split certificate of λ_min, `certificate.jl` the

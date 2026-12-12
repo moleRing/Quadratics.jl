@@ -110,10 +110,10 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
                                 scales.normA, negativeCount, status)
 end
 
-# What _directSolve! reads of a chunked setup (src/solve.jl, `_setupNormA`
-# and the others): the whole quadratic's ‖A‖, and from the chunks the
-# largest backward error, the summed rank and the promoted element type; and
-# the solve, chunk by chunk on the chunk's rows, in tasks.
+# What _directSolve! reads of a chunked setup (src/solve/direct.jl,
+# `_setupNormA` and the others): the whole quadratic's ‖A‖, and from the
+# chunks the largest backward error, the summed rank and the promoted element
+# type; and the solve, chunk by chunk on the chunk's rows, in tasks.
 _setupNormA(setup::_ChunkedSetup)::Real = setup.normA
 _setupFactorizationError(setup::_ChunkedSetup)::Float64 =
     maximum(_setupFactorizationError, setup.setups; init = 0.0)

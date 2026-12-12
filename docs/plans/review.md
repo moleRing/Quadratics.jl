@@ -69,9 +69,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 
 ## Structure (pure refactors unless said)
 
-- **Split `src/solve.jl`** (4006 lines) into `src/solve/`: the methods and
-  results, the interface, the compression, the bordered systems, the direct
-  methods, the iterative methods and the Hessian's solves; moves only.
 - **Merge `_cgSolve!` into `_quadratureSolve!`**, the case without a node.
 - **One `_explicitLinear!`** for `homogeneousMatrix` and
   `_stationaryRightHandSide!`, which repeat `_explicitConstant` and

@@ -1,0 +1,341 @@
+# The bordered systems of the direct methods (developer notes §6): the
+# products with the compressed factor, the small set, the system B(σ),
+# its equilibration, its inertia and its solves.
+
+# =============================================================================
+# The direct methods: the bordered system and its inertia
+# =============================================================================
+
+# The stacked U₊ times a block of host coefficients (p × m), into `out`
+# (n × m).
+function _factorTimes!(out::AbstractMatrix, compressed::_Compressed,
+                       coefficients::AbstractMatrix)::AbstractMatrix
+    (; layout, groups, d) = compressed
+    if length(groups) == 1 && size(only(groups).U, 1) == length(d)
+        return multiply!(out, only(groups).U, _onDeviceOf(out, coefficients))
+    end
+    fill!(out, 0)
+    for group in groups
+        _addFactorProduct!(out, layout, group,
+                           _onDeviceOf(out, coefficients[group.columns, :]),
+                           true)
+    end
+    return out
+end
+
+# The diagonal of U₊ΛU₊ᴴ, on the device.
+function _factorDiagonal(compressed::_Compressed)::AbstractVector
+    (; layout, groups, d, Λ) = compressed
+    diagonalOf(group)::AbstractVector =
+        vec(sum(abs2.(group.U) .* transpose(view(Λ, group.columns));
+                dims = 2))
+    if length(groups) == 1 && size(only(groups).U, 1) == length(d)
+        return vec(sum(abs2.(only(groups).U) .* transpose(Λ); dims = 2))
+    end
+    out = _zerosLike(d, eltype(d), length(d))
+    for group in groups
+        part = diagonalOf(group)
+        for (rowsU, rows) in _sharedRuns(layout, group.support,
+                                         _allBlocks(layout))
+            view(out, rows) .+= view(part, rowsU)
+        end
+    end
+    return out
+end
+
+# The rows S (global indices, on the host) of the stacked U₊, |S| × p on the
+# host.
+function _factorRows(compressed::_Compressed, S)::Matrix
+    (; layout, groups, d) = compressed
+    if length(groups) == 1 && size(only(groups).U, 1) == length(d)
+        return Array(only(groups).U[S, :])
+    end
+    Shost = Array(S)
+    rows = zeros(eltype(compressed.prototype), length(Shost),
+                 length(compressed.Λhost))
+    for group in groups
+        positions, local₀ = _localRows(layout, group.support, Shost)
+        isempty(positions) && continue
+        rows[positions, group.columns] .= Array(group.U[local₀, :])
+    end
+    return rows
+end
+
+# For global indices on the host: the positions of those that lie in the
+# support's blocks, and their rows in the support's stacking.
+function _localRows(layout::BlockLayout, support,
+                    indices)::Tuple{Vector{Int}, Vector{Int}}
+    start, _ = _stackingStarts(layout.sizes, support)
+    positions, local₀ = Int[], Int[]
+    for (position, i) in enumerate(indices)
+        k = searchsortedlast(layout.offsets, i - 1)
+        haskey(start, k) || continue
+        push!(positions, position)
+        push!(local₀, start[k] + i - layout.offsets[k])
+    end
+    return positions, local₀
+end
+
+# U₊ᴴ diag(w) U₊ over the stacked groups, on the host (p × p), from the
+# scratch blocks work_h = w .* U_h, over the compression's pairs of groups
+# that may share a block; the blocks of the others are zero.
+function _weightedGram(compressed::_Compressed, work)::Matrix
+    (; layout, groups, d) = compressed
+    if length(groups) == 1 && size(only(groups).U, 1) == length(d)
+        return Array(multiply(only(groups).U', only(work)))
+    end
+    p = length(compressed.Λhost)
+    G = zeros(eltype(compressed.prototype), p, p)
+    for (g, h) in compressed.pairs
+        runs = _sharedRuns(layout, groups[g].support, groups[h].support)
+        isempty(runs) && continue
+        block = fill!(similar(work[h], size(groups[g].U, 2), size(work[h], 2)),
+                      0)
+        for (rowsG, rowsH) in runs
+            multiply!(block, view(groups[g].U, rowsG, :)',
+                      view(work[h], rowsH, :), true, true)
+        end
+        blockHost = Array(block)
+        G[groups[g].columns, groups[h].columns] .= blockHost
+        g == h || (G[groups[h].columns, groups[g].columns] .= blockHost')
+    end
+    return G
+end
+
+function _partition(compressed::_Compressed{RealT}, center::Real,
+                    threshold::Real)::_Partition where {RealT}
+    (; d) = compressed
+    small = abs.(d .- RealT(center)) .<= threshold
+    S = findall(small)
+    isempty(S) && return _Partition(small, S,
+                                    zeros(eltype(compressed.prototype), 0,
+                                          length(compressed.Λhost)),
+                                    RealT[])
+    return _Partition(small, S, _factorRows(compressed, S), Array(d[S]))
+end
+
+# The bordered system B of A − σI. The coordinates of S stay in the system;
+# those of S̄ are eliminated through the diagonal. With η = Λζ, stationarity
+# (D − σ)x + Uη = rhs and ζ = Uᴴx + β become
+#
+#     [ D_S − σ   U_S ] [ x_S ]   [ rhs_S                         ]
+#     [ U_Sᴴ      −G  ] [ η   ] = [ −(U_S̄ᴴ(D_S̄ − σ)⁻¹rhs_S̄ + β) ]
+#
+# with G = Λ⁻¹ + U_S̄ᴴ(D_S̄ − σ)⁻¹U_S̄, and x_S̄ = (D_S̄ − σ)⁻¹(rhs_S̄ − U_S̄ η).
+# U is the stacked U₊ of the factor groups; its weighted Gram matrix is
+# formed from the pairs of groups whose supports share blocks. B is the Schur
+# complement onto (S, core) of H = [D − σ, U; Uᴴ, −Λ⁻¹], whose other Schur
+# complement is A − σI, so by Haynsworth's inertia additivity
+# (supportingMaterial.tex)
+#
+#     #{eigenvalues of A below σ} = #{i ∈ S̄: dᵢ < σ} + i₋(B) − i₊(Λ),
+#
+# and A − σI is singular exactly when B is. No division by a small dᵢ − σ
+# ever happens. B is equilibrated by a congruence with a diagonal of powers of
+# two (`_equilibration`), which introduces no rounding and changes neither
+# the solution (rescaled back) nor the inertia.
+_borderedSystem(compressed::_Compressed, σ::Real, threshold::Real,
+                workspace::Workspace = Workspace();
+                forSolving::Bool = true)::_BorderedSystem =
+    _borderedSystem(compressed, σ, _partition(compressed, σ, threshold),
+                    workspace; forSolving)
+
+function _borderedSystem(compressed::_Compressed{RealT}, σ::Real,
+                         part::_Partition, workspace::Workspace = Workspace();
+                         forSolving::Bool = true
+                         )::_BorderedSystem where {RealT}
+    (; layout, d, groups, Λhost) = compressed
+    T = eltype(compressed.prototype)
+    σ = RealT(σ)
+    inverseDiagonal = forSolving ?
+                      _scratch(workspace, :inverseDiagonal, d, RealT,
+                               length(d)) : nothing
+    forSolving && (inverseDiagonal .= ifelse.(part.small, zero(RealT),
+                                              inv.(d .- σ)))
+    # #{i ∈ S̄: dᵢ < σ}, as the count over all i less the count over S.
+    negativeRest = count(<(σ), d) - count(<(σ), part.dS)
+    m, p = length(part.S), length(Λhost)
+    B = zeros(T, m + p, m + p)
+    for i in 1:m
+        B[i, i] = part.dS[i] - σ
+    end
+    if p > 0
+        B[1:m, m+1:m+p] .= part.US
+        B[m+1:m+p, 1:m] .= part.US'
+        # U_S̄ᴴ(D_S̄ − σ)⁻¹U_S̄ through the scratch blocks (D_S̄ − σ)⁻¹U_S̄.
+        work = [_scratch(workspace, (:weightedGroup, g), group.U,
+                         eltype(group.U), size(group.U)...)
+                for (g, group) in enumerate(groups)]
+        for (group, scratch) in zip(groups, work)
+            if forSolving
+                scratch .= _supportRows(inverseDiagonal, layout,
+                                        group.support) .* group.U
+            else
+                scratch .= ifelse.(_supportRows(part.small, layout,
+                                                group.support),
+                                   zero(T),
+                                   group.U ./ (_supportRows(d, layout,
+                                                            group.support)
+                                               .- σ))
+            end
+        end
+        weightedGram = _weightedGram(compressed, work)
+        core = view(B, m+1:m+p, m+1:m+p)
+        core .= .-(weightedGram .+ weightedGram') ./ 2
+        for i in 1:p
+            core[i, i] -= inv(Λhost[i])
+        end
+    end
+    equilibration = _equilibration(B, m)
+    B .= equilibration .* B .* transpose(equilibration)
+    return _BorderedSystem(inverseDiagonal, part.S, B, equilibration,
+                           negativeRest, _noFactorization())
+end
+
+# The powers of two that equilibrate a bordered matrix B = [D_S − σ, U_S;
+# U_Sᴴ, −G] by a congruence, m the size of S. Each row of the core (the last
+# p) is scaled by the largest entry of its row of G, 1/√(maxⱼ |Gᵢⱼ|), so that
+# the core has entries of order one whatever the size of U_S; then each row
+# of S by its largest entry against the scaled core, its own diagonal or its
+# row of U_S. The core's scale is its own on purpose: a row scaled by the
+# largest entry of its whole row leaves a core that is small beside U_S as
+# small as it was, and the elimination then loses it to U_S's rounding,
+# although with more columns than S has coordinates that core is all that
+# makes B nonsingular (developer notes §6). Without S the two scalings are
+# the same.
+function _equilibration(B::AbstractMatrix{T},
+                        m::Integer)::Vector{real(T)} where {T}
+    RealT = real(T)
+    n = size(B, 1)
+    scaling = ones(RealT, n)
+    core = m+1:n
+    # The largest entry of each row, swept down the columns: a maximum is
+    # exact in any order, and a row of a column-major B is a strided walk. A
+    # core row that is zero within the core takes its whole row's.
+    rowMaxima(columns)::Vector{RealT} =
+        isempty(columns) || isempty(core) ? zeros(RealT, length(core)) :
+        vec(maximum(abs, view(B, core, columns); dims = 2))
+    coreMaxima, borderMaxima = rowMaxima(core), rowMaxima(1:m)
+    for (k, i) in enumerate(core)
+        largest = coreMaxima[k] > 0 ? coreMaxima[k] : borderMaxima[k]
+        if largest > 0 && isfinite(largest)
+            scaling[i] = RealT(2)^(-fld(exponent(largest), 2))
+        end
+    end
+    for i in 1:m
+        largest = sqrt(abs(B[i, i]))
+        for j in core
+            largest = max(largest, abs(B[i, j]) * scaling[j])
+        end
+        if largest > 0 && isfinite(largest)
+            scaling[i] = RealT(2)^(-exponent(largest))
+        end
+    end
+    return scaling
+end
+
+# The number of eigenvalues of A below the shift of `system`, with i₋(B) from
+# a Bunch–Kaufman factorization of B (Sylvester's law of inertia).
+function _inertiaCount(compressed::_Compressed,
+                       system::_BorderedSystem)::Int
+    negativeB = isempty(system.B) ? 0 : _negativeInertia(system.B)
+    return system.negativeRest + negativeB - count(>(0), compressed.Λhost)
+end
+
+# i₋(B) of a bordered matrix, which must be finite: factoring a matrix with
+# an entry that is not finite gives pivots that are not numbers, each backend
+# its own, and counting the negative ones would count nothing. Finite parts
+# get here only where their scales overflow in B (a square, or the
+# reciprocal of a subnormal).
+function _negativeInertia(B::AbstractMatrix)::Int
+    all(isfinite, B) || throw(ArgumentError(
+        "the bordered system of A − σ has entries that are not finite: the " *
+        "scales of A's parts overflow in it, so no count can be trusted; " *
+        "rescale the quadratic"))
+    return hermitianInertia(B)[2]
+end
+
+_inertiaCount(compressed::_Compressed, σ::Real, threshold::Real,
+              workspace::Workspace = Workspace())::Int =
+    _inertiaCount(compressed, _borderedSystem(compressed, σ, threshold,
+                                              workspace; forSolving = false))
+
+# Solve (A − σI) X = rhs (offsets = false), or the stationarity system with
+# the groups' offsets β (offsets = true, solve(q)), through the bordered
+# system of the shift, into X (which must not alias rhs; element type that of
+# rhs and the factored part promoted), with the factored correction formed in
+# workspace storage. Throws SingularException when the small system is
+# singular.
+function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
+                         system::_BorderedSystem, rhs::AbstractMatrix,
+                         offsets::Bool, workspace::Workspace)::AbstractMatrix
+    (; layout, groups, Λhost) = compressed
+    (; inverseDiagonal, S, B) = system
+    m, p = length(S), length(Λhost)
+    rhs = _lessRemainder(rhs, compressed, offsets, workspace)
+    X .= inverseDiagonal .* rhs              # (D_S̄ − σ)⁻¹ rhs_S̄, zero on S
+    m + p == 0 && return X
+    smallRhs = zeros(promote_type(eltype(rhs), eltype(B)), m + p, size(rhs, 2))
+    m > 0 && (smallRhs[1:m, :] .= Array(rhs[S, :]))
+    for group in groups
+        top = _measure(layout, group, X)
+        offsets && (top .+= group.β)
+        smallRhs[m .+ group.columns, :] .= .-Array(top)
+    end
+    solution = _smallSolve(system, smallRhs)
+    if p > 0
+        correction = _scratch(workspace, :factorTimes, X,
+                              promote_type(eltype(compressed.prototype),
+                                           eltype(solution)), size(X)...)
+        X .= X .- inverseDiagonal .*
+                  _factorTimes!(correction, compressed, solution[m+1:m+p, :])
+    end
+    m > 0 && (view(X, S, :) .+= _onDeviceOf(rhs, solution[1:m, :]))
+    return X
+end
+
+# B⁻¹·rhs for the small matrix B of a bordered or coupled system, through
+# its equilibration. The first call factors B and the system keeps the
+# factorization, so that a system is factored once however many right-hand
+# sides it solves: the refinement steps of a solve, the fields, and for a
+# Lagrangian's slot the Hessian's columns and products (developer notes §6).
+# A right-hand side of another element type than B's is solved as before,
+# with `solveLU`'s promotion of both. Throws SingularException when B is
+# singular.
+function _smallSolve(system::Union{_BorderedSystem, _CoupledSystem},
+                     rhs::AbstractMatrix)::Matrix
+    (; B, equilibration, factorization) = system
+    scaled = equilibration .* rhs
+    eltype(scaled) === eltype(B) ||
+        return equilibration .* solveLU(B, scaled)
+    F = factorization[]
+    F === nothing && (F = factorization[] = factorLU(B))
+    return equilibration .* solveLU(F, scaled)
+end
+
+# The place of a system's factorization before its first solve.
+_noFactorization()::Base.RefValue{Union{Nothing, LUFactorization}} =
+    Ref{Union{Nothing, LUFactorization}}(nothing)
+
+# The right-hand side of the stationarity system (`offsets`): rhs less the
+# linear part of the columns the compression removed (`_reduceGroup`), in
+# workspace storage; rhs itself otherwise.
+function _lessRemainder(rhs::AbstractMatrix, compressed::_Compressed,
+                        offsets::Bool, workspace::Workspace)::AbstractMatrix
+    (offsets && compressed.remainder !== nothing) || return rhs
+    out = _scratch(workspace, :lessRemainder, rhs,
+                   promote_type(eltype(rhs), eltype(compressed.remainder)),
+                   size(rhs)...)
+    out .= rhs .- compressed.remainder
+    return out
+end
+
+# T⁻ᴴX, TX and TᴴX of the factor basis of P − σ = T D_T Tᴴ, into new
+# arrays, for the Lanczos congruence and `_diagonalEigen` (the solves map
+# through `_transform!` into workspace storage).
+_applyTInverseAdjoint(factor::_PointwiseFactor, q, Z)::AbstractVecOrMat =
+    _transform(factor, q.pointwise, Z, :inverseAdjoint)
+_applyT(factor::_PointwiseFactor, q, Z)::AbstractVecOrMat =
+    _transform(factor, q.pointwise, Z, :multiply)
+_applyTAdjoint(factor::_PointwiseFactor, q, X)::AbstractVecOrMat =
+    _transform(factor, q.pointwise, X, :adjoint)

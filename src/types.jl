@@ -12,7 +12,7 @@
 #   5. Quadratics                  src/quadratic.jl
 #   6. Placement                   src/placement.jl
 #   7. The pointwise part          src/pointwise.jl
-#   8. Solve and definiteCheck     src/solve.jl, src/rules/coupled.jl,
+#   8. Solve and definiteCheck     src/solve/, src/rules/coupled.jl,
 #                                  src/rules/iterative.jl, src/rules/davidson.jl
 #   9. Constraint families         src/qcqp/families.jl
 #  10. The barrier model           src/qcqp/barrierModel.jl
@@ -943,7 +943,7 @@ struct BlockPlan
 end
 
 # =============================================================================
-# 9. Solve and definiteCheck (src/solve.jl, src/rules/)
+# 9. Solve and definiteCheck (src/solve/, src/rules/)
 # =============================================================================
 
 """
@@ -955,7 +955,7 @@ How [`solve`](@ref) applies A⁻¹: [`DirectSolve`](@ref) or
 abstract type SolveMethod end
 
 # The options of the direct solve. Constructor, defaults and documentation:
-# src/solve.jl.
+# src/solve/methods.jl.
 struct DirectSolve <: SolveMethod
     smallDiagonal::Float64
     coreTolerance::Float64
@@ -986,7 +986,7 @@ struct DirectSolve <: SolveMethod
 end
 
 # The options of conjugate gradients. Constructor, defaults and
-# documentation: src/solve.jl.
+# documentation: src/solve/methods.jl.
 struct ConjugateGradient <: SolveMethod
     tolerance::Float64
     maxIterations::Int
@@ -1062,7 +1062,7 @@ counts alone, with [`InertiaCount`](@ref), which gives no eigenpair.
 abstract type EigenMethod end
 
 # The options of the direct eigenvalue method. Constructor, defaults and
-# documentation: src/solve.jl.
+# documentation: src/solve/methods.jl.
 struct DirectEigen <: EigenMethod
     tolerance::Float64
     maxBisections::Int
@@ -1082,7 +1082,7 @@ struct DirectEigen <: EigenMethod
 end
 
 # The options of preconditioned Lanczos. Constructor, defaults and
-# documentation: src/solve.jl.
+# documentation: src/solve/methods.jl.
 struct PreconditionedLanczos <: EigenMethod
     blockSize::Int
     tolerance::Float64
@@ -1314,7 +1314,7 @@ mutable struct _ShiftInvertCost
 end
 
 # The options of the definite check by inertia counts alone. Constructor,
-# defaults and documentation: src/solve.jl.
+# defaults and documentation: src/solve/methods.jl.
 struct InertiaCount <: EigenMethod
     singularTolerance::Float64
     smallDiagonal::Float64
@@ -1394,7 +1394,7 @@ end
 # Internal: the direct methods' compressed structure and bordered systems.
 
 # A factor group with its core compressed to an invertible diagonal,
-# U ← UQ₊ and β ← Q₊ᴴβ (the compression, src/solve.jl).
+# U ← UQ₊ and β ← Q₊ᴴβ (the compression, src/solve/compression.jl).
 struct _CompressedGroup{TU, TB}
     support::Vector{Int}
     U::TU                    # the rows of the support × p_g
@@ -1435,7 +1435,7 @@ struct _Partition{TM, TS, T, RealT}
 end
 
 # The bordered system of A − σI: the coordinates of S stay in the system and
-# those of S̄ are eliminated through the diagonal (src/solve.jl).
+# those of S̄ are eliminated through the diagonal (src/solve/bordered.jl).
 struct _BorderedSystem{TI, TS, TB, RealT}
     # 1/(dᵢ − σ) on S̄, 0 on S (nothing when only counting); workspace
     # storage, valid until the next system for solving is built.
@@ -1450,7 +1450,7 @@ struct _BorderedSystem{TI, TS, TB, RealT}
 end
 
 # The shifted systems A − σ of one call of a direct method, with what does not
-# depend on the shift computed once (src/solve.jl).
+# depend on the shift computed once (src/solve/direct.jl).
 struct _ShiftedSystems{Q, M, P, G, F, RealT, RS}
     q::Q
     method::M
@@ -1551,11 +1551,11 @@ struct _KrylovRuleSolve{R, P, M, RealT}
     products::Base.RefValue{Int}
 end
 
-# What every right-hand side of a direct solve shares, at σ = 0 (src/solve.jl):
-# the shifted systems, the factorization of the pointwise part (nothing without
-# couplings) and the compression in its factor basis, the partition into S and
-# S̄ and the bordered system, with the count of negative eigenvalues and the
-# status from the counts. A Lagrangian's evaluation slot keeps the setup of its
+# What every right-hand side of a direct solve shares, at σ = 0
+# (src/solve/direct.jl): the shifted systems, the factorization of the
+# pointwise part (nothing without couplings) and the compression in its factor
+# basis, the partition into S and S̄ and the bordered system, with the count of
+# negative eigenvalues and the status from the counts. A Lagrangian's evaluation slot keeps the setup of its
 # last solve for its Hessian and its definite checks (src/qcqp/evalSlots.jl).
 struct _DirectSetup{SS<:_ShiftedSystems, F, C<:_Compressed, P<:_Partition,
                     B}
@@ -1586,7 +1586,7 @@ end
 # Internal: preconditioned Lanczos.
 
 # The congruence F of one Lanczos run at the shift σ: x = F x̃ and
-# N = Fᴴ(A − σ)F (src/solve.jl).
+# N = Fᴴ(A − σ)F (src/solve/iterative.jl).
 struct _Congruence{Q, F, S, RealT}
     q::Q
     factor::F                    # the factorization of P − σ, or nothing

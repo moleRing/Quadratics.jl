@@ -1,0 +1,378 @@
+# Solving with A and checking its definiteness (developer notes §6 for the
+# direct methods, §7 for the iterative ones). The types are in src/types.jl.
+#
+# For a quadratic q(x) = c + 2 Re(bᴴx) − xᴴAx with A = D + Ξ + UCUᴴ:
+#
+#   solve(q)           the stationary point x⊛ = A⁻¹(b − UCβ), the maximizer
+#                      of q when A ≻ 0;
+#   solve(q, W)        A⁻¹W, the fields yₖ = A⁻¹wₖ of the wall sources wₖ;
+#   definiteCheck(q)   the minimum eigenvalue of A and its eigenvector (q is
+#                      concave exactly when A ⪰ 0; the eigenvector is the
+#                      wall direction, the candidate wall source).
+#
+# Each has direct methods, which use the structure of A and are the ground
+# truth, and iterative methods, which touch A only through `applyA!` and so
+# carry over to rule parts. Methods and their tolerances are explicit
+# arguments, and every result carries its certificates. Throughout, ‖A‖
+# means `normBound(q)`.
+#
+# With couplings, the direct methods work in the factor basis of the
+# pointwise part P = D + Ξ: for each shift σ they need, they factor
+# P − σ = T D_T Tᴴ (src/pointwise.jl), and in z = Tᴴx the quadratic is again
+# diagonal plus factored, with D_T for D − σ and T⁻¹E_gU_g for U_g on the
+# closure of supp(g), so everything below applies to it unchanged. Results
+# map back by x = T⁻ᴴz, and the certificates are computed on the raw q in x.
+# The iterative methods stay in x and use the factorization only in their
+# preconditioners.
+#
+# Everything of size n stays on the device and is handled with broadcasts,
+# reductions, gathers and products. What goes to the host is small: the r × r
+# cores, the bordered systems of order |S| + r, the projected matrices of
+# Rayleigh–Ritz, and one scalar per column.
+
+# This file holds the entry points and the checks they share; the
+# methods' options are in methods.jl, the direct methods in direct.jl,
+# compression.jl and bordered.jl, the iterative ones in iterative.jl, the
+# Hessian's solves in hessian.jl and the helpers they share in helpers.jl.
+
+# =============================================================================
+# Entry points
+# =============================================================================
+
+"""
+    solve(q; method = DirectSolve(eltype(q)), workspace = Workspace(),
+          deflation = nothing, plan = nothing)
+    solve(q, W; method, workspace, deflation, plan)
+
+`solve(q)` is the stationary point x⊛ = A⁻¹(b − UCβ) of q, its maximizer when
+A ≻ 0; `solve(q, W)` is A⁻¹W, the fields yₖ = A⁻¹wₖ of the wall sources wₖ,
+the columns of `W` (a vector or a matrix). Returns a [`SolveResult`](@ref),
+the solution with its certificates; `q` is not modified. See
+[`DirectSolve`](@ref) and [`ConjugateGradient`](@ref); pass a
+[`Workspace`](@ref) to reuse storage across calls. The solution lives on the
+quadratic's device, and a `W` elsewhere is copied there, with a warning.
+`solve` is [`solve!`](@ref) into new arrays.
+
+`deflation`, a vector or an n × k matrix, names directions for
+[`ConjugateGradient`](@ref) to deflate besides its stiff columns: the
+near-null space of A, such as the fields of the wall sources at a nearby
+point (developer notes §7). It changes how fast the iteration converges, not
+what it converges to, except that a direction of negative curvature among
+them ends the solve as the iteration's own would; the direct methods ignore
+it. One elsewhere than the quadratic is copied there, with a warning.
+
+`plan`, a [`BlockPlan`](@ref) of q's structure ([`blockPlan`](@ref)), says
+how the direct methods split q's blocks into chunks; a call without one
+makes one. The iterative methods ignore it.
+"""
+function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
+               workspace::Workspace = Workspace(),
+               deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+               plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+    _checkRules(q, "solve")
+    deflation = _checkDeflation(q, deflation, "solve")
+    return _solve!(method, q, similar(_prototype(q), eltype(q), q.n),
+                   nothing, workspace; deflation, plan)
+end
+
+function solve(q::Quadratic, W::AbstractVecOrMat;
+               method::SolveMethod = DirectSolve(eltype(q)),
+               workspace::Workspace = Workspace(),
+               deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+               plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+    _checkRules(q, "solve")
+    size(W, 1) == q.n || throw(DimensionMismatch(
+        "W has $(size(W, 1)) rows; expected n = $(q.n)"))
+    W = _matchDevice(_deviceArray(q), W, "solve", "W")
+    deflation = _checkDeflation(q, deflation, "solve")
+    return _solve!(method, q,
+                   similar(W, promote_type(eltype(q), eltype(W)), size(W)),
+                   W, workspace; deflation, plan)
+end
+
+"""
+    solve!(x, q; method = DirectSolve(eltype(q)), workspace = Workspace(),
+           deflation = nothing, plan = nothing)
+    solve!(Y, q, W; method, workspace, deflation, plan)
+    solve!(x, Y, q, W; method, workspace, deflation, plan)
+
+[`solve`](@ref) into the caller's arrays: `solve!(x, q)` writes x⊛ into the
+vector `x` and `solve!(Y, q, W)` writes A⁻¹W into `Y`, of the shape of `W`,
+each returning its [`SolveResult`](@ref); `solve!(x, Y, q, W)` does both from
+one setup and returns the pair `(stationary, fields)`. The `x` of every
+result is the caller's array, and the results are bit for bit those of
+`solve(q)` and `solve(q, W)`.
+
+The combined call builds once what both solves need: for the direct solve,
+the compression, the factorization of the pointwise part, the partition, the
+bordered system and the counts (so the two results share `negativeCount`,
+the status and `factorizationError`), each right-hand side keeping its own
+refinement; for conjugate gradients, the preconditioner and its
+factorization, the two solves running one after the other.
+
+The arrays must have the solution's element type, `eltype(q)` for x⊛ and
+`promote_type(eltype(q), eltype(W))` for the fields, and share no memory
+with each other, with `W`, or with the linear part or the diagonal of `q`.
+They should live on the quadratic's device: an array elsewhere receives a
+copy of the solution, formed there, with a warning.
+"""
+function solve!(x::AbstractVector, q::Quadratic;
+                method::SolveMethod = DirectSolve(eltype(q)),
+                workspace::Workspace = Workspace(),
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+    _checkRules(q, "solve!")
+    _checkSolution(q, x, nothing, "x")
+    _checkUnaliased(q, nothing, x)
+    deflation = _checkDeflation(q, deflation, "solve!")
+    return _intoCallerArrays(q, "solve!", x) do X
+        _solve!(method, q, X, nothing, workspace; deflation, plan)
+    end
+end
+
+function solve!(Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat;
+                method::SolveMethod = DirectSolve(eltype(q)),
+                workspace::Workspace = Workspace(),
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+    _checkRules(q, "solve!")
+    _checkSolution(q, Y, W, "Y")
+    _checkUnaliased(q, W, Y)
+    W = _matchDevice(_deviceArray(q), W, "solve!", "W")
+    deflation = _checkDeflation(q, deflation, "solve!")
+    return _intoCallerArrays(q, "solve!", Y) do X
+        _solve!(method, q, X, W, workspace; deflation, plan)
+    end
+end
+
+function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
+                W::AbstractVecOrMat;
+                method::SolveMethod = DirectSolve(eltype(q)),
+                workspace::Workspace = Workspace(),
+                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
+                plan::Union{Nothing, BlockPlan} = nothing
+                )::Tuple{SolveResult, SolveResult}
+    _checkRules(q, "solve!")
+    _checkSolution(q, x, nothing, "x")
+    _checkSolution(q, Y, W, "Y")
+    _checkUnaliased(q, W, x, Y)
+    W = _matchDevice(_deviceArray(q), W, "solve!", "W")
+    deflation = _checkDeflation(q, deflation, "solve!")
+    return _intoCallerArrays(q, "solve!", x, Y) do X, Z
+        _solveBoth!(method, q, X, Z, W, workspace; deflation, plan)
+    end
+end
+
+"""
+    definiteCheck(q; method = DirectEigen(eltype(q)), warmStart = nothing,
+                  rng = Xoshiro(0), workspace = Workspace(), plan = nothing)
+
+The minimum eigenvalue of A and a unit eigenvector, with the convention that
+a positive definite A has positive eigenvalues (q is concave exactly when
+A ⪰ 0). The eigenvector is the wall direction, the candidate wall source.
+Returns an [`EigenResult`](@ref); see [`DirectEigen`](@ref),
+[`PreconditionedLanczos`](@ref) and [`InertiaCount`](@ref).
+
+`warmStart` is a vector or a block of vectors (e.g. `[x⊛ Y]`) that the
+iterative method starts from, filled up with random vectors from `rng` to the
+block size (a larger block is first reduced by Rayleigh–Ritz); the direct
+method starts inverse iteration from a random vector and ignores it. A
+[`Workspace`](@ref) reuses storage across calls. The eigenvector lives on the
+quadratic's device, and a warm start elsewhere is copied there, with a
+warning. `plan`, a [`BlockPlan`](@ref) of q's structure, says how the
+direct methods ([`DirectEigen`](@ref), [`InertiaCount`](@ref)) split q's
+blocks into chunks; a call without one makes one, and the other methods
+ignore it.
+"""
+function definiteCheck(q::Quadratic;
+                       method::EigenMethod = DirectEigen(eltype(q)),
+                       warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
+                       workspace::Workspace = Workspace(),
+                       plan::Union{Nothing, BlockPlan} = nothing
+                       )::EigenResult
+    return _checkedDefiniteCheck(q, method, warmStart, rng, workspace, nothing;
+                                 plan)
+end
+
+"""
+    definiteCheck!(w, q; method = DirectEigen(eltype(q)), warmStart = nothing,
+                   rng = Xoshiro(0), workspace = Workspace(), plan = nothing)
+
+[`definiteCheck`](@ref) with the unit eigenvector written into the caller's
+vector `w`, of length n and element type `eltype(q)`, and returned as the
+result's `w`; the result is otherwise that of `definiteCheck`, bit for bit.
+`w` may be part of the warm start, which is read first. On another device
+than the quadratic, `w` receives a copy, with a warning.
+"""
+function definiteCheck!(w::AbstractVector, q::Quadratic;
+                        method::EigenMethod = DirectEigen(eltype(q)),
+                        warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
+                        workspace::Workspace = Workspace(),
+                        plan::Union{Nothing, BlockPlan} = nothing
+                        )::EigenResult
+    return _definiteCheckInto!(w, q, method, warmStart, rng, workspace,
+                               nothing; plan)
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# The checks of the methods' options.
+function _checkNonnegative(; fields...)::Nothing
+    for (name, value) in fields
+        value >= 0 || throw(ArgumentError(
+            "$name must be nonnegative; got $value"))
+    end
+end
+
+_checkPreconditioner(kind::Symbol)::Bool = kind in (:none, :diagonal) ||
+    throw(ArgumentError(
+        "preconditioner must be :none or :diagonal; got :$kind"))
+
+# The checks of an output of solve!: the solution's shape (x⊛ for
+# W = nothing: a vector of length n; otherwise the shape of W) and element
+# type.
+function _checkSolution(q::Quadratic, X::AbstractVecOrMat, W,
+                        name::String)::Nothing
+    shape = W === nothing ? (q.n,) : size(W)
+    W === nothing || size(W, 1) == q.n || throw(DimensionMismatch(
+        "W has $(size(W, 1)) rows; expected n = $(q.n)"))
+    size(X) == shape || throw(DimensionMismatch(
+        "$name has size $(size(X)); the solution has size $shape"))
+    T = W === nothing ? eltype(q) : promote_type(eltype(q), eltype(W))
+    eltype(X) == T || throw(ArgumentError(
+        "$name has element type $(eltype(X)); the solution has $T"))
+    return nothing
+end
+
+# A deflation space for solve and solve! (`deflation`): nothing, or n rows,
+# on the quadratic's device (copied there, with a warning, from elsewhere),
+# as an n × k matrix.
+function _checkDeflation(q::Quadratic, deflation, operation::String
+                         )::Union{Nothing, AbstractMatrix}
+    deflation === nothing && return nothing
+    size(deflation, 1) == q.n || throw(DimensionMismatch(
+        "deflation has $(size(deflation, 1)) rows; expected n = $(q.n)"))
+    deflation = _matchDevice(_deviceArray(q), deflation, operation,
+                             "deflation")
+    return deflation isa AbstractVector ? reshape(deflation, :, 1) :
+                                          deflation
+end
+
+# The outputs of solve! must not share memory with each other, with the wall
+# sources W, or with the parts of q that the solve reads as right-hand sides.
+function _checkUnaliased(q::Quadratic, W, outputs::AbstractArray...)::Nothing
+    read = Any[W, q.b, q.D === nothing ? nothing : q.D.diag]
+    foreach(part -> push!(read, part.d, part.o), something(q.offsets, ()))
+    for (i, X) in enumerate(outputs)
+        any(other -> other !== nothing && Base.mightalias(X, other), read) &&
+            throw(ArgumentError(
+                "an output of solve! shares memory with W or with the " *
+                "quadratic"))
+        any(j -> Base.mightalias(X, outputs[j]), 1:i-1) && throw(ArgumentError(
+            "the outputs of solve! share memory"))
+    end
+    return nothing
+end
+
+# Run `solveInto` (outputs → results) on the quadratic's device: into the
+# caller's arrays when they live there, and otherwise into arrays there,
+# copied into the caller's afterwards (with a warning), the results then
+# naming the caller's arrays.
+function _intoCallerArrays(solveInto, q::Quadratic, operation::String,
+                           outputs::AbstractArray...
+                           )::Union{SolveResult, Tuple}
+    like = _deviceArray(q)
+    (like === nothing || all(X -> _sameDevice(like, X), outputs)) &&
+        return solveInto(outputs...)
+    elsewhere = first(X for X in outputs if !_sameDevice(like, X))
+    _warnDeviceCopy(
+        operation,
+        "an output is on $(_deviceName(elsewhere)) but the quadratic is on " *
+        "$(_deviceName(like)), so the solution is formed there and copied")
+    inner = map(X -> _sameDevice(like, X) ? X : _similarOnDeviceOf(like, X),
+                outputs)
+    results = solveInto(inner...)
+    for (X, Xinner) in zip(outputs, inner)
+        X === Xinner || copyto!(X, _copyToDeviceOf(X, Xinner))
+    end
+    return results isa SolveResult ? _withSolution(results, only(outputs)) :
+           Tuple(_withSolution(result, X)
+                 for (result, X) in zip(results, outputs))
+end
+
+# definiteCheck and definiteCheck!, with their checks, for a direct method on
+# `systems` from an earlier direct call at the same quadratic when given
+# (`_ShiftedSystems(systems, method, workspace)`; built here when nothing).
+function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
+                               rng::AbstractRNG, workspace::Workspace,
+                               systems;
+                               plan::Union{Nothing, BlockPlan} = nothing
+                               )::EigenResult
+    _checkRules(q, "definiteCheck")
+    q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
+    warmStart === nothing || size(warmStart, 1) == q.n ||
+        throw(DimensionMismatch(
+            "the warm start has $(size(warmStart, 1)) rows; expected " *
+            "n = $(q.n)"))
+    warmStart = _matchDevice(_deviceArray(q), warmStart, "definiteCheck",
+                             "warmStart")
+    # The direct methods follow the plan: by chunks, or through the shifted
+    # systems of the whole quadratic.
+    if systems === nothing && method isa Union{DirectEigen, InertiaCount}
+        plan = _planOf(q, plan)
+        _isChunked(plan) &&
+            return _chunkedCheck(method, q, plan, rng, workspace)
+        systems = _ShiftedSystems(q, method, workspace, plan)
+    end
+    systems === nothing &&
+        return _definiteCheck(method, q, warmStart, rng, workspace)
+    return _definiteCheck(method, q, warmStart, rng, workspace, systems)
+end
+
+function _definiteCheckInto!(w::AbstractVector, q::Quadratic,
+                             method::EigenMethod, warmStart, rng::AbstractRNG,
+                             workspace::Workspace, systems;
+                             plan::Union{Nothing, BlockPlan} = nothing
+                             )::EigenResult
+    length(w) == q.n || throw(DimensionMismatch(
+        "w has length $(length(w)); expected n = $(q.n)"))
+    eltype(w) == eltype(q) || throw(ArgumentError(
+        "w has element type $(eltype(w)); the eigenvector has the " *
+        "quadratic's, $(eltype(q))"))
+    result = _checkedDefiniteCheck(q, method, warmStart, rng, workspace,
+                                   systems; plan)
+    result.w === nothing && return result
+    like = _deviceArray(q)
+    like === nothing || _sameDevice(like, w) || _warnDeviceCopy(
+        "definiteCheck!",
+        "w is on $(_deviceName(w)) but the quadratic is on " *
+        "$(_deviceName(like)), so the eigenvector is copied into w")
+    copyto!(w, _sameDevice(w, result.w) ? result.w :
+                                          _copyToDeviceOf(w, result.w))
+    return _withEigenvector(result, w)
+end
+
+# A result with another array holding the same solution (or eigenvector).
+_withSolution(r::SolveResult, X)::SolveResult =
+    SolveResult(X, r.status, r.residual, r.iterations, r.products,
+                r.direction, r.negativeCount, r.factorizationError,
+                r.coreRank)
+_withEigenvector(r::EigenResult, w)::EigenResult =
+    EigenResult(r.λ, w, r.residual, r.status, r.iterations, r.products,
+                r.negativeCount, r.factorizationError, r.coreRank, r.bracket,
+                r.details)
+
+# A result with `iterations` and `products` more counted: the work of the
+# stages or rounds around the solve or check that gave it.
+_withCounts(r::SolveResult, iterations::Integer,
+            products::Integer)::SolveResult =
+    SolveResult(r.x, r.status, r.residual, r.iterations + iterations,
+                r.products + products, r.direction, r.negativeCount,
+                r.factorizationError, r.coreRank)
+_withCounts(r::EigenResult, iterations::Integer,
+            products::Integer)::EigenResult =
+    EigenResult(r.λ, r.w, r.residual, r.status, r.iterations + iterations,
+                r.products + products, r.negativeCount, r.factorizationError,
+                r.coreRank, r.bracket, r.details)

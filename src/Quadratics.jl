@@ -54,7 +54,14 @@ include("rules/reference.jl")       # the reference rules
 include("placement.jl")
 include("pointwise.jl")
 include("blockPlan.jl")            # how the direct methods split blocks
-include("solve.jl")
+include("solve/interface.jl")      # solve and definiteCheck: the entry points,
+include("solve/methods.jl")        # the methods' options,
+include("solve/direct.jl")         # the direct methods,
+include("solve/compression.jl")    # their compression
+include("solve/bordered.jl")       # and bordered systems,
+include("solve/iterative.jl")      # the iterative methods,
+include("solve/hessian.jl")        # the Hessian's solves,
+include("solve/helpers.jl")        # and the helpers they share
 include("splitCertificate.jl")       # the split certificate of λ_min
 include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
@@ -125,7 +132,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                place, PlacedQuadratic, embed
 
 # Solving with A and checking its definiteness, with certificates.
-#   solve(!), definiteCheck(!), the methods, their results src/solve.jl
+#   solve(!), definiteCheck(!), the methods, their results src/solve/
 #   PointwiseFactorization (an option of every method)     src/pointwise.jl
 #   Workspace, workspaceArray (storage reused across calls) src/workspace.jl
 @compat public solve, solve!, definiteCheck, definiteCheck!
