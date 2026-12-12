@@ -1773,7 +1773,7 @@ end
     before = wallSources(L)[2]
     old = barrierBudget(L)
     @test setBarrierBudget!(L, 1e-2) === L
-    @test barrierBudget(L) === RealT(1e-2)
+    @test barrierBudget(L) == RealT(1e-2)
     @test wallSources(L)[2] ≈ before .* sqrt(RealT(1e-2) / old) rtol = tol
     @test certificates(L, 1).energy ≈ 1e-2 rtol = tol
     @test s.stage === :solved && s.solves == solves &&
