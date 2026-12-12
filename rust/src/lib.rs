@@ -37,22 +37,32 @@ macro_rules! bridge {
         /// k × n and dst is m × n.
         #[no_mangle]
         pub unsafe extern "C" fn $matmulName(
-            dst: *mut $T, m: usize, n: usize, dstRowStride: isize, dstColStride: isize,
-            lhs: *const $T, k: usize, lhsRowStride: isize, lhsColStride: isize, conjLhs: bool,
-            rhs: *const $T, rhsRowStride: isize, rhsColStride: isize, conjRhs: bool,
+            dst: *mut $T, m: usize, n: usize,
+            dstRowStride: isize, dstColStride: isize,
+            lhs: *const $T, k: usize,
+            lhsRowStride: isize, lhsColStride: isize, conjLhs: bool,
+            rhs: *const $T, rhsRowStride: isize, rhsColStride: isize,
+            conjRhs: bool,
             alpha: $R, accumulate: bool,
         ) -> i32 {
             guard(|| {
-                let dst = MatMut::<$T>::from_raw_parts_mut(dst, m, n, dstRowStride, dstColStride);
-                let lhs = MatRef::<$T>::from_raw_parts(lhs, m, k, lhsRowStride, lhsColStride);
-                let rhs = MatRef::<$T>::from_raw_parts(rhs, k, n, rhsRowStride, rhsColStride);
+                let dst = MatMut::<$T>::from_raw_parts_mut(
+                    dst, m, n, dstRowStride, dstColStride);
+                let lhs = MatRef::<$T>::from_raw_parts(
+                    lhs, m, k, lhsRowStride, lhsColStride);
+                let rhs = MatRef::<$T>::from_raw_parts(
+                    rhs, k, n, rhsRowStride, rhsColStride);
                 let beta = if accumulate { Accum::Add } else { Accum::Replace };
                 let alpha: $T = ($fromReal)(alpha);
+                let seq = Par::Seq;
                 match (conjLhs, conjRhs) {
-                    (false, false) => matmul(dst, beta, lhs, rhs, alpha, Par::Seq),
-                    (true, false) => matmul(dst, beta, lhs.conjugate(), rhs, alpha, Par::Seq),
-                    (false, true) => matmul(dst, beta, lhs, rhs.conjugate(), alpha, Par::Seq),
-                    (true, true) => matmul(dst, beta, lhs.conjugate(), rhs.conjugate(), alpha, Par::Seq),
+                    (false, false) => matmul(dst, beta, lhs, rhs, alpha, seq),
+                    (true, false) =>
+                        matmul(dst, beta, lhs.conjugate(), rhs, alpha, seq),
+                    (false, true) =>
+                        matmul(dst, beta, lhs, rhs.conjugate(), alpha, seq),
+                    (true, true) => matmul(dst, beta, lhs.conjugate(),
+                                           rhs.conjugate(), alpha, seq),
                 }
                 OK
             })
@@ -69,12 +79,15 @@ macro_rules! bridge {
             perm: *mut usize, permInv: *mut usize,
         ) -> i32 {
             guard(|| {
-                let a = MatMut::<$T>::from_raw_parts_mut(a, n, n, aRowStride, aColStride);
+                let a = MatMut::<$T>::from_raw_parts_mut(
+                    a, n, n, aRowStride, aColStride);
                 let perm = std::slice::from_raw_parts_mut(perm, n);
                 let permInv = std::slice::from_raw_parts_mut(permInv, n);
-                let mut memory = MemBuffer::new(luFactor::lu_in_place_scratch::<usize, $T>(
-                    n, n, Par::Seq, Default::default()));
-                luFactor::lu_in_place(a, perm, permInv, Par::Seq, MemStack::new(&mut memory),
+                let mut memory = MemBuffer::new(
+                    luFactor::lu_in_place_scratch::<usize, $T>(
+                        n, n, Par::Seq, Default::default()));
+                luFactor::lu_in_place(a, perm, permInv, Par::Seq,
+                                      MemStack::new(&mut memory),
                                       Default::default());
                 OK
             })
@@ -89,16 +102,20 @@ macro_rules! bridge {
             rhs: *mut $T, nrhs: usize, rhsRowStride: isize, rhsColStride: isize,
         ) -> i32 {
             guard(|| {
-                let lu = MatRef::<$T>::from_raw_parts(lu, n, n, luRowStride, luColStride);
+                let lu = MatRef::<$T>::from_raw_parts(
+                    lu, n, n, luRowStride, luColStride);
                 let perm = PermRef::<usize>::new_checked(
                     std::slice::from_raw_parts(perm, n),
                     std::slice::from_raw_parts(permInv, n), n);
-                let rhs = MatMut::<$T>::from_raw_parts_mut(rhs, n, nrhs, rhsRowStride, rhsColStride);
+                let rhs = MatMut::<$T>::from_raw_parts_mut(
+                    rhs, n, nrhs, rhsRowStride, rhsColStride);
                 let mut memory = MemBuffer::new(
-                    luSolve::solve_in_place_scratch::<usize, $T>(n, nrhs, Par::Seq));
+                    luSolve::solve_in_place_scratch::<usize, $T>(
+                        n, nrhs, Par::Seq));
                 // Each triangular solve reads its own triangle of `lu`.
-                luSolve::solve_in_place_with_conj(lu, lu, perm, Conj::No, rhs, Par::Seq,
-                                                  MemStack::new(&mut memory));
+                luSolve::solve_in_place_with_conj(
+                    lu, lu, perm, Conj::No, rhs, Par::Seq,
+                    MemStack::new(&mut memory));
                 OK
             })
         }
@@ -110,8 +127,10 @@ macro_rules! bridge {
             rhs: *mut $T, nrhs: usize, rhsRowStride: isize, rhsColStride: isize,
         ) -> i32 {
             guard(|| {
-                let a = MatRef::<$T>::from_raw_parts(a, n, n, aRowStride, aColStride);
-                let rhs = MatMut::<$T>::from_raw_parts_mut(rhs, n, nrhs, rhsRowStride, rhsColStride);
+                let a = MatRef::<$T>::from_raw_parts(
+                    a, n, n, aRowStride, aColStride);
+                let rhs = MatMut::<$T>::from_raw_parts_mut(
+                    rhs, n, nrhs, rhsRowStride, rhsColStride);
                 match a.llt(Side::Lower) {
                     Ok(factor) => {
                         factor.solve_in_place(rhs);
@@ -132,7 +151,8 @@ macro_rules! bridge {
             vectors: *mut $T, vectorsRowStride: isize, vectorsColStride: isize,
         ) -> i32 {
             guard(|| {
-                let a = MatRef::<$T>::from_raw_parts(a, n, n, aRowStride, aColStride);
+                let a = MatRef::<$T>::from_raw_parts(
+                    a, n, n, aRowStride, aColStride);
                 match a.self_adjoint_eigen(Side::Lower) {
                     Ok(evd) => {
                         let s = evd.S().column_vector();
@@ -182,7 +202,8 @@ macro_rules! bridge {
             diag: *mut $R, subdiag: *mut $T,
         ) -> i32 {
             guard(|| {
-                let a = MatRef::<$T>::from_raw_parts(a, n, n, aRowStride, aColStride);
+                let a = MatRef::<$T>::from_raw_parts(
+                    a, n, n, aRowStride, aColStride);
                 let factor = a.lblt(Side::Lower);
                 let d = factor.B_diag().column_vector();
                 let s = factor.B_subdiag().column_vector();
@@ -197,17 +218,21 @@ macro_rules! bridge {
 }
 
 bridge!(f32, f32, |a: f32| a, |x: f32| x,
-        faerMatmulF32, faerLuFactorF32, faerLuFactoredSolveF32, faerCholeskySolveF32,
-        faerHermitianEigenF32, faerHermitianEigenvaluesF32, faerLbltF32);
+        faerMatmulF32, faerLuFactorF32, faerLuFactoredSolveF32,
+        faerCholeskySolveF32, faerHermitianEigenF32,
+        faerHermitianEigenvaluesF32, faerLbltF32);
 bridge!(f64, f64, |a: f64| a, |x: f64| x,
-        faerMatmulF64, faerLuFactorF64, faerLuFactoredSolveF64, faerCholeskySolveF64,
-        faerHermitianEigenF64, faerHermitianEigenvaluesF64, faerLbltF64);
+        faerMatmulF64, faerLuFactorF64, faerLuFactoredSolveF64,
+        faerCholeskySolveF64, faerHermitianEigenF64,
+        faerHermitianEigenvaluesF64, faerLbltF64);
 bridge!(c32, f32, |a: f32| c32::new(a, 0.0), |x: c32| x.re,
-        faerMatmulC32, faerLuFactorC32, faerLuFactoredSolveC32, faerCholeskySolveC32,
-        faerHermitianEigenC32, faerHermitianEigenvaluesC32, faerLbltC32);
+        faerMatmulC32, faerLuFactorC32, faerLuFactoredSolveC32,
+        faerCholeskySolveC32, faerHermitianEigenC32,
+        faerHermitianEigenvaluesC32, faerLbltC32);
 bridge!(c64, f64, |a: f64| c64::new(a, 0.0), |x: c64| x.re,
-        faerMatmulC64, faerLuFactorC64, faerLuFactoredSolveC64, faerCholeskySolveC64,
-        faerHermitianEigenC64, faerHermitianEigenvaluesC64, faerLbltC64);
+        faerMatmulC64, faerLuFactorC64, faerLuFactoredSolveC64,
+        faerCholeskySolveC64, faerHermitianEigenC64,
+        faerHermitianEigenvaluesC64, faerLbltC64);
 
 /// Approximate minimum degree ordering for the pattern of A + Aᵀ, where A is
 /// n × n in compressed sparse column form: 0-based column pointers (n + 1) and
@@ -225,11 +250,13 @@ pub unsafe extern "C" fn faerAmdOrder(
         let colPtr = std::slice::from_raw_parts(colPtr, n + 1);
         let nnz = colPtr[n];
         let rowIdx = std::slice::from_raw_parts(rowIdx, nnz);
-        let pattern = SymbolicSparseColMatRef::new_checked(n, n, colPtr, None, rowIdx);
+        let pattern =
+            SymbolicSparseColMatRef::new_checked(n, n, colPtr, None, rowIdx);
         let perm = std::slice::from_raw_parts_mut(perm, n);
         let permInv = std::slice::from_raw_parts_mut(permInv, n);
         let mut memory = MemBuffer::new(amd::order_scratch::<usize>(n, nnz));
-        match amd::order(perm, permInv, pattern, amd::Control::default(), MemStack::new(&mut memory)) {
+        match amd::order(perm, permInv, pattern, amd::Control::default(),
+                         MemStack::new(&mut memory)) {
             Ok(_) => OK,
             Err(_) => NO_CONVERGENCE,
         }

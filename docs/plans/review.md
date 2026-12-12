@@ -84,7 +84,7 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 
 ## Structure (pure refactors unless said)
 
-- **Split `src/solve.jl`** (2962 lines) into `src/solve/`: the methods and
+- **Split `src/solve.jl`** (4006 lines) into `src/solve/`: the methods and
   results, the interface, the compression, the bordered systems, the direct
   methods, the iterative methods and the Hessian's solves; moves only.
 - **Merge `_cgSolve!` into `_quadratureSolve!`**, the case without a node.
@@ -98,9 +98,8 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   `rules = []` is a `Vector{Any}`.
 - **Rules**: `_productWithoutRules!` repeats `applyA!`'s body (one
   `_applyStored!`); `davidson.jl` writes the package's solve at a shift three
-  times and the Newton resolution twice; `_WithoutFactorization` is a struct
-  outside `types.jl`; some functions lack return types; the wrapper does not
-  forward `ruleWitnesses`.
+  times and the Newton resolution twice; the wrapper does not forward
+  `ruleWitnesses`.
 - **Placement**: the lead rule term found three times, the combine call and
   the constant's sum twice, the `SumPlan` rebuilt positionally twice, and
   `_weightedSum!`'s 40 lines of checks (one `_checkDestination`).
@@ -128,12 +127,10 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   (shared helpers live in whichever file runs first; a file run alone lacks
   them); a `test/helpers.jl`, `runtests.jl` taking files as arguments, and a
   testset per file.
-- **The default tier's time** (about 50 minutes on this machine on
-  2026-11-27, about 90 on 2026-12-07, mostly compilation): the A-only
-  batteries over structures without a linear part only; `traceInner` over 22
-  pairs instead of 64; (JLArray, ComplexF64) for the ten Lagrangian batteries
-  in the extended tier only; the BigFloat LUs of order 400 repeated per
-  backend.
+- **The default tier's time** (just under an hour since the two-pass tier of
+  2026-12-08, mostly compilation): the A-only batteries over structures
+  without a linear part only; `traceInner` over 22 pairs instead of 64; the
+  BigFloat LUs of order 400 repeated per backend.
 - **Coverage gaps**: Jacobi's default preconditioner from `operatorDiagonal`
   never runs; `hermitianInertia` on JLArrays; `liftedFactor` directly;
   `ruleWitnesses` and Davidson's witness start on the CPU only;
