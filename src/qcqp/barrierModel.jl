@@ -839,12 +839,19 @@ is at most `rigidAngle`, or r + 1 > K when none is (r Ritz vectors): the
 levels whose coupling by the step is comparable to their splitting. The test
 depends on the steps by design: near an inner optimum every span is rigid
 and it reads 1, so rank decisions belong at barrier reductions,
-representative updates and crashes. A slot that is not solved resets the
-test (0). With the model's `proactive = true`, a dimension above K adds the
-memory's bottom Ritz direction outside the sources as a source, with
-magnitude zero until `recentreWalls!(…; only = :new)`, and the other shares
-shrink by P/(P + 1); the solved slots then return to `:assembled`, as at a
-crash. Returns the dimension.
+representative updates and crashes.
+
+Across a representative update or a fold, `previous` may be the slot the
+update found solved, which holds its fields at the quadratic before until it
+is assembled again ([`updateRepresentative!`](@ref)), and `current` the new
+quadratic solved in another slot: the test then measures the rotation that
+the update made, at no cost in storage or solves. A slot that holds no
+fields of the current sources, or a `current` slot that is not solved,
+resets the test (0). With the model's `proactive = true`, a dimension above
+K adds the memory's bottom Ritz direction outside the sources as a source,
+with magnitude zero until `recentreWalls!(…; only = :new)`, and the other
+shares shrink by P/(P + 1); the solved slots then return to `:assembled`, as
+at a crash. Returns the dimension.
 """
 function observeStep!(L::Lagrangian{T, RealT}, previous::Integer,
                       current::Integer;
@@ -854,7 +861,7 @@ function observeStep!(L::Lagrangian{T, RealT}, previous::Integer,
     ws = _workspace(L, workspace)
     _sync!(bm, L)
     K = length(L.μ)
-    if K == 0 || sp.stage !== :solved || sc.stage !== :solved
+    if K == 0 || !_holdsFields(L, sp) || sc.stage !== :solved
         bm.dimension, bm.angles = 0, Float64[]
         return 0
     end

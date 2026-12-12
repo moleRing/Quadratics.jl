@@ -1970,6 +1970,12 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     setup::Union{Nothing, _DirectSetup}
     hessian::Union{Nothing, HessianReport}
     solves::Int                          # solves so far: which fields it holds
+    # The Lagrangian's wallChanges when a reset of its quadratic (a
+    # representative update, a fold) found the slot solved, −1 for none: its
+    # fields stay those of the current sources at the quadratic before, held
+    # for the cluster test across the reset until the slot is assembled
+    # again or the sources change (src/qcqp/lagrangian.jl).
+    held::Int
 end
 
 # What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:
