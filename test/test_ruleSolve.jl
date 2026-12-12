@@ -555,6 +555,65 @@ Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
     @test violated.λ ≈ eigmin(Symmetric(dense(3.0))) rtol = 1e-10
 end
 
+# A dense operator rule that offers the columns of W, kept on its device, as
+# witnesses for its bottom when `offers` says so. It bounds ‖R₀‖₂ (2 below):
+# the estimate from products probes R₀ with real vectors, which a complex
+# R₀ cannot take (an InexactError on the CPU, a kernel that never returns on
+# JLArrays; reported 2026-12-12).
+struct WitnessRule{TM, TW} <: OperatorRule
+    R₀::TM
+    W::TW
+    offers::Bool
+end
+Quadratics.applyOperator!(Y, rule::WitnessRule, X) = multiply!(Y, rule.R₀, X)
+Quadratics.operatorNormBound(::WitnessRule) = 2.5
+Quadratics.ruleWitnesses(rule::WitnessRule, ϑ, count) =
+    rule.offers ? rule.W[:, 1:min(count, size(rule.W, 2))] : nothing
+Adapt.adapt_structure(to, rule::WitnessRule) =
+    WitnessRule(adapt(to, rule.R₀), adapt(to, rule.W), rule.offers)
+denseRule(rule::WitnessRule, ϑ::DiagonalParameter, W = nothing) =
+    _as(W, ϑ.weight) .* _as(W, Array(rule.R₀)) + Diagonal(_as(W, Array(ϑ.d)))
+
+@testset "the Davidson methods start from the rules' witnesses \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # R₀ = QΛQᴴ with its bottom, −1, on Q's first column, the witness; a
+    # package block above it, coupled to the rule's first pixels. Both
+    # methods, from one vector (blockSize = 1; ShiftInvertDavidson without
+    # its start method), converge to λ_min from the witness in fewer
+    # products than from a random vector, on every device.
+    rng = Xoshiro(517)
+    m, ny = 12, 3
+    RealT = real(T)
+    Q = Matrix(qr(rnd(rng, T, m, m)).Q)
+    R₀ = Q * Diagonal(T.([-1; range(1, 2; length = m - 1)])) * Q'
+    R₀ = (R₀ + R₀') / 2
+    build(offers) = Quadratic{T}(
+        m + ny; b = rnd(Xoshiro(1), T, m + ny),
+        D = vcat(zeros(RealT, m), RealT.(3 .+ rand(Xoshiro(2), ny))),
+        blockSizes = [m, ny],
+        couplings = PointwiseCoupling(2, 1, 1:ny, 1:ny,
+                                      T.(0.1 .* rnd(Xoshiro(3), T, ny))),
+        rules = RuleTerm(1, WitnessRule(R₀, Q[:, 1:1], offers),
+                         DiagonalParameter(RealT(1), zeros(RealT, m))))
+    values = hermitianEigen(JuliaBackend(), denseRuleA(build(false);
+                                                      W = BigFloat))[1]
+    λmin, normA = values[1], maximum(abs, values)
+    # Float64's √ε in every type: at Double64's the search fills all 15
+    # coordinates from either start, in as many products.
+    tolerance = RealT(sqrt(eps()))
+    for method in (TwoPathDavidson(T; tolerance, blockSize = 1),
+                   ShiftInvertDavidson(T; tolerance, blockSize = 1,
+                                       startMethod = nothing))
+        with, without = (definiteCheck(B.to(build(offers)); method)
+                         for offers in (true, false))
+        @test with.status === :converged && without.status === :converged
+        @test abs(with.λ - λmin) <= 1e2 * tolerance * normA
+        @test abs(without.λ - λmin) <= 1e2 * tolerance * normA
+        @test with.products < without.products
+        @test B.name == "CPU" || with.w isa B.array
+    end
+end
+
 @testset "two-path Davidson: the package's own vector is verified on the \
           rule side: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     # The package side is wholly in the search space, so an eigenvector of A

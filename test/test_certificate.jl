@@ -70,7 +70,8 @@ end
     end
 end
 
-@testset "filtered certificate: a plain quadratic near the wall" begin
+@testset "filtered certificate: a plain quadratic near the wall \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # Subset sum's level zero just inside the wall: definite, with λ_min
     # small against ‖A‖, so that the degree grows as √(upper/lower).
     rng = Xoshiro(801)
@@ -79,8 +80,9 @@ end
     λ = 0.5 .+ rand(rng, n)
     wall = -s[1]^2 / (1 + sum(s[2:end] .^ 2 ./ λ[2:end]))
     λ[1] = 0.9 * wall
-    q = weightedSum([1, 1], [Quadratic(n; lowRank = LowRank(s, -50.0)),
-                             Quadratic(n; b = λ ./ 2, D = λ)])
+    q = B.to(weightedSum([1, 1],
+                         [Quadratic{T}(n; lowRank = LowRank(T.(s), T(-50))),
+                          Quadratic{T}(n; b = T.(λ ./ 2), D = λ)]))
     check = definiteCheck(q)
     @test check.λ > 0
     report = filteredCertificate(q; lower = check.λ / 2)

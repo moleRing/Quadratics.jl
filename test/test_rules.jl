@@ -429,6 +429,40 @@ Quadratics.portColumnNorms(rule::DiagonalKnowingPortRule, j) =
           Quadratics._IdentityPreconditioner
 end
 
+# An operator rule from products that knows R₀'s diagonal: its default
+# preconditioner is Jacobi's, on the diagonal of R(ϑ) = w·R₀ + Diagonal(d).
+struct DiagonalKnowingOperatorRule{TM} <: OperatorRule
+    R₀::TM
+end
+Quadratics.applyOperator!(Y, rule::DiagonalKnowingOperatorRule, X) =
+    multiply!(Y, rule.R₀, X)
+Quadratics.operatorDiagonal(rule::DiagonalKnowingOperatorRule) =
+    real.(view(rule.R₀, 1:(size(rule.R₀, 1) + 1):length(rule.R₀)))
+Adapt.adapt_structure(to, rule::DiagonalKnowingOperatorRule) =
+    DiagonalKnowingOperatorRule(adapt(to, rule.R₀))
+
+@testset "operator rules: Jacobi's preconditioner from the operator's \
+          diagonal ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # |w·diag(R₀) + d − σ|, floored at √ε of its largest entry, on the
+    # rule's device; with a parameter of another kind, the identity.
+    rng = Xoshiro(408)
+    m = 7
+    R₀ = randomHermitian(rng, T, m)
+    weight, d, σ = real(T)(1.5), real(T).(randn(rng, m)), real(T)(0.3)
+    rule = B.to(DiagonalKnowingOperatorRule(R₀))
+    M = rulePreconditioner(rule, B.to(DiagonalParameter(weight, d)), σ)
+    @test M isa Quadratics._DiagonalPreconditioner
+    v = weight .* real.(diag(R₀)) .+ d .- σ
+    expected = 1 ./ max.(abs.(v), sqrt(eps(real(T))) * maximum(abs, v))
+    X = rnd(rng, T, m, 2)
+    Y = B.to(zeros(T, m, 2))
+    @test ldiv!(Y, M, B.to(X)) === Y
+    @test B.name == "CPU" || Y isa B.array
+    @test Array(Y) ≈ expected .* X rtol = tolerance(T)
+    @test rulePreconditioner(rule, B.to(PortParameter(randomPortBlocks(
+              rng, T, m, 1))), σ) isa Quadratics._IdentityPreconditioner
+end
+
 # Rules whose own methods take untyped arguments, as a student writes them:
 # an operator rule with a fused product of its own, and a port rule with
 # every optional method. None may meet the generic defaults in an ambiguity.

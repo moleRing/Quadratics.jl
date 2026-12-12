@@ -1564,6 +1564,9 @@ The review before the split left items on the tests (`docs/plans/review.md`); wh
 - **One of each.**
   `test_blocks.jl` ran its battery over factor groups and a copy of it over couplings with the same checks: one battery now runs over both lists of cases.
   The tolerance had a second name (`linalgTolerance`) and the move to a backend a helper of its own (`onBackend(B, x)` for `B.to(x)`); four testsets built the auxiliary block coupled pointwise to a quadratic by hand (`auxiliaryBlock` now); and four selected the tier their own ways, where the lists of `helpers.jl` (`REAL_BACKENDS`, `machineTypes`) say it.
+- **The paths no test ran**, now on every backend: Jacobi's preconditioner from an operator rule's `operatorDiagonal` (the default `rulePreconditioner`), `hermitianInertia` on a device array, `liftedFactor` itself, a rule's witnesses and the witness branches of both Davidson starts (from a witness each method reaches the bottom in fewer products than from a random vector), and `filteredCertificate` on a plain quadratic in every element type, where it ran in Float64 on the CPU only.
+  The witnesses' test found that `ruleNormBound` of an operator rule whose R₀ is complex and that gives no `operatorNormBound` probes R₀ with real vectors (`_operatorNorm`): `applyOperator!` must then write a complex product into a real array, which throws an InexactError on the CPU and on JLArrays leaves a kernel that never returns.
+  The test's rule gives its bound; the estimate is open (reported 2026-12-12).
 
 ### Levers measured and not taken, and what is open
 

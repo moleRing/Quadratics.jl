@@ -161,6 +161,22 @@ end
     @test evaluate(q, x) ≈ dot(r, x) * (sum(x) - l)
 end
 
+@testset "liftedFactor: Û = [βᴴ; U], whose −ÛCÛᴴ is the factored part of Q̂ \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(13)
+    n = 6
+    U, β, M = rnd(rng, T, n, 2), rnd(rng, T, 2), rnd(rng, T, 2, 2)
+    C = M + M'
+    group = B.to(LowRank(U, β, C))
+    Û = liftedFactor(group)
+    @test Û isa Lifted && size(Û) == (n + 1, 2)
+    @test B.name == "CPU" || (Û.top isa B.array && Û.body isa B.array)
+    # copies, exactly
+    @test Array(Û.top) == conj.(β) && Array(Û.body) == U
+    Q, _ = denseHomogeneous(Quadratic{T}(n; lowRank = group))
+    @test -dense(Û) * C * dense(Û)' ≈ Q rtol = tolerance(T)
+end
+
 @testset "nothing is exported; the interface is public" begin
     # The module exports nothing (a module always lists its own name), so
     # callers qualify names or import them; the interface is declared public

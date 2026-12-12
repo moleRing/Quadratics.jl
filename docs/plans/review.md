@@ -99,10 +99,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   2026-12-08, mostly compilation): the A-only batteries over structures
   without a linear part only; `traceInner` over 22 pairs instead of 64; the
   BigFloat LUs of order 400 repeated per backend.
-- **Coverage gaps**: Jacobi's default preconditioner from `operatorDiagonal`
-  never runs; `hermitianInertia` on JLArrays; `liftedFactor` directly;
-  `ruleWitnesses` and Davidson's witness start on the CPU only;
-  `filteredCertificate` without rules in CPU Float64 only.
 - **Double64's `≈` on scalars** (found 2026-12-03): DoubleFloats defines
   `isapprox(x, y; rtol)` for two Double64s as `HI(x) === HI(y) || …`, so two
   numbers whose high parts are equal pass whatever `rtol` asks, and its

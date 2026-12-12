@@ -248,6 +248,20 @@ end
     @test hermitianInertia(backend, B)[2] == expected
 end
 
+@testset "Hermitian inertia on every backend: $(B.name), $T" for B in BACKENDS,
+                                                               T in B.eltypes
+    # A device's inertia is counted on the host (its matrices are small),
+    # from the lower triangle as there.
+    rng = Xoshiro(27)
+    λ = [-2.0, -0.5, 1e-3, 1.0, 3.0, 7.0]
+    Q = Matrix(qr(randn(rng, T <: Complex ? ComplexF64 : Float64, 6, 6)).Q)
+    H = T.(Q * Diagonal(λ) * Q')
+    H = (H + H') / 2
+    @test hermitianInertia(B.to(H)) == (4, 2, 0)
+    @test hermitianInertia(B.to(T[0 1 0; 1 0 0; 0 0 0])) == (1, 1, 1)
+    @test hermitianInertia(B.to(zeros(T, 0, 0))) == (0, 0, 0)
+end
+
 @testset "faer, LAPACK and Julia agree" begin
     rng = Xoshiro(23)
     for T in MACHINE_TYPES, backend in (FaerBackend(), LapackBackend())
