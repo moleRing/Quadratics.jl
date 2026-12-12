@@ -2095,6 +2095,30 @@ end
     end
 end
 
+@testset "a slot's definite check takes the path of its solve" begin
+    # A slot quadratic of three chunks, a group on each block and a binary
+    # family's diagonal in each, joining none. Without a kept setup the
+    # check takes the whole quadratic, as the slot's solve does
+    # (`_slotSetup`), so that it gives what the check from the kept setup
+    # gives, bit for bit; it took the block path before.
+    rng = Xoshiro(2213)
+    groups = [LowRank(randn(rng, 3, 1), randn(rng, 1), -ones(1, 1);
+                      support = [k]) for k in 1:3]
+    objective = Quadratic{Float64}(9; lowRank = groups,
+                                   blockSizes = [3, 3, 3])
+    binary = Tuple(binaryFamily(Float64, 3; into = [k]) for k in 1:3)
+    L = Lagrangian(objective, binary; multipliers = fill(20.0, 3))
+    for method in (DirectEigen(Float64), InertiaCount(Float64))
+        assemble!(L, 1)
+        @test length(blockPlan(quadratic(L, 1)).chunks) == 3
+        fresh = definiteCheck!(L, 1; method)
+        solve!(L, 1)
+        kept = definiteCheck!(L, 1; method)
+        @test isequal((fresh.λ, fresh.bracket, fresh.status),
+                      (kept.λ, kept.bracket, kept.status))
+    end
+end
+
 @testset "evaluation slots and stages: stale use throws, \
           labels reset, accept! moves an index" begin
     rng = Xoshiro(313)

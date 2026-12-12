@@ -253,7 +253,8 @@ On a solved evaluation slot the direct methods start from the setup its
 direct solve kept (the compression, the pairs' eigendecompositions, and
 where they hold at every shift the factorization of the pointwise part),
 when they compress with the same `coreTolerance`; their results are those of
-a fresh start, bit for bit.
+a fresh start, bit for bit, which takes the whole quadratic as the slot's
+solve does.
 """
 function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                         workspace::Integer = 1,
@@ -268,8 +269,12 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
     # written into the wall direction, which it may be.
     warmStart === :auto && (warmStart = _automaticStart(
         L, s, method, ws, rng, startPerturbation))
+    # Without a kept setup the direct methods take the path of the slot's
+    # solve, the whole quadratic (`_slotSetup`), so that a fresh start gives
+    # what the kept setup gives.
     result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart, rng,
-                                 ws, _keptSystems(s, method, ws))
+                                 ws, _keptSystems(s, method, ws);
+                                 plan = blockPlan(s.quadratic; path = :whole))
     s.hasWall = result.w !== nothing
     s.hasLastWall |= s.hasWall
     s.check = result
