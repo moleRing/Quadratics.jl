@@ -64,9 +64,15 @@ end
     single = Quadratic(4; D = ones(4), blockSizes = [2, 2],
                        lowRank = [LowRank(ones(4), 0.0, 1.0)])
     @test only(blockPlan(single; path = :blocks).chunks).path === :whole
-    # A plan of another structure is refused.
+    # A plan serves every quadratic of its structure, whatever the values:
+    # the same draws at another shift solve as with a plan of their own.
+    shifted = chunkedQuadratic(Xoshiro(90), Float64, 9.0)
+    reused = solve(shifted; plan)
+    @test reused.status === :converged && reused.x == solve(shifted).x
+    # A plan of another structure is refused: another layout, or couplings
+    # drawn at other coordinates of the same blocks (couplings 2 and 3).
     other = chunkedQuadratic(rng, Float64, 8.0)
-    @test solve(other; plan).status === :converged      # same structure
+    @test_throws ArgumentError solve(other; plan)
     @test_throws ArgumentError solve(single; plan)
     @test_throws ArgumentError definiteCheck(single; plan)
     # A coupling moved within its blocks is another structure too: the
