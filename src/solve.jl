@@ -2655,21 +2655,8 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     bracket || return _Compressed(layout, d, prototype, compressedGroups,
                                   keptPairs, _onDeviceOf(prototype, Λhost),
                                   Λhost, nothing, normA, dMax, remainder)
-    # The Gram matrix of the stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block (Q₊ is
-    # block diagonal: a selection of columns for a diagonal core), over the
-    # pairs that may share a block and their mirrors; the other blocks are
-    # zero.
-    gram₊ = zeros(eltype(gram), p, p)
-    for (a, b) in keptPairs, (g, h) in (a == b ? ((a, b),) : ((a, b), (b, a)))
-        gk, hk = kept[g], kept[h]
-        block = gram[rawColumns[gk], rawColumns[hk]]
-        _, Qh, keepH = decompositions[hk]
-        block = Qh === nothing ? block[:, keepH] : multiply(block, Qh)
-        _, Qg, keepG = decompositions[gk]
-        block = Qg === nothing ? block[keepG, :] : multiply(Qg', block)
-        gram₊[compressedGroups[g].columns, compressedGroups[h].columns] .=
-            block
-    end
+    gram₊ = _compressedGram(gram, p, keptPairs, kept, rawColumns,
+                            decompositions, compressedGroups)
     return _Compressed(layout, d, prototype, compressedGroups, keptPairs,
                        _onDeviceOf(prototype, Λhost), Λhost, gram₊, normA,
                        dMax, remainder)
@@ -2684,6 +2671,29 @@ function _normU²(compressed::_Compressed{RealT})::RealT where {RealT}
     isempty(gram₊) && return zero(RealT)
     return max(RealT(last(hermitianEigen((gram₊ + gram₊') / 2)[1])),
                zero(RealT))
+end
+
+# The Gram matrix of a compression's stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block
+# (Q₊ is block diagonal: a selection of columns for a diagonal core), over
+# the pairs that may share a block and their mirrors; the other blocks are
+# zero. A function of its own so that its loop, G² steps where every pair of
+# groups shares a block, is compiled for the type of the Gram matrix, which
+# `_reduceColumns` leaves to run time.
+function _compressedGram(gram::AbstractMatrix, p::Integer, keptPairs,
+                         kept::AbstractVector{<:Integer}, rawColumns,
+                         decompositions, compressedGroups)::Matrix
+    gram₊ = zeros(eltype(gram), p, p)
+    for (a, b) in keptPairs, (g, h) in (a == b ? ((a, b),) : ((a, b), (b, a)))
+        gk, hk = kept[g], kept[h]
+        block = gram[rawColumns[gk], rawColumns[hk]]
+        _, Qh, keepH = decompositions[hk]
+        block = Qh === nothing ? block[:, keepH] : multiply(block, Qh)
+        _, Qg, keepG = decompositions[gk]
+        block = Qg === nothing ? block[keepG, :] : multiply(Qg', block)
+        gram₊[compressedGroups[g].columns, compressedGroups[h].columns] .=
+            block
+    end
+    return gram₊
 end
 
 # Each group's core over the columns it keeps (`_reduceGroup`), as
