@@ -26,12 +26,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 - **`weightedSum` copies its parts two or three times**: 313 MiB allocated
   for a result of 107 MiB, 160 to 190 ms against 26 ms for `weightedSum!`
   with a plan. Build the destination's arrays once and sum into them.
-- **Level two's shape** (K = 301 blocks, L2mock): every operation scans the
-  K² labels for rule terms (`_checkRules`, with `_firstRule` and
-  `_firstUndefinedRule` near duplicates: 26 of `applyA!`'s 26.5 µs), where
-  the answer is fixed at construction; the block indices are built by a
-  quadratic fold (`reduce(vcat, generator; init)` in `blockOf` and
-  `_globalRows`: 8.7 ms and 105 MiB against 0.09 ms). Both pure refactors.
 - **The pointwise factorization on a device** moves every coupling's values
   and D's sparse rows to the host at every shift (`_factorPointwise`), where
   once per call would do; `_groupInFactorBasis` zero-fills an nₛ × r host

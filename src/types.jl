@@ -577,10 +577,11 @@ end
 # is zero, so that D is the whole diagonal part; otherwise OffsetDiagonals with
 # distinct offsets whose entries sum to D); the block layout, the pointwise
 # couplings Ξ between blocks and the rule labels; the structure of the
-# pointwise part D + Ξ of the blocks without rules; and the rule parts, each
+# pointwise part D + Ξ of the blocks without rules; the rule parts, each
 # −x_bᴴR(ϑ)x_b on its block, with the structure of how they meet the other
-# parts (`nothing` without rules). Constructors and documentation:
-# src/quadratic.jl.
+# parts (`nothing` without rules); and the first block labelled :rule without
+# a rule term, which every operation refuses (`nothing` when there is none).
+# Constructors and documentation: src/quadratic.jl.
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
@@ -602,6 +603,9 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     const offsets::TO     # nothing, or the diagonal's parts (their d sum to D)
     const rules::TR       # nothing, or the rule terms (one per rule block)
     const ruleStructure::TS   # nothing, or their _RuleStructure
+    # Fixed with the labels and the rule terms, so found at construction
+    # (`_checkRules`, developer notes §2).
+    const undefinedRule::Union{Nothing, Tuple{Int, Int}}
     function Quadratic{T}(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, blockSizes = nothing,
                           couplings = nothing, labels = nothing,
@@ -635,7 +639,7 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
                    typeof(couplings), typeof(pointwise), typeof(offsets),
                    typeof(rules), typeof(ruleStructure)}(
             n, c, b, D, lowRank, layout, couplings, labels, pointwise,
-            offsets, rules, ruleStructure)
+            offsets, rules, ruleStructure, _firstUndefinedRule(labels, rules))
     end
     # Internal: a quadratic with the layout, labels and the structures of
     # `like` and new values for its parts, which have its structure (`copy`).
@@ -648,7 +652,8 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
                    typeof(offsets), typeof(rules),
                    typeof(like.ruleStructure)}(
             like.n, RealT(c), b, D, lowRank, like.layout, couplings,
-            like.labels, like.pointwise, offsets, rules, like.ruleStructure)
+            like.labels, like.pointwise, offsets, rules, like.ruleStructure,
+            like.undefinedRule)
     end
 end
 

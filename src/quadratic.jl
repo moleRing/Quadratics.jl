@@ -422,7 +422,7 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
     blockCount(q) > 1 &&
         print(io, " in ", blockCount(q), " blocks of sizes ", q.layout.sizes)
     print(io, ": ", join(parts, " + "))
-    rule = _firstUndefinedRule(q)
+    rule = q.undefinedRule
     rule === nothing || print(io, "; :rule label without a rule term at ", rule)
     print(io, ")")
 end
@@ -1480,20 +1480,21 @@ end
 # Every operation starts here: a quadratic with a block labelled :rule but no
 # rule term for it (an undefined rule, or a label between two blocks, where no
 # rule can live) cannot be evaluated. Constructors, accessors, `copy`, `adapt`
-# and `show` do not call it.
+# and `show` do not call it. The block is found at construction: the labels
+# and the rule terms are fixed then, and the K² labels are not read again.
 function _checkRules(q::Quadratic, operation::String)::Nothing
-    rule = _firstUndefinedRule(q)
+    rule = q.undefinedRule
     rule === nothing || throw(RuleUndefinedError(rule[1], rule[2], operation))
     return nothing
 end
 
-# The first block (k, l), k ≤ l, labelled :rule without a rule term, or
-# nothing.
-function _firstUndefinedRule(q::Quadratic)::Union{Nothing, Tuple{Int, Int}}
-    q.rules === nothing && return _firstRule(q.labels)
-    defined = Set(term.block for term in q.rules)
-    for k in axes(q.labels, 1), l in k:size(q.labels, 2)
-        q.labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
+# The first block (k, l), k ≤ l, labelled :rule without a rule term (the
+# terms `rules`, or nothing), or nothing.
+function _firstUndefinedRule(labels::AbstractMatrix{Symbol},
+                             rules)::Union{Nothing, Tuple{Int, Int}}
+    defined = Set{Int}(term.block for term in something(rules, ()))
+    for k in axes(labels, 1), l in k:size(labels, 2)
+        labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
     end
     return nothing
 end

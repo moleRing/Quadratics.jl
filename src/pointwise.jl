@@ -127,9 +127,8 @@ function _pointwiseStructure(layout::BlockLayout, couplings, groups,
     sparse = isempty(larger) ? nothing :
              _sparseStructure(layout, couplings, larger, root, like)
 
-    blockOf = reduce(vcat, (fill(k, size)
-                            for (k, size) in enumerate(layout.sizes));
-                     init = Int[])
+    blockOf = Vector{Int}(undef, n)         # the block of each coordinate
+    foreach(k -> (blockOf[blockRange(layout, k)] .= k), _allBlocks(layout))
     sparseOf = zeros(Int, n)            # the local variable of a coordinate
     sparse === nothing ||
         (sparseOf[sparse.coordinates] .= eachindex(sparse.coordinates))
@@ -632,8 +631,7 @@ end
 function _groupClosure(layout::BlockLayout, support, blockOf, pairFirst,
                        pairSecond, pairOf, sparse, sparseOf,
                        like)::_GroupClosure
-    coordinates = reduce(vcat, (blockRange(layout, k) for k in support);
-                         init = Int[])
+    coordinates = _globalRows(layout, support)
     touchedPairs = falses(length(pairFirst))
     for j in view(pairOf, coordinates)
         j > 0 && (touchedPairs[j] = true)

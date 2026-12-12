@@ -136,6 +136,50 @@ end
     end
 end
 
+@testset "rules: the undefined rule is found at construction, and copies \
+          keep it" begin
+    n = 5
+    for ruleBlock in ((1, 2), (2, 2), nothing)
+        labels = fill(:matrix, 2, 2)
+        ruleBlock === nothing ||
+            (labels[ruleBlock...] = labels[reverse(ruleBlock)...] = :rule)
+        q = Quadratic(n; b = ones(n), D = ones(n), blockSizes = [2, 3],
+                      labels)
+        @test q.undefinedRule == ruleBlock
+        for copied in (copy(q), adapt(JLArray, q))
+            @test copied.undefinedRule == ruleBlock
+            @test (ruleBlock === nothing) ==
+                  (try
+                       evaluate(copied, adapt(typeof(copied.b).name.wrapper,
+                                              ones(n)))
+                       true
+                   catch err
+                       err isa RuleUndefinedError || rethrow()
+                       false
+                   end)
+        end
+    end
+end
+
+@testset "blocks: the rows of supports" begin
+    # The runs against a range of blocks (every block, at each product of a
+    # group) are those of the walk of both supports, and the global rows of
+    # a support are its blocks' ranges one after another.
+    rng = Xoshiro(17)
+    for _ in 1:200
+        K = rand(rng, 1:9)
+        layout = BlockLayout(rand(rng, 1:4, K))
+        a = sort(randperm(rng, K)[1:rand(rng, 0:K)])
+        lo = rand(rng, 1:K)
+        for b in (1:K, lo:rand(rng, lo:K), 1:0)
+            @test Quadratics._sharedRuns(layout, a, b) ==
+                  Quadratics._sharedRuns(layout, a, collect(b))
+        end
+        @test Quadratics._globalRows(layout, a) ==
+              Int[i for k in a for i in blockRange(layout, k)]
+    end
+end
+
 @testset "show with blocks" begin
     q = Quadratic(5; b = ones(5), blockSizes = [2, 3])
     @test sprint(show, q) ==
