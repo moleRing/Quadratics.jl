@@ -72,10 +72,11 @@ Q and AQ on the device, θ, BᴴB and QᴴQ (k × k, with the allowance in BᴴB
 γ, the allowance on E, the augmentations made and the cluster's `start`
 (`:seeded` or `:lanczos`), from which
 [`certificates`](@ref) bounds the dual's correction by the split rather than
-by ℓ alone. Where the Lanczos run's lower end lies above θ₁ (its structured
-counts certified a sign below the products' resolution, of which θ₁ is
-rounding), its estimate, vector and upper end are the result's. Without a
-positive ‖A‖ it is the Lanczos check.
+by ℓ alone. Where the Lanczos run's structured counts certified a sign
+below the products' resolution, of which θ₁ is rounding, and its lower end
+lies above θ₁ or a count finds nothing below θ₁, its estimate, vector and
+upper end are the result's. Without a positive ‖A‖ it is the Lanczos
+check.
 """
 SplitLanczos(T::Type{<:Number} = Float64;
              lanczos = PreconditionedLanczos(T; signCounts = false),
@@ -231,11 +232,14 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
     lower = max(min(ℓ, λ), firstLower)
     upper = λ
     # Below the products' resolution (a subset-sum corner, whose sign only
-    # the first run's counts decide) the cluster's Ritz values are rounding,
-    # and the smallest can fall below a lower end that the counts certified:
-    # the first run's ends and estimate then stand, as Lanczos's own do
+    # the first run's counts decide) the cluster's Ritz values are rounding:
+    # the smallest can fall below a lower end that the counts certified, or
+    # above it and below λ_min, which a count at it finds (nothing below
+    # it). The first run's ends and estimate then stand, as Lanczos's own do
     # against its counts (`_lanczosSign`).
-    if λ < lower
+    if λ < lower || (first.negativeCount !== nothing && isfinite(λ) &&
+                     _countBelow(_signSystems(method.lanczos, q, workspace),
+                                 λ) == 0)
         upper = max(lower, RealT(first.bracket[2]))
         λ, w = clamp(RealT(first.λ), lower, upper), first.w
         residual = first.residual

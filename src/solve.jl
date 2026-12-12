@@ -470,9 +470,10 @@ vectors. Why this is reliable:
   end there, and otherwise the bracket closes on the window;
   `negativeCount` and `coreRank` then come from those counts.
   An end the products gave that contradicts a count (λ below a certified
-  lower end, say: it is right to its product's rounding only) gives way to
-  the direct methods' bound from the structure, so λ can lie outside the
-  bracket by that rounding.
+  lower end, or above it with no eigenvalue below it: it is right to its
+  product's rounding only) gives way to the direct methods' bound from the
+  structure, so that both ends hold λ_min to the window, and λ can lie
+  outside the bracket by that rounding.
 
 The structure enters through the preconditioner. With `:diagonal`,
 M_σ = |D − σ|, so N_σ = sign(D − σ) + (rank r) has at most 2r + 2 distinct
@@ -500,8 +501,9 @@ Defaults (ε = `eps(real(T))`):
   factored.
 - `signCounts = true`: decide the sign by structured counts where the bracket
   meets the window, its upper end to within 100ε‖A‖, the rounding of a
-  quotient from products (not with rule parts, nor without a diagonal,
-  where the counts would be dense).
+  quotient from products, and certify both of its ends to the window there
+  (not with rule parts, nor without a diagonal, where the counts would be
+  dense).
 - `singularTolerance = 100ε`: the window ±singularTolerance·d_max, as for
   `InertiaCount`.
 """
@@ -2110,18 +2112,19 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
     (method.signCounts && q.rules === nothing && pointwiseNorm > 0 &&
      -Inf < lo < window && hi > -window - rounding) ||
         return bracket, nothing, nothing
-    counter = InertiaCount(RealT; singularTolerance = method.singularTolerance,
-                           pointwise = method.pointwise)
-    systems = _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
+    systems = _signSystems(method, q, workspace)
     # The counts certify their side of the window. The ends they leave are
     # the products': the confirming shift below and λ, a Rayleigh quotient,
     # above, each right to a product's rounding only, which in this regime
     # (d_max ≪ ‖A‖) exceeds the window. An end that contradicts a count is
     # that rounding, and the direct methods' bound from the structure
-    # (`_bracket`) takes its place.
+    # (`_bracket`) takes its place: below the lower end, or above it with no
+    # eigenvalue below it, which one count more finds. Both ends then hold
+    # λ_min to the window.
     if _countBelow(systems, window) == 0             # λ_min ≥ +window
         lo, negativeCount = max(lo, window), 0
-        hi < lo && (hi = max(lo, RealT(last(_bracket(systems)))))
+        (hi < lo || (isfinite(hi) && _countBelow(systems, hi) == 0)) &&
+            (hi = max(lo, RealT(last(_bracket(systems)))))
     else
         negativeCount = _countBelow(systems, -window)
         if negativeCount > 0                         # λ_min < −window
@@ -2133,6 +2136,16 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
         end
     end
     return (lo, hi), negativeCount, systems.coreRank[]
+end
+
+# The structured counts that decide the sign below the products' resolution:
+# `InertiaCount`'s shifted systems at the run's tolerance and factorization.
+function _signSystems(method::PreconditionedLanczos, q::Quadratic,
+                      workspace::Workspace)::_ShiftedSystems
+    counter = InertiaCount(real(eltype(q));
+                           singularTolerance = method.singularTolerance,
+                           pointwise = method.pointwise)
+    return _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
 end
 
 # =============================================================================
