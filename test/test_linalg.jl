@@ -320,36 +320,6 @@ end
 # Structured matrices, every host backend against Julia's built-ins
 # -----------------------------------------------------------------------------
 
-# Hermitian test matrices of size n, exactly Hermitian as the routines assume.
-function structuredMatrix(family, rng, T, n)
-    R = real(T)
-    spread(a, b) = n == 1 ? [exp10(a)] : exp10.(range(a, b; length = n))
-    Q = Matrix(qr(randn(rng, T, n, n)).Q)
-    withSpectrum(λ) = (H = Q * Diagonal(T.(λ)) * Q'; (H + H') / 2)
-    if family == :random                                     # well-conditioned
-        M = randn(rng, T, n, n)
-        return (M + M') / 2 + 2n * I
-    # eigenvalues down to ε^(1/2)/100
-    elseif family == :psdWall
-        return withSpectrum(spread(0, log10(sqrt(eps(R))) - 2))
-    # eigenvalues 1 and 2, repeated
-    elseif family == :repeated
-        return withSpectrum([i <= n ÷ 2 ? 1 : 2 for i in 1:n])
-    # D·H·D, D from 1e-2 to 1e2
-    elseif family == :badlyScaled
-        M = randn(rng, T, n, n)
-        D = Diagonal(T.(spread(-2, 2)))
-        S = D * (M * M' + n * I) * D
-        return (S + S') / 2
-    # A_λ = diag(λ) + ssᵀ, integer s
-    elseif family == :lagrangian
-        s = T.(rand(rng, 1:2^10, n))
-        return Diagonal(T.(rand(rng, n) .+ 0.1)) + s * s'
-    end
-end
-
-const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
-
 @testset "structured matrices: $(nameof(typeof(backend))), \
           $T" for (backend, T) in hostCases(MACHINE_TYPES)
     ε = eps(real(T))

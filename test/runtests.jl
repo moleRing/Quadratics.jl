@@ -30,7 +30,7 @@ using Test
 JLArrays.allowscalar(false)
 
 # A real GPU, opted into with QUADRATICS_CUDA=true: CUDA's CuArray joins the
-# backends (test_quadratic.jl), with scalar indexing disallowed by the line
+# backends (helpers.jl), with scalar indexing disallowed by the line
 # above (the switch is GPUArrays', shared by every backend). CUDA.jl is not a
 # test dependency, so that CI never installs it: run the tests from an
 # environment that has it besides Quadratics and the test dependencies,
@@ -40,29 +40,44 @@ CUDA_TESTS && @eval using CUDA
 CUDA_TESTS && !CUDA.functional() &&
     error("QUADRATICS_CUDA=true, but CUDA is not functional here")
 
-@info "Test tier: " *
-      (get(ENV, "QUADRATICS_EXTENDED", "false") == "true" ? "extended" :
-                                                            "default") *
+# The helpers the test files share (the tiers, the backends, random
+# instances and the dense references), before any of them.
+include("helpers.jl")
+
+@info "Test tier: " * (EXTENDED ? "extended" : "default") *
       " (set QUADRATICS_EXTENDED=true for the extended tier)"
 CUDA_TESTS && @info "CuArray backend on $(CUDA.name(CUDA.device()))"
 
-@testset "Quadratics" begin
-    include("test_quadratic.jl")       # defines the shared helpers (rnd, …)
-    include("test_blocks.jl")
-    include("test_pointwise.jl")
-    include("test_linalg.jl")          # defines the structured families
-    include("test_solve.jl")
-    include("test_blockedSolve.jl")
-    include("test_blockPlan.jl")       # block plans and the block path
-    include("test_lagrangianNeeds.jl") # in-place solves, sum plans, counts
-    include("test_lagrangian.jl")      # families and the Lagrangian
-    include("test_barrierModel.jl")    # the wall sources' barrier model
-    include("test_rules.jl")           # rule parts (defines their helpers)
-    include("test_ruleSolve.jl")       # the solvers with rule parts
-    include("test_conformance.jl")     # the conformance kit for rules
-    include("test_ruleLagrangian.jl")  # the Lagrangian with rule parts
-    include("test_ruleParameter.jl")   # a rule with a parameter of its own
-    include("test_certificate.jl")     # the filtered one-sided certificate
-    include("test_stress.jl")          # randomized campaigns, dense references
-    include("test_manual.jl")          # the manual's examples
+# The test files, in the order of a whole run. A run may name some of them,
+# `Pkg.test(test_args = ["test_solve.jl"])` or, from an environment with the
+# test dependencies, `julia test/runtests.jl test_solve.jl`: each runs after
+# helpers.jl alone, in a testset of its own.
+const TEST_FILES = [
+    "test_quadratic.jl",       # quadratics: every operation, the devices
+    "test_blocks.jl",          # blocks, factor groups, couplings, placement
+    "test_pointwise.jl",       # the pointwise part and its factorization
+    "test_linalg.jl",          # the linear algebra backends
+    "test_solve.jl",           # solve and definiteCheck
+    "test_blockedSolve.jl",    # the solvers on blocks and couplings
+    "test_blockPlan.jl",       # block plans and the block path
+    "test_lagrangianNeeds.jl", # in-place solves, sum plans, counts
+    "test_lagrangian.jl",      # families and the Lagrangian
+    "test_barrierModel.jl",    # the wall sources' barrier model
+    "test_rules.jl",           # rule parts
+    "test_ruleSolve.jl",       # the solvers with rule parts
+    "test_conformance.jl",     # the conformance kit for rules
+    "test_ruleLagrangian.jl",  # the Lagrangian with rule parts
+    "test_ruleParameter.jl",   # a rule with a parameter of its own
+    "test_certificate.jl",     # the filtered one-sided certificate
+    "test_stress.jl",          # randomized campaigns, dense references
+    "test_manual.jl"]          # the manual's examples
+unknown = setdiff(ARGS, TEST_FILES)
+isempty(unknown) || error("no test file named $(join(unknown, ", ")); the " *
+                          "files are $(join(TEST_FILES, ", "))")
+
+@testset verbose = true "Quadratics" begin
+    @testset "$file" for file in filter(f -> isempty(ARGS) || f in ARGS,
+                                        TEST_FILES)
+        include(file)
+    end
 end

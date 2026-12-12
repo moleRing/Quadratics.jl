@@ -4,9 +4,8 @@
 # the recombined sources, the underlying constraints' quadratic parts formed
 # one by one, and a dual program's default loop whose certified bracket must
 # contain an SDP optimum computed independently by a dense log barrier.
-# Helpers (rnd, BACKENDS, levelOne, binaryFamily, solved!, …) come from the
-# files included before this one; internal names are reached as
-# Quadratics._name.
+# Helpers (rnd, BACKENDS, levelOne, binaryFamily, solved!, …) come from
+# helpers.jl; internal names are reached as Quadratics._name.
 
 using Quadratics: BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
     barrierModel, updateBarrier!, recombineWallSources!, wallGrams, wallRitz,

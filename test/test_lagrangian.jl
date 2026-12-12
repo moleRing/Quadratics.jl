@@ -6,53 +6,12 @@
 # (subsetSum.tex), which have every kind of family; the subset-sum checks
 # themselves (closed forms, exact answers, weak duality) are the tests of
 # SubsetSumPlayground, in the repository's test/. Helpers (rnd, BACKENDS,
-# exactSystem, exactEigen, …) come from the files included before this one;
-# internal names are reached as Quadratics._name.
-
-using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
-    DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates,
-    assemble!,
-    certificates, gradient!, errors!, hessian!, hessianTimes!, setMultipliers!,
-    hessianColumns!, directionQuadratic!,
-    updateRepresentative!, compress!, addWallSource!, removeWallSource!,
-    setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,
-    multipliers, multiplierIndices, activeMultipliers, labels, definiteness,
-    wallDirection, wallSources, hessianReport, HessianReport, SolveResult,
-    EigenResult
+# exactSystem, exactEigen, …) come from helpers.jl; internal names are
+# reached as Quadratics._name.
 
 # -----------------------------------------------------------------------------
 # Instances
 # -----------------------------------------------------------------------------
-
-# The binary constraints xᵢ(1 − xᵢ) = 0 as a family with vector r.
-binaryFamily(T, n; weights = nothing, into = nothing) =
-    DiagonalFamily(zeros(real(T), n), fill(T(1 // 2), n), ones(real(T), n);
-                   label = :equality, weights, into)
-
-# The subset-sum objective −|sᵀx − v|² (sᴴx for complex T).
-subsetSumObjective(T, s, v; blockSizes = nothing) =
-    Quadratic{T}(length(s); lowRank = LowRank(T.(s), T(-v)), blockSizes)
-
-# Level one of subsetSum.tex: the objective, the binary family, the four
-# interval product families with vectors r₁, …, r₄, and the scalar interval
-# constraint (1ᵀx − l)(u − 1ᵀx) ≥ 0. Returns the objective and the families.
-function levelOne(rng, T, s, v; l, u)
-    n = length(s)
-    allOnes, zero = ones(T, n), zeros(T, n)
-    product(side, t, a, α) = ProductFamily(side, t, a, α; label = :inequality,
-                                           weights = rand(rng, n))
-    families = [binaryFamily(T, n; weights = 0.5 .+ rand(rng, n)),
-                product(allOnes, zero, allOnes, T(-l)),
-                product(allOnes, zero, -allOnes, T(u)),
-                product(-allOnes, allOnes, allOnes, T(-l)),
-                product(-allOnes, allOnes, -allOnes, T(u)),
-                ScalarConstraint(
-                    Quadratic{T}(n; lowRank = LowRank([((allOnes, T(-l)),
-                                                        (-allOnes, T(u)))];
-                                                      weights = [-1]));
-                    label = :inequality)]
-    return subsetSumObjective(T, s, v), families
-end
 
 # Level two of subset sum (subSetSum-playground's design notes §6): the
 # variable V = [x; y¹; …; yⁿ], n + 1 blocks of n, and the families of its
@@ -108,13 +67,6 @@ function levelTwo(rng, T, s, v)
         push!(references, [side(i, aₓ, aᵧ, α, j) for j in 1:n])
     end
     return objective, families, references
-end
-
-# Solve the evaluation slot's quadratic and return the certificates.
-function solved!(L, evalSlot; kwargs...)
-    assemble!(L, evalSlot)
-    solve!(L, evalSlot; kwargs...)
-    return certificates(L, evalSlot)
 end
 
 # =============================================================================

@@ -115,6 +115,16 @@ element type on both kinds of array, and the full precision grids), which CI
 runs nightly. Where the Julia package server is unreachable,
 `JULIA_PKG_SERVER=""` makes Pkg use the git registry instead.
 
+The test files run alone too, each after the helpers they share
+(`test/helpers.jl`): name them as arguments,
+
+```bash
+julia --project=. -e 'using Pkg; Pkg.test(test_args = ["test_solve.jl"])'
+```
+
+or, from an environment with the test dependencies,
+`julia --project=path/to/it test/runtests.jl test_solve.jl test_rules.jl`.
+
 On a machine with an NVIDIA GPU, `QUADRATICS_CUDA=true` adds CuArrays to the
 test backends: every battery that loops over them runs there too, in Float64
 and ComplexF64 (and Float32 in the extended tier); testsets written for
@@ -161,7 +171,8 @@ QUADRATICS_CUDA=true julia --project=path/to/that/environment \
   (`lagrangian.jl`), the operations on an evaluation slot (`evalSlots.jl`), the
   wall sources' recombination (`walls.jl`) and the barrier model
   (`barrierModel.jl`).
-- `test/`: the tests, one file per source file or theme.
+- `test/`: the tests, one file per source file or theme, and the helpers
+  they share (`helpers.jl`).
 - `docs/`: the manual, the developer notes, `supportingMaterial.tex` (the proofs
   that the definiteness checks rest on: Sylvester's law of inertia, Haynsworth's
   inertia additivity), `checkManual.jl` (prints each value the manual's comments

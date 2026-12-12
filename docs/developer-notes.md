@@ -1546,6 +1546,16 @@ The first runs on a real GPU, measured: an RTX 3090 Ti, Julia 1.13.5, CUDACore 6
   It stopped `certificates` on a device slot (`_residualBounds`): the refresh's testset "the fields by products" of `test_barrierModel.jl`, and subset sum's dual solve on CuArrays (the same kernel's error).
   `_columnNorms` now reduces a dense copy of a wrapped device array, made on its device (`_reducible`); host arrays and whole device arrays reduce as before.
   With CuArrays the suite then passed 32130 of 32130 checks in 57 minutes (at df71ae9; 2026-12-11's run had 31998 and the two errors); subset sum's dual solve on CuArrays was not run again here.
+
+### The test suites' references, helpers and claims (2026-12-12)
+
+The review before the split left items on the tests (`docs/plans/review.md`); what was done about them is recorded here, and the rules they leave in CLAUDE.md ("Tests").
+
+- **One file of shared helpers** (`test/helpers.jl`).
+  A test file used helpers defined by the files before it (`test_quadratic.jl`'s tiers, backends and random quadratics, `test_solve.jl`'s exact references and instances, `test_lagrangian.jl`'s Lagrangian builders, the rule files' references and rules), so it ran only after them.
+  The helpers that another file uses moved verbatim to `helpers.jl`, which `runtests.jl` includes before the files given as arguments (all of them by default, each in a testset of its own), so any file runs alone after it: `Pkg.test(test_args = ["test_solve.jl"])`.
+  A scan of each file's free names against the other files' top-level definitions finds none left outside `helpers.jl`, and `test_certificate.jl`, `test_blockPlan.jl`, `test_ruleParameter.jl` and `test_blockedSolve.jl` passed alone.
+
 ### Levers measured and not taken, and what is open
 
 - **Small components diagonalized once per call** (declined 2026-11-20): a component of $k$ coordinates diagonalized as a pair is, $`\mathbf{P}_{c} = \mathbf{Q}_{c}\boldsymbol{\Lambda}_{c}\mathbf{Q}_{c}^{\dagger}`$, makes $\mathbf{T}$ unitary at every shift, counts free of factorizations and the Lanczos congruence spectral.
@@ -1570,7 +1580,7 @@ The first runs on a real GPU, measured: an RTX 3090 Ti, Julia 1.13.5, CUDACore 6
   On Julia 1.10 `test_quadratic.jl` and `test_solve.jl` then take 11 min 40 s on this machine, where the same testsets took 49 minutes in `main`'s CI ("applyA! and normBound: CPU, Float64" 9 s for 1000 s, "weighted sums: JLArray, Float64" 6 s for 342 s; the testsets the inference did not touch take the same time on both machines).
   A caller sees `Quadratic{T}` for the result, as it did wherever the parts' types were not known; the internal constructor from a like quadratic (`copy`, `scale`, `adapt`, a slot's storage) infers concretely for concrete arguments and is unchanged; and the harness is the recorded pass.
   In CI the whole default tier then took 103 minutes on Julia 1.10, where it had taken 259.
-- **The default tier's batteries run twice, not five times** (2026-12-08; `test/test_quadratic.jl`, `BACKENDS`).
+- **The default tier's batteries run twice, not five times** (2026-12-08; `test/helpers.jl`, `BACKENDS`).
   Since test time is compilation, a battery costs by the combinations of device and element type it runs on, hardly by its assertions, and the default tier ran each in five: Float64, Double64 and ComplexF64 on the CPU, Float64 and ComplexF64 on JLArrays.
   It runs each in two now, Float64 on the CPU and ComplexF64 on JLArrays, so that real and complex arithmetic, the host and a device each run once; the extended tier, the same pairs as before, runs the others every night.
   The two execute the lines the five did: outside `src/linalg/` the package has one branch on the kind of array (`_hostRows`, a view or a copy), and the backends' own routines keep their tests in every element type (`test_linalg.jl`).

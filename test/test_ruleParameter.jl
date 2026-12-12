@@ -8,7 +8,7 @@
 # JLArrays with scalar indexing disabled, against dense references built from
 # the parts on the host. Helpers (rnd, BACKENDS, tolerance, agree,
 # randomHermitian, _as, denseRuleA, denseLinear, binaryFamily, solved!) come
-# from the files before this one.
+# from helpers.jl.
 
 using Quadratics: RuleParameter, parameterArrays, ruleWitnesses, Lagrangian,
     ConstraintFamily, assemble!, certificates, gradient!, hessian!, moments,

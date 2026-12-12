@@ -13,7 +13,7 @@
 # default tier runs a dozen instances of each, a check that the campaigns
 # themselves still run; the extended tier runs the audit's counts, on Julia
 # 1.11 and later (`STRESS_EXTENDED`). Helpers (rnd, levelOne, ruleQuadratic,
-# denseRuleA, …) come from the files included before this one.
+# denseRuleA, …) come from helpers.jl.
 
 struct StressFinding
     kind::String

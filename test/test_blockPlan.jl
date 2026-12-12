@@ -3,7 +3,7 @@
 # and the block path, each chunk a quadratic of its own, against the whole
 # quadratic and against exact references (BigFloat, as in
 # test_blockedSolve.jl). Helpers (rnd, exactSystem, relativeError, ε) come
-# from the files before this one.
+# from helpers.jl.
 
 # A quadratic of five chunks: blocks 1 and 2 joined by a group and coupled
 # entrywise (pairs); block 3 with a group of its own, indefinite; blocks 4,

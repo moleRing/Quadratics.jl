@@ -4,8 +4,8 @@
 # compression per connected component, the numerical rank, the direct solve
 # without its status counts, and the definite check by inertia counts alone.
 # Helpers (rnd, BACKENDS, bigCopy, exactSystem, exactEigen, definiteQuadratic,
-# coupledQuadratic, sparseCoupledQuadratic, subsetSumLagrangian) come from the
-# files included before this one.
+# coupledQuadratic, sparseCoupledQuadratic, subsetSumLagrangian) come from
+# helpers.jl.
 
 
 # Every field of two results, arrays compared on the host, exactly.

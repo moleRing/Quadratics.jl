@@ -157,46 +157,6 @@ end
 # Factor groups with block support
 # =============================================================================
 
-# The dense homogeneous matrix Q̂ in BigFloat, built entry by entry from the
-# stored components: an independent reference for homogeneousMatrix and, through
-# it, for every operation.
-function denseHomogeneous(q)
-    qc = adapt(Array, q)
-    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
-    n = qc.n
-    Q = zeros(T, n + 1, n + 1)
-    Q[1, 1] = qc.c
-    if qc.b !== nothing
-        Q[2:end, 1] .= qc.b
-        Q[1, 2:end] .= conj.(qc.b)
-    end
-    if qc.D !== nothing
-        for i in 1:n
-            Q[i+1, i+1] -= qc.D.diag[i]
-        end
-    end
-    if qc.couplings !== nothing
-        for x in qc.couplings, i in eachindex(x.rows)
-            r, c = blockRange(qc, x.k)[x.rows[i]],
-                   blockRange(qc, x.l)[x.cols[i]]
-            Q[r+1, c+1] -= x.ξ[i]
-            Q[c+1, r+1] -= conj(x.ξ[i])
-        end
-    end
-    if qc.lowRank !== nothing
-        for group in qc.lowRank
-            rows = reduce(vcat,
-                          [collect(blockRange(qc, k)) for k in group.support];
-                          init = Int[])
-            Û = zeros(T, n + 1, size(group.U, 2))
-            Û[1, :] .= conj.(group.β)
-            Û[rows .+ 1, :] .= group.U
-            Q .-= Û * T.(group.C) * Û'
-        end
-    end
-    return Q
-end
-
 # spectrumBounds(q) holds the spectrum of the dense A (a BigFloat reference),
 # to the rounding of the pointwise part's sums, within ∓normBound(q).
 function holdsSpectrum(q, A)

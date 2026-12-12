@@ -1,0 +1,591 @@
+# The helpers the test files share: the tiers and the backends, random
+# instances, tolerances and the dense references. runtests.jl includes this
+# file before the test files, so that each of them also runs alone after it
+# (runtests.jl takes the files to run as arguments); a helper that one file
+# uses stays in that file.
+
+# =============================================================================
+# The tiers and the backends; random quadratics and tolerances
+# =============================================================================
+
+# The test tiers. Test time is almost all compilation, one specialization per
+# element type, backend and structure, so the tiers split by element type. The
+# default tier runs every battery twice: in Float64 on the CPU and in
+# ComplexF64 on JLArrays, so real and complex arithmetic, the host and a
+# device each run once. Outside src/linalg/ the package is one code path for
+# both kinds of array, the backends' own routines are tested in every element
+# type (test_linalg.jl), and compact testsets run every operation once in the
+# high-precision types. The extended tier (QUADRATICS_EXTENDED=true, run
+# nightly in CI) runs every battery in every element type, on both kinds of
+# array where the type allows, with the full grids of the precision
+# measurements behind the developer notes.
+const EXTENDED = get(ENV, "QUADRATICS_EXTENDED", "false") == "true"
+
+# Backends: a name, an adaptor, the array type the backend keeps its arrays
+# in, whether its kernels may fuse a multiply and an add, and the element
+# types to test there. CUDA's compiler fuses (FMA contraction) where the host
+# and JLArrays do not, so a result can round once on a GPU where the host
+# rounds twice: there an exact comparison with the host allows that rounding
+# (developer notes §9).
+const BACKENDS = NamedTuple[
+    (name = "CPU", to = identity, array = Array, fuses = false,
+     eltypes = EXTENDED ? (Float64, Double64, BigFloat, ComplexF64,
+                           Complex{Double64}, Complex{BigFloat}) :
+                          (Float64,)),
+    (name = "JLArray", to = x -> adapt(JLArray, x), array = JLArray,
+     fuses = false, eltypes = EXTENDED ? (Float64, ComplexF64) :
+                                         (ComplexF64,))]
+# A real GPU, when runtests.jl has loaded CUDA.jl (QUADRATICS_CUDA=true), in
+# real and complex arithmetic in either tier: a run opted into for the device
+# covers there what the default tier splits between the CPU and JLArrays. It
+# comes last, so the lists below that pick backends by position keep theirs.
+CUDA_TESTS && push!(BACKENDS, (name = "CuArray", to = x -> adapt(CuArray, x),
+                               array = CuArray, fuses = true,
+                               eltypes = (Float64, ComplexF64)))
+
+# A backend's double-precision machine floats, for the batteries that leave
+# the high-precision types to their own testsets, and the single-precision
+# counterparts, for the batteries about Float32.
+machineTypes(B) = filter(T -> T in (Float64, ComplexF64), B.eltypes)
+singleTypes(B) = map(T -> T <: Complex ? ComplexF32 : Float32, machineTypes(B))
+
+# The element types of the batteries whose claims are about precision (the
+# solvers on plain quadratics; a Lagrangian's certificates and its Hessian's
+# energy split): on the CPU they keep Double64 in the default tier, where a
+# tolerance written for Float64 passes every test in Float64.
+precisionTypes(B) = B.name == "CPU" && !EXTENDED ? (B.eltypes..., Double64) :
+                                                   B.eltypes
+
+# The backends of a testset written in one real element type. On JLArrays it
+# is a specialization that no battery of the default tier shares, so there
+# it runs on the CPU; and the backend of the testsets about Float32, for the
+# same reason one in the default tier, the device's.
+const REAL_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[1:1]
+const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:2]
+
+# Whether a JLArray can hold elements of type T: only types stored inline.
+# BigFloat is not (JLArrays refuses it on Julia 1.10, and from JLArrays 0.5
+# its kernels are compiled through KernelAbstractions' POCL backend, which
+# cannot call MPFR), so the CPU testsets move such data to JLArrays only for
+# the other types.
+jlArraysHold(T::Type)::Bool = isbitstype(T)
+
+# Whether the CPU's dense routines are faer's, the default. OpenBLAS's, behind
+# the LAPACK backend, round by the processor, the operands' alignment and the
+# block's width (developer notes §8), so a test that compares bit for bit
+# across storage (a slot's views against new arrays, a block of columns
+# against each alone), or a cost that rounding steers, claims that on faer,
+# where these instances keep it, and agreement to rounding on LAPACK.
+onFaer()::Bool = cpuBackend() isa FaerBackend
+
+# Random data of element type T, drawn in Float64/ComplexF64 and converted.
+rnd(rng, T, dims...) = T.(randn(rng, T <: Complex ? ComplexF64 : Float64,
+                                dims...))
+
+function randomQuadratic(rng, T, n; linear = true, diagonal = true, rank = 2)
+    RealT = real(T)
+    b = linear ? rnd(rng, T, n) : nothing
+    D = diagonal ? Diagonal(rnd(rng, RealT, n)) : nothing
+    lowRank = nothing
+    if rank > 0
+        M = rnd(rng, T, rank, rank)
+        lowRank = LowRank(rnd(rng, T, n, rank), rnd(rng, T, rank), M + M')
+    end
+    return Quadratic{T}(n; c = rnd(rng, RealT), b, D, lowRank)
+end
+
+# Every combination of absent and present components.
+const STRUCTURES = vec([
+    (linear = l, diagonal = g, rank = r) for
+    l in (false, true), g in (false, true), r in (0, 2)])
+
+tolerance(T) = 1e3 * eps(real(T))
+
+# Scalar results can cancel to far below the size of their terms, so compare
+# them on the scale of the terms: |Tr(Q̂X̂)| ≤ ‖Q̂‖_F ‖X̂‖_F.
+agree(a, b, scale, T) = abs(a - b) <= tolerance(T) * scale
+
+# Dense CPU copy of a lifted array, homogeneous row first.
+dense(F̂::Lifted) = vcat(transpose(Array(F̂.top)), Array(F̂.body))
+
+# =============================================================================
+# Dense references
+# =============================================================================
+
+# The dense homogeneous matrix Q̂ in BigFloat, built entry by entry from the
+# stored components: an independent reference for homogeneousMatrix and, through
+# it, for every operation.
+function denseHomogeneous(q)
+    qc = adapt(Array, q)
+    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
+    n = qc.n
+    Q = zeros(T, n + 1, n + 1)
+    Q[1, 1] = qc.c
+    if qc.b !== nothing
+        Q[2:end, 1] .= qc.b
+        Q[1, 2:end] .= conj.(qc.b)
+    end
+    if qc.D !== nothing
+        for i in 1:n
+            Q[i+1, i+1] -= qc.D.diag[i]
+        end
+    end
+    if qc.couplings !== nothing
+        for x in qc.couplings, i in eachindex(x.rows)
+            r, c = blockRange(qc, x.k)[x.rows[i]],
+                   blockRange(qc, x.l)[x.cols[i]]
+            Q[r+1, c+1] -= x.ξ[i]
+            Q[c+1, r+1] -= conj(x.ξ[i])
+        end
+    end
+    if qc.lowRank !== nothing
+        for group in qc.lowRank
+            rows = reduce(vcat,
+                          [collect(blockRange(qc, k)) for k in group.support];
+                          init = Int[])
+            Û = zeros(T, n + 1, size(group.U, 2))
+            Û[1, :] .= conj.(group.β)
+            Û[rows .+ 1, :] .= group.U
+            Q .-= Û * T.(group.C) * Û'
+        end
+    end
+    return Q
+end
+
+ε(T) = eps(real(T))
+
+# Run f, the computation of a reference, at a precision far above T's: as it
+# is for every type but BigFloat, and at four times BigFloat's precision for
+# it, whose default 256 bits are its own working precision. A BigFloat
+# operation rounds to the precision in force when it runs, whatever its
+# operands', so the stored data, converted exactly, give the reference at
+# that precision; ε(T) is taken outside.
+exactly(f, T::Type) = real(T) <: BigFloat ?
+                      setprecision(f, BigFloat, 4 * precision(BigFloat)) : f()
+
+# The quadratic with its components converted to BigFloat, on the CPU.
+function bigCopy(q)
+    qc = adapt(Array, q)
+    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
+    lowRank = qc.lowRank === nothing ? nothing :
+              [LowRank{T}(group.U, group.β, group.C; support = group.support)
+               for group in qc.lowRank]
+    couplings = qc.couplings === nothing ? nothing :
+                [PointwiseCoupling(x.k, x.l, x.rows, x.cols, T.(x.ξ))
+                 for x in qc.couplings]
+    return Quadratic{T}(qc.n; c = qc.c, b = qc.b, D = qc.D, lowRank,
+                        blockSizes = qc.layout.sizes, couplings)
+end
+
+# The exact A and b − UCβ, from the homogeneous matrix of the BigFloat copy.
+function exactSystem(q)
+    Q = homogeneousMatrix(bigCopy(q))
+    return -Q[2:end, 2:end], Q[2:end, 1]
+end
+
+exactEigen(q) = hermitianEigen(JuliaBackend(), exactSystem(q)[1])
+
+# The relative error, or the absolute one when the reference is zero.
+function relativeError(x, reference)
+    difference = norm(big.(Array(x)) - reference)
+    return Float64(iszero(norm(reference)) ? difference :
+                   difference / norm(reference))
+end
+
+# =============================================================================
+# Instances
+# =============================================================================
+
+# The Lagrangian of subset sum at λ: −(sᵀx − v)² + Σₖ λₖ(xₖ − xₖ²).
+subsetSumLagrangian(s, v, λ) = weightedSum([1, 1],
+                                           [Quadratic(length(s);
+                                                      lowRank = LowRank(s, -v)),
+                                            Quadratic(length(s); b = λ ./ 2,
+                                                      D = Diagonal(λ))])
+
+# A positive definite quadratic: positive diagonal and positive semidefinite
+# core.
+function definiteQuadratic(rng, T, n; rank = 2, shift = 1.0)
+    M = rnd(rng, T, rank, rank)
+    return Quadratic{T}(n; c = rnd(rng, real(T)), b = rnd(rng, T, n),
+                        D = Diagonal(real(T).(shift .+ rand(rng, n))),
+                        lowRank = LowRank(rnd(rng, T, n, rank),
+                                          rnd(rng, T, rank), Hermitian(M * M')))
+end
+
+# A coupled, blocked quadratic: groups on parts of the layout and couplings that
+# form components of sizes 2 to 5 (pairs, a chain across three blocks, a
+# component closed by two couplings on one pair), and a group with a negative
+# core on every block. `shift` moves the diagonal: at 8, A ≻ 0; at 0 and −1, A
+# is indefinite.
+function coupledQuadratic(rng, T, shift; rank = 2, n₁ = 4)
+    sizes = [n₁, n₁, 3, 3]
+    n = sum(sizes)
+    # pairs
+    couplings = [PointwiseCoupling(1, 2, rnd(rng, T, n₁)),
+                 PointwiseCoupling(3, 4, [1, 3], [2, 1], rnd(rng, T, 2)),
+                 # joins a pair to a chain
+                 PointwiseCoupling(2, 3, [1], [1], rnd(rng, T, 1)),
+                 # closes another component
+                 PointwiseCoupling(4, 1, [3], [2], rnd(rng, T, 1))]
+    M = rnd(rng, T, rank, rank)
+    groups = [LowRank(rnd(rng, T, n₁, rank), rnd(rng, T, rank),
+                      Hermitian(M * M'); support = [1]),
+              LowRank(rnd(rng, T, 6, 1), rnd(rng, T, 1), ones(real(T), 1, 1);
+                      support = [3, 4]),
+              # every block, indefinite
+              LowRank(rnd(rng, T, n, 1), rnd(rng, T, 1),
+                      -fill(real(T)(0.05), 1, 1))]
+    return Quadratic{T}(n; c = rnd(rng, real(T)), b = rnd(rng, T, n),
+                        D = Diagonal(real(T).(shift .+ rand(rng, n))),
+                        lowRank = groups, couplings, blockSizes = sizes)
+end
+
+# A quadratic whose couplings form larger, irregular components: random partial
+# maps on three blocks, several on one pair, with a group on blocks 1 and 3 and
+# one on every block.
+function sparseCoupledQuadratic(rng, T, shift; m = 12)
+    p = min(8, m)
+    couplings = [PointwiseCoupling(k, l, randperm(rng, m)[1:p],
+                                   randperm(rng, m)[1:p], rnd(rng, T, p))
+                 for (k, l) in ((1, 2), (2, 3), (1, 3), (1, 2))]
+    groups = [LowRank(rnd(rng, T, 2m, 2), rnd(rng, T, 2),
+                      Matrix{real(T)}(I, 2, 2); support = [1, 3]),
+              LowRank(rnd(rng, T, 3m, 1), rnd(rng, T, 1),
+                      -fill(real(T)(0.05), 1, 1))]
+    return Quadratic{T}(3m; b = rnd(rng, T, 3m),
+                        D = Diagonal(real(T).(shift .+ rand(rng, 3m))),
+                        lowRank = groups, couplings, blockSizes = fill(m, 3))
+end
+
+# Hermitian test matrices of size n, exactly Hermitian as the routines assume.
+function structuredMatrix(family, rng, T, n)
+    R = real(T)
+    spread(a, b) = n == 1 ? [exp10(a)] : exp10.(range(a, b; length = n))
+    Q = Matrix(qr(randn(rng, T, n, n)).Q)
+    withSpectrum(λ) = (H = Q * Diagonal(T.(λ)) * Q'; (H + H') / 2)
+    if family == :random                                     # well-conditioned
+        M = randn(rng, T, n, n)
+        return (M + M') / 2 + 2n * I
+    # eigenvalues down to ε^(1/2)/100
+    elseif family == :psdWall
+        return withSpectrum(spread(0, log10(sqrt(eps(R))) - 2))
+    # eigenvalues 1 and 2, repeated
+    elseif family == :repeated
+        return withSpectrum([i <= n ÷ 2 ? 1 : 2 for i in 1:n])
+    # D·H·D, D from 1e-2 to 1e2
+    elseif family == :badlyScaled
+        M = randn(rng, T, n, n)
+        D = Diagonal(T.(spread(-2, 2)))
+        S = D * (M * M' + n * I) * D
+        return (S + S') / 2
+    # A_λ = diag(λ) + ssᵀ, integer s
+    elseif family == :lagrangian
+        s = T.(rand(rng, 1:2^10, n))
+        return Diagonal(T.(rand(rng, n) .+ 0.1)) + s * s'
+    end
+end
+
+const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
+
+# =============================================================================
+# Lagrangians
+# =============================================================================
+
+using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
+    DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates,
+    assemble!,
+    certificates, gradient!, errors!, hessian!, hessianTimes!, setMultipliers!,
+    hessianColumns!, directionQuadratic!,
+    updateRepresentative!, compress!, addWallSource!, removeWallSource!,
+    setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,
+    multipliers, multiplierIndices, activeMultipliers, labels, definiteness,
+    wallDirection, wallSources, hessianReport, HessianReport, SolveResult,
+    EigenResult
+
+# The binary constraints xᵢ(1 − xᵢ) = 0 as a family with vector r.
+binaryFamily(T, n; weights = nothing, into = nothing) =
+    DiagonalFamily(zeros(real(T), n), fill(T(1 // 2), n), ones(real(T), n);
+                   label = :equality, weights, into)
+
+# The subset-sum objective −|sᵀx − v|² (sᴴx for complex T).
+subsetSumObjective(T, s, v; blockSizes = nothing) =
+    Quadratic{T}(length(s); lowRank = LowRank(T.(s), T(-v)), blockSizes)
+
+# Level one of subsetSum.tex: the objective, the binary family, the four
+# interval product families with vectors r₁, …, r₄, and the scalar interval
+# constraint (1ᵀx − l)(u − 1ᵀx) ≥ 0. Returns the objective and the families.
+function levelOne(rng, T, s, v; l, u)
+    n = length(s)
+    allOnes, zero = ones(T, n), zeros(T, n)
+    product(side, t, a, α) = ProductFamily(side, t, a, α; label = :inequality,
+                                           weights = rand(rng, n))
+    families = [binaryFamily(T, n; weights = 0.5 .+ rand(rng, n)),
+                product(allOnes, zero, allOnes, T(-l)),
+                product(allOnes, zero, -allOnes, T(u)),
+                product(-allOnes, allOnes, allOnes, T(-l)),
+                product(-allOnes, allOnes, -allOnes, T(u)),
+                ScalarConstraint(
+                    Quadratic{T}(n; lowRank = LowRank([((allOnes, T(-l)),
+                                                        (-allOnes, T(u)))];
+                                                      weights = [-1]));
+                    label = :inequality)]
+    return subsetSumObjective(T, s, v), families
+end
+
+# Solve the evaluation slot's quadratic and return the certificates.
+function solved!(L, evalSlot; kwargs...)
+    assemble!(L, evalSlot)
+    solve!(L, evalSlot; kwargs...)
+    return certificates(L, evalSlot)
+end
+
+# =============================================================================
+# Rule parts
+# =============================================================================
+
+using Quadratics: RuleTerm, DiagonalParameter, PortParameter, DenseRule,
+    DensePortRule, RulePart, OperatorRule, PortRule, RuleCouplingError,
+    RuleUnsupportedError, applyRule!, ruleFactorization, ruleInertia,
+    hasRuleFactorization, rulePreconditioner, ruleNormBound, absorb!,
+    combineParameters!, parameterSize, absorbsPorts, portCount,
+    TwoPathDavidson, ShiftInvertDavidson
+
+using Quadratics: checkRule, RuleReport
+
+randomHermitian(rng, T, m) = (M = rnd(rng, T, m, m); (M + M') / 2)
+
+# Per-pixel Hermitian blocks, m × r × r, real on the diagonal.
+function randomPortBlocks(rng, T, m, r; scale = 1)
+    blocks = zeros(T, m, r, r)
+    for j in 1:r, l in j:r
+        if j == l
+            blocks[:, j, j] .= scale .* real.(rnd(rng, T, m))
+        else
+            v = scale .* rnd(rng, T, m)
+            blocks[:, j, l] .= v
+            blocks[:, l, j] .= conj.(v)
+        end
+    end
+    return blocks
+end
+
+# The dense R(ϑ) of a reference rule, from its matrices, in the working
+# precision W (the rule's own by default; BigFloat for an exact reference of
+# the stored data).
+denseRule(rule::DenseRule, ϑ::DiagonalParameter, W = nothing) =
+    _as(W, ϑ.weight) .* _as(W, Array(rule.R₀)) + Diagonal(_as(W, Array(ϑ.d)))
+function denseRule(rule::DensePortRule, ϑ::PortParameter, W = nothing)
+    blocks = _as(W, Array(ϑ.blocks))
+    m, r = size(blocks, 1), size(blocks, 2)
+    Φ = [j == 1 ? Matrix{eltype(blocks)}(I, m, m) :
+                  _as(W, Array(rule.ports[j - 1])) for j in 1:r]
+    return sum(Φ[j]' * Diagonal(blocks[:, j, l]) * Φ[l] for j in 1:r, l in 1:r)
+end
+portMatrix(rule::DensePortRule, j, W = nothing) =
+    _as(W, Array(rule.ports[j - 1]))
+# x in the working precision: as it is, or converted to W (complex(W) for
+# complex x).
+_as(::Nothing, x) = x
+_as(W::Type, x::Number) = x isa Complex ? complex(W)(x) : W(x)
+_as(W::Type, x::AbstractArray) =
+    eltype(x) <: Complex ? complex(W).(x) : W.(x)
+
+# The dense A of a quadratic with rule parts, entry by entry from its parts on
+# the host: the diagonal, the factor groups on their supports, every coupling
+# (plain ones as entries; on a rule's port j as rows of Lⱼ: x_kᴴ ξ (Lⱼx_l) for
+# pₗ = j), and each rule term's dense R(ϑ). With W (BigFloat), every part is
+# converted before any arithmetic: the exact A of the stored data.
+function denseRuleA(q; W = nothing)
+    qc = adapt(Array, q)
+    n = qc.n
+    T = W === nothing ? eltype(qc) :
+        eltype(qc) <: Complex ? complex(W) : W
+    layout = qc.layout
+    range(k) = Quadratics.blockRange(layout, k)
+    A = zeros(T, n, n)
+    if qc.D !== nothing
+        for i in 1:n
+            A[i, i] += _as(W, qc.D.diag[i])
+        end
+    end
+    for group in something(qc.lowRank, ())
+        rows = reduce(vcat, (collect(range(k)) for k in group.support))
+        U = _as(W, group.U)
+        A[rows, rows] .+= U * _as(W, group.C) * U'
+    end
+    ruleOn = Dict(term.block => term for term in something(qc.rules, ()))
+    for x in something(qc.couplings, ())
+        ok, ol = layout.offsets[x.k], layout.offsets[x.l]
+        pk, pl = x.ports
+        for (r, c, ξ) in zip(x.rows, x.cols, _as(W, x.ξ))
+            if (pk, pl) == (1, 1)
+                A[ok + r, ol + c] += ξ
+                A[ol + c, ok + r] += conj(ξ)
+            elseif pl >= 2                    # the rule on block l
+                row = ξ .* portMatrix(ruleOn[x.l].rule, pl, W)[c, :]
+                A[ok + r, range(x.l)] .+= row
+                A[range(x.l), ok + r] .+= conj.(row)
+            else                              # the rule on block k
+                column = conj.(portMatrix(ruleOn[x.k].rule, pk, W)[r, :]) .* ξ
+                A[range(x.k), ol + c] .+= column
+                A[ol + c, range(x.k)] .+= conj.(column)
+            end
+        end
+    end
+    for term in something(qc.rules, ())
+        A[range(term.block), range(term.block)] .+= denseRule(term.rule,
+                                                              term.ϑ, W)
+    end
+    return A
+end
+
+# The linear part of q as a polynomial, b − Σ_g U_gC_gβ_g (without diagonal
+# offsets), on the host; with W, from the parts converted first.
+function denseLinear(q; W = nothing)
+    W === nothing && return Array(Quadratics.linearTerm(adapt(Array, q)))
+    qc = adapt(Array, q)
+    qc.offsets === nothing || error("denseLinear: offsets not supported")
+    b = qc.b === nothing ? zeros(eltype(qc) <: Complex ? complex(W) : W,
+                                 qc.n) : _as(W, qc.b)
+    for group in something(qc.lowRank, ())
+        rows = reduce(vcat, (collect(Quadratics.blockRange(qc.layout, k))
+                             for k in group.support))
+        b[rows] .-= _as(W, group.U) * (_as(W, group.C) * _as(W, group.β))
+    end
+    return b
+end
+
+# A quadratic with a rule on block 1 (m coordinates) and package blocks
+# around it, the shapes the coupled methods meet:
+#
+# - `kind`: :operator (a DenseRule) or :ports (a DensePortRule with r ports);
+# - `pairs`: block 2 (n₂) coupled to block 3 (n₃) entrywise, the package's
+#   pairs; `chains`: block 4 (n₄) coupled to block 3 as well, so that
+#   y₂ᵢ–y₃ᵢ–y₄ᵢ are components of three (the sparse engine);
+# - every package block coupled to the rule at its pixels i on port 1 (block
+#   2) and, for :ports, on port 2 (block 3), so that each component touches
+#   one pixel;
+# - a diagonal, a linear part and factor groups: one on every block, one on
+#   blocks 1 and 3 with an indefinite core, one on the package side.
+#
+# `shift` moves the package's diagonal (and the rule's) up, for definiteness.
+function ruleQuadratic(rng, T; kind = :operator, m = 6, n₂ = 4, n₃ = 3,
+                       n₄ = 0, r = 2, pairs = true, factorization = true,
+                       preconditioner = :spectral, shift = 0.0,
+                       couplingScale = 0.5, rank = 2, groups = true,
+                       ruleCouplings = true)
+    RealT = real(T)
+    sizes = n₄ > 0 ? [m, n₂, n₃, n₄] : [m, n₂, n₃]
+    n = sum(sizes)
+    couplings = PointwiseCoupling[]
+    pairs && push!(couplings, PointwiseCoupling(
+        2, 3, 1:min(n₂, n₃), 1:min(n₂, n₃),
+        couplingScale .* rnd(rng, T, min(n₂, n₃))))
+    n₄ > 0 && push!(couplings, PointwiseCoupling(
+        3, 4, 1:min(n₃, n₄), 1:min(n₃, n₄),
+        couplingScale .* rnd(rng, T, min(n₃, n₄))))
+    if ruleCouplings
+        push!(couplings, PointwiseCoupling(
+            2, 1, 1:min(n₂, m), 1:min(n₂, m),
+            couplingScale .* rnd(rng, T, min(n₂, m))))
+        kind === :ports && push!(couplings, PointwiseCoupling(
+            3, 1, 1:min(n₃, m), 1:min(n₃, m),
+            couplingScale .* rnd(rng, T, min(n₃, m)); ports = (1, 2)))
+    end
+    if kind === :operator
+        rule = DenseRule(randomHermitian(rng, T, m); factorization,
+                         preconditioner)
+        ϑ = DiagonalParameter(RealT(1.5), RealT.(shift .+ randn(rng, m)))
+    else
+        rule = DensePortRule((0.5 .* rnd(rng, T, m, m) for _ in 2:r)...;
+                             factorization, preconditioner)
+        blocks = randomPortBlocks(rng, T, m, r)
+        blocks[:, 1, 1] .+= shift
+        ϑ = PortParameter(blocks)
+    end
+    lowRank = LowRank[]
+    if groups && rank > 0
+        M = rnd(rng, T, rank, rank)
+        push!(lowRank, LowRank(rnd(rng, T, n, rank), rnd(rng, T, rank),
+                               Hermitian(M * M')))
+        push!(lowRank, LowRank(rnd(rng, T, m + n₃, 2), rnd(rng, T, 2),
+                               T[1 0; 0 -1] ./ 2; support = [1, 3]))
+        push!(lowRank, LowRank(rnd(rng, T, n₂ + n₃, 1), rnd(rng, T, 1),
+                               ones(T, 1, 1); support = [2, 3]))
+    end
+    return Quadratic{T}(n; c = randn(rng), b = rnd(rng, T, n),
+                        D = RealT.(shift .+ randn(rng, n)),
+                        lowRank = isempty(lowRank) ? nothing : lowRank,
+                        couplings = isempty(couplings) ? nothing : couplings,
+                        blockSizes = sizes,
+                        rules = RuleTerm(1, rule, ϑ))
+end
+
+# A quadratic on the device of backend B: adapt moves the parameters and the
+# reference rule's matrices.
+onBackend(B, q) = B.to(q)
+
+# A user-defined rule from the minimal interface: an OperatorRule that only
+# multiplies by a dense R₀ (no preconditioner, no factorization, no bounds).
+struct ProductsOnlyRule{TM} <: OperatorRule
+    R₀::TM
+end
+Quadratics.applyOperator!(Y, rule::ProductsOnlyRule, X) =
+    multiply!(Y, rule.R₀, X)
+Adapt.adapt_structure(to, rule::ProductsOnlyRule) =
+    ProductsOnlyRule(adapt(to, rule.R₀))
+
+# A rule whose factorization reports a perturbed pivot (as PARDISO's or
+# cuDSS's would): its solves hold, its counts certify nothing.
+struct PerturbingRule{TR} <: OperatorRule
+    inner::TR
+end
+Quadratics.applyOperator!(Y, rule::PerturbingRule, X) =
+    Quadratics.applyOperator!(Y, rule.inner, X)
+Quadratics.hasRuleFactorization(::PerturbingRule) = true
+struct PerturbedFactorization{F}
+    inner::F
+end
+Quadratics.ruleFactorization(rule::PerturbingRule, ϑ, σ) =
+    PerturbedFactorization(Quadratics.ruleFactorization(rule.inner, ϑ, σ))
+LinearAlgebra.ldiv!(Y, F::PerturbedFactorization, X) = ldiv!(Y, F.inner, X)
+Quadratics.ruleInertia(F::PerturbedFactorization) =
+    Quadratics.ruleInertia(F.inner)
+Quadratics.perturbedPivots(::PerturbedFactorization) = 1
+
+# The shapes the coupled methods meet (see ruleQuadratic above).
+const RULE_SHAPES = [
+    (kind = :operator, n₄ = 0, pairs = false, groups = true),
+    (kind = :operator, n₄ = 0, pairs = true, groups = true),
+    (kind = :operator, n₄ = 2, pairs = true, groups = true),
+    (kind = :ports, n₄ = 0, pairs = true, groups = true),
+    (kind = :ports, n₄ = 2, pairs = true, groups = true),
+    (kind = :ports, n₄ = 0, pairs = true, groups = false),
+    (kind = :operator, n₄ = 0, pairs = true, groups = true,
+     ruleCouplings = false)]
+
+# A rule block of m pixels (a DenseRule without a factorization, its spectrum
+# of order one) beside two package blocks: block 2 coupled to the rule's
+# first pixels at scale κ (not at all for κ = 0), block 3 coupled to
+# nothing. The package's lowest diagonal entry, on block 3, lies δ above the
+# rule block's own lowest eigenvalue, so that for δ > 0 the bottom
+# eigenvector of A is the rule block's and the package's own bottom
+# eigenvector, e_n, an eigenvector of A above it.
+function ownVectorCase(rng, T; m, κ, δ, preconditioner = :diagonal)
+    RealT = real(T)
+    n₂, n₃ = 4, 3
+    R₀ = randomHermitian(rng, T, m) ./ sqrt(m)
+    d₁ = 0.3 .* randn(rng, m)
+    λrule = eigmin(Hermitian(ComplexF64.(R₀) + Diagonal(d₁)))
+    rule = DenseRule(R₀; factorization = false, preconditioner)
+    d₂ = λrule + δ .+ 0.5 .+ rand(rng, n₂)
+    d₃ = λrule + δ .+ vcat(0.25 .+ rand(rng, n₃ - 1), 0.0)
+    couplings = κ == 0 ? nothing :
+                PointwiseCoupling(2, 1, 1:n₂, 1:n₂, κ .* rnd(rng, T, n₂))
+    n = m + n₂ + n₃
+    return Quadratic{T}(n; b = rnd(rng, T, n), D = RealT.(vcat(d₁, d₂, d₃)),
+                        couplings, blockSizes = [m, n₂, n₃],
+                        rules = RuleTerm(1, rule, DiagonalParameter(
+                            RealT(1), zeros(RealT, m))))
+end

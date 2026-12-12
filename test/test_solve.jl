@@ -11,67 +11,10 @@
 # and on JLArrays with scalar indexing disabled (runtests.jl).
 
 
-ε(T) = eps(real(T))
-
-# Run f, the computation of a reference, at a precision far above T's: as it
-# is for every type but BigFloat, and at four times BigFloat's precision for
-# it, whose default 256 bits are its own working precision. A BigFloat
-# operation rounds to the precision in force when it runs, whatever its
-# operands', so the stored data, converted exactly, give the reference at
-# that precision; ε(T) is taken outside.
-exactly(f, T::Type) = real(T) <: BigFloat ?
-                      setprecision(f, BigFloat, 4 * precision(BigFloat)) : f()
-
-# The quadratic with its components converted to BigFloat, on the CPU.
-function bigCopy(q)
-    qc = adapt(Array, q)
-    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
-    lowRank = qc.lowRank === nothing ? nothing :
-              [LowRank{T}(group.U, group.β, group.C; support = group.support)
-               for group in qc.lowRank]
-    couplings = qc.couplings === nothing ? nothing :
-                [PointwiseCoupling(x.k, x.l, x.rows, x.cols, T.(x.ξ))
-                 for x in qc.couplings]
-    return Quadratic{T}(qc.n; c = qc.c, b = qc.b, D = qc.D, lowRank,
-                        blockSizes = qc.layout.sizes, couplings)
-end
-
-# The exact A and b − UCβ, from the homogeneous matrix of the BigFloat copy.
-function exactSystem(q)
-    Q = homogeneousMatrix(bigCopy(q))
-    return -Q[2:end, 2:end], Q[2:end, 1]
-end
-
-exactEigen(q) = hermitianEigen(JuliaBackend(), exactSystem(q)[1])
-
-# The relative error, or the absolute one when the reference is zero.
-function relativeError(x, reference)
-    difference = norm(big.(Array(x)) - reference)
-    return Float64(iszero(norm(reference)) ? difference :
-                   difference / norm(reference))
-end
-
 # The negative-curvature direction (or any vector) as a Rayleigh quotient of the
 # exact A.
 rayleigh(q, p) = (A = exactSystem(q)[1]; pc = big.(Array(p));
                   Float64(real(dot(pc, A * pc)) / real(dot(pc, pc))))
-
-# The Lagrangian of subset sum at λ: −(sᵀx − v)² + Σₖ λₖ(xₖ − xₖ²).
-subsetSumLagrangian(s, v, λ) = weightedSum([1, 1],
-                                           [Quadratic(length(s);
-                                                      lowRank = LowRank(s, -v)),
-                                            Quadratic(length(s); b = λ ./ 2,
-                                                      D = Diagonal(λ))])
-
-# A positive definite quadratic: positive diagonal and positive semidefinite
-# core.
-function definiteQuadratic(rng, T, n; rank = 2, shift = 1.0)
-    M = rnd(rng, T, rank, rank)
-    return Quadratic{T}(n; c = rnd(rng, real(T)), b = rnd(rng, T, n),
-                        D = Diagonal(real(T).(shift .+ rand(rng, n))),
-                        lowRank = LowRank(rnd(rng, T, n, rank),
-                                          rnd(rng, T, rank), Hermitian(M * M')))
-end
 
 # =============================================================================
 # The operator

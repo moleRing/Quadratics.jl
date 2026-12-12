@@ -2,7 +2,7 @@
 # certifies definite quadratics, with and without rule parts and on the
 # device, never an indefinite one (even with a wrong interval), and its step
 # count and degree follow their formulas. Helpers (ruleQuadratic,
-# denseRuleA, …) come from test_rules.jl.
+# denseRuleA, …) come from helpers.jl.
 
 using Quadratics: filteredCertificate, CertificateReport
 

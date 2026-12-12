@@ -165,8 +165,8 @@ before changing any solver, and keep both documents in step with the code.
 - Test time is compilation, one specialization per element type, device and
   structure: a battery costs by the combinations it runs on, hardly by its
   assertions. A new battery loops over `BACKENDS` and `B.eltypes` (or the
-  other lists of `test/test_quadratic.jl`), so that the tiers decide where
-  it runs: a testset that names element types of its own compiles
+  other lists of `test/helpers.jl`), so that the tiers decide where it
+  runs: a testset that names element types of its own compiles
   combinations nothing else shares.
 - References are independent of the code under test: dense matrices, the
   pure-Julia pipeline in BigFloat or Double64, and closed forms.
@@ -185,7 +185,12 @@ before changing any solver, and keep both documents in step with the code.
   quote are checked by hand when the manual changes, with
   `docs/checkManual.jl`, which prints each value beside its comment.
 - The default tier takes just under an hour in CI, on Julia 1.13 and on
-  1.10 alike, mostly compilation (developer notes §9, "Compile time"). The
-  test files share helpers defined by the files before them
-  (`test_quadratic.jl`, `test_linalg.jl`, `test_rules.jl`), so a file run
-  alone needs those, after the imports of `test/runtests.jl`.
+  1.10 alike, mostly compilation (developer notes §9, "Compile time").
+  `test/helpers.jl` holds the helpers the test files share (the tiers and
+  backends, random instances, tolerances, the dense references), and
+  `test/runtests.jl` includes it before them. `runtests.jl` takes the files
+  to run as arguments, each in a testset of its own:
+  `Pkg.test(test_args = ["test_solve.jl"])`, or `julia --project=ENV
+  test/runtests.jl test_solve.jl` from an environment with the test
+  dependencies. A helper that one file uses stays in that file; one that
+  another file needs moves to `helpers.jl`.

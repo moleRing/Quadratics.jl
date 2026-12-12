@@ -3,46 +3,7 @@
 # spectrum against dense eigenvalues, solves against dense solves, the
 # minimum eigenvalue, the definite checks, the structured errors, and the
 # routes a rule's traits allow. The helpers (ruleQuadratic, denseRuleA, …)
-# are in test_rules.jl.
-
-# A user-defined rule from the minimal interface: an OperatorRule that only
-# multiplies by a dense R₀ (no preconditioner, no factorization, no bounds).
-struct ProductsOnlyRule{TM} <: OperatorRule
-    R₀::TM
-end
-Quadratics.applyOperator!(Y, rule::ProductsOnlyRule, X) =
-    multiply!(Y, rule.R₀, X)
-Adapt.adapt_structure(to, rule::ProductsOnlyRule) =
-    ProductsOnlyRule(adapt(to, rule.R₀))
-
-# A rule whose factorization reports a perturbed pivot (as PARDISO's or
-# cuDSS's would): its solves hold, its counts certify nothing.
-struct PerturbingRule{TR} <: OperatorRule
-    inner::TR
-end
-Quadratics.applyOperator!(Y, rule::PerturbingRule, X) =
-    Quadratics.applyOperator!(Y, rule.inner, X)
-Quadratics.hasRuleFactorization(::PerturbingRule) = true
-struct PerturbedFactorization{F}
-    inner::F
-end
-Quadratics.ruleFactorization(rule::PerturbingRule, ϑ, σ) =
-    PerturbedFactorization(Quadratics.ruleFactorization(rule.inner, ϑ, σ))
-LinearAlgebra.ldiv!(Y, F::PerturbedFactorization, X) = ldiv!(Y, F.inner, X)
-Quadratics.ruleInertia(F::PerturbedFactorization) =
-    Quadratics.ruleInertia(F.inner)
-Quadratics.perturbedPivots(::PerturbedFactorization) = 1
-
-# The shapes the coupled methods meet (see ruleQuadratic in test_rules.jl).
-const RULE_SHAPES = [
-    (kind = :operator, n₄ = 0, pairs = false, groups = true),
-    (kind = :operator, n₄ = 0, pairs = true, groups = true),
-    (kind = :operator, n₄ = 2, pairs = true, groups = true),
-    (kind = :ports, n₄ = 0, pairs = true, groups = true),
-    (kind = :ports, n₄ = 2, pairs = true, groups = true),
-    (kind = :ports, n₄ = 0, pairs = true, groups = false),
-    (kind = :operator, n₄ = 0, pairs = true, groups = true,
-     ruleCouplings = false)]
+# are in helpers.jl.
 
 # Shifts across the spectrum: between the eigenvalues, near them (10⁻⁶ of
 # the spread away), at the package's diagonal entries (which puts them in the
@@ -592,31 +553,6 @@ Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
     violated = definiteCheck(build(true, 3.0); method)
     @test violated.λ < 0
     @test violated.λ ≈ eigmin(Symmetric(dense(3.0))) rtol = 1e-10
-end
-
-# A rule block of m pixels (a DenseRule without a factorization, its spectrum
-# of order one) beside two package blocks: block 2 coupled to the rule's
-# first pixels at scale κ (not at all for κ = 0), block 3 coupled to
-# nothing. The package's lowest diagonal entry, on block 3, lies δ above the
-# rule block's own lowest eigenvalue, so that for δ > 0 the bottom
-# eigenvector of A is the rule block's and the package's own bottom
-# eigenvector, e_n, an eigenvector of A above it.
-function ownVectorCase(rng, T; m, κ, δ, preconditioner = :diagonal)
-    RealT = real(T)
-    n₂, n₃ = 4, 3
-    R₀ = randomHermitian(rng, T, m) ./ sqrt(m)
-    d₁ = 0.3 .* randn(rng, m)
-    λrule = eigmin(Hermitian(ComplexF64.(R₀) + Diagonal(d₁)))
-    rule = DenseRule(R₀; factorization = false, preconditioner)
-    d₂ = λrule + δ .+ 0.5 .+ rand(rng, n₂)
-    d₃ = λrule + δ .+ vcat(0.25 .+ rand(rng, n₃ - 1), 0.0)
-    couplings = κ == 0 ? nothing :
-                PointwiseCoupling(2, 1, 1:n₂, 1:n₂, κ .* rnd(rng, T, n₂))
-    n = m + n₂ + n₃
-    return Quadratic{T}(n; b = rnd(rng, T, n), D = RealT.(vcat(d₁, d₂, d₃)),
-                        couplings, blockSizes = [m, n₂, n₃],
-                        rules = RuleTerm(1, rule, DiagonalParameter(
-                            RealT(1), zeros(RealT, m))))
 end
 
 @testset "two-path Davidson: the package's own vector is verified on the \

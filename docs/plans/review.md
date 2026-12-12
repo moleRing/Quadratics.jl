@@ -105,10 +105,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   loops, offsets included), and checks every operation of a quadratic and
   `homogeneousMatrix` itself against it on random instances; the batteries
   could take that helper.
-- **A helpers file.** The include order of the test files is load-bearing
-  (shared helpers live in whichever file runs first; a file run alone lacks
-  them); a `test/helpers.jl`, `runtests.jl` taking files as arguments, and a
-  testset per file.
 - **The default tier's time** (just under an hour since the two-pass tier of
   2026-12-08, mostly compilation): the A-only batteries over structures
   without a linear part only; `traceInner` over 22 pairs instead of 64; the
