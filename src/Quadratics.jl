@@ -223,7 +223,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                linearAlgebraBackend, LUFactorization
 @compat public multiply, multiply!, innerProduct, solveLU, factorLU,
                choleskySolve, isPositiveDefinite, hermitianEigen,
-               hermitianInertia
+               hermitianEigenvalues, hermitianInertia
 
 # The CPU backend that QUADRATICS_CPU_BACKEND names, if any, when the module
 # loads.

@@ -522,11 +522,8 @@ end
 # ‖U‖₂² of a quadratic's stacked factored part: the largest eigenvalue of its
 # Gram matrix, zero without one.
 function _stackedNormU²(q::Quadratic{T})::real(T) where {T}
-    RealT = real(T)
-    q.lowRank === nothing && return zero(RealT)
-    return max(RealT(last(hermitianEigen(_stackedGram(q.layout,
-                                                      q.lowRank))[1])),
-               zero(RealT))
+    q.lowRank === nothing && return zero(real(T))
+    return real(T)(_gramNorm²(_stackedGram(q.layout, q.lowRank)))
 end
 
 # The whole quadratic's scales from its chunks' ‖U_c‖₂², for every chunk's

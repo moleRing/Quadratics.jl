@@ -1730,6 +1730,16 @@ function _groupColumns(groups)::Vector{UnitRange{Int}}
             for (group, end_) in zip(groups, ends)]
 end
 
+# ‖U‖₂² from the Gram matrix UᴴU of a stacked U (its lower triangle read):
+# its largest eigenvalue, from the eigenvalues alone, and at least zero; zero
+# for no columns. The direct methods' ‖A‖ and normBound(q) both take it, so
+# they agree bit for bit.
+function _gramNorm²(gram::AbstractMatrix)::Real
+    RealT = real(eltype(gram))
+    isempty(gram) && return zero(RealT)
+    return max(RealT(last(hermitianEigenvalues(gram))), zero(RealT))
+end
+
 # -----------------------------------------------------------------------------
 # Pointwise couplings: gathers and scatters
 # -----------------------------------------------------------------------------
@@ -1891,16 +1901,14 @@ end
 
 # The norms of the factored part's pieces: ‖C‖₂ = max_g ‖C_g‖₂ (the core is
 # block diagonal) and ‖U‖₂², the largest eigenvalue of the Gram matrix of the
-# stacked U, from eigendecompositions on the host; zeros when the part is
-# absent. With one group these are the r × r eigendecompositions of C and
-# UᴴU.
+# stacked U, from eigenvalue problems on the host; zeros when the part is
+# absent. With one group these are those of the r × r C and UᴴU.
 function _factorNorms(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     RealT = real(T)
     (q.lowRank === nothing || _rank(q.lowRank) == 0) &&
         return zero(RealT), zero(RealT)
-    gramValues = hermitianEigen(_stackedGram(q.layout, q.lowRank))[1]
-    return _coreNorm(q.lowRank, RealT), max(RealT(last(gramValues)),
-                                            zero(RealT))
+    return _coreNorm(q.lowRank, RealT),
+           RealT(_gramNorm²(_stackedGram(q.layout, q.lowRank)))
 end
 
 # ‖C‖₂ = max_g ‖C_g‖₂ of factor groups (anything with a field C), from the

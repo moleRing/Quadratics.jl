@@ -159,9 +159,31 @@ function hermitianEigen(::JuliaBackend, A::AbstractMatrix;
                         maxSweeps::Integer = 100)::Tuple{Vector, Matrix}
     n = _checkSquare(A)
     H = _hermitianFromLower(A)
+    V = Matrix{eltype(H)}(I, n, n)
+    _jacobi!(H, V, maxSweeps)
+    values = [real(H[i, i]) for i in 1:n]
+    order = sortperm(values)
+    return values[order], V[:, order]
+end
+
+# The eigenvalues alone: the same sweeps without accumulating V, so that
+# they are `hermitianEigen`'s bit for bit.
+function hermitianEigenvalues(::JuliaBackend, A::AbstractMatrix;
+                              maxSweeps::Integer = 100)::Vector
+    n = _checkSquare(A)
+    H = _hermitianFromLower(A)
+    _jacobi!(H, nothing, maxSweeps)
+    return sort!([real(H[i, i]) for i in 1:n])
+end
+
+# The cyclic Jacobi sweeps of `hermitianEigen` (its docstring) on H in place,
+# with the rotations accumulated into V unless V is nothing, until a sweep
+# makes no rotation.
+function _jacobi!(H::AbstractMatrix, V::Union{Nothing, AbstractMatrix},
+                  maxSweeps::Integer)::Nothing
+    n = size(H, 1)
     T = eltype(H)
     RealT = real(T)
-    V = Matrix{T}(I, n, n)
     tiny = floatmin(RealT) / eps(RealT)       # below this, a rotation is noise
     converged = false
     for sweep in 1:maxSweeps
@@ -188,6 +210,7 @@ function hermitianEigen(::JuliaBackend, A::AbstractMatrix;
             for k in 1:n                             # columns p, q of H and V
                 hp, hq = H[k, p], H[k, q]
                 H[k, p], H[k, q] = hp * J11 + hq * J21, hp * J12 + hq * J22
+                V === nothing && continue
                 vp, vq = V[k, p], V[k, q]
                 V[k, p], V[k, q] = vp * J11 + vq * J21, vp * J12 + vq * J22
             end
@@ -206,9 +229,7 @@ function hermitianEigen(::JuliaBackend, A::AbstractMatrix;
     end
     converged || error(
         "the Jacobi eigenvalue method did not converge in $maxSweeps sweeps")
-    values = [real(H[i, i]) for i in 1:n]
-    order = sortperm(values)
-    return values[order], V[:, order]
+    return nothing
 end
 
 # Bunch–Kaufman with partial pivoting (Bunch and Kaufman 1977), eliminating

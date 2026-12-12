@@ -2591,8 +2591,7 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     # normBound(q), with the Gram matrix of the stacked U formed once.
     normA === nothing &&
         (normA = pointwiseNorm + _coreNorm(groups, RealT) *
-                                 max(RealT(last(hermitianEigen(gram)[1])),
-                                     zero(RealT)))
+                                 RealT(_gramNorm²(gram)))
     if dMax === nothing
         largest = _maxAbs(d)
         dMax = largest > 0 ? largest : normA
@@ -2665,12 +2664,10 @@ end
 # ‖U₊‖₂² of the stacked U₊ of a compression made with `bracket`: the largest
 # eigenvalue of its Gram matrix. Only the bracket of λ_min reads it, so it
 # is found when a bracket is asked for, not with every compression: a solve
-# never pays its eigendecomposition (developer notes §6).
+# never pays for its eigenvalues (developer notes §6).
 function _normU²(compressed::_Compressed{RealT})::RealT where {RealT}
     gram₊ = compressed.gram₊
-    isempty(gram₊) && return zero(RealT)
-    return max(RealT(last(hermitianEigen((gram₊ + gram₊') / 2)[1])),
-               zero(RealT))
+    return RealT(_gramNorm²((gram₊ + gram₊') / 2))
 end
 
 # The Gram matrix of a compression's stacked U₊, Q₊ᴴ(UᴴU)Q₊, block by block

@@ -422,7 +422,7 @@ The direct methods are the ground truth and work in $O(n)$ per count on diagonal
 
 ### 3.5 The linear algebra underneath
 
-The dense work that remains once the structure is used (small factorizations, products with the directions) goes through one interface: `multiply` and `multiply!`, `innerProduct`, `solveLU` and `factorLU`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen` and `hermitianInertia`.
+The dense work that remains once the structure is used (small factorizations, products with the directions) goes through one interface: `multiply` and `multiply!`, `innerProduct`, `solveLU` and `factorLU`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianEigenvalues` (the eigenvalues alone, where the vectors are not needed) and `hermitianInertia`.
 Each takes an optional first argument, the backend, chosen otherwise by `linearAlgebraBackend(arrays...)` from the arrays and element types:
 
 - `FaerBackend`: CPU arrays of machine floats, through the Rust library (the default);
@@ -454,7 +454,7 @@ q64 = Quad.Quadratic{Quad.Double64}(3; c = 1, b = [1, 0, -1], D = [2, 1, 1])
 Quad.solve(q64).x                             # [0.5, 0.0, -1.0] in Double64
 ```
 
-- **!** `hermitianEigen`, `choleskySolve` and `isPositiveDefinite` read only the lower triangle; eigenvalues come in nondecreasing order.
+- **!** `hermitianEigen`, `hermitianEigenvalues`, `choleskySolve` and `isPositiveDefinite` read only the lower triangle; eigenvalues come in nondecreasing order.
 - **!** `solveLU` throws `SingularException` only on an exactly zero pivot or a non-finite solution: it does not estimate the condition number.
 - **!** `factorLU` of a singular matrix does not throw; the solves with its factorization do. A right-hand side must convert to the factorization's element type: a complex one needs the matrix factored as complex.
 - **!** `hermitianInertia` of a matrix with an entry that is not finite is whatever each backend's pivots give, three different answers for one matrix: check that the matrix is finite first, as the solvers' counts do.
@@ -1244,7 +1244,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `adapt` | §2.7 |
 | `solve`, `SolveResult`, `SolveMethod`, `DirectSolve`, `ConjugateGradient` | §3.1, §3.2 |
 | `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `SplitLanczos`, `CarriedSplit`, `InertiaCount` | §3.3 |
-| `LinearAlgebraBackend`, `FaerBackend`, `LapackBackend`, `DeviceBackend`, `JuliaBackend`, `linearAlgebraBackend`, `setCPUBackend!`, `cpuBackend`, `multiply`, `multiply!`, `innerProduct`, `solveLU`, `factorLU`, `LUFactorization`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianInertia`, `Double64` | §3.5 |
+| `LinearAlgebraBackend`, `FaerBackend`, `LapackBackend`, `DeviceBackend`, `JuliaBackend`, `linearAlgebraBackend`, `setCPUBackend!`, `cpuBackend`, `multiply`, `multiply!`, `innerProduct`, `solveLU`, `factorLU`, `LUFactorization`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianEigenvalues`, `hermitianInertia`, `Double64` | §3.5 |
 | `BlockLayout`, `blockCount`, `blockRange`, `blockView` | §4.1 |
 | `PointwiseCoupling`, `PointwiseStructure`, `PointwiseFactorization` | §4.2 |
 | `RuleUndefinedError` | §4.3, §8 |

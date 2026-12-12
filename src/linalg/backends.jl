@@ -208,6 +208,20 @@ hermitianEigen(A::AbstractMatrix)::Tuple{AbstractVector, AbstractMatrix} =
     hermitianEigen(linearAlgebraBackend(A), A)
 
 """
+    hermitianEigenvalues(A)
+    hermitianEigenvalues(backend, A)
+
+The eigenvalues of the Hermitian matrix `A` (lower triangle read), real and
+in nondecreasing order, without the eigenvectors that
+[`hermitianEigen`](@ref) forms, for a quantity that needs only them (‖U‖₂²
+from a Gram matrix). In the Julia pipeline they are `hermitianEigen`'s bit
+for bit; faer and LAPACK take routines of their own, which agree with it to
+rounding.
+"""
+hermitianEigenvalues(A::AbstractMatrix)::AbstractVector =
+    hermitianEigenvalues(linearAlgebraBackend(A), A)
+
+"""
     hermitianInertia(A)
     hermitianInertia(backend, A)
 
