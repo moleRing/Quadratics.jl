@@ -24,7 +24,8 @@ rayleigh(q, p) = (A = exactSystem(q)[1]; pc = big.(Array(p));
                                                     T in precisionTypes(B)
     rng = Xoshiro(30)
     n = 6
-    for s in STRUCTURES
+    # A alone: a linear part would add a structure to compile, nothing to test.
+    for s in filter(s -> !s.linear, STRUCTURES)
         qc = randomQuadratic(rng, T, n; s...)
         q = B.to(qc)
         A = -denseHomogeneous(qc)[1][2:end, 2:end]
@@ -44,7 +45,7 @@ rayleigh(q, p) = (A = exactSystem(q)[1]; pc = big.(Array(p));
         values = Float64.(exactEigen(q)[1])
         @test normBound(q) >= maximum(abs, values) * (1 - 1e-12)
     end
-    q = B.to(randomQuadratic(rng, T, n))
+    q = B.to(randomQuadratic(rng, T, n; linear = false))
     V = B.to(rnd(rng, T, n, 2))
     @test_throws ArgumentError applyA!(V, q, V)
     @test_throws DimensionMismatch applyA(q, B.to(rnd(rng, T, n + 1, 2)))
@@ -284,7 +285,8 @@ end
           $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
     rng = Xoshiro(40)
     n = 8
-    for s in STRUCTURES, trial in 1:2
+    # A alone, as for applyA!: as many instances, on half the structures.
+    for s in filter(s -> !s.linear, STRUCTURES), trial in 1:4
         (s.diagonal || s.rank > 0) || continue
         q = B.to(randomQuadratic(rng, T, n; s...))
         values, vectors = exactEigen(q)

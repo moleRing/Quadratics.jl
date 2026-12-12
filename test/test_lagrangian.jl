@@ -1024,15 +1024,16 @@ end
 
 # The exact Hessian of those columns, 2 Re Σₖ GₖᴴA⁻¹Gₖ with the slot's A,
 # in BigFloat of 512 bits: the reference for the compression alone, apart
-# from the rounding that the columns inherit from x and the fields.
-function exactHessian(L, evalSlot)
+# from the rounding that the columns inherit from x and the fields. `A` is
+# that matrix's factorization, where the caller has made it.
+function exactHessian(L, evalSlot; A = nothing)
     G, m, K = hessianColumns(L, evalSlot)
     F = length(L.families)
     H = zeros(BigFloat, 2F, 2F)
     setprecision(BigFloat, 512) do
-        A = exactSystem(quadratic(L, evalSlot))[1]
+        system = A === nothing ? exactSystem(quadratic(L, evalSlot))[1] : A
         Gb = big.(G)
-        Z = A \ Gb
+        Z = system \ Gb
         blocks = sum(Gb[:, k*m+1:(k+1)*m]' * Z[:, k*m+1:(k+1)*m]
                      for k in 0:K)
         active = findall(activeMultipliers(L))
@@ -1541,16 +1542,20 @@ end
     assemble!(L, 1)
     solve!(L, 1)
     q = quadratic(L, 1)
-    A, rhs = exactSystem(q)
-    @test relativeError(solve(q).x, A \ rhs) <= 1e3 * eps()
+    # The exact A factored once, at the Hessian's 512 bits, for every
+    # right-hand side below: `\` on the matrix factored it for each.
+    A, rhs = setprecision(() -> exactSystem(q), BigFloat, 512)
+    factors = setprecision(() -> lu(A), BigFloat, 512)
+    exact(Y) = setprecision(() -> factors \ Y, BigFloat, 512)
+    @test relativeError(solve(q).x, exact(rhs)) <= 1e3 * eps()
     W = B.to(randn(rng, n, 2))
-    @test relativeError(solve(q, W).x, A \ big.(Array(W))) <= 1e3 * eps()
+    @test relativeError(solve(q, W).x, exact(big.(Array(W)))) <= 1e3 * eps()
     F = length(L.families)
     active = findall(activeMultipliers(L))
     H = hessian!(zeros(2F, 2F), L, 1)
     report = hessianReport(L, 1)
     @test report.cancellation <= 2
-    @test scaledHessianError(H, exactHessian(L, 1), active) <=
+    @test scaledHessianError(H, exactHessian(L, 1; A = factors), active) <=
           1e3 * eps() * report.cancellation
 end
 

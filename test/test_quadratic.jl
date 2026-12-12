@@ -391,7 +391,11 @@ end
 @testset "trace inner product: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(3)
     n = 5
-    for s1 in STRUCTURES, s2 in STRUCTURES
+    # Each structure with itself and with the full one, both ways (the check
+    # of symmetry): every part of either side meets every part of the other,
+    # and its absence, in 22 of the 64 ordered pairs, each compiled anew.
+    full = STRUCTURES[end]
+    for s1 in STRUCTURES, s2 in unique((s1, full))
         q1c = randomQuadratic(rng, T, n; s1...)
         q2c = randomQuadratic(rng, T, n; s2...)
         (Q1, _), (Q2, _) = denseHomogeneous(q1c), denseHomogeneous(q2c)
