@@ -452,7 +452,7 @@ function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer,
         "E is on $(_deviceName(E)) but the Lagrangian is on " *
         "$(_deviceName(s.x)), so the errors are formed there and copied")
     inner = family.errors!(similar(s.x, eltype(E), size(E)), x, Y)
-    copyto!(E, _copyToDeviceOf(E, inner))
+    copyto!(E, _onDeviceOf(E, inner))
     return E
 end
 
@@ -663,7 +663,7 @@ function hessianColumns!(
         "G is on $(_deviceName(G)) but the Lagrangian is on " *
         "$(_deviceName(s.x)), so the columns are formed there and copied")
     inner = _hessianColumns!(similar(s.x, T, size(G)), L, s, terms, ws)
-    copyto!(G, _copyToDeviceOf(G, inner))
+    copyto!(G, _onDeviceOf(G, inner))
     return G
 end
 

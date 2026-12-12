@@ -138,8 +138,7 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     # The families on the objective's device, their representatives in T, the
     # placements checked, and the further instances and the stores as
     # copies.
-    families = ConstraintFamily[_familyOnDeviceOf(like, family)
-                                for family in families]
+    families = ConstraintFamily[_movedTo(like, family) for family in families]
     into = Vector{Int}[]
     firsts = Quadratic[]
     for (f, family) in enumerate(families)
@@ -947,12 +946,4 @@ function _asEltype(::Type{T}, q::Quadratic)::Quadratic{T} where {T}
                         lowRank = q.lowRank, blockSizes = q.layout.sizes,
                         couplings = q.couplings, labels = q.labels,
                         rules = q.rules, completeSquares = false)
-end
-
-# A family on the device of `like`, moved with adapt when it is elsewhere.
-function _familyOnDeviceOf(like::AbstractArray,
-                           family::ConstraintFamily)::ConstraintFamily
-    array = _deviceArray(family.representative)
-    (array === nothing || _sameDevice(array, like)) && return family
-    return adapt(_adaptorOf(like), family)
 end

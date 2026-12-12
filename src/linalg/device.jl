@@ -52,17 +52,32 @@ hermitianEigenvalues(::DeviceBackend, A::AbstractMatrix)::AbstractVector =
 # Helpers: copies between host and device
 # =============================================================================
 
-# Copy a host result into a new array on the device of `like`.
-_onDeviceOf(like, X::AbstractArray)::AbstractArray =
-    copyto!(similar(_storage(like), eltype(X), size(X)), X)
+# Three copies, by what they promise: `_onDeviceOf(like, X)` is a new array
+# on the device of `like` (on the host when `like` is there); `_movedTo(like,
+# X)` is X itself when it is there already, and that copy otherwise; and
+# `_onHost(X)` is an Array, X itself when it is one.
 
-# A host array for reading on the device of `like`: copied there for a GPU
-# array, and the array itself on the host; and an array for reading on the
-# host, copied there only if it is not.
-_readableOn(like, X::Array)::AbstractArray =
-    _storage(like) isa AnyGPUArray ? _onDeviceOf(like, X) : X
-_readableOn(like, X::AbstractArray)::AbstractArray =
-    _storage(like) isa AnyGPUArray ? _onDeviceOf(like, Array(X)) : X
+# A copy of X on the device of `like`, with X's element type and size.
+# Between the host and a device, host data goes over as one Array and device
+# data comes back as one dense array, so that views and other wrappers move
+# too.
+function _onDeviceOf(like, X::AbstractArray)::AbstractArray
+    onDevice = _isOnDevice(like)
+    onDevice == _isOnDevice(X) &&
+        return copyto!(similar(_storage(like), eltype(X), size(X)), X)
+    onDevice &&
+        return copyto!(_similarOnDeviceOf(like, X), X isa Array ? X : Array(X))
+    return Array(X isa AbstractGPUArray ? X : (_similarOnDeviceOf(X, X) .= X))
+end
+
+# X on the device of `like`: X itself when it is there already, or when there
+# is no `like` (nothing: a quadratic that holds no arrays, which works with any
+# device), and otherwise a copy there. No warning: an operation that copies
+# its argument gives one (`_matchDevice`). A quadratic or a constraint family
+# moves by adapt, with its structures (`_movedTo` below).
+_movedTo(like, X::AbstractArray)::AbstractArray =
+    (like === nothing || _sameDevice(like, X)) ? X : _onDeviceOf(like, X)
+
 _onHost(X::Array)::Array = X
 _onHost(X::AbstractArray)::Array = Array(X)
 
@@ -112,17 +127,6 @@ _deviceName(X::AbstractArray)::String =
 _similarOnDeviceOf(like::AbstractArray, X::AbstractArray)::AbstractArray =
     similar(_dataArray(like), eltype(X), size(X))
 
-# A dense copy of X, with its element type and size, on the device of `like`
-# (the host when `like` is there). Host data goes over as one Array and
-# device data comes back as one dense array, so views and other wrappers move
-# too.
-function _copyToDeviceOf(like::AbstractArray,
-                         X::AbstractArray)::AbstractArray
-    _isOnDevice(like) &&
-        return copyto!(_similarOnDeviceOf(like, X), X isa Array ? X : Array(X))
-    return Array(X isa AbstractGPUArray ? X : (_similarOnDeviceOf(X, X) .= X))
-end
-
 # X, or for a wrapped device array (a view, say) a dense copy on its device,
 # for a reduction along `dims`: CUDA's (AcceleratedKernels') takes a pointer
 # of its input, which a range of rows of a device matrix does not have
@@ -138,17 +142,16 @@ end
 _adaptorOf(like::AbstractArray)::Type =
     _isOnDevice(like) ? Base.typename(typeof(_dataArray(like))).wrapper : Array
 
-# X on the device of `like`, without a warning (the caller gives it): X itself
-# when it is there already, or when there is no `like` (nothing: a quadratic
-# that holds no arrays, which works with any device). A quadratic moves by
-# adapt, which rebuilds it there, its pointwise structure included.
-_movedTo(like, X::AbstractArray)::AbstractArray =
-    (like === nothing || _sameDevice(like, X)) ? X : _copyToDeviceOf(like, X)
-function _movedTo(like, q::Quadratic)::Quadratic
-    array = _deviceArray(q)
+# A quadratic or a constraint family on the device of `like`, as `_movedTo`
+# moves an array: itself when it is there already or holds no arrays, and
+# otherwise moved by adapt, which rebuilds it there, its pointwise structure
+# included.
+function _movedTo(like, x::Union{Quadratic, ConstraintFamily}
+                  )::Union{Quadratic, ConstraintFamily}
+    array = _deviceArray(x isa Quadratic ? x : x.representative)
     (like === nothing || array === nothing || _sameDevice(like, array)) &&
-        return q
-    return adapt(_adaptorOf(like), q)
+        return x
+    return adapt(_adaptorOf(like), x)
 end
 
 # An argument of `operation` where `reference` (the quadratic) is: itself when
@@ -163,7 +166,7 @@ function _matchDevice(like, X::AbstractArray, operation::String,
         operation,
         "$name is on $(_deviceName(X)) but $reference is on " *
         "$(_deviceName(like)), so $name is copied there")
-    return _copyToDeviceOf(like, X)
+    return _onDeviceOf(like, X)
 end
 function _matchDevice(like, q::Quadratic, operation::String, name::String,
                       reference::String = "the quadratic")::Quadratic

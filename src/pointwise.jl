@@ -174,7 +174,7 @@ function _factorPointwise(q::Quadratic{T}, σ::Real,
         ξHost = [_onHost(x.ξ) for x in q.couplings]
         sparse = _sparseFactor(s, dHost, ξHost, σ, method.pivotThreshold, T,
                                workspace)
-        view(d, s.deviceCoordinates) .= _readableOn(d, sparse.d)
+        view(d, s.deviceCoordinates) .= _movedTo(d, sparse.d)
         backward = max(backward, _sparseBackwardError(s, sparse, dHost, ξHost,
                                                       σ, T, workspace))
     end
@@ -281,7 +281,7 @@ function _transform!(Y::AbstractVecOrMat, factor::_PointwiseFactor,
         which === :inverseAdjoint ? _sparseBackward!(factor.sparse, H) :
         which === :multiply ? _sparseMultiply!(factor.sparse, H) :
                               _sparseMultiplyAdjoint!(factor.sparse, H)
-        _rowView(Y, rows) .= _readableOn(Y, X isa AbstractVector ? vec(H) : H)
+        _rowView(Y, rows) .= _movedTo(Y, X isa AbstractVector ? vec(H) : H)
     end
     return Y
 end
@@ -329,7 +329,7 @@ function _groupInFactorBasis(factor::_PointwiseFactor, closure::_GroupClosure,
     view(H, closure.sparseVariables, :) .= _hostRows(Z, closure.sparseRows)
     _sparseForward!(factor.sparse, H)
     _rowView(Z, closure.sparseRows) .=
-        _readableOn(Z, view(H, closure.sparseVariables, :))
+        _movedTo(Z, view(H, closure.sparseVariables, :))
     return Z
 end
 

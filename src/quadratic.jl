@@ -597,8 +597,8 @@ function hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted)::Lifted
             "copied into Ĝ")
         product = hMul!(Lifted(_similarOnDeviceOf(like, Ĝ.top),
                                _similarOnDeviceOf(like, Ĝ.body)), q, F̂)
-        Ĝ.top .= _copyToDeviceOf(Ĝ.top, product.top)
-        Ĝ.body .= _copyToDeviceOf(Ĝ.body, product.body)
+        Ĝ.top .= _onDeviceOf(Ĝ.top, product.top)
+        Ĝ.body .= _onDeviceOf(Ĝ.body, product.body)
         return Ĝ
     end
     return _hMul!(Ĝ, q, F̂, true)
@@ -643,8 +643,8 @@ function applyA!(out::AbstractVecOrMat, q::Quadratic,
             "out is on $(_deviceName(out)) but the quadratic is on " *
             "$(_deviceName(like)), so the product is formed there and " *
             "copied into out")
-        out .= _copyToDeviceOf(out,
-                               applyA!(_similarOnDeviceOf(like, out), q, V))
+        out .= _onDeviceOf(out,
+                           applyA!(_similarOnDeviceOf(like, out), q, V))
         return out
     end
     if q.D !== nothing
