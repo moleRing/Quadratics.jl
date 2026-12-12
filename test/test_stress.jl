@@ -13,7 +13,7 @@
 # default tier runs a dozen instances of each, a check that the campaigns
 # themselves still run; the extended tier runs the audit's counts, on Julia
 # 1.11 and later (`STRESS_EXTENDED`). Helpers (rnd, levelOne, ruleQuadratic,
-# denseRuleA, …) come from helpers.jl.
+# denseHomogeneous, denseRuleA, …) come from helpers.jl.
 
 struct StressFinding
     kind::String
@@ -156,56 +156,6 @@ function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true,
                         couplings = isempty(couplings) ? nothing : couplings)
 end
 
-# The dense homogeneous matrix Q̂ of a quadratic without rule parts, with
-# q(x) = x̂ᴴQ̂x̂ for x̂ = (1, x), entry by entry from its stored parts on the
-# host, each converted to BigFloat before any arithmetic; and the magnitude
-# of every entry's terms, which sizes the rounding of an operation.
-function stressHomogeneous(q)
-    qc = adapt(Array, q)
-    n, layout = qc.n, qc.layout
-    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
-    Q, M = zeros(T, n + 1, n + 1), zeros(BigFloat, n + 1, n + 1)
-    function add!(i, j, v)
-        Q[i, j] += v
-        M[i, j] += abs(v)
-    end
-    add!(1, 1, big(qc.c))
-    for i in 1:(qc.b === nothing ? 0 : n)
-        add!(1 + i, 1, big(qc.b[i]))
-        add!(1, 1 + i, conj(big(qc.b[i])))
-    end
-    if qc.offsets !== nothing          # −(x − o)ᴴD_t(x − o), part by part
-        for part in qc.offsets, i in 1:n
-            dᵢ, oᵢ = big(part.d[i]), big(part.o[i])
-            add!(1 + i, 1 + i, -dᵢ)
-            add!(1 + i, 1, dᵢ * oᵢ)
-            add!(1, 1 + i, conj(dᵢ * oᵢ))
-            add!(1, 1, -dᵢ * abs2(oᵢ))
-        end
-    elseif qc.D !== nothing
-        for i in 1:n
-            add!(1 + i, 1 + i, -big(qc.D.diag[i]))
-        end
-    end
-    for x in something(qc.couplings, ())
-        ok, ol = layout.offsets[x.k], layout.offsets[x.l]
-        for (r, c, ξ) in zip(x.rows, x.cols, x.ξ)
-            add!(1 + ok + r, 1 + ol + c, -big(ξ))
-            add!(1 + ol + c, 1 + ok + r, -conj(big(ξ)))
-        end
-    end
-    for group in something(qc.lowRank, ())
-        rows = reduce(vcat, (collect(blockRange(layout, k))
-                             for k in group.support))
-        index = vcat(1, 1 .+ rows)
-        Û = vcat(big.(group.β)', big.(group.U))      # ζ = Uᴴx + β = Ûᴴx̂
-        C = big.(group.C)
-        Q[index, index] .-= Û * C * Û'
-        M[index, index] .+= abs.(Û) * abs.(C) * abs.(Û)'
-    end
-    return Q, M
-end
-
 # Whether |value − reference| ≤ 10³ε·magnitude, entrywise; a zero magnitude
 # asks for exact agreement.
 function stressClose(value, reference, magnitude, ε)
@@ -221,7 +171,7 @@ function foundationProbe!(findings, seed, rng, q, T)
                                       StressFinding(kind, seed, detail))
     ε = eps(real(T))
     n, sizes = q.n, q.layout.sizes
-    Q, M = stressHomogeneous(q)
+    Q, M = denseHomogeneous(q)
     x, Y = rnd(rng, T, n), rnd(rng, T, n, 2)
     F̂ = vcat(transpose(T[1, 0, 0]), hcat(x, Y))         # [x̂ ŷ₁ ŷ₂]
     Fb, Fa = big.(F̂), abs.(big.(F̂))
@@ -256,12 +206,12 @@ function foundationProbe!(findings, seed, rng, q, T)
     # A second quadratic on the same blocks: sums, scaling, the trace inner
     # product.
     q₂ = stressQuadratic(rng, T, sizes)
-    Q₂, M₂ = stressHomogeneous(q₂)
+    Q₂, M₂ = denseHomogeneous(q₂)
     α, β = randn(rng), randn(rng)
-    S, MS = stressHomogeneous(weightedSum([α, β], [q, q₂]))
+    S, MS = denseHomogeneous(weightedSum([α, β], [q, q₂]))
     stressClose(S, α .* Q .+ β .* Q₂, abs(α) .* M .+ abs(β) .* M₂ .+ MS, ε) ||
         report("weightedSum")
-    S, MS = stressHomogeneous(Quadratics.scale(α, q))
+    S, MS = denseHomogeneous(Quadratics.scale(α, q))
     stressClose(S, α .* Q, abs(α) .* M .+ MS, ε) || report("scale")
     stressClose(traceInner(q, q₂), real(tr(Q * Q₂)), sum(M .* transpose(M₂)),
                 ε) || report("traceInner")
@@ -275,7 +225,7 @@ function foundationProbe!(findings, seed, rng, q, T)
     starts = cumsum(containerSizes) .- containerSizes
     index = vcat(1, 1 .+ reduce(vcat, (starts[into[k]] .+ (1:sizes[k])
                                        for k in 1:K)))
-    P, MP = stressHomogeneous(placed)
+    P, MP = denseHomogeneous(placed)
     stressClose(P[index, index], Q, M .+ MP[index, index], ε) ||
         report("place")
     return findings
@@ -284,7 +234,7 @@ end
 # The solvers and definite checks of a quadratic against its exact system.
 function solverProbe!(findings, seed, q, T)
     report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
-    Q, _ = stressHomogeneous(q)
+    Q, _ = denseHomogeneous(q)
     A, rhs = -Q[2:end, 2:end], Q[2:end, 1]
     λ = real.(hermitianEigen(JuliaBackend(), (A + A') / 2)[1])
     λmin, normA = λ[1], maximum(abs, λ)
@@ -493,7 +443,7 @@ function wallCase(seed, T; target = 1e-10, large = false, fold = false)
         setMultipliers!(L, 1, m)
         assemble!(L, 1)
         q = quadratic(L, 1)
-        Q, _ = stressHomogeneous(q)
+        Q, _ = denseHomogeneous(q)
         A = -Q[2:end, 2:end]
         values = real.(hermitianEigen(JuliaBackend(), (A + A') / 2)[1])
         return q, Q, values, maximum(abs, Array(q.D.diag))

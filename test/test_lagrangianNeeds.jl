@@ -3,7 +3,7 @@
 # definiteCheck!, sum plans with the exact merging of fixed columns, core
 # compression per connected component, the numerical rank, the direct solve
 # without its status counts, and the definite check by inertia counts alone.
-# Helpers (rnd, BACKENDS, bigCopy, exactSystem, exactEigen, definiteQuadratic,
+# Helpers (rnd, BACKENDS, exactSystem, exactEigen, definiteQuadratic,
 # coupledQuadratic, sparseCoupledQuadratic, subsetSumLagrangian) come from
 # helpers.jl.
 

@@ -1,8 +1,8 @@
 # Tests for blocked quadratics: the layout, rule labels, factor groups with
 # block support, pointwise couplings and placement (developer notes §3 to
 # §5).
-# The reference for every operation is the dense homogeneous matrix Q̂ of a
-# BigFloat copy, as in test_quadratic.jl.
+# The reference for every operation is the dense homogeneous matrix Q̂ built
+# from the stored parts by loops, in BigFloat (denseHomogeneous).
 
 # =============================================================================
 # The layout and rule labels
@@ -228,7 +228,7 @@ const GROUP_CASES = [
     @test first13.U == hcat(U13, U13[:, 1]) && first13.β == [1.0, 2.0, -1.0]
     @test first13.C == [1.0 0.5 0; 0.5 2 0; 0 0 4.0]
     @test homogeneousMatrix(merged) ≈
-          Float64.(denseHomogeneous(merged)) rtol = 1e-14
+          Float64.(denseHomogeneous(merged)[1]) rtol = 1e-14
     # Groups without columns are dropped.
     empty = LowRank(zeros(6, 0), zeros(0), zeros(0, 0))
     @test Quadratic(6; lowRank = empty).lowRank === nothing
@@ -272,7 +272,7 @@ end
     @test homogeneousMatrix(dest) == before
     # dest may be one of the terms when its groups line up with the sum's.
     q3 = randomBlocked(rng, Float64, sizes, [])
-    expected = 2 * homogeneousMatrix(q1) - homogeneousMatrix(q3)
+    expected = 2 * denseHomogeneous(q1)[1] - denseHomogeneous(q3)[1]
     weightedSum!(q1, [2, -1], [q1, q3])
     @test homogeneousMatrix(q1) ≈ expected rtol = 1e-14
 end
@@ -315,7 +315,7 @@ end
                            support = [1, 2]),
                    LowRank(reshape(v, :, 1), fill(T(1), 1, 1);
                            support = [2, 3])]))
-    A = -denseHomogeneous(q)[2:end, 2:end]
+    A = -denseHomogeneous(q)[1][2:end, 2:end]
     exact = hermitianEigen(JuliaBackend(), A)[1]
     lower, upper = spectrumBounds(q)
     @test holdsSpectrum(q, A)
@@ -323,7 +323,7 @@ end
     # The factored part alone: its two nonzero eigenvalues, with zero.
     factored = B.to(Quadratic{T}(n; blockSizes = sizes,
                                  lowRank = adapt(Array, q).lowRank))
-    F = -denseHomogeneous(factored)[2:end, 2:end]
+    F = -denseHomogeneous(factored)[1][2:end, 2:end]
     extremes = hermitianEigen(JuliaBackend(), F)[1][[1, end]]
     resolution = 100 * eps(real(T)) * normBound(factored)
     low, high = spectrumBounds(factored)
@@ -562,7 +562,7 @@ end
         n = sum(case.sizes)
         qc = randomCoupled(rng, T, case; structure...)
         q = B.to(qc)
-        Q = denseHomogeneous(qc)
+        Q, _ = denseHomogeneous(qc)
         A = -Q[2:end, 2:end]
         scaleQ = Float64(norm(Q))
         # Coupling indices live on the device, or are ranges (contiguous maps),
@@ -603,7 +603,7 @@ end
         # patterns and entries with the first's, and its symmetry.
         q2c = randomCoupled(rng, T,
                             (; case..., supports = reverse(case.supports)))
-        Q2 = denseHomogeneous(q2c)
+        Q2, _ = denseHomogeneous(q2c)
         q2 = B.to(q2c)
         traceScale = scaleQ * Float64(norm(Q2))
         @test agree(traceInner(q, q2), real(tr(Q * Q2)), traceScale, T)
@@ -647,7 +647,7 @@ end
     @test_throws ArgumentError weightedSum!(dest, [1], [q1])
     @test homogeneousMatrix(dest) == before
     # dest among the terms.
-    expected = 2 * homogeneousMatrix(q1) - homogeneousMatrix(q1)
+    expected = denseHomogeneous(q1)[1]                     # 2q₁ − q₁
     weightedSum!(q1, [2, -1], [q1, q1])
     @test homogeneousMatrix(q1) ≈ expected rtol = 1e-15
 end
@@ -685,7 +685,7 @@ end
     maps = ([2, 1], [3, 5, 4], [5, 4])
     terms = [B.to(t1), B.to(t2), B.to(t3)]
     placed = [place(term, map) for (term, map) in zip(terms, maps)]
-    Qs = [denseEmbedding(denseHomogeneous(t), t.layout, container, map)
+    Qs = [denseEmbedding(denseHomogeneous(t)[1], t.layout, container, map)
           for (t, map) in zip((t1, t2, t3), maps)]
 
     # embed is exact: copies only.
@@ -714,7 +714,7 @@ end
     plainCase = (sizes = container.sizes, supports = [[2, 4], [1]],
                  couplings = [(4, 5, 2), (2, 3, 1)])
     t4 = randomCoupled(rng, T, plainCase)
-    Q4 = denseHomogeneous(t4)
+    Q4, _ = denseHomogeneous(t4)
     α = [0.5, -1.25, 2.0, 0.75]
     all4 = [placed..., B.to(t4)]
     s = weightedSum(α, all4)
@@ -763,9 +763,9 @@ end
     @test_throws ArgumentError weightedSum!(q, [1, 1], [q, place(other, [2])])
     # With zero-rank extras (no groups), dest = q works, also reading itself.
     plainOther = Quadratic(3; b = randn(rng, 3), D = Diagonal(rand(rng, 3)))
-    expected = 2 * homogeneousMatrix(q) +
-               denseEmbedding(homogeneousMatrix(plainOther), plainOther.layout,
-                              q.layout, [2])
+    expected = 2 * denseHomogeneous(q)[1] +
+               denseEmbedding(denseHomogeneous(plainOther)[1],
+                              plainOther.layout, q.layout, [2])
     weightedSum!(q, [2, 1], [q, place(plainOther, [2])])
     @test homogeneousMatrix(q) ≈ expected rtol = 1e-14
 end

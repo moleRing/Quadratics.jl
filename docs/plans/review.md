@@ -95,16 +95,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 
 ## Tests
 
-- **Independent references.** The dense references go through the package:
-  `exactSystem = homogeneousMatrix(bigCopy(q))`, `denseLinear` calls
-  `linearTerm`, the batteries of `test_quadratic.jl` check against
-  `homogeneousMatrix` itself, and `bigCopy` and `denseHomogeneous` drop the
-  offsets and the rule parts. Build the dense references from the parts by
-  hand, as CLAUDE.md asks. `test_stress.jl` does (2026-12-07,
-  `stressHomogeneous`: the homogeneous matrix from the stored parts by
-  loops, offsets included), and checks every operation of a quadratic and
-  `homogeneousMatrix` itself against it on random instances; the batteries
-  could take that helper.
 - **The default tier's time** (just under an hour since the two-pass tier of
   2026-12-08, mostly compilation): the A-only batteries over structures
   without a linear part only; `traceInner` over 22 pairs instead of 64; the

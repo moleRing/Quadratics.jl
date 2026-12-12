@@ -1551,6 +1551,12 @@ The first runs on a real GPU, measured: an RTX 3090 Ti, Julia 1.13.5, CUDACore 6
 
 The review before the split left items on the tests (`docs/plans/review.md`); what was done about them is recorded here, and the rules they leave in CLAUDE.md ("Tests").
 
+- **Every battery's dense reference from the stored parts** (`denseHomogeneous`).
+  The references went through the code under test: `exactSystem` was `homogeneousMatrix` of a BigFloat copy made by the constructor (`bigCopy`), `denseLinear` called `linearTerm`, the batteries of `test_quadratic.jl` compared each operation with `homogeneousMatrix` of the same quadratic, and the BigFloat copy and `test_blocks.jl`'s dense matrix both left out the diagonal's offsets (their share of b and c) and the rule parts.
+  The stress campaigns' reference, the homogeneous matrix built from the stored parts by loops in BigFloat with the magnitudes of each entry's terms, became every battery's, with what only the rule tests' `denseRuleA` had: couplings on a rule's port, through the rows of the port's matrix, and each rule term's R(ϑ) from the rule's own matrices.
+  `exactSystem`, `denseRuleA` and `denseLinear` are views of it; `homogeneousMatrix`, `linearTerm` and `weightedSum` are checked against it instead of building it, and the Lagrangian's batteries sum their terms' references.
+  On 80 random quadratics with rule parts it equals the old `denseRuleA` exactly in BigFloat, and on quadratics with offsets, couplings and factor groups it agrees with `homogeneousMatrix` to 1e-14.
+  Against it the default tier passed as before, and the extended tier as `main`'s nightly run of 2026-12-12 did (53 313 checks of the files it changed passed, and the stress campaigns on many groups report that run's 20 findings, seed for seed): the operations it now checks independently were right.
 - **One file of shared helpers** (`test/helpers.jl`).
   A test file used helpers defined by the files before it (`test_quadratic.jl`'s tiers, backends and random quadratics, `test_solve.jl`'s exact references and instances, `test_lagrangian.jl`'s Lagrangian builders, the rule files' references and rules), so it ran only after them.
   The helpers that another file uses moved verbatim to `helpers.jl`, which `runtests.jl` includes before the files given as arguments (all of them by default, each in a testset of its own), so any file runs alone after it: `Pkg.test(test_args = ["test_solve.jl"])`.

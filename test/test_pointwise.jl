@@ -11,7 +11,7 @@ densePointwise(q) =
             q.n;
             D = adapt(Array, q).D,
             couplings = adapt(Array, q).couplings,
-            blockSizes = q.layout.sizes))[
+            blockSizes = q.layout.sizes))[1][
         2:end, 2:end]
 
 # The dense T of a factorization, from applying it to the identity.

@@ -112,44 +112,86 @@ dense(F̂::Lifted) = vcat(transpose(Array(F̂.top)), Array(F̂.body))
 # Dense references
 # =============================================================================
 
-# The dense homogeneous matrix Q̂ in BigFloat, built entry by entry from the
-# stored components: an independent reference for homogeneousMatrix and, through
-# it, for every operation.
+# The dense homogeneous matrix Q̂ of a quadratic, q(x) = x̂ᴴQ̂x̂ for
+# x̂ = (1, x), entry by entry from its stored parts on the host, each converted
+# to BigFloat before any arithmetic, and the magnitude of every entry's terms,
+# which sizes the rounding of an operation. The parts: the constant and the
+# linear part; the diagonal, part by part with its offsets,
+# −(x − o)ᴴD(x − o); the couplings, on a rule's port j through the rows of
+# Lⱼ (x_kᴴ ξ (Lⱼx_l) for pₗ = j); the factor groups on their supports; and
+# each rule term's R(ϑ) from the rule's matrices (denseRule), whose
+# magnitudes are those of its entries. No code of the package forms an
+# entry, so Q̂ is the reference for every operation, homogeneousMatrix's
+# included; a new part of a quadratic gets its loop here. Returns (Q̂, the
+# magnitudes).
 function denseHomogeneous(q)
     qc = adapt(Array, q)
+    n, layout = qc.n, qc.layout
     T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
-    n = qc.n
-    Q = zeros(T, n + 1, n + 1)
-    Q[1, 1] = qc.c
-    if qc.b !== nothing
-        Q[2:end, 1] .= qc.b
-        Q[1, 2:end] .= conj.(qc.b)
+    Q, M = zeros(T, n + 1, n + 1), zeros(BigFloat, n + 1, n + 1)
+    function add!(i, j, v)
+        Q[i, j] += v
+        M[i, j] += abs(v)
     end
-    if qc.D !== nothing
+    # Block k's rows of Q̂, whose first row is the homogeneous one.
+    rows(k) = 1 + layout.offsets[k] .+ (1:layout.sizes[k])
+    add!(1, 1, big(qc.c))
+    for i in 1:(qc.b === nothing ? 0 : n)
+        add!(1 + i, 1, big(qc.b[i]))
+        add!(1, 1 + i, conj(big(qc.b[i])))
+    end
+    if qc.offsets !== nothing          # −(x − o)ᴴD_t(x − o), part by part
+        for part in qc.offsets, i in 1:n
+            dᵢ, oᵢ = big(part.d[i]), big(part.o[i])
+            add!(1 + i, 1 + i, -dᵢ)
+            add!(1 + i, 1, dᵢ * oᵢ)
+            add!(1, 1 + i, conj(dᵢ * oᵢ))
+            add!(1, 1, -dᵢ * abs2(oᵢ))
+        end
+    elseif qc.D !== nothing
         for i in 1:n
-            Q[i+1, i+1] -= qc.D.diag[i]
+            add!(1 + i, 1 + i, -big(qc.D.diag[i]))
         end
     end
-    if qc.couplings !== nothing
-        for x in qc.couplings, i in eachindex(x.rows)
-            r, c = blockRange(qc, x.k)[x.rows[i]],
-                   blockRange(qc, x.l)[x.cols[i]]
-            Q[r+1, c+1] -= x.ξ[i]
-            Q[c+1, r+1] -= conj(x.ξ[i])
+    ruleOn = Dict(term.block => term for term in something(qc.rules, ()))
+    for x in something(qc.couplings, ())
+        k, l = rows(x.k), rows(x.l)
+        if x.ports == (1, 1)
+            for (r, c, ξ) in zip(x.rows, x.cols, x.ξ)
+                add!(k[r], l[c], -big(ξ))
+                add!(l[c], k[r], -conj(big(ξ)))
+            end
+        elseif x.ports[1] == 1         # the rule on block l: ξ (Lⱼx_l)_c
+            L = portMatrix(ruleOn[x.l].rule, x.ports[2], BigFloat)
+            for (r, c, ξ) in zip(x.rows, x.cols, x.ξ), j in eachindex(l)
+                v = big(ξ) * L[c, j]
+                add!(k[r], l[j], -v)
+                add!(l[j], k[r], -conj(v))
+            end
+        elseif x.ports[2] == 1         # the rule on block k: (Lⱼx_k)_rᴴ ξ
+            L = portMatrix(ruleOn[x.k].rule, x.ports[1], BigFloat)
+            for (r, c, ξ) in zip(x.rows, x.cols, x.ξ), j in eachindex(k)
+                v = conj(L[r, j]) * big(ξ)
+                add!(k[j], l[c], -v)
+                add!(l[c], k[j], -conj(v))
+            end
+        else
+            error("denseHomogeneous: a coupling between two rules' ports")
         end
     end
-    if qc.lowRank !== nothing
-        for group in qc.lowRank
-            rows = reduce(vcat,
-                          [collect(blockRange(qc, k)) for k in group.support];
-                          init = Int[])
-            Û = zeros(T, n + 1, size(group.U, 2))
-            Û[1, :] .= conj.(group.β)
-            Û[rows .+ 1, :] .= group.U
-            Q .-= Û * T.(group.C) * Û'
-        end
+    for group in something(qc.lowRank, ())
+        index = vcat(1, reduce(vcat, (collect(rows(k)) for k in group.support)))
+        Û = vcat(big.(group.β)', big.(group.U))      # ζ = Uᴴx + β = Ûᴴx̂
+        C = big.(group.C)
+        Q[index, index] .-= Û * C * Û'
+        M[index, index] .+= abs.(Û) * abs.(C) * abs.(Û)'
     end
-    return Q
+    for term in something(qc.rules, ())
+        R = denseRule(term.rule, term.ϑ, BigFloat)
+        Q[rows(term.block), rows(term.block)] .-= R
+        M[rows(term.block), rows(term.block)] .+= abs.(R)
+    end
+    return Q, M
 end
 
 ε(T) = eps(real(T))
@@ -163,23 +205,10 @@ end
 exactly(f, T::Type) = real(T) <: BigFloat ?
                       setprecision(f, BigFloat, 4 * precision(BigFloat)) : f()
 
-# The quadratic with its components converted to BigFloat, on the CPU.
-function bigCopy(q)
-    qc = adapt(Array, q)
-    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
-    lowRank = qc.lowRank === nothing ? nothing :
-              [LowRank{T}(group.U, group.β, group.C; support = group.support)
-               for group in qc.lowRank]
-    couplings = qc.couplings === nothing ? nothing :
-                [PointwiseCoupling(x.k, x.l, x.rows, x.cols, T.(x.ξ))
-                 for x in qc.couplings]
-    return Quadratic{T}(qc.n; c = qc.c, b = qc.b, D = qc.D, lowRank,
-                        blockSizes = qc.layout.sizes, couplings)
-end
-
-# The exact A and b − UCβ, from the homogeneous matrix of the BigFloat copy.
+# The exact A and the linear part, b − Σ_g U_gC_gβ_g with the offsets' D∘o,
+# from the dense homogeneous matrix.
 function exactSystem(q)
-    Q = homogeneousMatrix(bigCopy(q))
+    Q, _ = denseHomogeneous(q)
     return -Q[2:end, 2:end], Q[2:end, 1]
 end
 
@@ -402,69 +431,16 @@ _as(W::Type, x::Number) = x isa Complex ? complex(W)(x) : W(x)
 _as(W::Type, x::AbstractArray) =
     eltype(x) <: Complex ? complex(W).(x) : W.(x)
 
-# The dense A of a quadratic with rule parts, entry by entry from its parts on
-# the host: the diagonal, the factor groups on their supports, every coupling
-# (plain ones as entries; on a rule's port j as rows of Lⱼ: x_kᴴ ξ (Lⱼx_l) for
-# pₗ = j), and each rule term's dense R(ϑ). With W (BigFloat), every part is
-# converted before any arithmetic: the exact A of the stored data.
+# The dense A of a quadratic, rule parts included, and its linear part, from
+# the dense homogeneous matrix: rounded once to the quadratic's element type,
+# or in BigFloat with W = BigFloat (the exact ones of the stored data).
 function denseRuleA(q; W = nothing)
-    qc = adapt(Array, q)
-    n = qc.n
-    T = W === nothing ? eltype(qc) :
-        eltype(qc) <: Complex ? complex(W) : W
-    layout = qc.layout
-    range(k) = Quadratics.blockRange(layout, k)
-    A = zeros(T, n, n)
-    if qc.D !== nothing
-        for i in 1:n
-            A[i, i] += _as(W, qc.D.diag[i])
-        end
-    end
-    for group in something(qc.lowRank, ())
-        rows = reduce(vcat, (collect(range(k)) for k in group.support))
-        U = _as(W, group.U)
-        A[rows, rows] .+= U * _as(W, group.C) * U'
-    end
-    ruleOn = Dict(term.block => term for term in something(qc.rules, ()))
-    for x in something(qc.couplings, ())
-        ok, ol = layout.offsets[x.k], layout.offsets[x.l]
-        pk, pl = x.ports
-        for (r, c, ξ) in zip(x.rows, x.cols, _as(W, x.ξ))
-            if (pk, pl) == (1, 1)
-                A[ok + r, ol + c] += ξ
-                A[ol + c, ok + r] += conj(ξ)
-            elseif pl >= 2                    # the rule on block l
-                row = ξ .* portMatrix(ruleOn[x.l].rule, pl, W)[c, :]
-                A[ok + r, range(x.l)] .+= row
-                A[range(x.l), ok + r] .+= conj.(row)
-            else                              # the rule on block k
-                column = conj.(portMatrix(ruleOn[x.k].rule, pk, W)[r, :]) .* ξ
-                A[range(x.k), ol + c] .+= column
-                A[ol + c, range(x.k)] .+= conj.(column)
-            end
-        end
-    end
-    for term in something(qc.rules, ())
-        A[range(term.block), range(term.block)] .+= denseRule(term.rule,
-                                                              term.ϑ, W)
-    end
-    return A
+    A = -denseHomogeneous(q)[1][2:end, 2:end]
+    return W === nothing ? eltype(q).(A) : _as(W, A)
 end
-
-# The linear part of q as a polynomial, b − Σ_g U_gC_gβ_g (without diagonal
-# offsets), on the host; with W, from the parts converted first.
 function denseLinear(q; W = nothing)
-    W === nothing && return Array(Quadratics.linearTerm(adapt(Array, q)))
-    qc = adapt(Array, q)
-    qc.offsets === nothing || error("denseLinear: offsets not supported")
-    b = qc.b === nothing ? zeros(eltype(qc) <: Complex ? complex(W) : W,
-                                 qc.n) : _as(W, qc.b)
-    for group in something(qc.lowRank, ())
-        rows = reduce(vcat, (collect(Quadratics.blockRange(qc.layout, k))
-                             for k in group.support))
-        b[rows] .-= _as(W, group.U) * (_as(W, group.C) * _as(W, group.β))
-    end
-    return b
+    b = denseHomogeneous(q)[1][2:end, 1]
+    return W === nothing ? eltype(q).(b) : _as(W, b)
 end
 
 # A quadratic with a rule on block 1 (m coordinates) and package blocks

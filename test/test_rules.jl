@@ -215,7 +215,7 @@ end
         @test Q[2:end, 1] ≈ denseLinear(qc) rtol = tolerance(T)
         n = qc.n
         x, Y = rnd(rng, T, n), rnd(rng, T, n, 3)
-        value = Quadratics.constantTerm(qc) +
+        value = real(denseHomogeneous(qc)[1][1, 1]) +
                 2 * real(dot(denseLinear(qc), x)) - real(dot(x, A * x))
         scale = norm(A) * (1 + norm(x))^2
         @test agree(evaluate(q, B.to(x)), value, scale, T)

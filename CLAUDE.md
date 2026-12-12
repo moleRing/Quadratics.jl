@@ -169,7 +169,13 @@ before changing any solver, and keep both documents in step with the code.
   runs: a testset that names element types of its own compiles
   combinations nothing else shares.
 - References are independent of the code under test: dense matrices, the
-  pure-Julia pipeline in BigFloat or Double64, and closed forms.
+  pure-Julia pipeline in BigFloat or Double64, and closed forms. The dense
+  reference of a quadratic is `denseHomogeneous(q)` (`test/helpers.jl`):
+  its homogeneous matrix built from the stored parts by loops, in BigFloat,
+  every part included (offsets, couplings on rules' ports, rule terms), with
+  the magnitudes of each entry's terms; `exactSystem`, `denseRuleA` and
+  `denseLinear` are views of it. No battery's reference goes through
+  `homogeneousMatrix`, `linearTerm` or another operation under test.
 - `test/test_stress.jl` runs randomized campaigns (random quadratics with the
   hard features at once, subset-sum Lagrangians tuned to the wall, quadratics
   with rule parts) against the dense homogeneous matrix built from the stored
@@ -178,7 +184,7 @@ before changing any solver, and keep both documents in step with the code.
   takes three times as long to compile them). A finding prints the seed that
   reproduces it (`stressProbe(seed, T; …)`); a new feature of a quadratic
   belongs in its generator (`stressQuadratic`) and its reference
-  (`stressHomogeneous`).
+  (`denseHomogeneous`).
 - `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
   that stops running fails the tests, and checks the inline math of the manual
   and the developer notes with `docs/checkMath.jl`; the values its comments

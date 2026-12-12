@@ -27,7 +27,7 @@ rayleigh(q, p) = (A = exactSystem(q)[1]; pc = big.(Array(p));
     for s in STRUCTURES
         qc = randomQuadratic(rng, T, n; s...)
         q = B.to(qc)
-        A = -homogeneousMatrix(qc)[2:end, 2:end]
+        A = -denseHomogeneous(qc)[1][2:end, 2:end]
         Vc = rnd(rng, T, n, 3)
         V = B.to(Vc)
         AV = applyA(q, V)
@@ -1911,7 +1911,8 @@ end
     rng = Xoshiro(90)
     n = 6
     q = randomQuadratic(rng, T, n)
-    Q = homogeneousMatrix(q)
+    Q, _ = denseHomogeneous(q)
+    @test homogeneousMatrix(q) ≈ Q rtol = tolerance(T)
     x, Y = rnd(rng, T, n), rnd(rng, T, n, 2)
     x̂, F = dense(lift(x)), dense(lift(x, Y))
     @test agree(evaluate(q, x), real(dot(x̂, Q * x̂)), norm(Q) * norm(x̂)^2, T)
@@ -1919,10 +1920,10 @@ end
     @test dense(hMul(q, lift(x, Y))) ≈ Q * F rtol = tolerance(T)
     @test applyA(q, Y) ≈ -Q[2:end, 2:end] * Y rtol = tolerance(T)
     p = randomQuadratic(rng, T, n)
-    @test agree(traceInner(q, p), real(tr(Q * homogeneousMatrix(p))),
-                norm(Q) * norm(homogeneousMatrix(p)), T)
+    P, _ = denseHomogeneous(p)
+    @test agree(traceInner(q, p), real(tr(Q * P)), norm(Q) * norm(P), T)
     @test homogeneousMatrix(weightedSum([0.5, -2], [q, p])) ≈
-          0.5 * Q - 2 * homogeneousMatrix(p) rtol = tolerance(T)
+          0.5 * Q - 2 * P rtol = tolerance(T)
     definite = definiteQuadratic(rng, T, n)
     A, rhs = exactSystem(definite)
     @test relativeError(solve(definite).x, A \ rhs) <= 1e5 * ε(T)

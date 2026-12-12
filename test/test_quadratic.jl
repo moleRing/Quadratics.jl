@@ -1,5 +1,6 @@
 # Tests for src/quadratic.jl. The reference for every operation is the dense
-# homogeneous matrix Q̂, built on the CPU from a CPU copy of the quadratic.
+# homogeneous matrix Q̂, built on the CPU from the quadratic's stored parts
+# by loops, in BigFloat (denseHomogeneous).
 # Every test runs on plain arrays and on JLArrays (a GPU array without a GPU,
 # with scalar indexing disabled in runtests.jl), and on CuArrays when
 # runtests.jl opts into a real GPU (QUADRATICS_CUDA=true).
@@ -98,9 +99,9 @@ end
 
     # The element type can be given, and the weights may live on the device.
     @test LowRank{T}(pairs; weights = α) isa LowRank{T}
-    @test homogeneousMatrix(adapt(Array, Quadratic{T}(
-              n; lowRank = LowRank(pairs; weights = B.to(α))))) ≈
-          homogeneousMatrix(adapt(Array, q)) rtol = tolerance(T)
+    @test denseHomogeneous(Quadratic{T}(
+              n; lowRank = LowRank(pairs; weights = B.to(α))))[1] ≈
+          denseHomogeneous(q)[1] rtol = tolerance(T)
 
     @test_throws ArgumentError LowRank([])
     @test_throws DimensionMismatch LowRank(pairs; weights = [1.0])
@@ -190,7 +191,7 @@ end
         @test eltype(q) == T
         @test homogeneousMatrix(q) isa B.array{T,2}
         @test Array(homogeneousMatrix(q)) ≈
-              homogeneousMatrix(qc) rtol = tolerance(T)
+              denseHomogeneous(qc)[1] rtol = tolerance(T)
         if B.name != "CPU"
             @test q.b isa B.array && q.D.diag isa B.array
             group = only(q.lowRank)
@@ -211,8 +212,8 @@ end
     n, K = 6, 3
     for s in STRUCTURES
         qc = randomQuadratic(rng, T, n; s...)
-        Q = homogeneousMatrix(qc)
-        @test Q ≈ Q'
+        Q, _ = denseHomogeneous(qc)
+        @test homogeneousMatrix(qc) ≈ Q rtol = tolerance(T)
         # point and fields yₖ
         xc, Yc = rnd(rng, T, n), rnd(rng, T, n, K)
         F = dense(lift(xc, Yc))
@@ -356,7 +357,7 @@ end
     n = 5
     for s in STRUCTURES
         qc = randomQuadratic(rng, T, n; s...)
-        Q = homogeneousMatrix(qc)
+        Q, _ = denseHomogeneous(qc)
         q = B.to(qc)
         F̂ = Lifted(B.to(rnd(rng, T, 3)), B.to(rnd(rng, T, n, 3)))
         @test dense(hMul(q, F̂)) ≈ Q * dense(F̂) rtol = tolerance(T)
@@ -377,7 +378,7 @@ end
     for s1 in STRUCTURES, s2 in STRUCTURES
         q1c = randomQuadratic(rng, T, n; s1...)
         q2c = randomQuadratic(rng, T, n; s2...)
-        Q1, Q2 = homogeneousMatrix(q1c), homogeneousMatrix(q2c)
+        (Q1, _), (Q2, _) = denseHomogeneous(q1c), denseHomogeneous(q2c)
         scale = norm(Q1) * norm(Q2)
         q1, q2 = B.to(q1c), B.to(q2c)
         @test agree(traceInner(q1, q2), real(tr(Q1 * Q2)), scale, T)
@@ -388,7 +389,7 @@ end
     # term with U = x, β = 1, C = 1 has Q̂ = −x̂x̂ᴴ.
     qc, xc = randomQuadratic(rng, T, n), rnd(rng, T, n)
     q, x = B.to(qc), B.to(xc)
-    scale = norm(homogeneousMatrix(qc)) * (1 + norm(xc)^2)
+    scale = norm(denseHomogeneous(qc)[1]) * (1 + norm(xc)^2)
     @test agree(traceInner(q, Quadratic{T}(n; lowRank = LowRank(x, 1))),
                 -evaluate(q, x), scale, T)
     @test_throws DimensionMismatch traceInner(q,
@@ -399,7 +400,7 @@ end
 @testset "weighted sums: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(4)
     n = 5
-    H(q) = Array(homogeneousMatrix(q))
+    H(q) = denseHomogeneous(q)[1]
     # Three terms at a time, over a spread of structures.
     for (s1, s2, s3) in
         zip(STRUCTURES, circshift(STRUCTURES, 3), circshift(STRUCTURES, 5))
@@ -697,7 +698,10 @@ end
     Ĝ, Ê = hMul(q, F̂), hMul(expanded, F̂)
     @test agree(Ĝ.top, Ê.top) &&
           agree(Ĝ.body, Ê.body) &&
-          agree(homogeneousMatrix(q), homogeneousMatrix(expanded))
+          agree(homogeneousMatrix(q), denseHomogeneous(expanded)[1])
+    # The reference's loop over the parts with offsets against the expansion
+    # by hand.
+    @test agree(denseHomogeneous(q)[1], denseHomogeneous(expanded)[1])
     @test agree(constantTerm(q), constantTerm(expanded)) &&
           agree(linearTerm(q), linearTerm(expanded))
     @test agree(traceInner(q, q), traceInner(expanded, expanded)) &&
@@ -897,7 +901,8 @@ end
     group = only(q.lowRank)
     @test group.U isa JLArray && group.β isa JLArray && group.C isa JLArray
     @test homogeneousMatrix(adapt(Array, q)) ≈
-          homogeneousMatrix(Quadratic(n; b, D = d, lowRank = LowRank(U, β, C)))
+          denseHomogeneous(Quadratic(n; b, D = d,
+                                     lowRank = LowRank(U, β, C)))[1]
     group = @test_logs deviceWarning("LowRank") LowRank(adapt(JLArray, U), β, C)
     @test group.U isa JLArray && group.β isa JLArray && group.C isa JLArray
     F̂ = @test_logs deviceWarning("lift") lift(rnd(rng, Float64, n),
@@ -922,7 +927,7 @@ end
                                                             [qc, qd])
     @test s.b isa JLArray
     @test Array(homogeneousMatrix(s)) ≈
-          2.5 * homogeneousMatrix(qc) rtol = tolerance(Float64)
+          2.5 * denseHomogeneous(qc)[1] rtol = tolerance(Float64)
     @test (@test_logs deviceWarning("weightedSum") qc + qd).b isa JLArray
     placed = @test_logs deviceWarning("weightedSum") weightedSum(
         [1.0, 1.0], [place(qc, [1]), place(qd, [2])]; blockSizes = [n, n])
@@ -933,5 +938,5 @@ end
                                                                  [qc, qd])) ===
           dest
     @test maximum(abs, Array(homogeneousMatrix(dest))) <=
-          tolerance(Float64) * norm(homogeneousMatrix(qc))
+          tolerance(Float64) * norm(denseHomogeneous(qc)[1])
 end

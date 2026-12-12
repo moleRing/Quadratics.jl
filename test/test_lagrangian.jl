@@ -254,27 +254,23 @@ end
         Rq = copy(R)
         family.update!(R, r₁)
         family.update!(Rq, r₂)
-        @test Array(homogeneousMatrix(R)) ≈
-              Array(homogeneousMatrix(fresh(r₁))) rtol = 10 * eps(RealT)
+        dense(q) = denseHomogeneous(q)[1]
+        @test dense(R) ≈ dense(fresh(r₁)) rtol = 10 * eps(RealT)
         # combine! is λR + νQ within the structure: the weighted sum's quadratic
         # (which appends the columns), at the structure's rank.
         λ, ν = rnd(rng, RealT), rnd(rng, RealT)
         target = copy(R)
         family.combine!(target, λ, R, ν, Rq)
-        summed = weightedSum([λ, ν], [R, Rq])
-        @test norm(Array(homogeneousMatrix(target) -
-                         homogeneousMatrix(summed))) <=
-              100 * eps(RealT) * norm(Array(homogeneousMatrix(summed)))
+        summed = λ .* dense(R) .+ ν .* dense(Rq)
+        @test norm(dense(target) - summed) <= 100 * eps(RealT) * norm(summed)
         target.lowRank === nothing || @test size(only(target.lowRank).U, 2) ==
               2 <
-              size(only(summed.lowRank).U, 2)
-        @test Array(homogeneousMatrix(target)) ≈
-              Array(homogeneousMatrix(fresh(λ .* r₁ .+
-                                            ν .* r₂))) rtol = 100 * eps(RealT)
+              size(only(weightedSum([λ, ν], [R, Rq]).lowRank).U, 2)
+        @test dense(target) ≈
+              dense(fresh(λ .* r₁ .+ ν .* r₂)) rtol = 100 * eps(RealT)
         # Into Q itself (a fold): Q is read before it is written.
         family.combine!(Rq, λ, R, ν, Rq)
-        @test isequal(Array(homogeneousMatrix(Rq)),
-                      Array(homogeneousMatrix(target)))
+        @test isequal(dense(Rq), dense(target))
         # The point errors against the underlying constraints built one by one
         # (LowRank pairs for the products) and paired, and g = rᵀ(E·1).
         x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
@@ -354,12 +350,16 @@ end
     @test size(only(plain.lowRank).U, 2) == 19 &&
           size(only(q.lowRank).U, 2) == 7
     x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
-    scale = norm(Array(homogeneousMatrix(plain))) * (1 + norm(Array(x)))^2
-    @test abs(evaluate(q, x) - evaluate(plain, x)) <= 100 * eps(real(T)) * scale
-    @test abs(pair(q, x, Y) - pair(plain, x, Y)) <=
+    # The same sum, dense, from the terms' parts (one block: placed as they
+    # are).
+    Q̂ = sum(αₖ .* denseHomogeneous(term isa Quadratic ? term : term.q)[1]
+            for (αₖ, term) in zip(α, terms))
+    scale = norm(Q̂) * (1 + norm(Array(x)))^2
+    x̂, F̂ = vcat(1, Array(x)), [1 zeros(1, 2); Array(x) Array(Y)]
+    @test abs(evaluate(q, x) - real(x̂' * Q̂ * x̂)) <= 100 * eps(real(T)) * scale
+    @test abs(pair(q, x, Y) - real(tr(F̂' * Q̂ * F̂))) <=
           100 * eps(real(T)) * scale * (1 + norm(Array(Y)))^2
-    @test norm(Array(homogeneousMatrix(q) - homogeneousMatrix(plain))) <=
-          100 * eps(real(T)) * norm(Array(homogeneousMatrix(plain)))
+    @test norm(Array(homogeneousMatrix(q)) - Q̂) <= 100 * eps(real(T)) * norm(Q̂)
     # The objective's column and offset are copied, never rounded.
     @test Array(only(q.lowRank).U[:, 1]) == T.(s) &&
           Array(only(q.lowRank).β)[1] == T(-(floor(sum(s) / 2) + 1))
@@ -555,8 +555,8 @@ end
         # μ as stored, squared exactly (0.1² is not 0.01 in Float64).
         μ = big(only(wallSources(L)[2]))
         D, xExact, yExact, RExact = exactly(T) do
-            A, rhs = exactSystem(q)
-            constant = real(homogeneousMatrix(bigCopy(q))[1, 1])
+            Q, _ = denseHomogeneous(q)
+            A, rhs, constant = -Q[2:end, 2:end], Q[2:end, 1], real(Q[1, 1])
             xExact = A \ rhs
             ŵunit = big.(ŵ) / norm(big.(ŵ))
             (constant + real(dot(rhs, xExact)), xExact, μ * (A \ ŵunit),
@@ -571,8 +571,9 @@ end
         # The gradient's one entry (the family is not folded), exactly.
         g = gradient!(zeros(RealT, 2), L, 1)
         gExact = exactly(T) do
-            real(pair(bigCopy(L.representatives[1]), xExact,
-                      reshape(yExact, :, 1)))
+            R̂, _ = denseHomogeneous(L.representatives[1])
+            F̂ = hcat(vcat(1, xExact), vcat(0, yExact))       # [x̂ ŷ]
+            real(tr(F̂' * R̂ * F̂))
         end
         @test abs(g[1] - gExact) <=
               c.gradientError + 1e3 * eps(RealT) * (abs(gExact) + 1)
@@ -580,8 +581,9 @@ end
         # the parts: q₀(x̃) + λ R(x̃) in BigFloat at the computed x̃.
         xBig = big.(Array(x))
         exactAtX = exactly(T) do
-            evaluate(bigCopy(objective), xBig) +
-            λ * evaluate(bigCopy(L.representatives[1]), xBig)
+            x̂ = vcat(1, xBig)
+            real(x̂' * denseHomogeneous(objective)[1] * x̂) +
+            λ * real(x̂' * denseHomogeneous(L.representatives[1])[1] * x̂)
         end
         @test abs(c.rawDual - exactAtX) <= c.dualRounding
         # The correction is tight where it matters: when the raw dual is off
@@ -837,22 +839,23 @@ end
         family, reference = families[f], references[f]
         M = family.count
         # The representative for r: Σ rᵢqᵢ over the underlying constraints.
-        rebuilt(r) = weightedSum(Array(r), reference)
+        rebuilt(r) = sum(rᵢ .* denseHomogeneous(qᵢ)[1]
+                         for (rᵢ, qᵢ) in zip(Array(r), reference))
         N = n * (n + 1)
-        dense(q) = Array(homogeneousMatrix(
-            q.n == N ? q : embed(q, fill(n, n + 1), family.into)))
+        dense(q) = denseHomogeneous(
+            q.n == N ? q : embed(q, fill(n, n + 1), family.into))[1]
         family = B.to(family)
         R = family.representative
         r₁, r₂ = B.to(RealT.(rand(rng, M))), B.to(RealT.(rand(rng, M)))
         Rq = copy(R)
         family.update!(R, r₁)
         family.update!(Rq, r₂)
-        @test dense(R) ≈ dense(rebuilt(r₁)) rtol = 10 * eps(RealT)
+        @test dense(R) ≈ rebuilt(r₁) rtol = 10 * eps(RealT)
         λ, ν = rnd(rng, RealT), rnd(rng, RealT)
         target = copy(R)
         family.combine!(target, λ, R, ν, Rq)
         @test dense(target) ≈
-              dense(weightedSum([λ, ν], [R, Rq])) rtol = 100 * eps(RealT)
+              λ .* dense(R) .+ ν .* dense(Rq) rtol = 100 * eps(RealT)
         family.combine!(Rq, λ, R, ν, Rq)
         @test isequal(dense(Rq), dense(target))
         # The point errors against the underlying constraints one by one, on
@@ -1198,11 +1201,12 @@ end
 # its family's blocks: the reference for directionQuadratic!.
 function directionByTerm(L, d)
     layout, n = L.objective.layout, L.objective.n
-    Q̂ = zeros(eltype(L.objective), n + 1, n + 1)
+    Q̂ = zeros(eltype(L.objective) <: Complex ? Complex{BigFloat} : BigFloat,
+              n + 1, n + 1)
     for (f, term, index) in Quadratics._activeTerms(L)
         rows = [1; 1 .+ reduce(vcat, [collect(blockRange(layout, b))
                                       for b in L.into[f]])]
-        Q̂[rows, rows] .+= d[index] .* homogeneousMatrix(adapt(Array, term))
+        Q̂[rows, rows] .+= d[index] .* denseHomogeneous(term)[1]
     end
     return Q̂
 end
@@ -2504,8 +2508,8 @@ function instancePair(rng, T, to, m; n = 7, l = 2.0, u = 5.0, stores = 1,
     return L, S, r
 end
 
-# The dense Q̂ of a quadratic, on the host.
-denseForm(q) = Array(homogeneousMatrix(adapt(Array, q)))
+# The dense Q̂ of a quadratic, from its parts (denseHomogeneous).
+denseForm(q) = denseHomogeneous(q)[1]
 
 @testset "instances: the layout, and one term per family in a slot \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
