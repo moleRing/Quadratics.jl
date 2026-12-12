@@ -86,17 +86,6 @@ function _checkPorts(layout::BlockLayout, couplings, rules)::Nothing
     return nothing
 end
 
-# The element type the rules bring to a quadratic's promotion, checking the
-# argument as lowRank's is checked.
-_rulesEltype(::Nothing)::Type = Bool
-_rulesEltype(term::RuleTerm)::Type = _ruleEltype(term)
-function _rulesEltype(terms)::Type
-    (terms isa AbstractVector && all(term -> term isa RuleTerm, terms)) ||
-        throw(ArgumentError(
-            "rules must be a RuleTerm, a vector of them, or nothing"))
-    return mapreduce(_ruleEltype, promote_type, terms; init = Bool)
-end
-
 # =============================================================================
 # How the rules meet the other parts
 # =============================================================================

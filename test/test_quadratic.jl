@@ -157,6 +157,30 @@ dense(F̂::Lifted) = vcat(transpose(Array(F̂.top)), Array(F̂.body))
     @test_throws DimensionMismatch Lifted([1.0], zeros(3, 2))
 end
 
+@testset "construction: the parts' kinds are checked before their element \
+          types promote" begin
+    for (name, wrong) in (("lowRank", [1.0, 2.0]), ("couplings", 3),
+                          ("rules", ["a rule"]))
+        message = "$name must be a " *
+                  Dict("lowRank" => "LowRank",
+                       "couplings" => "PointwiseCoupling",
+                       "rules" => "RuleTerm")[name] *
+                  ", a vector of them, or nothing"
+        @test_throws message Quadratic(4; (Symbol(name) => wrong,)...)
+        @test_throws message ComplexQuadratic(4; (Symbol(name) => wrong,)...)
+    end
+    # A vector of any element type is read part by part.
+    groups = Any[LowRank(ones(Float32, 4), 1.0f0), LowRank(ones(4), 1.0)]
+    @test eltype(Quadratic(4; lowRank = groups)) == Float64
+    @test eltype(Quadratic(4; lowRank = groups[1:1])) == Float32
+    @test eltype(Quadratic(4; blockSizes = [2, 2],
+                           couplings = PointwiseCoupling(1, 2,
+                                                         ComplexF32[1, 2]),
+                           D = OffsetDiagonal(ones(Float32, 4),
+                                              zeros(Float32, 4)))) ==
+          ComplexF32
+end
+
 @testset "complex quadratics" begin
     # complex even from real data
     q = ComplexQuadratic(3; b = [1.0, 2.0, 3.0])

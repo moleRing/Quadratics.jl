@@ -273,8 +273,9 @@ function Quadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
                    lowRank = nothing, couplings = nothing, rules = nothing,
                    kwargs...)::Quadratic
     T = float(promote_type(typeof(c), _eltype(b), _eltype(D),
-                           _lowRankEltype(lowRank),
-                           _couplingEltype(couplings), _rulesEltype(rules)))
+                           _eltype(lowRank, LowRank, "lowRank"),
+                           _eltype(couplings, PointwiseCoupling, "couplings"),
+                           _eltype(rules, RuleTerm, "rules")))
     return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
 end
 
@@ -344,10 +345,11 @@ is complex even when they are all real.
 function ComplexQuadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, couplings = nothing,
                           rules = nothing, kwargs...)::ComplexQuadratic
-    T = complex(float(promote_type(typeof(c), _eltype(b), _eltype(D),
-                                   _lowRankEltype(lowRank),
-                                   _couplingEltype(couplings),
-                                   _rulesEltype(rules))))
+    T = complex(float(promote_type(
+        typeof(c), _eltype(b), _eltype(D),
+        _eltype(lowRank, LowRank, "lowRank"),
+        _eltype(couplings, PointwiseCoupling, "couplings"),
+        _eltype(rules, RuleTerm, "rules"))))
     return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
 end
 
@@ -387,7 +389,7 @@ function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
     rules = q.rules === nothing ? nothing :
             [adapt(to, term) for term in q.rules]
     T = promote_type(_eltype(b), _eltype(D), _eltype(lowRank),
-                     _couplingEltype(couplings), _rulesEltype(rules))
+                     _eltype(couplings), _eltype(rules))
     T = T === Bool ? eltype(q) : float(T)                 # nothing adapted
     T = eltype(q) <: Complex ? complex(T) : T
     return Quadratic{T}(q.n; c = q.c, b, D, lowRank,
@@ -1229,34 +1231,27 @@ _rank(::Nothing)::Int = 0
 _rank(lowRank::LowRank)::Int = size(lowRank.U, 2)
 _rank(groups::AbstractVector)::Int = sum(_rank, groups; init = 0)
 
-_eltype(::Nothing)::Type = Bool          # neutral under promotion
+# The element type that a part brings to the promotion of a quadratic's: Bool,
+# which is neutral, for nothing; an array's or a part's own (a diagonal part's
+# with its offsets, a rule term's with its parameter); and for a vector of
+# parts the promotion of theirs.
+_eltype(::Nothing)::Type = Bool
 _eltype(x)::Type = eltype(x)
-_eltype(groups::AbstractVector{<:LowRank})::Type =
-    mapreduce(eltype, promote_type, groups; init = Bool)
 _eltype(part::OffsetDiagonal)::Type =
     promote_type(eltype(part.d), eltype(part.o))
-_eltype(parts::AbstractVector{<:OffsetDiagonal})::Type =
+_eltype(term::RuleTerm)::Type = _ruleEltype(term)
+_eltype(parts::AbstractVector{<:Union{LowRank, OffsetDiagonal,
+                                      PointwiseCoupling, RuleTerm}})::Type =
     mapreduce(_eltype, promote_type, parts; init = Bool)
 
-# The element type of a lowRank argument, checked to be nothing, a LowRank or
-# a vector of them before anything is promoted.
-_lowRankEltype(::Nothing)::Type = Bool
-_lowRankEltype(group::LowRank)::Type = eltype(group)
-function _lowRankEltype(groups)::Type
-    (groups isa AbstractVector && all(group -> group isa LowRank, groups)) ||
+# The same for the constructor's argument `name`, checked to be nothing, one
+# part of kind P or a vector of them before anything is promoted.
+function _eltype(argument, ::Type{P}, name::String)::Type where {P}
+    (argument === nothing || argument isa P) && return _eltype(argument)
+    (argument isa AbstractVector && all(part -> part isa P, argument)) ||
         throw(ArgumentError(
-            "lowRank must be a LowRank, a vector of them, or nothing"))
-    return mapreduce(eltype, promote_type, groups; init = Bool)
-end
-
-# The element type of a couplings argument, checked like lowRank's.
-_couplingEltype(::Nothing)::Type = Bool
-_couplingEltype(x::PointwiseCoupling)::Type = eltype(x)
-function _couplingEltype(couplings)::Type
-    (couplings isa AbstractVector &&
-     all(x -> x isa PointwiseCoupling, couplings)) || throw(ArgumentError(
-        "couplings must be a PointwiseCoupling, a vector of them, or nothing"))
-    return mapreduce(eltype, promote_type, couplings; init = Bool)
+            "$name must be a $(nameof(P)), a vector of them, or nothing"))
+    return mapreduce(_eltype, promote_type, argument; init = Bool)
 end
 
 # The couplings placed on the layout (checked, ξ copied as T on the device of
@@ -1267,8 +1262,8 @@ function _resolveCouplings(::Type{T}, layout::BlockLayout, couplings,
                            )::Union{Nothing,
                                     Vector{<:PointwiseCoupling{T}}} where {T}
     couplings === nothing && return nothing
+    _eltype(couplings, PointwiseCoupling, "couplings")  # checks the argument
     terms = couplings isa PointwiseCoupling ? [couplings] : couplings
-    _couplingEltype(terms)                         # checks the argument
     isempty(terms) && return nothing
     placed = [_placeCoupling(T, layout, _couplingOnDeviceOf(like, x))
               for x in terms]
@@ -1292,10 +1287,8 @@ function _resolveGroups(::Type{T}, layout::BlockLayout, lowRank,
                         like = nothing
                         )::Union{Nothing, Vector{<:LowRank{T}}} where {T}
     lowRank === nothing && return nothing
+    _eltype(lowRank, LowRank, "lowRank")           # checks the argument
     terms = lowRank isa LowRank ? [lowRank] : lowRank
-    terms isa AbstractVector && all(g -> g isa LowRank, terms) ||
-        throw(ArgumentError(
-            "lowRank must be a LowRank, a vector of them, or nothing"))
     K = blockCount(layout)
     groups = map(terms) do group
         support = group.support === nothing ? collect(1:K) : group.support

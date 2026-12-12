@@ -73,8 +73,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 - **One `_explicitLinear!`** for `homogeneousMatrix` and
   `_stationaryRightHandSide!`, which repeat `_explicitConstant` and
   `_explicitLinear` (moves the rounding of Q̂[1, 1]).
-- **One element-type helper** for `_lowRankEltype`, `_couplingEltype`,
-  `_rulesEltype` and `_eltype`.
 - **The direct setups**: three paths into one (`_directSolves!`), and a
   struct for conjugate gradients' setup in place of a NamedTuple whose
   `rules = []` is a `Vector{Any}`.
