@@ -327,16 +327,16 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
                       )::DualCertificates where {T, RealT}
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
-    _needStage(L, evalSlot, :solved, "certificates")
-    F, K = length(L.families), length(L.μ)
-    Y = _scaledFields(L, s, ws)
     refine && s.quadratic.rules !== nothing && throw(ArgumentError(
         "certificates(…; refine = true): the refinement computes residuals " *
         "in twice the working precision, which a rule's products need not " *
         "take; it is for quadratics without rule parts (developer notes §1)"))
-    rawDual = RealT(evaluate(s.quadratic, s.x))
     refineRounds >= 0 || throw(ArgumentError(
         "refineRounds is at least 0; got $refineRounds"))
+    _needStage(L, evalSlot, :solved, "certificates")
+    F, K = length(L.families), length(L.μ)
+    Y = _scaledFields(L, s, ws)
+    rawDual = RealT(evaluate(s.quadratic, s.x))
     bounds = _residualBounds(L, s, Y, ws, refine ? refineMethod : nothing,
                              refineRounds)
     energy, energyError = refine && K > 0 && s.check !== nothing &&

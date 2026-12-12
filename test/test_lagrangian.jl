@@ -2172,6 +2172,8 @@ end
     assemble!(L, 1)
     @test stale(() -> certificates(L, 1)) &&
           stale(() -> gradient!(zeros(12), L, 1))
+    # Argument errors come before the stage's (developer notes §10).
+    @test_throws ArgumentError certificates(L, 1; refineRounds = -1)
     @test stale(() -> errors!(zeros(n, 1), L, 1, 1)) &&
           stale(() -> hessian!(zeros(12, 12), L, 1))
     @test stale(() -> hessianTimes!(zeros(12), L, 1, zeros(12)))
