@@ -17,6 +17,12 @@
 # events, a crash or a consolidation; per-step diagnostics are K × K Grams of
 # the fields on the device. The types are in src/types.jl.
 
+# The rows of the memory transformed at a time (`_transformMemory!`), the
+# product of a view into one buffer of this many rows: speed and the
+# buffer's size only, the results being the same bits for any block
+# (developer notes §10, "Host and device").
+const _MEMORY_ROW_BLOCK = 1024
+
 """
     BarrierOptions(; budget, memoryCapacity = 16, reserve = 2,
                    growthLimit = 0, feasTolerance = √ε, gapTolerance = √ε,
@@ -1692,18 +1698,23 @@ function _spanAngle(gram₁::AbstractMatrix, gram₂::AbstractMatrix,
 end
 
 # The memory transformed in place, E[:, 1:n_E′] ← E[:, 1:n_E] X (X with
-# orthonormal columns), row block by row block, and every coordinate with
-# it, C ← XᴴC.
+# orthonormal columns), row block by row block (`_MEMORY_ROW_BLOCK` rows,
+# each multiplied in place of a copy into one buffer that every block
+# reuses), and every coordinate with it, C ← XᴴC.
 function _transformMemory!(bm::BarrierModel{MT},
-                           X::AbstractMatrix)::Nothing where {MT}
+                           X::AbstractMatrix{MT})::Nothing where {MT}
     nE, nE′ = bm.columns, size(X, 2)
     capacity, n = bm.options.memoryCapacity, size(bm.memory, 1)
-    block = 4096
+    block = _MEMORY_ROW_BLOCK
+    buffer = Matrix{MT}(undef, min(block, n), nE′)
     for first in 1:block:n
         rows = first:min(first + block - 1, n)
-        nE′ > 0 && (bm.memory[rows, 1:nE′] .= multiply(bm.memory[rows, 1:nE],
-                                                       X))
-        bm.memory[rows, nE′+1:end] .= 0
+        if nE′ > 0
+            product = view(buffer, 1:length(rows), :)
+            multiply!(product, view(bm.memory, rows, 1:nE), X)
+            view(bm.memory, rows, 1:nE′) .= product
+        end
+        view(bm.memory, rows, nE′+1:capacity) .= 0
     end
     transform(C) = vcat(nE′ == 0 || size(C, 2) == 0 ?
                         zeros(MT, nE′, size(C, 2)) :
