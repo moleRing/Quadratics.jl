@@ -517,12 +517,7 @@ function mixedCoreQuadratic(rng, T; coupled = false)
                                D = Diagonal(real(T).(20 .+ rand(rng, n))))
     terms, α = [objective, product, rankOne, constraints], [1.0, 0.5, -1.0, 1.0]
     coupled || return weightedSum(α, terms)
-    auxiliary = Quadratic{T}(2n;
-                             D = Diagonal(real(T).(vcat(zeros(n),
-                                                        20 .+ rand(rng, n)))),
-                             couplings = PointwiseCoupling(1, 2,
-                                                           rnd(rng, T, n)),
-                             blockSizes = [n, n])
+    auxiliary = auxiliaryBlock(T, 20 .+ rand(rng, n), rnd(rng, T, n))
     return weightedSum(vcat(α, 1.0),
                        vcat([place(t, [1]) for t in terms], auxiliary))
 end
@@ -797,10 +792,8 @@ end
         if auxiliary
             μ = scale .* (0.5 .+ rand(rng, 40))
             ξ = 0.9 .* sqrt.(λ .* μ) .* sign.(randn(rng, 40))
-            coupling = Quadratic(80; D = Diagonal(vcat(zeros(40), μ)),
-                                 couplings = PointwiseCoupling(1, 2, ξ),
-                                 blockSizes = [40, 40])
-            q = weightedSum([1.0, 1.0], [place(q, [1]), coupling])
+            q = weightedSum([1.0, 1.0],
+                            [place(q, [1]), auxiliaryBlock(Float64, μ, ξ)])
         end
         push!(cases,
               ("graded κ=$κ scale=$scale$(auxiliary ? " auxiliary" : "")", q))

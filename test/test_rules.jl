@@ -207,7 +207,7 @@ end
     for (n₄, pairs, groups) in ((0, true, true), (2, true, true),
                                 (0, false, false))
         qc = ruleQuadratic(rng, T; kind, n₄, pairs, groups)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         @test A ≈ A' atol = 10 * eps(real(T)) * norm(A)
         Q = Array(homogeneousMatrix(q))
@@ -242,7 +242,7 @@ end
     rng = Xoshiro(404)
     for kind in (:operator, :ports)
         q1c = ruleQuadratic(rng, T; kind)
-        q1 = onBackend(B, q1c)
+        q1 = B.to(q1c)
         # A second term with the same rule and another parameter, and a term
         # without rules on the same layout.
         rule = only(q1.rules).rule
@@ -252,8 +252,8 @@ end
         q2 = Quadratic{T}(q1.n; b = B.to(rnd(rng, T, q1.n)),
                           blockSizes = q1.layout.sizes,
                           rules = RuleTerm(1, rule, B.to(ϑ2)))
-        q3 = onBackend(B, Quadratic{T}(q1.n; D = randn(rng, q1.n),
-                                       blockSizes = q1.layout.sizes))
+        q3 = B.to(Quadratic{T}(q1.n; D = randn(rng, q1.n),
+                               blockSizes = q1.layout.sizes))
         α = [0.7, -1.3, 2.0]
         s = weightedSum(α, [q1, q2, q3])
         @test only(s.rules).rule === rule
@@ -315,7 +315,7 @@ end
                                completeSquares = false)
     host(a) = Array(a)
     for kind in (:operator, :ports)
-        q1 = onBackend(B, ruleQuadratic(rng, T; kind))
+        q1 = B.to(ruleQuadratic(rng, T; kind))
         rule = only(q1.rules).rule
         x = first(q1.couplings)
         sizes = q1.layout.sizes
@@ -372,7 +372,7 @@ end
         B in BACKENDS, T in B.eltypes
     rng = Xoshiro(405)
     qc = ruleQuadratic(rng, T; kind = :ports, groups = false)
-    q = onBackend(B, qc)
+    q = B.to(qc)
     # Reverse the blocks: the rule moves to block 3, the couplings reverse
     # (maps swapped, ξ conjugated, ports swapped).
     into = [3, 2, 1]

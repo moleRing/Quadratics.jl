@@ -213,6 +213,17 @@ function definiteQuadratic(rng, T, n; rank = 2, shift = 1.0)
                                           rnd(rng, T, rank), Hermitian(M * M')))
 end
 
+# An auxiliary block y of n coordinates coupled entrywise to x, as level one's
+# pairs are (developer notes §6): the quadratic on the blocks [x, y] with the
+# diagonal μ on y and ξᵢ coupling xᵢ to yᵢ, to be summed with terms placed on
+# x. Where x's diagonal is λ, |ξᵢ|² < λᵢμᵢ keeps every pair definite.
+function auxiliaryBlock(T, μ, ξ)
+    n = length(μ)
+    return Quadratic{T}(2n; D = Diagonal(real(T).(vcat(zeros(n), μ))),
+                        couplings = PointwiseCoupling(1, 2, T.(ξ)),
+                        blockSizes = [n, n])
+end
+
 # A coupled, blocked quadratic: groups on parts of the layout and couplings that
 # form components of sizes 2 to 5 (pairs, a chain across three blocks, a
 # component closed by two couplings on one pair), and a group with a negative
@@ -521,10 +532,6 @@ function ruleQuadratic(rng, T; kind = :operator, m = 6, n₂ = 4, n₃ = 3,
                         blockSizes = sizes,
                         rules = RuleTerm(1, rule, ϑ))
 end
-
-# A quadratic on the device of backend B: adapt moves the parameters and the
-# reference rule's matrices.
-onBackend(B, q) = B.to(q)
 
 # A user-defined rule from the minimal interface: an OperatorRule that only
 # multiplies by a dense R₀ (no preconditioner, no factorization, no bounds).

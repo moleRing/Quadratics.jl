@@ -1555,6 +1555,9 @@ The review before the split left items on the tests (`docs/plans/review.md`); wh
   A test file used helpers defined by the files before it (`test_quadratic.jl`'s tiers, backends and random quadratics, `test_solve.jl`'s exact references and instances, `test_lagrangian.jl`'s Lagrangian builders, the rule files' references and rules), so it ran only after them.
   The helpers that another file uses moved verbatim to `helpers.jl`, which `runtests.jl` includes before the files given as arguments (all of them by default, each in a testset of its own), so any file runs alone after it: `Pkg.test(test_args = ["test_solve.jl"])`.
   A scan of each file's free names against the other files' top-level definitions finds none left outside `helpers.jl`, and `test_certificate.jl`, `test_blockPlan.jl`, `test_ruleParameter.jl` and `test_blockedSolve.jl` passed alone.
+- **One of each.**
+  `test_blocks.jl` ran its battery over factor groups and a copy of it over couplings with the same checks: one battery now runs over both lists of cases.
+  The tolerance had a second name (`linalgTolerance`) and the move to a backend a helper of its own (`onBackend(B, x)` for `B.to(x)`); four testsets built the auxiliary block coupled pointwise to a quadratic by hand (`auxiliaryBlock` now); and four selected the tier their own ways, where the lists of `helpers.jl` (`REAL_BACKENDS`, `machineTypes`) say it.
 
 ### Levers measured and not taken, and what is open
 

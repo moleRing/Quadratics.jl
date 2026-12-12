@@ -43,7 +43,7 @@ end
     rng = Xoshiro(800)
     for shape in RULE_SHAPES[[1, 4, 7]], shift in (8.0, 0.0)
         qc = ruleQuadratic(rng, T; shape..., factorization = false, shift)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         values = real(T) <: Union{Float32, Float64} ?
                  real.(eigvals(Hermitian(A))) :

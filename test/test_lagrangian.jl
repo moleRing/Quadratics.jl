@@ -958,11 +958,8 @@ function hessianInstances(rng, T, to)
     # Pairs: x and an auxiliary y coupled by ξ, |ξ|² < rᵢμᵢ.
     r, μ = 1 .+ rand(rng, n), 1 .+ rand(rng, n)
     ξ = 0.9 .* sqrt.(r .* μ) .* sign.(randn(rng, n))
-    auxiliary = Quadratic{T}(2n; D = Diagonal(vcat(zeros(n), μ)),
-                             couplings = PointwiseCoupling(1, 2, T.(ξ)),
-                             blockSizes = [n, n])
     paired = weightedSum([1, 1], [place(subsetSumObjective(T, s, v), [1]),
-                                  auxiliary])
+                                  auxiliaryBlock(T, μ, ξ)])
     pairs = Lagrangian(to(paired), [binaryFamily(T, n; weights = r,
                                                  into = [1])];
                        multipliers = [1.0], evalSlots = 2, wallCapacity = 3)

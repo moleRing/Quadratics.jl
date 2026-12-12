@@ -180,9 +180,7 @@ end
         constraints = Quadratic(n; b = λ ./ 2, D = Diagonal(λ))
         q = weightedSum([1, 1, 1],
                         [place(objective, [1]), place(constraints, [1]),
-                         Quadratic(2n; D = Diagonal(vcat(zeros(n), μ)),
-                                   couplings = PointwiseCoupling(1, 2, ξ),
-                                   blockSizes = [n, n])])
+                         auxiliaryBlock(Float64, μ, ξ)])
         @test q.layout.sizes == [n, n] && only(q.lowRank).support == [1]
         A, rhs = exactSystem(q)
         exact = hermitianEigen(JuliaBackend(), A)[1][1]

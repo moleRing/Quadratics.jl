@@ -97,7 +97,7 @@ end
 
 # the throw comes first
 @testset "rules: every operation throws \
-          ($T)" for T in (EXTENDED ? (Float64, ComplexF64) : (Float64,))
+          ($T)" for T in machineTypes(BACKENDS[1])
     n = 5
     rng = Xoshiro(4)
     plain = Quadratic{T}(n; c = 1, b = rnd(rng, T, n),
@@ -255,75 +255,6 @@ const GROUP_CASES = [
                                          blockSizes = sizes)
 end
 
-@testset "factor groups: every operation against dense \
-          BigFloat: $(B.name), $T" for B in BACKENDS,
-                                       T in (B.name == "CPU" && EXTENDED ?
-                                             (Float64, ComplexF64, Double64) :
-                                             machineTypes(B))
-    rng = Xoshiro(6)
-    tol = tolerance(T)
-    for (sizes, supports) in GROUP_CASES,
-        structure in
-        ((linear = true, diagonal = true), (linear = false, diagonal = false))
-        n = sum(sizes)
-        qc = randomBlocked(rng, T, sizes, supports; structure...)
-        q = B.to(qc)
-        Q = denseHomogeneous(qc)
-        A = -Q[2:end, 2:end]
-        scaleQ = Float64(norm(Q))
-
-        @test Array(homogeneousMatrix(q)) ≈ Q rtol = tol
-        xc, Yc = rnd(rng, T, n), rnd(rng, T, n, 3)
-        F = vcat(hcat(1, zeros(1, 3)), hcat(xc, Yc))
-        x, Y = B.to(xc), B.to(Yc)
-        x̂ = vcat(1, xc)
-        @test agree(evaluate(q, x), real(x̂' * Q * x̂), scaleQ * norm(x̂)^2, T)
-        @test agree(pair(q, x, Y), real(tr(Q * F * F')), scaleQ * norm(F)^2, T)
-        tc, Bc = rnd(rng, T, 2), rnd(rng, T, n, 2)
-        F̂ = Lifted(B.to(tc), B.to(Bc))
-        Fd = vcat(transpose(tc), Bc)
-        @test agree(hPair(q, F̂), real(tr(Q * Fd * Fd')), scaleQ * norm(Fd)^2, T)
-        Ĝ = hMul(q, F̂)
-        @test dense(Ĝ) ≈ Q * Fd rtol = tol
-        @test B.name == "CPU" || Ĝ.body isa B.array
-        V = rnd(rng, T, n, 2)
-        AV = applyA(q, B.to(V))
-        @test Array(AV) ≈ A * V rtol = tol
-        @test Array(applyA(q, B.to(V[:, 1]))) ≈ A * V[:, 1] rtol = tol
-
-        # normBound bounds ‖A‖₂, and is the bound of the zero-padded single
-        # group; spectrumBounds holds the spectrum, within ∓normBound.
-        @test normBound(q) >=
-              Float64(maximum(abs, hermitianEigen(JuliaBackend(), A)[1])) *
-              (1 - 1e-12)
-        @test holdsSpectrum(q, A)
-
-        # The trace inner product against another blocked quadratic, and its
-        # symmetry.
-        q2c = randomBlocked(rng, T, sizes, reverse(supports))
-        Q2 = denseHomogeneous(q2c)
-        q2 = B.to(q2c)
-        traceScale = scaleQ * Float64(norm(Q2))
-        @test agree(traceInner(q, q2), real(tr(Q * Q2)), traceScale, T)
-        @test agree(traceInner(q2, q), traceInner(q, q2), traceScale, T)
-        @test agree(traceInner(q, q), real(tr(Q * Q)), scaleQ^2, T)
-
-        # Weighted sums: one group per distinct support, in order of first
-        # appearance.
-        α = [0.7, -1.3]
-        s = weightedSum(α, [q, q2])
-        @test Array(homogeneousMatrix(s)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
-        expectedSupports = unique([g.support
-                                   for g in vcat(qc.lowRank, q2c.lowRank)])
-        @test [g.support for g in s.lowRank] == expectedSupports
-        @test B.name == "CPU" || first(s.lowRank).U isa B.array
-        dest = weightedSum([1.0, 1.0], [q, q2])
-        @test weightedSum!(dest, α, [q, q2]) === dest
-        @test Array(homogeneousMatrix(dest)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
-        @test Array(homogeneousMatrix(scale(-2.5, q))) ≈ -2.5 * Q rtol = tol
-    end
-end
-
 @testset "factor groups: weightedSum! checks the groups" begin
     rng = Xoshiro(7)
     sizes = [2, 3]
@@ -462,8 +393,7 @@ end
 end
 
 @testset "one block or two: bit-identical ($(B.name), \
-          $T)" for B in (EXTENDED ? BACKENDS : BACKENDS[1:1]),
-                   T in machineTypes(B)
+          $T)" for B in REAL_BACKENDS, T in machineTypes(B)
     # Splitting [n] into [n₁, n₂] without couplings, with the factored part on
     # every block, changes no operation, solve or definiteCheck by a single bit.
     rng = Xoshiro(10)
@@ -616,14 +546,17 @@ end
     @test_throws ArgumentError Quadratic(8; couplings = z)
 end
 
-@testset "couplings: every operation against dense \
+@testset "factor groups and couplings: every operation against dense \
           BigFloat: $(B.name), $T" for B in BACKENDS,
                                        T in (B.name == "CPU" && EXTENDED ?
                                              (Float64, ComplexF64, Double64) :
                                              machineTypes(B))
-    rng = Xoshiro(11)
+    rng = Xoshiro(6)
     tol = tolerance(T)
-    for case in COUPLING_CASES,
+    # The groups' layouts without couplings, then the couplings' layouts.
+    cases = [[(; case..., couplings = []) for case in GROUP_CASES];
+             COUPLING_CASES]
+    for case in cases,
         structure in
         ((linear = true, diagonal = true), (linear = false, diagonal = false))
         n = sum(case.sizes)
@@ -642,27 +575,34 @@ end
         @test Array(homogeneousMatrix(q)) ≈ Q rtol = tol
         xc, Yc = rnd(rng, T, n), rnd(rng, T, n, 3)
         F = vcat(hcat(1, zeros(1, 3)), hcat(xc, Yc))
+        x, Y = B.to(xc), B.to(Yc)
         x̂ = vcat(1, xc)
-        @test agree(evaluate(q, B.to(xc)), real(x̂' * Q * x̂), scaleQ * norm(x̂)^2,
-                    T)
-        @test agree(pair(q, B.to(xc), B.to(Yc)), real(tr(Q * F * F')),
-                    scaleQ * norm(F)^2, T)
+        @test agree(evaluate(q, x), real(x̂' * Q * x̂), scaleQ * norm(x̂)^2, T)
+        @test agree(pair(q, x, Y), real(tr(Q * F * F')), scaleQ * norm(F)^2, T)
         tc, Bc = rnd(rng, T, 2), rnd(rng, T, n, 2)
         F̂ = Lifted(B.to(tc), B.to(Bc))
         Fd = vcat(transpose(tc), Bc)
         @test agree(hPair(q, F̂), real(tr(Q * Fd * Fd')), scaleQ * norm(Fd)^2, T)
-        @test dense(hMul(q, F̂)) ≈ Q * Fd rtol = tol
+        Ĝ = hMul(q, F̂)
+        @test dense(Ĝ) ≈ Q * Fd rtol = tol
+        @test B.name == "CPU" || Ĝ.body isa B.array
         V = rnd(rng, T, n, 2)
-        @test Array(applyA(q, B.to(V))) ≈ A * V rtol = tol
+        AV = applyA(q, B.to(V))
+        @test Array(AV) ≈ A * V rtol = tol
         @test Array(applyA(q, B.to(V[:, 1]))) ≈ A * V[:, 1] rtol = tol
+
+        # normBound bounds ‖A‖₂, and is the bound of the zero-padded single
+        # group; spectrumBounds holds the spectrum, within ∓normBound.
         @test normBound(q) >=
               Float64(maximum(abs, hermitianEigen(JuliaBackend(), A)[1])) *
               (1 - 1e-12)
         @test holdsSpectrum(q, A)
 
-        # Trace inner products, against a second coupled quadratic on the layout
-        # (its couplings share some patterns and entries with the first).
-        q2c = randomCoupled(rng, T, case)
+        # The trace inner product against a second quadratic on the layout,
+        # its groups on the supports reversed and its couplings sharing some
+        # patterns and entries with the first's, and its symmetry.
+        q2c = randomCoupled(rng, T,
+                            (; case..., supports = reverse(case.supports)))
         Q2 = denseHomogeneous(q2c)
         q2 = B.to(q2c)
         traceScale = scaleQ * Float64(norm(Q2))
@@ -670,15 +610,20 @@ end
         @test agree(traceInner(q2, q), traceInner(q, q2), traceScale, T)
         @test agree(traceInner(q, q), real(tr(Q * Q)), scaleQ^2, T)
 
-        # Weighted sums merge equal patterns and keep the others.
+        # Weighted sums: one group per distinct support and one coupling per
+        # distinct pattern, in order of first appearance.
         α = [0.7, -1.3]
         s = weightedSum(α, [q, q2])
         @test Array(homogeneousMatrix(s)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
+        supports(q) = q.lowRank === nothing ? [] :
+                      [g.support for g in q.lowRank]
+        @test supports(s) == unique(vcat(supports(qc), supports(q2c)))
         patterns(q) = q.couplings === nothing ? [] :
                       [Quadratics._pattern(x) for x in q.couplings]
         @test patterns(s) == unique(vcat(patterns(qc), patterns(q2c)))
+        @test B.name == "CPU" || first(s.lowRank).U isa B.array
         dest = weightedSum([1.0, 1.0], [q, q2])
-        weightedSum!(dest, α, [q, q2])
+        @test weightedSum!(dest, α, [q, q2]) === dest
         @test Array(homogeneousMatrix(dest)) ≈ α[1] * Q + α[2] * Q2 rtol = tol
         @test Array(homogeneousMatrix(scale(-2.5, q))) ≈ -2.5 * Q rtol = tol
         @test Array(homogeneousMatrix(copy(q))) == Array(homogeneousMatrix(q))

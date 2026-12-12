@@ -113,9 +113,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   never runs; `hermitianInertia` on JLArrays; `liftedFactor` directly;
   `ruleWitnesses` and Davidson's witness start on the CPU only;
   `filteredCertificate` without rules in CPU Float64 only.
-- **Duplicates**: a battery of `test_blocks.jl` appears twice, and smaller
-  ones (helpers with two names, the auxiliary block built four times, a tier
-  selected four ways).
 - **Double64's `≈` on scalars** (found 2026-12-03): DoubleFloats defines
   `isapprox(x, y; rtol)` for two Double64s as `HI(x) === HI(y) || …`, so two
   numbers whose high parts are equal pass whatever `rtol` asks, and its

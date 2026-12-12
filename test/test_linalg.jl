@@ -6,8 +6,6 @@ const MACHINE_TYPES = (Float32, Float64, ComplexF32, ComplexF64)
 const DOUBLE_TYPES = (Double64, Complex{Double64})  # double-double: pure Julia
 const HOST_BACKENDS = (FaerBackend(), LapackBackend(), JuliaBackend())
 
-linalgTolerance(T) = 1e3 * eps(real(T))
-
 randomHermitianPD(rng, T, n) = (M = rnd(rng, T, n, n); M * M' + n * I)
 
 # The host backends with the element types each one supports.
@@ -48,7 +46,7 @@ end
     rng = Xoshiro(26)
     backend = LapackBackend()
     for T in MACHINE_TYPES
-        tol = linalgTolerance(T)
+        tol = tolerance(T)
         A, B = rnd(rng, T, 6, 3), rnd(rng, T, 6, 4)
         copies = Quadratics._blasCopies[]
         C = multiply(backend, A', B)  # adjoints and plain matrices: no copy
@@ -76,7 +74,7 @@ end
          hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat))
     rng = Xoshiro(20)
     A, B, x = rnd(rng, T, 5, 3), rnd(rng, T, 5, 4), rnd(rng, T, 5)
-    tol = linalgTolerance(T)
+    tol = tolerance(T)
     @test multiply(backend, A', B) ≈ A' * B rtol = tol
     @test multiply(backend, transpose(A), B) ≈ transpose(A) * B rtol = tol
     @test multiply(backend, B', A) ≈ B' * A rtol = tol
@@ -125,7 +123,7 @@ end
                     Complex{BigFloat}))
     rng = Xoshiro(21)
     n = 6
-    tol = linalgTolerance(T)
+    tol = tolerance(T)
     M = rnd(rng, T, n, n)
     H = randomHermitianPD(rng, T, n)
     b, B = rnd(rng, T, n), rnd(rng, T, n, 3)
@@ -183,7 +181,7 @@ end
                     Complex{BigFloat}))
     rng = Xoshiro(22)
     n = 7
-    tol = linalgTolerance(T)
+    tol = tolerance(T)
     M = rnd(rng, T, n, n)
     H = (M + M') / 2                                         # indefinite
     values, V = hermitianEigen(backend, H)
@@ -253,7 +251,7 @@ end
 @testset "faer, LAPACK and Julia agree" begin
     rng = Xoshiro(23)
     for T in MACHINE_TYPES, backend in (FaerBackend(), LapackBackend())
-        tol = linalgTolerance(T)
+        tol = tolerance(T)
         H = randomHermitianPD(rng, T, 8)
         B = rnd(rng, T, 8, 2)
         @test hermitianEigen(backend, H)[1] ≈
@@ -288,7 +286,7 @@ end
 @testset "device backend (JLArray)" begin
     rng = Xoshiro(25)
     for T in (Float64, ComplexF64)
-        tol = linalgTolerance(T)
+        tol = tolerance(T)
         A, B, x = rnd(rng, T, 5, 3), rnd(rng, T, 5, 4), rnd(rng, T, 5)
         Ad, Bd, xd = JLArray(A), JLArray(B), JLArray(x)
         P = multiply(Ad', Bd)
