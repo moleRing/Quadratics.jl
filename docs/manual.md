@@ -21,8 +21,8 @@ The package calls [faer](https://github.com/sarah-quinones/faer-rs) for its CPU 
 Without the library, select the LAPACK route, which needs nothing built: set `QUADRATICS_CPU_BACKEND=lapack` before loading the package, or call `Quad.setCPUBackend!(Quad.LapackBackend())` (§3.5).
 Julia 1.10 or later.
 
-- **!** Nothing rebuilds the library after changes to `rust/`: run `Pkg.build()` again. A running session picks the new library up at its next call.
-- **!** Without the library, operations on CPU arrays of `Float32`, `Float64`, `ComplexF32` and `ComplexF64` stop with "The faer library is not built"; the high-precision types and GPU arrays do not need it.
+- **!** Nothing rebuilds the library after changes to `rust/`: run `Pkg.build()` again, and restart Julia: a session that has called into faer keeps the library it loaded (one that found none picks up a new build at its next call).
+- **!** Without the library, faer's routines stop with "The faer library is not built": for `Float32`, `Float64`, `ComplexF32` and `ComplexF64` on CPU arrays and in GPU arrays' small factorizations, and in every element type for couplings that join three or more coordinates (their ordering). The LAPACK route needs none of it.
 
 ### 1.2 Conventions
 
@@ -141,7 +141,7 @@ Quad.evaluate(q, x)        # 1 + 2(1 − 3) − (2 + 4 + 9) = -18.0
 
 - **!** The element type is promoted from the parts: integer data give `Float64`, and `Quadratic{Float32}(…)` converts to `Float32`.
 - **!** The parts are copied: changing your arrays afterwards does not change the quadratic.
-  Its structure (layout, supports, ranks, coupling patterns, labels, rule terms) is fixed at construction; its values may be overwritten in place (by `weightedSum!` and `scale!`, §2.6, or by writing into `q.b`, `q.D.diag` or a group's arrays), and `q.c` reassigned.
+  Its structure (layout, supports, ranks, coupling patterns, labels, rule terms) is fixed at construction; its values may be overwritten in place (by `weightedSum!` and `scale!`, §2.6, or by writing into `q.b`, `q.D.diag` or a group's arrays; with offsets, each part's `q.offsets[t].d` too, keeping `q.D.diag` their sum), and `q.c` reassigned.
 
 ```julia
 Quad.Quadratic(2; D = [1, 2]).D.diag         # [1.0, 2.0]: Float64
@@ -157,7 +157,7 @@ A square is stored as a square, with its centre in the offsets: the subset-sum o
 ```julia
 s, v = [3.0, 5.0, 7.0], 10.0
 objective = Quad.Quadratic(3; lowRank = Quad.LowRank(s, -v))
-Quad.evaluate(objective, [1.0, 0.0, 1.0])     # −(3 + 7 − 10)² = -0.0
+Quad.evaluate(objective, [1.0, 0.0, 1.0])     # −(3 + 7 − 10)² = 0.0
 Quad.evaluate(objective, [0.0, 1.0, 0.0])     # −(5 − 10)² = -25.0
 ```
 
@@ -344,12 +344,12 @@ The status says what `x` is; read it before using `x`:
 
 | status | method | meaning |
 |---|---|---|
-| `:converged` | both | `x` solves the system to `residual`; for conjugate gradients this certifies nothing about definiteness |
+| `:converged` | both | `x` solves the system to `residual`; it certifies definiteness only through the direct method's counts (not with `statusCounts = false`, nor for a rule without counts, nor for conjugate gradients) |
 | `:notConcave` | direct | $\mathbf{A}$ has a negative eigenvalue below the window: `x` is a stationary point, a saddle, not a maximizer |
-| `:singular` | both | direct: an eigenvalue within $\mathtt{singularTolerance}\cdot d_{\max}$ of zero, or a breakdown (`x` is then NaN); conjugate gradients: a right-hand side that is not finite (`x` is NaN), or a solution that is not (an overflow on the way) |
+| `:singular` | both | direct: an eigenvalue within $\mathtt{singularTolerance}\cdot d_{\max}$ of zero, a breakdown (`x` is then NaN), or residuals that are not finite; conjugate gradients: a right-hand side that is not finite (`x` is NaN), or a solution that is not (an overflow on the way) |
 | `:negativeCurvature` | conjugate gradients | a direction $\mathbf{p}$ with $\mathbf{p}^{\dagger}\mathbf{A}\mathbf{p} \lt 0$ beyond the products' rounding was met, returned in `direction` (a free candidate wall source): $\mathbf{A}$ is not positive definite; `x` is the iterate reached |
 | `:unresolvedCurvature` | conjugate gradients | a direction whose curvature $\mathbf{p}^{\dagger}\mathbf{A}\mathbf{p}$ is zero to the products' rounding (`curvatureTolerance` times the scale, developer notes §7): it proves nothing either way, no `direction` is returned, and `x` is the iterate reached |
-| `:maxIterations` | conjugate gradients | the iterations ran out; `x` is the iterate reached |
+| `:maxIterations` | conjugate gradients; direct with a rule solved by MINRES | the iterations ran out; `x` is the iterate reached |
 
 ```julia
 saddle = Quad.Quadratic(2; b = [1.0, 2.0], D = [1.0, -1.0])   # A = diag(1, −1)
@@ -362,9 +362,9 @@ Quad.solve(flat; method = Quad.ConjugateGradient()).status   # :unresolvedCurvat
 Quad.solve(Quad.Quadratic(2)).status          # :singular: A = 0
 ```
 
-- **!** `DirectSolve(T; statusCounts = false)` skips the count behind the status and reports the count at zero only (`negativeCount`), with `x` bit for bit; a dual step that checks definiteness separately takes it (§5.4).
+- **!** `DirectSolve(T; statusCounts = false)` skips the count behind the status and reports the count at zero only (`negativeCount`), with `x` bit for bit; a dual step that checks definiteness separately takes it (§5.4). The status is then `:converged` even where $\mathbf{A}$ is indefinite: read `negativeCount`.
 - **!** A method built without `T` has Float64 tolerances: `ConjugateGradient()` asks a Float32 problem for a residual of about $4\times 10^{-11}$, below what Float32 resolves, so it iterates longer than it needs to, up to `maxIterations`. Build methods for the problem's type, `ConjugateGradient(Float32)`, as the defaults of `solve` and `definiteCheck` do.
-- **!** Conjugate gradients form $\mathbf{b} - \mathbf{U}\mathbf{C}\boldsymbol{\beta}$ explicitly, and so lose the precision that the factored offset keeps when offsets are large (subset sum at large weights); the direct method keeps it (developer notes §7).
+- **!** Without stiff columns to deflate, conjugate gradients form $\mathbf{b} - \mathbf{U}\mathbf{C}\boldsymbol{\beta}$ explicitly, and so lose the precision that the factored offset keeps when offsets are large (subset sum at large weights); the direct method keeps it (developer notes §7).
 
 ### 3.3 `definiteCheck`: the minimum eigenvalue
 
@@ -608,7 +608,7 @@ Quad.evaluate(merged, [0.0, 1.0, 0.0])        # −3·25 = -75.0
 
 ### 5.4 Cheap checks: `statusCounts`, `InertiaCount`, `coreRank`, `bracket`
 
-- `DirectSolve(T; statusCounts = false)` skips the count behind the status and reports the count at zero only (`negativeCount`), with $\mathbf{x}$ bit for bit; a dual step that checks definiteness separately takes it.
+- `DirectSolve(T; statusCounts = false)` skips the count behind the status and reports the count at zero only (`negativeCount`), with $\mathbf{x}$ bit for bit; a dual step that checks definiteness separately takes it. The status is then `:converged` even where $\mathbf{A}$ is indefinite: read `negativeCount`.
 - `InertiaCount(T)` is the definite check by counts alone (§3.3): much cheaper than `DirectEigen` when no wall direction is needed.
 - `coreRank` (in both results) is the rank of the compressed factored part the direct methods kept: the columns that add nothing to $\mathbf{A}$ (exactly zero ones, equal ones whose cores cancel) leave first, and each component of a core keeps the values that `coreTolerance` resolves in its own terms (developer notes §6); `bracket` (in an `EigenResult`) the certified bounds on $\lambda_{\min}$.
 
@@ -710,7 +710,7 @@ A solved slot gives:
   The second assembles $Q(\mathbf{d}) = \sum_{j}d_{j}q_{j}$ for a direction $\mathbf{d}$ in the multipliers ($M + M_{\nu}$ entries in their layout, on the host), the objective left out, into storage of workspace `workspace`, and returns it: $\mathcal{L}(\boldsymbol{\lambda} + t\mathbf{d}) = \mathcal{L}(\boldsymbol{\lambda}) + tQ(\mathbf{d})$, and `applyA(Q, V)` is $`\mathbf{A}_{\mathbf{d}}\mathbf{V}`$ at the families' cost, the slope $`\mathbf{w}^{\dagger}\mathbf{A}_{\mathbf{d}}\mathbf{w}`$ of $`\lambda_{\min}(\mathbf{A}_{\boldsymbol{\lambda} + t\mathbf{d}})`$ at its eigenvector, for instance.
   The quadratic is the workspace's: the next call with that workspace overwrites it.
 
-Every operation takes `workspace = k`; operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
+Every operation that needs scratch storage takes `workspace = k` (`setMultipliers!`, `assemble!`, `wallGrams` and `slotCrossGram` take none); operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
 A direct solve keeps its setup with the slot while it is solved, so that the Hessian and the direct definite checks build none of it again; the slot owns that storage, one setup's worth per slot.
 
 ```julia
@@ -771,7 +771,7 @@ c.refined, c.dual >= c.rawDual, c.certified    # (true, true, true)
 ```
 
 - **!** The refinement is off by default: it costs a solve per call, and a dual program needs it only for the values it reports, not at every trial point.
-- **!** It needs products in the extended precision, so it refuses quadratics with rule parts (an `ArgumentError`): their correction stays the plain one. Where $`\varepsilon\kappa(\mathbf{A}_{\boldsymbol{\lambda}})\gtrsim 1`$ it cannot help either, since its second solve is in working precision; there no double-precision evaluation certifies the dual beyond what the structure gives (developer notes §1).
+- **!** It needs products in the extended precision, so it refuses quadratics with rule parts (an `ArgumentError`): their correction stays the plain one. Where $`\varepsilon\kappa(\mathbf{A}_{\boldsymbol{\lambda}})\gtrsim 1`$ it cannot help a direct solve either, since the direct method's second solve is in working precision (conjugate gradients' extended-precision rounds, step 2, can); there no double-precision evaluation certifies the dual beyond what the structure gives (developer notes §1).
 
 ### 6.5 Operations on shared state
 
@@ -871,10 +871,10 @@ Nothing happens by itself: on an alert, the program may call `updateBarrier!(L, 
 
 The program's other operations:
 
-- `recentreWalls!(L, k)` re-anchors the sources to the Ritz vectors of their fields and gives each its share of the budget; `shrinkWalls!(L, ω)` multiplies the budget by `ω` (the schedule's $\omega \lt 1$; above one it raises the budget in place), `setBarrierBudget!(L, R⋆)` sets it, and `barrierBudget(L)` returns it. None of them solves.
+- `recentreWalls!(L, k)` re-anchors the sources to the Ritz vectors of their fields and gives each its share of the budget; `shrinkWalls!(L, ω)` multiplies the budget by `ω` (the schedule's $\omega \lt 1$; above one it raises the budget in place), `setBarrierBudget!(L, R⋆)` sets it, and `barrierBudget(L)` returns it. None of them solves, except that a re-centring refines by one solve any field whose residual it raised past `refineFactor` times.
 - `refreshWalls!(L, k)` re-forms the sources around the current wall from everything the model holds: Rayleigh–Ritz of $`\mathbf{A}_{\boldsymbol{\lambda}}`$ on the span of the memory together with the slot's fields, at a product per memory column; the $K$ lowest Ritz vectors become the fields and their images the sources ($K$ more products, no solve), as single sources at equal shares, the budget and $K$ kept. Where `recentreWalls!` rotates the sources within their own span, this reaches a wall direction that only the memory holds. It returns what moved: the Ritz values on the fields' span before and after (`ritzBefore`, `ritzAfter`), the largest angles between the old and new sources' spans and fields' spans (`angle`, `fieldAngle`, in degrees), the memory's own Ritz values (`memoryRitz`), and the `sources` and `products`.
-- `consolidateWalls!(L, k)` removes fields whose removal moves no point error past `feasTolerance` and neither the gap term nor $\mathbf{R}$ past `gapTolerance`$\cdot\lvert\mathtt{D}\rvert$ (`truncateWalls!`), and compresses a full memory by Rayleigh–Ritz (`consolidateMemory!`); with `pack = true` it also superposes sources whose fields no constraint can tell apart (`packWalls!`), which is the compaction a full model tries by itself. `deflationReport` and `packingReport` say what truncation and packing would do.
-- `observeWall!(L, k; direction)` is the update's second step alone, for a direction of the program's choosing; `observeStep!(L, kPrev, k)` measures the cluster dimension between accepted points; `barrierReport(L)` gathers the diagnostics, among them the times the model grew and the sources it replaced when it was full (`growths`, `replacements`).
+- `consolidateWalls!(L, k)` removes fields whose removal moves no point error past `feasTolerance` and neither the gap term nor $\mathbf{R}$ past `gapTolerance`$\cdot\lvert\mathtt{D}\rvert$ (`truncateWalls!`), and compresses a full memory by Rayleigh–Ritz (`consolidateMemory!`); with `pack = true` it also superposes sources whose fields no constraint couples (`packWalls!`), which is the compaction a full model tries by itself. `deflationReport` and `packingReport` say what truncation and packing would do.
+- `observeWall!(L, k; direction)` is the update's second step without its coverage test, for a direction of the program's choosing: it becomes a source even where the barrier already sees it; `observeStep!(L, kPrev, k)` measures the cluster dimension between accepted points; `barrierReport(L)` gathers the diagnostics, among them the times the model grew and the sources it replaced when it was full (`growths`, `replacements`).
 - `wallRitz(L, k)` and `wallRitzVectors(L, k)` give the Ritz pairs of $`\mathbf{A}_{\boldsymbol{\lambda}}`$ on the span of the fields from inner products alone, and the warm start of the next definite check.
 
 **A full model.**
@@ -882,7 +882,7 @@ A wall direction that is to become a source when the model holds `wallCapacity` 
 
 1. its compaction, at the anchor: `consolidateWalls!(L, k; pack = true)`, which drops what is negligible and packs the sources that no constraint couples;
 2. growth, where the option `growthLimit` allows it: the sources' capacity doubles, up to `growthLimit` (and to $n$ less the memory's reserve), and the memory grows in proportion, with a note in the log; this is `growWalls!(L, wallCapacity)`, which the program can call itself, and which keeps the sources, the fields, the memory and the packs;
-3. otherwise the alert, a warning given once until the model has room again, which says how to grow the model, and what `onFull` says: `:replaceWeakest`, the default, removes the source whose removal moves the least at the anchor, and `:error` throws.
+3. otherwise what `onFull` says: `:replaceWeakest`, the default, removes the source whose removal moves the least at the anchor, with the alert, a warning given once until the model has room again, which says how to grow the model; `:error` throws. With no solved slot inside the wall, both throw.
 
 `growthLimit = 0`, the default, never grows: the model's size is the program's decision, and the alert is how the program learns that the size it chose is too small.
 A model that replaces sources is too small for its wall: each replacement drops a direction that neither truncation nor packing could spare, the multipliers run into that wall again, and a dual program stalls short of its tolerances or does not converge at all (developer notes §10, "A full model"). On the alert, grow the model.
@@ -955,15 +955,15 @@ A dual program's loop, in outline (the inner minimization and the restart are th
 
 A program that stalls may maintain the barrier where it would have shrunk it: `refreshWalls!` in the place of `recentreWalls!`, or a back-off, one stage of the schedule undone by `setBarrierBudget!` (or `shrinkWalls!(L, 1/ω)`) and followed by `recentreWalls!`.
 
-- **!** The alert is a label, and the update is the program's call: no solve or check updates the barrier by itself. `updateBarrier!` solves the current slot again when it adds a source (`update.anchor`): an optimizer reads that point's certificates, gradient and Hessian again then, and restarts its step there.
+- **!** The alert is a label, and the update is the program's call: no solve or check updates the barrier by itself. `updateBarrier!` solves the anchor again when it adds a source (`update.anchor`): an optimizer reads that point's certificates, gradient and Hessian again then, and restarts its step there.
 - **!** Update at the last trial past the wall, once the line search has ended, not at the full step: a full Newton step far from the wall lands far past it, where the bottom eigenvector says little about the wall the step crossed, and updating there replaces sources without progress (developer notes §10, "The default loop").
 - **!** Re-centre and shrink between inner solves only. Weights that follow the multipliers are no barrier (equal shares make it the constant $rK$) or no longer convex (shares proportional to energy).
-- **!** `recentreWalls!`, `truncateWalls!` and `packWalls!` change the barrier without a solve: the slot stays solved, but its certificates change (and read `:recombined`, §6.5); compute them again. Read the bracket of an inner optimum before them, not after.
+- **!** `recentreWalls!`, `truncateWalls!` and `packWalls!` change the barrier without a solve (but for the re-centring's refinement): the slot stays solved, but its certificates change (and read `:recombined`, §6.5); compute them again. Read the bracket of an inner optimum before them, not after.
 - **!** `refreshWalls!` moves the sources' span: the other solved slots return to `:assembled`, as after `addWallSource!`, packs are dissolved into the re-formed sources, and no indicators are formed across it. With the fields in its trial space the Ritz values can only fall. Over the memory alone (`trial = :memory`) they can rise, because the memory holds the sources' span, not the fields': a source is $`\mathbf{A}_{\boldsymbol{\lambda}}`$ times its field, so the memory's Rayleigh quotients are those of a power step from the fields.
 - **!** Do not merge sources by adding them. Two sources with parallel fields double the moment along their common direction when added; `truncateWalls!` merges those, and `packWalls!` adds only sources whose fields no constraint sees together.
 - **!** A pack is exact to first order on coupled problems, and exactly on decoupled blocks, but it freezes its constituents' relative weights and gives the moment's factor one column for several, which costs a dual solve its last digits (developer notes §1, "Two merges"): pack when the model is full, as its compaction does, not at every consolidation. A pack is dissolved at its blind spot, a crash direction that its constituents apart would see and the pack does not (in their span and orthogonal to the pack), which brings the constituents back as sources whose fields the next solve takes.
 - **!** The cluster dimension depends on the steps: near an inner optimum it reads 1. Read it at barrier reductions, representative updates and crashes.
-- **!** The memory lives on the host and holds `memoryCapacity` columns of length $n$ (26 GB at $n = 10^{8}$ in ComplexF64 for 16 columns, half that with `memoryType = ComplexF32`). Only `observeWall!` and `consolidateMemory!` touch it, the latter streaming it to the device at a product per column; nothing per step does. When the sources and the packs' constituents alone fill it, the model grows where `growthLimit` allows, and otherwise packs forget their constituents, largest first, with the alert (`frozen` in the update's result): they keep their shares but can no longer be dissolved.
+- **!** The memory lives on the host and holds `memoryCapacity` columns of length $n$ (26 GB at $n = 10^{8}$ in ComplexF64 for 16 columns, half that with `memoryType = ComplexF32`). Only the update, `refreshWalls!`, `consolidateMemory!` and growth touch it, the second and third streaming it to the device at a product per column; nothing per step does. When the sources and the packs' constituents alone fill it, the model grows where `growthLimit` allows, and otherwise packs forget their constituents, largest first, with the alert (`frozen` in the update's result): they keep their shares but can no longer be dissolved.
 - **!** Changes made to the sources without the model (`addWallSource!`, `removeWallSource!`, `recombineWallSources!`) are adopted at its next operation, as single sources: packs and the cluster test's history are reset.
 - **!** The alert prints Pataki's bound for the current aggregated dual as context; the model never caps the sources by it.
 
@@ -1032,7 +1032,7 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
 ```
 
 - **!** Terms that a sum puts on one block must share their rule, whose parameters then combine: the same object, or rules equal by `==`. The reference rules compare their matrices, so that terms moved to a device one by one still combine; build the terms of a rule of your own with one object, or define `==` for it.
-- **!** For the solvers, each component of the couplings among the other blocks may touch at most one pixel of one rule, through ports its parameter absorbs; a `RuleCouplingError` names what does not compose (products, pairings and sums work regardless; developer notes §11).
+- **!** For the direct and Davidson methods, no coupling may join two rule blocks, and each component of the couplings among the other blocks may touch at most one pixel of one rule, through ports its parameter absorbs; a `RuleCouplingError` names what does not compose (products, pairings and sums work regardless; developer notes §11).
 
 ### 7.3 Solves and checks with rule parts
 
@@ -1222,7 +1222,7 @@ warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 | `DimensionMismatch` | an argument's size does not match the quadratic (`x` of length $n$, `Y` with $n$ rows), or a placed block's size its target's | check the layout (`blockRange`) |
 | `ArgumentError` | an invalid option or argument: negative tolerances, outputs that alias inputs, a support beyond the blocks, an inactive multiplier that is not zero, too many wall sources, a non-finite quadratic in the direct methods | the message names it |
 | `RuleUndefinedError` | an operation on a quadratic with a `:rule` label but no rule term for it (§4.3) | give the rule as `rules = RuleTerm(…)`, or couple other blocks to its ports |
-| `RuleCouplingError` | the parts of a quadratic with rule parts do not compose for the direct methods (§7.2) | change the couplings, or use products-only methods |
+| `RuleCouplingError` | the parts of a quadratic with rule parts do not compose for `DirectSolve`, `DirectEigen`, `InertiaCount` and both Davidson methods (§7.2, §7.3) | change the couplings, or use `ConjugateGradient`, `PreconditionedLanczos` or `SplitLanczos` |
 | `RuleUnsupportedError` | a method needs what a rule does not provide: counts without a factorization, `traceInner` with rules (§7.3) | the message names the route that works |
 | `StaleEvalSlotError` | an operation on an evaluation slot before the stage it needs (§6.3) | `assemble!` and `solve!` the slot |
 | `SingularException`, `PosDefException` | `solveLU` on an exactly singular matrix, `choleskySolve` on one that is not positive definite (§3.5) | |

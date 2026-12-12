@@ -149,7 +149,7 @@ before changing any solver, and keep both documents in step with the code.
   operation once in Double64 and BigFloat, and the batteries whose claims
   are about precision keep Double64 on the CPU (`precisionTypes`).
 - The extended tier, `QUADRATICS_EXTENDED=true`, runs every battery in every
-  element type on both kinds of array, with the full precision grids and the
+  element type on the CPU, and in Float64 and ComplexF64 on JLArrays, with the full precision grids and the
   conformance kit's checks of itself. CI runs it nightly; before merging a
   change to how the code dispatches on element types or devices, run the
   files it touches in this tier.

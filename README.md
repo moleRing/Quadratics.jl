@@ -41,8 +41,10 @@ Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")
 The package calls [faer](https://github.com/sarah-quinones/faer-rs) through a
 small Rust library in `rust/` (the faer bridge). `Pkg.build()` compiles it, so
 you need Rust installed. Without the library, operations on CPU arrays of
-machine floats stop with an error saying so; BigFloat and GPU arrays do not
-need it, and neither does the LAPACK backend, which runs the same operations
+machine floats stop with an error saying so, and so do GPU arrays of machine
+floats (their small factorizations run on the host) and, in any element type,
+couplings joining three or more coordinates; nothing needs it with the LAPACK
+backend, which runs the same operations
 through Julia's own LinearAlgebra (`Quad.setCPUBackend!(Quad.LapackBackend())`,
 or `QUADRATICS_CPU_BACKEND=lapack` before loading the package; developer notes
 §8).
@@ -92,8 +94,9 @@ The first line should print `Quadratics.FaerBackend()`.
 - *"The faer library is not built"*: the build did not run or failed. Rerun
   `Pkg.build()` and read `deps/build.log` for cargo's output.
 - *After pulling changes to `rust/`*: rerun `Pkg.build()`. Nothing rebuilds the
-  library automatically. A running Julia session does not need a restart; the
-  package looks for the library again on the next call that needs it.
+  library automatically. Restart Julia after rebuilding: a session that has
+  called into faer keeps the library it loaded (one that found none looks
+  again at its next call).
 
 ## Tests
 
@@ -112,8 +115,10 @@ element type on both kinds of array, and the full precision grids), which CI
 runs nightly. Where the Julia package server is unreachable,
 `JULIA_PKG_SERVER=""` makes Pkg use the git registry instead.
 
-On a machine with an NVIDIA GPU, `QUADRATICS_CUDA=true` runs every device
-test on CuArrays as well, in Float64 and ComplexF64. CUDA.jl is not a test
+On a machine with an NVIDIA GPU, `QUADRATICS_CUDA=true` adds CuArrays to the
+test backends: every battery that loops over them runs there too, in Float64
+and ComplexF64 (and Float32 in the extended tier); testsets written for
+JLArrays alone stay on JLArrays. CUDA.jl is not a test
 dependency (CI has no GPU), so these runs go through an environment that has
 CUDA.jl, JLArrays, Adapt and Test besides this checkout of Quadratics
 (`Pkg.develop(path = …)`), rather than through `Pkg.test()`:
