@@ -3,18 +3,15 @@
 The review of 2026-11-28 read every file of the package, measured it from the
 ground up and counted its GPU costs (developer notes §9, "The review before
 the split", "From the ground up" and "The GPU's cost model"). Its correctness
-fixes are built and tested; this file keeps what it found and did not build,
+fixes are built and tested (the last four on 2026-12-12: faer's `solveLU` of
+an empty right-hand side, `weightedSum!` into a narrower type, `embed` of a
+Lagrangian in another type, and the solve-based `HessianReport`); this file
+keeps what it found and did not build,
 each item with its evidence and the fix it proposes, until the item is built
 (its decisions then move into the notes and it leaves this file).
 "Pure refactor" means bit for bit by the harness (`experiments/bitIdentity.jl
 compare`); the other items move results within rounding and record their
 moves (§9).
-
-## Correctness and interface
-
-- **`embed` of a Lagrangian with a Float32 objective** leaves the compressed
-  constraints in Float64, and the wall directions are copied across devices
-  without conversion (found by the review, not yet reproduced in a test).
 
 ## Performance
 

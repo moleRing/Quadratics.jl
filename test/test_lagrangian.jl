@@ -2459,6 +2459,51 @@ end
     @test_throws ArgumentError embed(L, [3, n], [2]; wallCapacity = 1)
 end
 
+@testset "embedding into the objective's element type and device \
+          ($(B.name), $T)" for B in BACKENDS, T in machineTypes(B)
+    # A Lagrangian on the host, embedded with an objective in single
+    # precision on B's device: everything carried (the further instances'
+    # representatives, the stores, the wall directions) is converted and
+    # moved, as the constructor converts and moves the families. Until
+    # 2026-12-12 the stores and instances kept L's type and device.
+    rng = Xoshiro(361)
+    n, S = 7, T <: Complex ? ComplexF32 : Float32
+    s = Float64.(rand(rng, 1:30, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0,
+                                   u = 5.0)
+    F = length(families)
+    L = Lagrangian(objective, families;
+                   multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001],
+                   instances = 2, wallCapacity = 2)
+    foreach(μ -> addWallSource!(L, rnd(rng, T, n); μ), (0.3, 0.2))
+    compress!(L; families = [2, 5])
+    updateRepresentative!(L, 1, rand(rng, n) .+ 0.5; instance = 2)
+    lifted = B.to(Quadratics._asEltype(S, embed(L.objective, [3, n], [2])))
+    # −|x_aux|² on the new block, which the objective leaves empty.
+    aux = DiagonalFamily(zeros(real(T), 3), zeros(T, 3), ones(real(T), 3);
+                         label = :equality, into = [1])
+    E = embed(L, [3, n], [2]; objective = lifted, families = [aux],
+              multipliers = [1.0])
+    onDevice(a) = B.name == "CPU" || a isa B.array
+    @test eltype(E.objective) == S
+    for R in E.representatives
+        @test eltype(R) == S && onDevice(Quadratics._deviceArray(R))
+    end
+    stores = [Q for Q in E.compressed if Q !== nothing]
+    @test length(stores) == 6 && count(E.folded) == 2   # aux's store too
+    for Q in stores
+        @test eltype(Q) == S && onDevice(Quadratics._deviceArray(Q))
+    end
+    (Ŵ, μ), (ŴL, μL) = wallSources(E), wallSources(L)
+    @test eltype(Ŵ) == S && onDevice(Ŵ) && μ == Float32.(μL)
+    @test Array(Ŵ)[4:end, :] == S.(Array(ŴL)) && all(iszero, Array(Ŵ)[1:3, :])
+    # The embedded Lagrangian evaluates its slot as the original does, to
+    # single precision on the scale of the dual's terms.
+    embedded, original = solved!(E, 1), solved!(L, 1)
+    @test abs(embedded.rawDual - original.rawDual) <=
+          1e3 * eps(Float32) * original.dualScale
+end
+
 # =============================================================================
 # Instances: several representatives of a family, one compressed constraint
 # =============================================================================

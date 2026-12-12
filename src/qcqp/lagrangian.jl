@@ -643,7 +643,9 @@ slot (their other multipliers inactive).
 The new evaluation slots start at their multipliers (stage `:multipliers`,
 label `:unverified`): the quadratic is new, so nothing is assembled, solved
 or checked, and the fields of the wall sources come with the first solve.
-The element type and device are L's.
+The element type and device are the objective's, L's by default: what is
+carried (the representatives, the stores, the wall directions) is converted
+and moved to them, the directions rounded once in a narrower type.
 """
 function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                into::AbstractVector{<:Integer};
@@ -707,14 +709,18 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                    solveMethod, eigenMethod)
     # The other instances, the stores and their folds, before the
     # multipliers that use them; L's families come first in E, at the same
-    # positions.
+    # positions. Each is a copy in E's element type, on its device, as the
+    # constructor makes the families' own.
+    TE, like = eltype(objective), _deviceArray(objective)
+    carry(q::Quadratic)::Quadratic = _asEltype(TE, _movedTo(like, q))
     for f in 1:F, i in 2:L.instances[f]
         j = L.offsets[f] + i
-        E.representatives[j] = copy(L.representatives[j])
+        E.representatives[j] = carry(L.representatives[j])
         E.written[j] = L.written[j]
     end
     for k in 1:Mν
-        L.compressed[k] === nothing || (E.compressed[k] = copy(L.compressed[k]))
+        L.compressed[k] === nothing ||
+            (E.compressed[k] = carry(L.compressed[k]))
         E.folded[k] = L.folded[k]
     end
     # The new families' λ_{g,1} at their places among the new multipliers.
@@ -726,11 +732,12 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                                    zeros(RealT, length(E.compressed) - Mν)))
     end
     E.current = something(findfirst(==(L.current), evalSlots), 1)
-    # The unit directions, padded, not renormalized.
+    # The unit directions, padded, not renormalized, on E's device and in its
+    # element type.
     for (j, k) in enumerate(wallSources)
         for b in eachindex(into)
-            copyto!(view(E.Ŵ, blockRange(layout, into[b]), j),
-                    view(L.Ŵ, blockRange(old, b), k))
+            view(E.Ŵ, blockRange(layout, into[b]), j) .=
+                _movedTo(E.Ŵ, view(L.Ŵ, blockRange(old, b), k))
         end
         push!(E.μ, L.μ[k])
     end
