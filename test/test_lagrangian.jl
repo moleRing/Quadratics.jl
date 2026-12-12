@@ -231,7 +231,7 @@ end
         @test family isa DiagonalFamily{Float32} &&
               eltype(family.update!.b₀) === Float32
         @test eltype(family.errors!.c₀) === Float32 &&
-              Quadratics._isOnDevice(family.update!.b₀) == (B.name == "JLArray")
+              Quadratics._isOnDevice(family.update!.b₀) == (B.name != "CPU")
         foreach(L -> addWallSource!(L, B.to(Float32.(randn(Xoshiro(1), n)))),
                 (L64, L32))
         c64, c32 = solved!(L64, 1), solved!(L32, 1)
@@ -1210,7 +1210,7 @@ end
         @test result.residual <= 1e3 * eps(RealT)
         @test result.products == m * (1 + K)
         @test Array(G) == given
-        @test B.name == "CPU" || Z isa JLArray
+        @test B.name == "CPU" || Z isa B.array
         reference = B.to(zeros(T, n, m * (1 + K)))
         byQuadratic = solve!(reference, quadratic(L, 1), G)
         @test isapprox(Array(Z), Array(reference);

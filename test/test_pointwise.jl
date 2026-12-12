@@ -16,7 +16,7 @@ densePointwise(q) =
 
 # The dense T of a factorization, from applying it to the identity.
 function denseT(q, factor)
-    device = first(q.couplings).ξ isa JLArray ? JLArray : Array
+    device = Quadratics._adaptorOf(first(q.couplings).ξ)
     return Array(Quadratics._transform(factor, q.pointwise,
                                        device(Matrix{eltype(q)}(I, q.n, q.n)),
                                        :multiply))
@@ -87,14 +87,14 @@ function checkFactorization(q, σ; method = PointwiseFactorization(),
               (count(>(0), exact), count(<(0), exact), 0)
     end
     rng = Xoshiro(1)
-    device = first(q.couplings).ξ isa JLArray ? JLArray : Array
+    device = Quadratics._adaptorOf(first(q.couplings).ξ)
     X = rnd(rng, eltype(q), q.n, 2)
     Xd = device(X)
     for (which, expected) in
         ((:inverse, Tm \ X), (:inverseAdjoint, Tm' \ X), (:multiply, Tm * X),
          (:adjoint, Tm' * X))
         Y = Quadratics._transform(factor, q.pointwise, Xd, which)
-        @test device === Array || Y isa JLArray
+        @test device === Array || Y isa device
         @test Array(Y) ≈ expected rtol = 1e4 * tolerance
     end
     # Vectors go through the same paths as matrices.

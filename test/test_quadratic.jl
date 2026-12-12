@@ -1,7 +1,8 @@
 # Tests for src/quadratic.jl. The reference for every operation is the dense
 # homogeneous matrix Q̂, built on the CPU from a CPU copy of the quadratic.
 # Every test runs on plain arrays and on JLArrays (a GPU array without a GPU,
-# with scalar indexing disabled in runtests.jl).
+# with scalar indexing disabled in runtests.jl), and on CuArrays when
+# runtests.jl opts into a real GPU (QUADRATICS_CUDA=true).
 
 # The test tiers. Test time is almost all compilation, one specialization per
 # element type, backend and structure, so the tiers split by element type. The
@@ -16,15 +17,27 @@
 # measurements behind the developer notes.
 const EXTENDED = get(ENV, "QUADRATICS_EXTENDED", "false") == "true"
 
-# Backends: a name, an adaptor, and the element types to test there.
-const BACKENDS = [(name = "CPU", to = identity,
-                   eltypes = EXTENDED ?
-                             (Float64, Double64, BigFloat, ComplexF64,
-                              Complex{Double64}, Complex{BigFloat}) :
-                             (Float64,)),
-                  (name = "JLArray", to = x -> adapt(JLArray, x),
-                   eltypes = EXTENDED ? (Float64, ComplexF64) :
-                                        (ComplexF64,))]
+# Backends: a name, an adaptor, the array type the backend keeps its arrays
+# in, whether its kernels may fuse a multiply and an add, and the element
+# types to test there. CUDA's compiler fuses (FMA contraction) where the host
+# and JLArrays do not, so a result can round once on a GPU where the host
+# rounds twice: there an exact comparison with the host allows that rounding
+# (developer notes §9).
+const BACKENDS = NamedTuple[
+    (name = "CPU", to = identity, array = Array, fuses = false,
+     eltypes = EXTENDED ? (Float64, Double64, BigFloat, ComplexF64,
+                           Complex{Double64}, Complex{BigFloat}) :
+                          (Float64,)),
+    (name = "JLArray", to = x -> adapt(JLArray, x), array = JLArray,
+     fuses = false, eltypes = EXTENDED ? (Float64, ComplexF64) :
+                                         (ComplexF64,))]
+# A real GPU, when runtests.jl has loaded CUDA.jl (QUADRATICS_CUDA=true), in
+# real and complex arithmetic in either tier: a run opted into for the device
+# covers there what the default tier splits between the CPU and JLArrays. It
+# comes last, so the lists below that pick backends by position keep theirs.
+CUDA_TESTS && push!(BACKENDS, (name = "CuArray", to = x -> adapt(CuArray, x),
+                               array = CuArray, fuses = true,
+                               eltypes = (Float64, ComplexF64)))
 
 # A backend's double-precision machine floats, for the batteries that leave
 # the high-precision types to their own testsets, and the single-precision
@@ -171,7 +184,7 @@ end
     lowRank = LowRank(pairs; weights = α)
     # Shared sides share columns: r1, r2, r3, allOnes and (allOnes, l).
     @test size(lowRank.U, 2) == 5
-    @test B.name == "CPU" || lowRank.U isa JLArray
+    @test B.name == "CPU" || lowRank.U isa B.array
 
     # (Uᴴx + β)ᴴ C (Uᴴx + β) = Σₖ αₖ Re[conj(aₖ) bₖ] for the affine forms aₖ,
     # bₖ.
@@ -275,20 +288,19 @@ end
         qc = randomQuadratic(rng, T, 4)
         q = B.to(qc)
         @test eltype(q) == T
-        @test homogeneousMatrix(q) isa
-              (B.name == "CPU" ? Matrix{T} : JLArray{T,2})
+        @test homogeneousMatrix(q) isa B.array{T,2}
         @test Array(homogeneousMatrix(q)) ≈
               homogeneousMatrix(qc) rtol = tolerance(T)
         if B.name != "CPU"
-            @test q.b isa JLArray && q.D.diag isa JLArray
+            @test q.b isa B.array && q.D.diag isa B.array
             group = only(q.lowRank)
-            @test group.U isa JLArray &&
-                  group.β isa JLArray &&
-                  group.C isa JLArray
+            @test group.U isa B.array &&
+                  group.β isa B.array &&
+                  group.C isa B.array
             # Results of the operations stay on the device.
             Ĝ = hMul(q, B.to(lift(rnd(rng, T, 4))))
-            @test Ĝ.top isa JLArray && Ĝ.body isa JLArray
-            @test only((q + q).lowRank).U isa JLArray
+            @test Ĝ.top isa B.array && Ĝ.body isa B.array
+            @test only((q + q).lowRank).U isa B.array
         end
     end
 end
@@ -843,13 +855,22 @@ end
     # Sums: equal offsets merge exactly (the offsets copied, the entries
     # weighted and added); unequal ones and a plain diagonal stay apart; parts
     # placed on disjoint blocks merge. In place, the same numbers bit for bit.
+    # The merged entries are the host's 2d₁ + 3d₂ bit for bit, except on a
+    # backend that fuses: fma(3, d₂, 2d₁) rounds once where the host rounds
+    # 3d₂ first, which moves an entry by under 1.5 ε of the terms' size (the
+    # terms are positive, so their size is the sum's; developer notes §9).
+    weighted = 2 .* d1 .+ 3 .* d2
+    function entriesAgree(d)::Bool
+        B.fuses || return d == weighted
+        return all(abs.(d .- weighted) .<= 2 * eps(RealT) .* weighted)
+    end
     qa, qb = Quadratic{T}(n; D = B.to(OffsetDiagonal(d1, o1))),
              Quadratic{T}(n; D = B.to(OffsetDiagonal(d2, o1)))
     qc = Quadratic{T}(n; b = B.to(b), D = B.to(d2))
     s1 = weightedSum([2.0, 3.0], [qa, qb])
     @test length(s1.offsets) == 1 &&
           Array(only(s1.offsets).o) == o1 &&
-          Array(only(s1.offsets).d) == 2 .* d1 .+ 3 .* d2
+          entriesAgree(Array(only(s1.offsets).d))
     plan = sumPlan([qa, qc, q])
     @test length(plan.offsets) == 3 &&
           occursin("3 diagonal parts with offsets", sprint(show, plan))
@@ -863,7 +884,7 @@ end
               for (p, r) in zip(dest.offsets, s2.offsets))
     into = copy(qa)                                      # dest one of the terms
     weightedSum!(into, [2.0, 3.0], [into, qb])
-    @test Array(only(into.offsets).d) == 2 .* d1 .+ 3 .* d2 &&
+    @test entriesAgree(Array(only(into.offsets).d)) &&
           Array(only(into.offsets).o) == o1
     three, five = Quadratic{T}(3; D = B.to(OffsetDiagonal(d1[1:3], o1[1:3]))),
                   Quadratic{T}(5; D = B.to(OffsetDiagonal(d2[4:8], o2[4:8])))

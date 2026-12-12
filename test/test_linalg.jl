@@ -138,6 +138,11 @@ end
     X = solveLU(backend, M, B)
     @test size(X) == size(B) && norm(M * X - B) <= tol * norm(M) * norm(X)
     @test_throws SingularException solveLU(backend, T[1 2; 2 4], T[1, 1])
+    # So is a solution that overflows, on every backend (BigFloat's range
+    # holds this one).
+    real(T) === BigFloat ||
+        @test_throws SingularException solveLU(backend, T[1e-300 0; 0 1],
+                                               T[1e300, 1])
     # A kept factorization solves as often as asked, bit for bit as the
     # one-shot does; a singular matrix throws at its solves, not before.
     F = factorLU(backend, M)

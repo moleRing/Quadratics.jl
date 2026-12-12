@@ -164,7 +164,9 @@ function _chunkedCheck(method::InertiaCount, q::Quadratic{T}, plan::BlockPlan,
         systems = _ShiftedSystems(quadratics[c], method, runWorkspace[c],
                                   blockPlan(quadratics[c]; path = :whole);
                                   scales)
-        above = iszero(window) ? 0 : _countBelow(systems, window)
+        # A = 0 counts nothing (below); a window of zero, asked with
+        # singularTolerance = 0, still counts.
+        above = iszero(scales.dMax) ? 0 : _countBelow(systems, window)
         below = above > 0 ? _countBelow(systems, -window) : 0
         (; above, below, error = systems.factorizationError[],
          rank = max(systems.coreRank[], 0))
@@ -535,7 +537,8 @@ function _checkPlan(plan::BlockPlan, q::Quadratic)::Nothing
                   for (closure, planned) in zip(q.pointwise.closures,
                                                 plan.closures))) &&
              sum(chunk -> length(chunk.couplings), plan.chunks) ==
-             length(couplings)
+             length(couplings) &&
+             all(chunk -> _couplingsAgree(chunk, couplings), plan.chunks)
     agrees || throw(ArgumentError(
         "the block plan was made for a quadratic of another structure " *
         "(its layout, its factor groups' supports or its couplings); make " *
@@ -543,4 +546,19 @@ function _checkPlan(plan::BlockPlan, q::Quadratic)::Nothing
     plan.chunks[1].path === :blocks && q.rules !== nothing &&
         throw(ArgumentError("a block plan's chunks cannot hold rule parts"))
     return nothing
+end
+
+# Whether q's couplings are those a chunk's template was made from, on the
+# same blocks, coordinates and ports: a chunk applies its template's pattern
+# to q's values (`_chunkQuadratic`), so a coupling moved since the plan was
+# made would be applied where the plan put it, a wrong A and a false
+# certificate.
+function _couplingsAgree(chunk::_PlanChunk, couplings)::Bool
+    template = chunk.template
+    (template === nothing || template.couplings === nothing) && return true
+    return all((chunk.blocks[planned.k], chunk.blocks[planned.l],
+                planned.rows, planned.cols, planned.ports) ==
+               (couplings[i].k, couplings[i].l, couplings[i].rows,
+                couplings[i].cols, couplings[i].ports)
+               for (i, planned) in zip(chunk.couplings, template.couplings))
 end

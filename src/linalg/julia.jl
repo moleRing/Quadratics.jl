@@ -89,6 +89,9 @@ function _substitute!(::JuliaBackend, F::LUFactorization,
         end
         X[i, j] = s / M[i, i]
     end
+    # A solution that is not finite is a singular system, as faer's and
+    # LAPACK's substitutions say (the docstring of solveLU).
+    all(isfinite, X) || throw(SingularException(0))
     return X
 end
 

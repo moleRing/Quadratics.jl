@@ -69,6 +69,27 @@ end
     @test solve(other; plan).status === :converged      # same structure
     @test_throws ArgumentError solve(single; plan)
     @test_throws ArgumentError definiteCheck(single; plan)
+    # A coupling moved within its blocks is another structure too: the
+    # chunk would apply it where the plan put it (a false λ_min of 0.1 for a
+    # true 1.0, before the check compared the couplings' coordinates).
+    coupled(r) = Quadratic(6; b = ones(6), D = [1.0, 3.0, 1.0, 3.0, 5.0, 5.0],
+                           blockSizes = [2, 2, 2],
+                           couplings = PointwiseCoupling(1, 2, [r], [r], [0.9]),
+                           lowRank = LowRank([1.0, 1.0], 0.0; support = [3]))
+    moved, elsewhere = coupled(2), blockPlan(coupled(1))
+    @test definiteCheck(moved; plan = blockPlan(moved)).λ ≈ 1.0
+    @test_throws ArgumentError definiteCheck(moved; plan = elsewhere)
+    @test_throws ArgumentError solve(moved; plan = elsewhere)
+    # Exact counts (a window of zero) on the block path, as on the whole: an
+    # indefinite A of two chunks is not called definite.
+    indefinite = Quadratic(4; D = [2.0, 3.0, -1.0, 4.0], blockSizes = [2, 2],
+                           lowRank = LowRank([1.0, 1.0], 0.0; support = [1]))
+    exact = InertiaCount(Float64; singularTolerance = 0)
+    for path in (:blocks, :whole)
+        check = definiteCheck(indefinite; method = exact,
+                              plan = blockPlan(indefinite; path))
+        @test check.status === :notConcave && check.negativeCount == 1
+    end
     @test_throws ArgumentError blockPlan(q; path = :grouped)
 end
 
@@ -86,7 +107,7 @@ end
 
         # The stationary point and the fields.
         byChunks, byWhole = solve(q; plan = blocks), solve(q; plan = whole)
-        @test B.name == "CPU" || byChunks.x isa JLArray
+        @test B.name == "CPU" || byChunks.x isa B.array
         @test byChunks.status === byWhole.status
         @test byChunks.negativeCount == byWhole.negativeCount
         @test byChunks.coreRank == byWhole.coreRank
@@ -124,7 +145,7 @@ end
         @test eigen.coreRank == reference.coreRank
         @test eigen.residual <= 1e3 * ε(T)
         @test norm(Array(eigen.w)) ≈ 1 rtol = 100 * ε(T)
-        @test B.name == "CPU" || eigen.w isa JLArray
+        @test B.name == "CPU" || eigen.w isa B.array
         separated && @test eigen.negativeCount == count(<(0), λexact)
         counts = definiteCheck(q; method = InertiaCount(T), plan = blocks)
         @test counts.status ===
