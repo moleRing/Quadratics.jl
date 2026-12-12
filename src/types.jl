@@ -897,17 +897,15 @@ end
 # =============================================================================
 
 # A chunk of a block plan: its blocks (sorted), the factor groups and
-# couplings that lie on them (indices into the quadratic's), its number of
-# coordinates, an estimate of its work (`_chunkWork`) and its path (:whole or
-# :blocks); for the block path, the template of its quadratic (the chunk's
-# layout, labels and pointwise structure, which the quadratic of the chunk at
-# each call shares) and its rows in the flat x, as a device index set
-# (src/blockPlan.jl).
+# couplings that lie on them (indices into the quadratic's), an estimate of
+# its work (`_chunkWork`) and its path (:whole or :blocks); for the block
+# path, the template of its quadratic (the chunk's layout, labels and
+# pointwise structure, which the quadratic of the chunk at each call shares)
+# and its rows in the flat x, as a device index set (src/blockPlan.jl).
 struct _PlanChunk
     blocks::Vector{Int}
     groups::Vector{Int}
     couplings::Vector{Int}
-    rowCount::Int
     work::Float64
     path::Symbol
     template::Union{Nothing, Quadratic}

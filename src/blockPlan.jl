@@ -59,12 +59,13 @@ function blockPlan(q::Quadratic; path::Symbol = :auto)::BlockPlan
     closures = q.pointwise === nothing ? supports :
                [closure.support for closure in q.pointwise.closures]
     pairs = _groupPairs(layout, closures)
-    components = q.rules === nothing ? _blockComponents(q, closures) :
+    # The components decide only between the paths, so :whole skips them.
+    components = path === :whole ? nothing :
+                 q.rules === nothing ? _blockComponents(q, closures) :
                  [collect(_allBlocks(layout))]
-    chosen = path === :whole || length(components) == 1 ? :whole : :blocks
-    chunks = chosen === :whole ?
+    chunks = components === nothing || length(components) == 1 ?
              [_wholeChunk(q, supports)] :
-             [_blockChunk(q, blocks, supports) for blocks in components]
+             _blockChunks(q, components, supports)
     return BlockPlan(layout, supports, closures, pairs, chunks,
                      _chunkRuns(chunks))
 end
@@ -355,8 +356,16 @@ function _blockComponents(q::Quadratic,
     for k in loose
         join(first(loose), k)
     end
-    roots = [find(k) for k in 1:K]
-    return [findall(==(r), roots) for r in unique(roots)]
+    # Each component's blocks, in one pass over them.
+    position = zeros(Int, K)                 # each root's component
+    components = Vector{Int}[]
+    for k in 1:K
+        r = find(k)
+        position[r] == 0 && (push!(components, Int[]);
+                             position[r] = length(components))
+        push!(components[position[r]], k)
+    end
+    return components
 end
 
 # The chunk of every block, for the path :whole.
@@ -364,24 +373,45 @@ _wholeChunk(q::Quadratic, supports)::_PlanChunk =
     _PlanChunk(collect(_allBlocks(q.layout)), collect(eachindex(supports)),
                q.couplings === nothing ? Int[] :
                collect(eachindex(q.couplings)),
-               q.n, _chunkWork(q.n, q.lowRank === nothing ? 0 :
+               _chunkWork(q.n, q.lowRank === nothing ? 0 :
                                     sum(g -> size(g.U, 2), q.lowRank)),
                :whole, nothing, nothing)
 
-# The chunk of the blocks `blocks` for the block path: its groups and
-# couplings, and the template of its quadratic, made from q's parts on those
-# blocks (the values are q's at the plan's making, and only the structure is
-# used: its layout, labels and pointwise structure). The template's groups
-# and couplings are q's in q's order, which the constructor keeps (checked).
+# The chunks of the components for the block path: each block's place in
+# its component, and the groups and couplings of each component, in one pass
+# over each, so that a chunk costs its own size and not the whole's.
+function _blockChunks(q::Quadratic, components::Vector{Vector{Int}},
+                      supports::Vector{Vector{Int}})::Vector{_PlanChunk}
+    K = blockCount(q.layout)
+    component = zeros(Int, K)                # each block's component
+    local₀ = zeros(Int, K)                   # and its place in it
+    for (c, blocks) in enumerate(components)
+        component[blocks] .= c
+        local₀[blocks] .= eachindex(blocks)
+    end
+    groups = [Int[] for _ in components]     # in increasing g, as couplings
+    for (g, support) in enumerate(supports)
+        isempty(support) || push!(groups[component[first(support)]], g)
+    end
+    couplings = [Int[] for _ in components]
+    for (i, x) in enumerate(something(q.couplings, ()))
+        push!(couplings[component[x.k]], i)
+    end
+    return [_blockChunk(q, blocks, groups[c], couplings[c], local₀, supports)
+            for (c, blocks) in enumerate(components)]
+end
+
+# The chunk of the blocks `blocks` for the block path, with its groups and
+# couplings and each block's place in its component (`local₀`): the
+# template of its quadratic, made from q's parts on those blocks (the values
+# are q's at the plan's making, and only the structure is used: its layout,
+# labels and pointwise structure). The template's groups and couplings are
+# q's in q's order, which the constructor keeps (checked).
 function _blockChunk(q::Quadratic{T}, blocks::Vector{Int},
+                     groups::Vector{Int}, couplings::Vector{Int},
+                     local₀::Vector{Int},
                      supports::Vector{Vector{Int}})::_PlanChunk where {T}
     layout = q.layout
-    local₀ = zeros(Int, blockCount(layout))
-    local₀[blocks] .= eachindex(blocks)
-    groups = [g for (g, support) in enumerate(supports)
-              if !isempty(support) && local₀[first(support)] > 0]
-    couplings = q.couplings === nothing ? Int[] :
-                [i for (i, x) in enumerate(q.couplings) if local₀[x.k] > 0]
     rows = _globalRows(layout, blocks)
     lowRank = isempty(groups) ? nothing :
               [LowRank{T}(_GivenParts(), q.lowRank[g].U, q.lowRank[g].β,
@@ -405,7 +435,7 @@ function _blockChunk(q::Quadratic{T}, blocks::Vector{Int},
         [(x.k, x.l, x.rows, x.cols) for x in pointwise] ||
         error("internal: a chunk's template reordered its couplings")
     rank = isempty(groups) ? 0 : sum(g -> size(q.lowRank[g].U, 2), groups)
-    return _PlanChunk(blocks, groups, couplings, length(rows),
+    return _PlanChunk(blocks, groups, couplings,
                       _chunkWork(length(rows), rank), :blocks, template,
                       _indexSet(_prototype(q), rows))
 end
