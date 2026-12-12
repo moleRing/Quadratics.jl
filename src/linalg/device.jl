@@ -123,6 +123,16 @@ function _copyToDeviceOf(like::AbstractArray,
     return Array(X isa AbstractGPUArray ? X : (_similarOnDeviceOf(X, X) .= X))
 end
 
+# X, or for a wrapped device array (a view, say) a dense copy on its device,
+# for a reduction along `dims`: CUDA's (AcceleratedKernels') takes a pointer
+# of its input, which a range of rows of a device matrix does not have
+# (developer notes §9, the test suites on a GPU). Host arrays and whole
+# device arrays reduce as they are.
+function _reducible(X::AbstractArray)::AbstractArray
+    (X isa AbstractGPUArray || !_isOnDevice(X)) && return X
+    return _similarOnDeviceOf(X, X) .= X
+end
+
 # The adaptor that moves arrays to the device of `like`: its array type
 # (CuArray, JLArray, …), or Array for the host.
 _adaptorOf(like::AbstractArray)::Type =

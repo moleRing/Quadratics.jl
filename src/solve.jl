@@ -2339,7 +2339,7 @@ _eigenResidual(q::Quadratic, w, λ, normA)::Float64 =
 
 # Column norms and column inner products, one scalar per column on the host.
 _columnNorms(X::AbstractMatrix)::Vector{<:Real} =
-    vec(Array(sqrt.(sum(abs2, X; dims = 1))))
+    vec(Array(sqrt.(sum(abs2, _reducible(X); dims = 1))))
 _columnDots(X::AbstractMatrix, Y::AbstractMatrix)::Vector =
     vec(Array(_columnSums(_innerTerm, X, Y)))
 _columnAbsDots(X::AbstractMatrix, Y::AbstractMatrix)::Vector =

@@ -422,8 +422,8 @@ end
 # Constructors, copies and devices
 # =============================================================================
 
-DiagonalParameter(d::AbstractVector) = DiagonalParameter(one(real(eltype(d))),
-                                                         d)
+DiagonalParameter(d::AbstractVector)::DiagonalParameter =
+    DiagonalParameter(one(real(eltype(d))), d)
 
 function DiagonalParameter(weight::Real, d::AbstractVector)::DiagonalParameter
     all(isreal, d) || throw(ArgumentError(

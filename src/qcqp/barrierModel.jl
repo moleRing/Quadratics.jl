@@ -824,7 +824,7 @@ end
     observeStep!(L, previous, current; workspace = 1)
 
 The cluster test between two accepted points, held by two solved evaluation
-slots (developer notes §10, "Rank: the cluster dimension"): with
+slots (developer notes §1, "Rank: the cluster dimension"): with
 𝒬ⱼ the span of the bottom j Ritz vectors of the fields' span at each point
 ([`wallRitz`](@ref)) and O = C_prevᴴ(Ŷ_prevᴴŶ)C ([`slotCrossGram`](@ref)),
 the cosine of the largest principal angle between the two 𝒬ⱼ is

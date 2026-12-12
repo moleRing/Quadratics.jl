@@ -80,9 +80,9 @@ combine as follows:
   share a pattern stores one coupling; the others are appended in order of
   first appearance.
 - Rule terms: a rule term on block k moves to block into[k]. Terms on one
-  container block must share their rule (the same object, `===`), and their
-  parameters combine, ϑ = Σₜ αₜϑₜ (R is linear in ϑ); the rule itself is
-  shared, not copied.
+  container block must share their rule (the same object or an equal one,
+  `===` or `==`), and their parameters combine, ϑ = Σₜ αₜϑₜ (R is linear in
+  ϑ); the rule itself is shared, not copied.
 
 Every term keeps its columns and couplings even when its weight is zero, so
 the structure of the sum depends only on the structure of the terms, which is

@@ -142,33 +142,38 @@ QUADRATICS_CUDA=true julia --project=path/to/that/environment \
   ```
 
   `types.jl` holds every struct and abstract type. `quadratic.jl` holds the
-  quadratic type, its evaluations and the operator A; its variable splits into
-  blocks (`blocks.jl`), smaller quadratics are placed into larger ones by
-  weighted sums (`placement.jl`), and `pointwise.jl` factors the pointwise part
-  D + Ξ at the shifts the solvers need. `solve.jl` holds the solves and
-  definiteness checks, direct and iterative, `certificate.jl` the filtered
-  certificate from products alone, `workspace.jl` the storage they reuse, and
-  `linalg/` the linear algebra pipelines behind one interface: faer or LAPACK
-  for CPU arrays of machine floats, the vendor libraries for GPU arrays, and
-  plain Julia for everything else, in particular the high-precision tiers
-  Double64 and BigFloat (`arrays.jl` holds the array helpers they share).
-  `rules/` holds the rule parts: operators known only through their own code,
-  such as Green functions, with their interface, solvers and conformance kit.
-  `qcqp/` holds the Lagrangian: constraint families (`families.jl`), the type
-  and its shared state (`lagrangian.jl`), and the operations on an evaluation
-  slot (`evalSlots.jl`).
+  quadratic's constructors, its evaluations and the operator A; its variable
+  splits into blocks (`blocks.jl`), smaller quadratics are placed into larger
+  ones by weighted sums (`placement.jl`), and `pointwise.jl` factors the
+  pointwise part D + Ξ at the shifts the solvers need. `solve.jl` holds the
+  solves and definiteness checks, direct and iterative, `blockPlan.jl` the
+  chunks of blocks the direct methods split their work into,
+  `splitCertificate.jl` the split certificate of λ_min, `certificate.jl` the
+  filtered certificate from products alone, `workspace.jl` the storage they
+  reuse, and `linalg/` the linear algebra pipelines behind one interface: faer
+  or LAPACK for CPU arrays of machine floats, the vendor libraries for GPU
+  arrays, and plain Julia for everything else, in particular the high-precision
+  tiers Double64 and BigFloat (`arrays.jl` holds the array helpers they share,
+  `device.jl` the copies between host and device). `rules/` holds the rule
+  parts: operators known only through their own code, such as Green functions,
+  with their interface, solvers and conformance kit. `qcqp/` holds the
+  Lagrangian: constraint families (`families.jl`), the type and its shared state
+  (`lagrangian.jl`), the operations on an evaluation slot (`evalSlots.jl`), the
+  wall sources' recombination (`walls.jl`) and the barrier model
+  (`barrierModel.jl`).
 - `test/`: the tests, one file per source file or theme.
-- `docs/`: the manual, the developer notes, `supportingMaterial.tex` (the
-  proofs that the definiteness checks rest on: Sylvester's law of inertia,
-  Haynsworth's inertia additivity), `checkManual.jl` (prints each value the
-  manual's comments quote, for checking them by eye) and `plans/` (work
-  planned and not built).
+- `docs/`: the manual, the developer notes, `supportingMaterial.tex` (the proofs
+  that the definiteness checks rest on: Sylvester's law of inertia, Haynsworth's
+  inertia additivity), `checkManual.jl` (prints each value the manual's comments
+  quote, for checking them by eye), `checkMath.jl` (lists the inline math GitHub
+  would not typeset as written) and `plans/` (work planned and not built).
 - `rust/` and `deps/build.jl`: the faer bridge, a C-ABI library around faer,
   and its build.
 
 ## Threads
 
-The sparse factorization of the pointwise part and its maps run on Julia's
-threads (start Julia with `-t N`), with the same results for any number of
-threads. Several computations can run at once in Julia tasks, each with its
-own `Workspace`; set BLAS to one thread then (`BLAS.set_num_threads(1)`).
+The sparse factorization of the pointwise part and its maps, and the chunks of a
+block plan, run on Julia's threads (start Julia with `-t N`), with the same
+results for any number of threads. Several computations can run at once in Julia
+tasks, each with its own `Workspace`; set BLAS to one thread then
+(`BLAS.set_num_threads(1)`).

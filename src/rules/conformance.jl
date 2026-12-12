@@ -406,12 +406,15 @@ end
 
 # The dense matrix of an operator on vectors of size m, from one product with
 # the identity on the device of `like`, on the host.
-_denseOperator(apply, like, ::Type{T}, m::Integer) where {T} =
-    Matrix{T}(Array(apply(_identityOn(like, T, m))))
+function _denseOperator(apply, like, ::Type{T},
+                        m::Integer)::Matrix{T} where {T}
+    return Matrix{T}(Array(apply(_identityOn(like, T, m))))
+end
 
 # Random data in T on the host (drawn in Float64, as the tests draw it).
-_hostRandom(rng, ::Type{T}, dims...) where {T} =
-    T.(randn(rng, T <: Complex ? ComplexF64 : Float64, dims...))
+function _hostRandom(rng, ::Type{T}, dims...)::Array{T} where {T}
+    return T.(randn(rng, T <: Complex ? ComplexF64 : Float64, dims...))
+end
 
 # A random parameter of the kind of ϑ (same size and device), for the
 # linearity check; nothing for a kind the kit does not know.
