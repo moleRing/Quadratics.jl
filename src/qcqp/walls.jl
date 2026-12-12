@@ -465,28 +465,25 @@ function _checkSources(L::Lagrangian,
 end
 
 # The weighted cross Grams of fields Y (n × K′) at a solved slot:
-# Hλ = Σⱼ mⱼ YᴴA_jY over the active terms (each on its family's rows) and the
-# objective's H₀ = YᴴA₀Y, Hermitian, on the host. Σⱼ mⱼA_j = A_λ − A₀, so
-# real(vᴴHλv) is what dropping the field Yv moves the gap term λᵀe by, and
-# −2Re(Hλ[k, l]) what packing fields k and l moves it by; each term is
-# formed apart, so a stiff objective does not cancel against the constraints
-# (developer notes §10). One product per field with each active term and,
-# unless `objective = false` (H₀ is then empty), with the objective.
+# Hλ = Σⱼ mⱼ YᴴA_jY over the active terms and the objective's H₀ = YᴴA₀Y,
+# Hermitian, on the host. Σⱼ mⱼA_j = A_λ − A₀, so real(vᴴHλv) is what
+# dropping the field Yv moves the gap term λᵀe by, and −2Re(Hλ[k, l]) what
+# packing fields k and l moves it by. Hλ is YᴴA_{Q(m)}Y for the terms' sum
+# Q(m) = Σⱼ mⱼqⱼ at the slot's multipliers, assembled without the objective
+# as hessianTimes! assembles it (`_termSum!`, in that operation's storage),
+# so that a stiff objective does not cancel against the constraints
+# (developer notes §10): one product per field, and unless
+# `objective = false` (H₀ is then empty) one with the objective.
 function _termCrossGrams(L::Lagrangian{T}, s::_EvalSlot, Y::AbstractMatrix,
                          workspace::Workspace;
                          objective::Bool = true)::Tuple where {T}
     K′ = size(Y, 2)
-    Hλ = zeros(T, K′, K′)
-    K′ == 0 && return Hλ, zeros(T, 0, 0)
-    for (f, term, j) in _activeTerms(L)
-        m = s.multipliers[j]
-        iszero(m) && continue
-        Yf = _familyRows(L, f, Y, workspace, :familyY)
-        AY = workspaceArray(workspace, (:walls, :termProduct, f), Yf, T,
-                            size(Yf)...)
-        applyA!(AY, term, Yf)
-        Hλ .+= m .* Array(multiply(Yf', AY))
-    end
+    K′ == 0 && return zeros(T, 0, 0), zeros(T, 0, 0)
+    Q = _termSum!(_termStructure!(L.scratch, L, _workspaceIndex(L, workspace)),
+                  L, s.multipliers)
+    AY = workspaceArray(workspace, (:walls, :termProduct), Y, T, size(Y)...)
+    applyA!(AY, Q, Y)
+    Hλ = Array(multiply(Y', AY))
     objective || return (Hλ .+ Hλ') ./ 2, zeros(T, 0, 0)
     AY = workspaceArray(workspace, (:walls, :objectiveProduct), Y, T,
                         size(Y)...)

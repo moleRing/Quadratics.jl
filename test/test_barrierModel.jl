@@ -474,6 +474,60 @@ end
     @test embed(L, [n, 2], [1]).families[1].crossPairings! === own
 end
 
+@testset "the weighted cross Grams from the terms' sum, with instances and \
+          stores ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(523)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    n = 7
+    # Level one with two instances and two stores per family, every store
+    # folded into: 21 active terms at nonzero multipliers.
+    L, _, _ = instancePair(rng, T, B.to, 2; n, stores = 2, evalSlots = 1,
+                           wallCapacity = 3)
+    function atMultipliers!(stores::Bool)
+        m = zeros(RealT, length(multipliers(L, 1)))
+        for f in 1:6
+            idx = multiplierIndices(L, f)
+            m[idx.λ] .= f == 1 ? [3.0, 2.0] :
+                        f == 6 ? 0.001 : 0.005 .+ 0.01 .* rand(rng, 2)
+            stores && f < 6 && (m[idx.ν] .= 0.5 .+ rand(rng, 2))
+        end
+        setMultipliers!(L, 1, m)
+        return m
+    end
+    atMultipliers!(false)
+    compress!(L)                     # instance i into store i
+    m = atMultipliers!(true)
+    foreach(_ -> addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.3), 1:3)
+    solved!(L, 1)
+    terms = Quadratics._activeTerms(L)
+    @test length(terms) == 21 && all(t -> !iszero(m[t[3]]), terms)
+    s, ws = L.evalSlots[1], L.workspaces[1]
+    Y = Quadratics._scaledFields(L, s, ws)
+    Hλ, H₀ = Quadratics._termCrossGrams(L, s, Y, ws)
+    # The reference: Σⱼ mⱼ YᴴA_jY from each term's dense matrix.
+    Yh = Array(Y)
+    termA(q) = -denseForm(q)[2:end, 2:end]
+    reference = sum(m[j] .* (Yh' * termA(q) * Yh) for (_, q, j) in terms)
+    scale = sum(abs(m[j]) * opnorm(termA(q)) for (_, q, j) in terms) *
+            opnorm(Yh)^2
+    @test Hλ ≈ (reference + reference') / 2 atol = 1e2 * tol * scale
+    A₀ = termA(L.objective)
+    @test H₀ ≈ Yh' * A₀ * Yh atol = 1e2 * tol * opnorm(A₀) * opnorm(Yh)^2
+    # Without the objective: the same Hλ, bit for bit.
+    @test Quadratics._termCrossGrams(L, s, Y, ws; objective = false)[1] == Hλ
+    # The sum is assembled in hessianTimes!'s storage, which assembles it
+    # again at every call: its products are the same bits around a report.
+    v = rand(rng, length(m))
+    before = hessianTimes!(zeros(RealT, length(m)), L, 1, v)
+    attach!(L; budget = 1e-2, memoryCapacity = 6)
+    report = deflationReport(L, 1)
+    @test hessianTimes!(zeros(RealT, length(m)), L, 1, v) == before
+    # The report's gap moves are Hλ's along its candidates.
+    V = report.coefficients
+    @test report.gap ≈ [real(dot(V[:, j], Hλ * V[:, j])) for j in axes(V, 2)]
+end
+
 # =============================================================================
 # The barrier model
 # =============================================================================

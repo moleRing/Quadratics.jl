@@ -162,16 +162,6 @@ a change keeps the certificates. Related lists: `review.md` (the review of
     shares again by `recentreWalls!`, a `refreshWalls!`, or the old shares
     scaled. Which recovers in the fewest solves is the harness's question.
 
-18. **The cross Grams by one product.** `_termCrossGrams` forms
-    Hλ = Σⱼ mⱼ YᴴA_jY with one product per active term and field (the
-    deflation and packing reports, `slotCrossGram`), and the terms multiply
-    with instances and stores, m_f + s_f per family. Their sum Q(m) without
-    the objective is assembled cheaply since 2026-12-08 (`_termSum!`, as
-    for `hessianTimes!`), and YᴴA_{Q(m)}Y is one product per field; the
-    objective stays apart, which is what forming the terms apart is for
-    (§10). It moves Hλ by rounding: measure the reports' entries, and the
-    time at level one with two instances and two stores (21 active terms).
-
 ## Constants that are not yet options
 
 Budgets and thresholds written into the code, each to become a documented
