@@ -16,7 +16,8 @@ using Quadratics: BlockLayout, CarriedSplit, ComplexQuadratic,
     scale!, setCPUBackend!, solve, solveLU, spectrumBounds, traceInner,
     weightedSum,
     weightedSum!, solve!, definiteCheck!, sumPlan, SumPlan, InertiaCount,
-    workspaceArray, constantTerm, linearTerm, OffsetDiagonal
+    workspaceArray, constantTerm, linearTerm, OffsetDiagonal, blockPlan,
+    BlockPlan
 using Adapt
 using JLArrays
 using LinearAlgebra
@@ -40,6 +41,7 @@ JLArrays.allowscalar(false)
     include("test_linalg.jl")          # defines the structured families
     include("test_solve.jl")
     include("test_blockedSolve.jl")
+    include("test_blockPlan.jl")       # block plans and the block path
     include("test_lagrangianNeeds.jl") # in-place solves, sum plans, counts
     include("test_lagrangian.jl")      # families and the Lagrangian
     include("test_barrierModel.jl")    # the wall sources' barrier model

@@ -1,7 +1,7 @@
 # Plan: the direct methods by blocks
 
 Raised in review on 2026-12-11 with the measurements below, and decided the same day: both paths are built, a block path for programs of few large blocks and a grouped path for programs of many small ones, under a block plan, a type made once from a program's structure that says how its blocks split into chunks and how the chunks' results combine into each method's.
-Nothing is built; the block path has been tried by hand on programs without a border (below), and the concurrent tasks it allows were raised in the same review.
+Steps 1 to 3 of "First steps" below were built on 2026-12-11 (the plan, its pairs of groups, and the block path for programs without a border, in concurrent tasks); their decisions are in the developer notes (§6, "Block plans"), and this plan keeps what is not built: the grouped path, the border, `:auto` from measured crossovers, and the Lagrangian's use of the block path.
 It takes up the candidates of the developer notes' §12 ("Lifting": per-group plans, a sparse factorization of §6's $\mathbf{H}$ with the group columns as variables).
 
 A Lagrangian's blocks are natural to its problem, and the group expects two regimes: photonic design, with few blocks of many coordinates each, and the liftings of subset sum and knapsack, possibly with many small blocks, each with factor groups of its own.
@@ -90,10 +90,11 @@ Julia's tasks pay once the work they run is long enough, and on a GPU they keep 
 
 ## First steps
 
-1. The plan with one chunk, today's code through the plan's interface: a pure refactor, bit for bit under the harness.
-2. The pairs of groups from the plan's graph: its edges replace the $G^{2}$ checks of supports, and `gram₊` is assembled from its nonzero blocks only (the others are exact zeros), still bit for bit; with groups on blocks of their own the setup falls from $O(G^{2})$ to $O(G)$ before anything else changes.
-3. Programs without a border, by the block path, with tasks: counts add, and $\lambda_{\min}$ is the smallest of the chunks' (tried by hand above). Results may move within rounding (each chunk has its own small set and equilibration; by hand one solution moved, by $1.6\times 10^{-16}$, and some $\lambda_{\min}$, by $2.1\times 10^{-16}$ of `normBound` or less), recorded in §9.
+1. The plan with one chunk, today's code through the plan's interface: a pure refactor, bit for bit under the harness. **Built** (2026-12-11).
+2. The pairs of groups from the plan's graph: its edges replace the $G^{2}$ checks of supports, and `gram₊` is assembled from its nonzero blocks only (the others are exact zeros), still bit for bit; with groups on blocks of their own the setup falls from $O(G^{2})$ to $O(G)$ before anything else changes. **Built** (2026-12-11), bit for bit.
+3. Programs without a border, by the block path, with tasks: counts add, and $\lambda_{\min}$ is the smallest of the chunks' (tried by hand above). Results may move within rounding (each chunk has its own small set and equilibration; by hand one solution moved, by $1.6\times 10^{-16}$, and some $\lambda_{\min}$, by $2.1\times 10^{-16}$ of `normBound` or less), recorded in §9. **Built** (2026-12-11): every chunk with the whole quadratic's scales, so that its small set and windows are the whole's, and `DirectEigen` bisecting only the chunks whose brackets can hold $\lambda_{\min}$ (developer notes §6, "Block plans").
 4. The grouped path, then the border, then `:auto` from the crossovers measured.
+5. The Lagrangian (added 2026-12-11): a plan made once at construction and held, and the block path for its evaluation slots, whose Hessian and checks read the setup's bordered system through the energy split (`_energySplit!`, `_splitSolve!`), which would sum over the chunks; until then the slots take `:whole`, with the pairs of step 2.
 
 Alongside: the checks of level two's shape that `docs/plans/review.md` lists ("Level two's shape": the labels scanned at every operation, the block indices built by a quadratic fold).
 

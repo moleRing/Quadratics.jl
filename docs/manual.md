@@ -401,7 +401,7 @@ counts.status, counts.λ                       # (:notConcave, nothing)
 ```
 
 - **!** Without a diagonal (or with one that is identically zero) and without couplings, $\mathbf{A} = \mathbf{U}\mathbf{C}\mathbf{U}^{\dagger}$ alone, `DirectEigen` reads the nonzero eigenvalues off a small eigenproblem of the order of the columns instead of bisecting: they round at $\varepsilon\lVert\mathbf{A}\rVert$, so its `bracket` is `λ` $\mp 100\varepsilon\lVert\mathbf{A}\rVert$ (of zero width only for $\lambda_{\min} = 0$ exactly), and a small eigenvalue beside a large one of the other sign may be unresolved in value. Its `negativeCount` is exact all the same when the columns are independent: by Sylvester's law $\mathbf{A}$ then has the core's inertia (developer notes §6).
-- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts; `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better, so that where the counts ran it can lie outside the bracket they certify (developer notes §7); `SplitLanczos` certifies its split's $\ell$, and its `λ` is the cluster's Rayleigh quotient, rounded at $\varepsilon\lVert\mathbf{A}\rVert$ (where its Lanczos run's counts certified a lower end above that quotient, the run's ends are its own, and `λ` the run's, within them); `CarriedSplit` certifies both ends of its bracket provided `moved` bounds the operator's decrease: with a claim below the true move its lower end certifies nothing, and only the upper end, a Rayleigh quotient of the operator checked, and a negative sign with it, still hold; `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
+- **!** The certificate is the `bracket`, not `λ` alone: `DirectEigen` certifies $\lambda_{\min}\in$ `bracket` by counts, which are exact to rounding, so that the bracket holds to a few $\varepsilon\max(\lvert\lambda_{\min}\rvert, d_{\max})$ (measured: up to $2.3$ such units outside, within the bisection's resolution of four); `PreconditionedLanczos` certifies the lower end of its confirming run (−Inf without one), narrowed by the structured counts where they decided the sign, and its `λ` is a Rayleigh quotient, accurate to $\mathtt{tolerance}\cdot\lVert\mathbf{A}\rVert$ and no better, so that where the counts ran it can lie outside the bracket they certify (developer notes §7); `SplitLanczos` certifies its split's $\ell$, and its `λ` is the cluster's Rayleigh quotient, rounded at $\varepsilon\lVert\mathbf{A}\rVert$ (where its Lanczos run's counts certified a lower end above that quotient, the run's ends are its own, and `λ` the run's, within them); `CarriedSplit` certifies both ends of its bracket provided `moved` bounds the operator's decrease: with a claim below the true move its lower end certifies nothing, and only the upper end, a Rayleigh quotient of the operator checked, and a negative sign with it, still hold; `TwoPathDavidson`'s bracket is $(-\infty, \lambda)$: from products, a positive `λ` certifies nothing; `ShiftInvertDavidson`'s too, unless every rule has a factorization (or there are none), when a count certifies its lower end.
 
 ### 3.4 Choosing a method
 
@@ -529,6 +529,28 @@ Quad.embed(objective, [2, 3], [2]).layout.sizes        # [2, 3]
 
 - **!** `into` must be injective, and each placed block must have the size of its target block; the sizes are checked when the sum is formed, not by `place`.
 
+### 4.5 Block plans: `blockPlan`, `BlockPlan`
+
+The direct methods split a quadratic's blocks into chunks, the connected components of the blocks that its factor groups and couplings join, and solve and check each chunk as a quadratic of its own (developer notes §6, "Block plans").
+`blockPlan(q; path)` works this out once from the structure alone, as a `BlockPlan`, and `solve`, `solve!` and `definiteCheck` take it as `plan`; a call without one makes one.
+`path` is `:auto` (the default: chunks where there are several and no rule parts), `:blocks` or `:whole` (the whole quadratic as one chunk).
+The chunks run in concurrent tasks, each with the whole quadratic's scales, and every certificate (the residual, the eigenpair's residual) is the whole quadratic's.
+
+```julia
+qs = Quad.Quadratic(5; b = ones(5), D = [2.0, 2, 2, 1, 1],
+                    blockSizes = [3, 2],
+                    lowRank = [Quad.LowRank(ones(3), 0.0; support = [1]),
+                               Quad.LowRank([1.0, 1.0], 0.0; support = [2])])
+split = Quad.blockPlan(qs)                    # two chunks, blocks 1 and 2
+whole = Quad.blockPlan(qs; path = :whole)
+Quad.solve(qs; plan = split).x ≈ Quad.solve(qs; plan = whole).x    # true
+Quad.definiteCheck(qs; plan = split).λ ≈
+    Quad.definiteCheck(qs; plan = whole).λ                          # true
+```
+
+- **!** A plan is made for one structure (the layout, the groups' supports, the couplings' patterns): pass it to quadratics of that structure only, whatever their values; another structure is refused.
+- **!** The iterative methods ignore the plan, and a Lagrangian's evaluation slots solve on the path `:whole`.
+
 ## 5. What a dual step needs
 
 ### 5.1 Workspaces
@@ -613,7 +635,8 @@ The multipliers are laid out family by family and instance by instance, $\lambda
 ### 6.1 Constraint families
 
 - `DiagonalFamily(c₀, b₀, d₀; label, into, weights)`: $n$ pointwise constraints $q_{i}(\mathbf{x}) = c_{0i} + 2\mathrm{Re}(\overline{b_{0i}}x_{i}) - d_{0i}\lvert x_{i}\rvert^{2}$ on one block; the representative for a real vector $\mathbf{r}$ is $\sum_{i}r_{i}q_{i}$ (`weights` sets the first $\mathbf{r}$, ones by default).
-- `ProductFamily(s, t, a, α; label, into, weights)`: $q_{i}(\mathbf{x}) = \mathrm{Re}[\overline{(s_{i}x_{i} + t_{i})}(\mathbf{a}^{\dagger}\mathbf{x} + \alpha)]$, each coordinate's affine form times one fixed affine form; the representative is a rank-2 outer product.
+- `ProductFamily(s, t, a, α; label, into, weights, blockSizes, written)`: $q_{i}(\mathbf{x}) = \mathrm{Re}[\overline{(s_{i}x_{i} + t_{i})}(\mathbf{a}^{\dagger}\mathbf{x} + \alpha)]$, each coordinate's affine form times one fixed affine form; the representative is a rank-2 outer product. With `blockSizes` the variable has several blocks, the coordinates $x_{i}$ are those of the `written` blocks (consecutive ones) and $\mathbf{a}$ spans them all: level two's pivots $`y^{i}_{j}(y^{i}_{k} - x_{k}) = 0`$ are written on $`\mathbf{y}^{i}`$ with the fixed side on $\mathbf{x}$ and $`\mathbf{y}^{i}`$.
+- `DifferenceFamily(blockSizes, pairs; label = :equality, into, weights)`: the squared differences $`q_{m}(\mathbf{x}) = -\lvert x_{k}[i] - x_{l}[j]\rvert^{2}`$, one for each pair `((k, i), (l, j))` of coordinates on different blocks $k\neq l$, the moment consistency of a lifting; the representative is a diagonal at both ends of each pair and a pointwise coupling between them (§4.2).
 - `ScalarConstraint(q; label, into)`: one constraint as a family of one, with no compressed constraint.
 - `ConstraintFamily(representative, update!, combine!, errors!; count, label, into, fixedColumns, crossPairings)`: any other structure, from its three functions (§7.5 has an example), and optionally a fourth, `crossPairings!(P, x, Y)`, the largest cross pairing $`\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert`$ of the fields with the underlying constraints, which the barrier model packs by (§6.6); without it the pairings come from `errors!`, and the built-in structures have closed forms.
 
@@ -625,10 +648,13 @@ binary = Quad.DiagonalFamily(zeros(n), fill(0.5, n), ones(n);
                              label = :equality)      # xᵢ(1 − xᵢ) = 0
 lower = Quad.ProductFamily(ones(n), zeros(n), ones(n), -1.0;
                            label = :inequality)      # xᵢ(1ᵀx − 1) ≥ 0
+duplicates = Quad.DifferenceFamily([n, n], [((1, i), (2, i)) for i in 1:n])
+                                                     # −(xᵢ − yᵢ)² = 0
 between = Quad.ScalarConstraint(Quad.Quadratic(n; lowRank = Quad.LowRank(
     [((ones(n), -1.0), (-ones(n), 2.0))]; weights = [-1]));
     label = :inequality)                             # (1ᵀx − 1)(2 − 1ᵀx) ≥ 0
 binary isa Quad.DiagonalFamily, binary.count         # (true, 3)
+duplicates.representative.couplings[1].ξ             # [-1.0, -1.0, -1.0]
 ```
 
 - **!** A `DiagonalFamily`'s constraint is $c_{0i} + 2b_{0i}x_{i} - d_{0i}x_{i}^{2}$, with the same doubled linear term as a quadratic: $x_{i}(1 - x_{i})$ is $b_{0i} = \tfrac{1}{2}$, $d_{0i} = 1$.
@@ -1226,7 +1252,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `Workspace`, `workspaceArray` | §5.1 |
 | `solve!`, `definiteCheck!` | §5.2 |
 | `sumPlan`, `SumPlan` | §5.3 |
-| `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `ScalarConstraint` | §6.1 |
+| `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `DifferenceFamily`, `ScalarConstraint` | §6.1 |
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallCapacity`, `wallGrams`, `slotCrossGram` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `solve!` for a slot's right-hand sides, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `growWalls!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
