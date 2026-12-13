@@ -64,20 +64,9 @@ cores are copied, never rounded, and equal fixed columns are merged by the
 plan. The stage becomes `:assembled`; the label stays, since the multipliers
 do.
 """
-function assemble!(L::Lagrangian{T, RealT},
-                   evalSlot::Integer)::Lagrangian where {T, RealT}
+function assemble!(L::Lagrangian, evalSlot::Integer)::Lagrangian
     s = _evalSlot(L, evalSlot)
-    F = length(L.families)
-    m = s.multipliers
-    α = ones(RealT, 1 + F)
-    for (f, family) in enumerate(L.families)
-        if _isScalar(family)
-            α[1 + f] = m[L.offsets[f]+1]
-        else
-            _familyTerm!(s.copies[f], L, f, m)
-        end
-    end
-    weightedSum!(s.quadratic, α, s.plan)
+    _assembleInto!(s.quadratic, s.plan, s.copies, L, s.multipliers, true)
     s.stage = :assembled
     s.setup = nothing                # kept only while the slot is solved
     return L
@@ -1291,15 +1280,15 @@ function _slotSetup(s::_EvalSlot, method::DirectSolve,
                     workspace::Workspace)::_DirectSetup
     kept = s.setup
     kept !== nothing && _sameSetup(kept.systems.method, method) && return kept
-    return _directSetup(DirectSolve(method.smallDiagonal, method.coreTolerance,
-                                    method.singularTolerance,
-                                    method.refinementSteps, method.pointwise,
-                                    false, method.ruleTolerance,
-                                    method.ruleIterations,
-                                    method.ruleRefinementSteps),
-                        s.quadratic, workspace,
+    return _directSetup(_withoutStatusCounts(method), s.quadratic, workspace,
                         blockPlan(s.quadratic; path = :whole))
 end
+
+# The method with `statusCounts = false` and every other option as it is
+# (field by field, so that an option added to DirectSolve is kept too).
+_withoutStatusCounts(method::DirectSolve)::DirectSolve =
+    DirectSolve((name === :statusCounts ? false : getfield(method, name)
+                 for name in fieldnames(DirectSolve))...)
 
 _sameSetup(a::DirectSolve, b::DirectSolve)::Bool =
     a.smallDiagonal == b.smallDiagonal &&
@@ -1499,15 +1488,30 @@ end
 # broadcast runs in another), and those of inactive multipliers are not read.
 function _termSum!(scratch::_WorkspaceScratch, L::Lagrangian{T, RealT},
                    w::AbstractVector{<:Real})::Quadratic where {T, RealT}
-    weights = convert(Vector{RealT}, w)
+    return _assembleInto!(scratch.quadratic, scratch.plan, scratch.copies, L,
+                          convert(Vector{RealT}, w), false)
+end
+
+# Σⱼ wⱼqⱼ assembled into `quadratic` by its sum plan, as assemble! does at an
+# evaluation slot's multipliers and _termSum! at a direction's weights: each
+# family's term by its combine rule into its copy of the structure (weight
+# one in the sum), each scalar constraint by its weight in the sum, and the
+# objective, the plan's first term, with weight one when `objective` (an
+# evaluation slot's) and zero otherwise (a workspace's structure, whose first
+# term is an empty quadratic). The weights `w` are laid out as the
+# multipliers, in the Lagrangian's precision. Returns `quadratic`.
+function _assembleInto!(quadratic::Quadratic, plan::SumPlan, copies::Vector,
+                        L::Lagrangian{T, RealT}, w::AbstractVector{RealT},
+                        objective::Bool)::Quadratic where {T, RealT}
     α = zeros(RealT, 1 + length(L.families))
+    α[1] = objective ? one(RealT) : zero(RealT)
     for (f, family) in enumerate(L.families)
         if _isScalar(family)
-            α[1 + f] = weights[L.offsets[f]+1]
+            α[1 + f] = w[L.offsets[f]+1]
         else
-            _familyTerm!(scratch.copies[f], L, f, weights)
+            _familyTerm!(copies[f], L, f, w)
             α[1 + f] = 1
         end
     end
-    return weightedSum!(scratch.quadratic, α, scratch.plan)
+    return weightedSum!(quadratic, α, plan)
 end

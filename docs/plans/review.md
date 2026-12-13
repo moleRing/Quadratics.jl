@@ -84,10 +84,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 - **Devices**: two vocabularies for the same copies (`_onDeviceOf` and
   `_readableOn` against `_copyToDeviceOf` and `_movedTo`;
   `_familyOnDeviceOf` repeats `_movedTo`).
-- **The Lagrangian**: `assemble!` and `hessianTimes!` run the same loop (one
-  `_assembleInto!`); `L.representatives` and `L.into` are redundant fields;
-  `_slotSetup` rebuilds a `DirectSolve` positionally (a
-  `_withoutStatusCounts`).
 
 ## Tests
 
