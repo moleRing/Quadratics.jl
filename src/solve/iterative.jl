@@ -675,6 +675,7 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
         xNext = x ./ sqrt(x²)
         # (A − σRun)x = F⁻ᴴNx̃, so the residual of A needs no new product.
         residual = norm(_residualMap(F, Nx̃) .+ (σRun - λNext) .* x) / sqrt(x²)
+        quotient = λNext
         if residual <= target
             # Confirm with a fresh product, against the Rayleigh quotient of
             # xNext that it gives: the quotient minimizes the residual, and
@@ -683,7 +684,8 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
             # the Krylov basis, whose products with A round at ε‖A‖; it steers
             # the iteration and is never reported.
             AxNext = applyA(q, xNext)
-            residual = norm(AxNext .- _rayleighQuotient(xNext, AxNext) .* xNext)
+            quotient = _rayleighQuotient(xNext, AxNext)
+            residual = norm(AxNext .- quotient .* xNext)
             products += 1
         end
         if confirming && λNext >= σRun
@@ -697,7 +699,15 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
             # resolvable, which a congruence can produce from far above
             # λ_min: warm-started on a higher eigenvector, it returned that
             # eigenvalue as converged.
-            residual <= target && ((best, bestResidual) = (xNext, residual))
+            # The run's lowest Ritz vector minimizes x̃ᴴNx̃/‖x̃‖², which is
+            # xᴴ(A − σRun)x/‖F⁻¹x‖², the quotient of the pencil and not of
+            # A: where nothing lies below σRun it can be another eigenvector,
+            # one that F⁻¹ stretches (where M_σ is large) while the confirmed
+            # one sits where it is small (developer notes §7, "The
+            # confirming run's vector"). It replaces the confirmed vector
+            # only where its own quotient is as low, to resolvable.
+            residual <= target && quotient <= σ + resolvable &&
+                ((best, bestResidual) = (xNext, residual))
             status = bestResidual <= target ? :converged : :stagnated
             # The test is exact to the rounding of the run's Ritz values,
             # δ = 100ε‖N‖, and x̃ᴴNx̃ ≥ −δ‖x̃‖² is xᴴ(A − σRun)x ≥ −δ‖F⁻¹x‖²:

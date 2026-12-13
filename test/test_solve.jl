@@ -1974,6 +1974,30 @@ end
     end
 end
 
+@testset "preconditioned Lanczos: the confirming run keeps the vector it \
+          confirms: $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
+    # λ_min = 1 on e₁, where M_σ sits at its floor, and the next eigenvalue,
+    # 1 + gap, on (e₂ + e₃)/√2, where M_σ ≈ 10⁶ (the third is 10⁶). At the
+    # confirming shift the pencil (A − σ, M_σ) is least on the second, which
+    # was the confirming run's lowest Ritz vector and replaced the converged
+    # one: λ = 1 + gap, :converged, from every start (developer notes §7,
+    # "The confirming run's vector").
+    method = PreconditionedLanczos(T)
+    RealT = real(T)
+    resolvable = max(method.tolerance, 100 * ε(T)) * 10^6
+    u = T[0, 1, 1] ./ sqrt(RealT(2))
+    for gap in (10, 10^4) .* resolvable, seed in 1:3
+        core = fill(1 + RealT(gap) - 10^6, 1, 1)
+        q = B.to(Quadratic(3; D = Diagonal(RealT[1, 10^6, 10^6]),
+                           lowRank = LowRank(reshape(u, 3, 1), core)))
+        result = definiteCheck(q; method, rng = Xoshiro(seed))
+        lower, upper = result.bracket
+        @test result.status === :converged
+        @test within(result.λ, 1; atol = resolvable)
+        @test lower <= 1 <= upper + 100 * ε(T) * 10^6
+    end
+end
+
 @testset "method objects" begin
     # Defaults follow the precision, and every tolerance is a visible field.
     @test DirectSolve(BigFloat).smallDiagonal <

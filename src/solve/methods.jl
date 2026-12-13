@@ -251,7 +251,10 @@ vectors. Why this is reliable:
   there). A lower end that the returned λ refutes is not reported: −Inf.
 - The returned λ is the Rayleigh quotient of the returned vector, from a
   product with A, and the residual is measured against it; the shifts steer
-  the iteration but are not reported, as they round at ε‖A‖.
+  the iteration but are not reported, as they round at ε‖A‖. The returned
+  vector is the one confirmed, or the confirming run's lowest Ritz vector
+  where its quotient is as low, to resolvable: at that shift the run's
+  vector minimizes the quotient of the pencil (A − σ, M_σ), not of A.
 - The sign of λ_min where products cannot resolve it: the bracket (the
   confirming shift, λ) is resolved to about 100ε‖A‖, which says nothing about
   the sign when d_max ≪ ‖A‖ and λ_min is of the order of d_max. Where the
