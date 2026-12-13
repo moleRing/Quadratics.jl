@@ -136,8 +136,8 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
         start = startSystems === nothing ?
                 _definiteCheck(method.startMethod, q, warmStart, rng,
                                startWorkspace) :
-                _definiteCheck(method.startMethod, q, warmStart, rng,
-                               startWorkspace, startSystems)
+                _twoPathCheck(method.startMethod, q, warmStart, rng,
+                              startWorkspace, startSystems)
         cost.startIterations, cost.startProducts = start.iterations,
                                                    start.products
         cost.products += start.products

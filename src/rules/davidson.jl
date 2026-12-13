@@ -115,13 +115,20 @@ TwoPathDavidson(T::Type{<:Number} = Float64;
                     poleMargin, ownWeight, marginResolution, smallDiagonal,
                     coreTolerance, pointwise)
 
-# `systems` may come from an earlier call at the same quadratic
-# (`_ShiftedSystems(systems, method, workspace)`: ShiftInvertDavidson's,
-# starting it).
-function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
-                        rng, workspace::Workspace,
-                        systems::Union{Nothing, _ShiftedSystems} = nothing
-                        )::EigenResult where {T}
+_definiteCheck(method::TwoPathDavidson, q::Quadratic, warmStart, rng,
+               workspace::Workspace)::EigenResult =
+    _twoPathCheck(method, q, warmStart, rng, workspace, nothing)
+
+# The check, from `systems` when they come from an earlier call at the same
+# quadratic (`_ShiftedSystems(systems, method, workspace)`:
+# ShiftInvertDavidson's, starting it). A function of its own, not a method of
+# `_definiteCheck` with the systems as for DirectEigen: with one, the first
+# `definiteCheck` of a session spent minutes inferring (thirty on three
+# chained blocks, where it takes ten seconds without; developer notes §9).
+function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
+                       rng, workspace::Workspace,
+                       systems::Union{Nothing, _ShiftedSystems}
+                       )::EigenResult where {T}
     RealT = real(T)
     q.rules === nothing && throw(ArgumentError(
         "TwoPathDavidson is for quadratics with rule parts; use DirectEigen " *
