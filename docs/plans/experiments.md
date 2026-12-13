@@ -175,8 +175,8 @@ a change keeps the certificates. Related lists: `review.md` (the review of
 Budgets and thresholds written into the code, each to become a documented
 option or a named precision constant once an experiment shows it matters:
 `_powerEstimate`'s thirty iterations and factor 1.1; the five attempts to
-fill a start block with random vectors; `_orthonormalAgainst`'s two further
-passes; `_reduceGroup`'s candidate filter max(1 − 5nε, ½);
-`_preconditionedBound`'s fractions (7/8, 3/4, ¼) and five counts;
-`_transformMemory!`'s row block of 4096; `_RELAXED_COLUMNS` and
-`_CHUNK_VARIABLES`; and the fixed seeds (0, 17, 23, 29).
+fill a start block with random vectors (Davidson's; Lanczos's
+`_startBlock` was measured on 2026-12-12, developer notes §9);
+`_orthonormalAgainst`'s two further passes; `_transformMemory!`'s row block
+of 4096; `_RELAXED_COLUMNS` and `_CHUNK_VARIABLES`; and the fixed seeds (0,
+17, 23, 29).
