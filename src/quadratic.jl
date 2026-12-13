@@ -914,19 +914,15 @@ function homogeneousMatrix(q::Quadratic{T})::AbstractMatrix{T} where {T}
     n = q.n
     Q = similar(_prototype(q), T, n + 1, n + 1)
     fill!(Q, 0)
-    fill!(view(Q, 1:1, 1:1), q.c)
-    if q.b !== nothing
-        view(Q, 2:n+1, 1) .= q.b
-        view(Q, 1, 2:n+1) .= conj.(q.b)
+    # The explicit part expanded: c − Σ_t o_tᴴD_t o_t, and b + Σ_t D_t o_t in
+    # the border.
+    fill!(view(Q, 1:1, 1:1), _explicitConstant(q))
+    if q.b !== nothing || q.offsets !== nothing
+        border = _explicitLinear!(view(Q, 2:n+1, 1), q)
+        view(Q, 1, 2:n+1) .= conj.(border)
     end
     if q.D !== nothing
         view(Q, (n+3):(n+2):(n+1)^2) .-= q.D.diag      # entries (i+1, i+1)
-    end
-    for part in something(q.offsets, ())        # −oᴴDo, and Do in the border
-        Do = part.d .* part.o
-        view(Q, 1:1, 1:1) .-= real(sum(conj.(part.o) .* Do))
-        view(Q, 2:n+1, 1) .+= Do
-        view(Q, 1, 2:n+1) .+= conj.(Do)
     end
     if q.couplings !== nothing           # entries (r+1, c+1) and (c+1, r+1)
         for x in q.couplings
@@ -1231,9 +1227,13 @@ end
 function _explicitLinear(q::Quadratic{T}
                          )::Union{Nothing, AbstractVector} where {T}
     q.offsets === nothing && return q.b
-    b = q.b === nothing ? fill!(similar(first(q.offsets).o, T, q.n), 0) :
-                          copy(q.b)
-    foreach(part -> (b .+= part.d .* part.o), q.offsets)
+    return _explicitLinear!(similar(first(q.offsets).o, T, q.n), q)
+end
+
+# b + Σ_t D_t o_t into `b` (zero without either), which may be a view.
+function _explicitLinear!(b::AbstractVector, q::Quadratic)::AbstractVector
+    q.b === nothing ? fill!(b, 0) : (b .= q.b)
+    foreach(part -> (b .+= part.d .* part.o), something(q.offsets, ()))
     return b
 end
 

@@ -100,8 +100,7 @@ end
 function _stationaryRightHandSide!(rhs::AbstractVector, q::Quadratic,
                                    explicit = missing)::AbstractVector
     if explicit === missing                   # b + Σₜ Dₜoₜ
-        q.b === nothing ? fill!(rhs, 0) : copyto!(rhs, q.b)
-        foreach(part -> (rhs .+= part.d .* part.o), something(q.offsets, ()))
+        _explicitLinear!(rhs, q)
     else                       # the same, already formed by _explicitLinear
         explicit === nothing ? fill!(rhs, 0) : copyto!(rhs, explicit)
     end
