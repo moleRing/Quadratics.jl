@@ -237,7 +237,7 @@ function Adapt.adapt_structure(to, structure::_RuleStructure
         structure.ruleOf, structure.packageCouplings, structure.ruleCouplings,
         indices, TI[adapt(to, pixels) for pixels in structure.pixelOf],
         TM[adapt(to, touching) for touching in structure.touching],
-        structure.portPairs, structure.problem)
+        structure.portPairs, structure.portGroups, structure.problem)
 end
 
 # The block of a coordinate of the flat x.
