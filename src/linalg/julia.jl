@@ -241,7 +241,8 @@ end
 #   - aᵣᵣ (1 × 1, k and r swapped) if |aᵣᵣ| ≥ αγᵣ;
 #   - [aₖₖ aₖᵣ; aᵣₖ aᵣᵣ] (2 × 2, k + 1 and r swapped) otherwise,
 # which bounds the growth of the entries per step; a 2 × 2 pivot has
-# determinant below −(1 − α²)γ², so one eigenvalue of each sign. A swap
+# determinant below −(1 − α²)γ², so one eigenvalue of each sign. Each step
+# forms the lower triangle of the Schur complement and mirrors it. A swap
 # exchanges whole rows and columns, the multipliers already formed included,
 # so the factors are those of PAPᵀ = LBLᴴ for the product P of the swaps in
 # their order: B's diagonal on the diagonal and its subdiagonal apart, L's
@@ -283,7 +284,7 @@ function _factorLBLt(::JuliaBackend, A::AbstractMatrix;
         if step == 1           # a 1 × 1 pivot p: Hᵢⱼ −= Hᵢₖ conj(Hⱼₖ)/p
             p = d[k] = real(H[k, k])
             if !iszero(p)      # (a zero pivot has a zero column)
-                for j in k+1:n, i in k+1:n
+                for j in k+1:n, i in j:n
                     H[i, j] -= H[i, k] * conj(H[j, k]) / p
                 end
                 for i in k+1:n
@@ -300,10 +301,25 @@ function _factorLBLt(::JuliaBackend, A::AbstractMatrix;
                 H[i, k], H[i, k+1] = (w₁ * c - w₂ * b) / det,
                                      (w₂ * a - w₁ * conj(b)) / det
             end
-            # Hᵢⱼ −= lᵢ₁ conj(Hⱼₖ) + lᵢ₂ conj(Hⱼ,ₖ₊₁); rows k and k + 1 are
-            # untouched.
-            for j in k+2:n, i in k+2:n
+            # Hᵢⱼ −= lᵢ₁ conj(Hⱼₖ) + lᵢ₂ conj(Hⱼ,ₖ₊₁), the conjugates of
+            # the columns before the multipliers replaced them, which rows k
+            # and k + 1 hold.
+            for j in k+2:n, i in j:n
                 H[i, j] -= H[i, k] * H[k, j] + H[i, k+1] * H[k+1, j]
+            end
+        end
+        # The Schur complement's upper triangle, the mirror of the lower one
+        # just formed: the active part stays exactly Hermitian, so that the
+        # rows the next 2 × 2 pivot reads are its columns conjugated. (The
+        # triangles had been updated apart, which a 1 × 1 pivot does
+        # symmetrically, Hᵢₖconj(Hⱼₖ) being the conjugate of Hⱼₖconj(Hᵢₖ)
+        # bit for bit, and a 2 × 2 pivot does not: they drifted apart, and
+        # the drift compounded through the next 2 × 2 pivots, to 10⁴ε at
+        # n = 150; developer notes §8.)
+        for j in k+step:n
+            H[j, j] = real(H[j, j])
+            for i in j+1:n
+                H[j, i] = conj(H[i, j])
             end
         end
         k += step
