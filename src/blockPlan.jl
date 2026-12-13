@@ -736,6 +736,10 @@ function _composedSolve!(X::AbstractMatrix, shift::_BorderedShift,
     (; layout, groups, Λhost) = compressed
     system = shift.system
     rhs = _lessRemainder(rhs, compressed, offsets, workspace)
+    # The loose rows through their diagonal first, zero on S_L and on the
+    # chunks' rows, which the chunks' solves then write: no row of X is read
+    # before it is written (a new X of BigFloat holds undefined entries).
+    X .= system.inverseDiagonal .* rhs
     _inRuns(plan) do c
         rows, ws = plan.chunks[c].rows, workspaces[c]
         factor, chunkCompressed, chunkSystem = shift.chunks[c]
@@ -748,7 +752,6 @@ function _composedSolve!(X::AbstractMatrix, shift::_BorderedShift,
         view(X, rows, :) .= chunkX
         nothing
     end
-    X .= ifelse.(border.loose, system.inverseDiagonal .* rhs, X)
     S = system.S
     m, p = length(S), length(Λhost)
     m + p == 0 && return X
@@ -830,6 +833,8 @@ function _composedSplitSolve!(Z::AbstractMatrix, setup::_ChunkedSetup,
                               workspace::Workspace)::AbstractMatrix
     (; plan, quadratics, setups, border, shift) = setup
     (; C′, xS) = _composedSplit(setup, C, workspace)
+    # The loose rows first, as in `_composedSolve!`.
+    Z .= shift.system.inverseDiagonal .* C′
     runWorkspace = _runWorkspaces(plan, workspace)
     _inRuns(plan) do c
         rows, chunkWorkspace = plan.chunks[c].rows, runWorkspace[c]
@@ -841,7 +846,6 @@ function _composedSplitSolve!(Z::AbstractMatrix, setup::_ChunkedSetup,
         view(Z, rows, :) .= chunkZ
         nothing
     end
-    Z .= ifelse.(border.loose, shift.system.inverseDiagonal .* C′, Z)
     isempty(shift.system.S) ||
         (view(Z, shift.system.S, :) .= _onDeviceOf(Z, xS))
     return Z
@@ -1412,11 +1416,11 @@ end
 
 # The cost of each feature of `_planFeatures`, in nanoseconds of one thread:
 # fitted by least squares on the relative error of solve and InertiaCount on
-# one thread, over 118 plans of 99 quadratics (§9's record, "The border"),
-# but the split's own, which the fit puts at 15 µs and the choices near the
-# crossover at 25 to 150 µs. Every plan of a quadratic passes over each
-# coordinate once, so that their cost, fitted as zero, cannot tell its
-# plans apart.
+# one thread, over 293 plans of 118 quadratics (developer notes §9, "The
+# border, the grouped path and `:auto`"), but the split's own, which the
+# fit puts at 15 µs and the choices near the crossover at 25 to 150 µs.
+# Every plan of a quadratic passes over each coordinate once, so that their
+# cost, fitted as zero, cannot tell its plans apart.
 const _PLAN_COSTS = [2.7e4, 0.0, 15.0, 83.0, 0.016, 2.4e3, 3.5e4, 11.0,
                      5.0e4]
 
