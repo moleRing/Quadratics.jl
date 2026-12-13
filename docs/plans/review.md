@@ -38,12 +38,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   block and sweeps the whole sparse factor per group per shift; `_fillGroup!`
   merges with one launch per merged column and a transfer per member core at
   every `weightedSum!`; `_accumulate!` and `_sumOffsetPart!` copy per block.
-- **Rule products allocate**: `applyA!` with a two-port `DensePortRule`
-  allocates 37 times (34 kB) per call, 67 times (62 kB) with a coupling on a
-  port. `_portCouplingGroups` builds a dictionary per call (precompute the
-  groups with the rule structure), `_portEntries` conjugates ξ per product,
-  `Z = Any[X]` is type-unstable, `_pixelSums` gathers per column, and
-  `_minres!` makes seven transfers per iteration.
 - **Conjugate gradients' transfers**: two or three column reductions per
   iteration go to the host. Batching them into one transfer cost more
   launches than it saved (§9); a fused kernel reducing several columns in

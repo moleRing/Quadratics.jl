@@ -474,8 +474,10 @@ end
 
 # Per pixel i, α Σ_w conj(a[K[i, w]]) b[K[i, w]] w[K[i, w]] over the row i of
 # the index matrix K (sentinel entries hit the zero row): the sum over the
-# coordinates of the components that touch each pixel, as one gather per
-# column of K. `weights` is a padded vector, or nothing for ones.
+# coordinates of the components that touch each pixel, as one broadcast per
+# column of K that reads through views of the gathered entries (a gather per
+# operand was an array and a launch each). `weights` is a padded vector, or
+# nothing for ones.
 function _pixelSums(K::AbstractMatrix, a::AbstractVector, b::AbstractVector,
                     weights, α::Real)::AbstractVector
     T = promote_type(eltype(a), eltype(b))
@@ -483,9 +485,10 @@ function _pixelSums(K::AbstractMatrix, a::AbstractVector, b::AbstractVector,
     for w in axes(K, 2)
         index = view(K, :, w)
         if weights === nothing
-            total .+= conj.(a[index]) .* b[index]
+            total .+= conj.(view(a, index)) .* view(b, index)
         else
-            total .+= conj.(a[index]) .* b[index] .* weights[index]
+            total .+= conj.(view(a, index)) .* view(b, index) .*
+                      view(weights, index)
         end
     end
     total .*= α
@@ -493,16 +496,20 @@ function _pixelSums(K::AbstractMatrix, a::AbstractVector, b::AbstractVector,
 end
 
 # Per pixel i, Σ_w conj(a[K[i, w]]) w[K[i, w]] M[K[i, w], :], the rows of the
-# padded matrix M summed over the coordinates that touch each pixel (m × k).
+# padded matrix M summed over the coordinates that touch each pixel (m × k),
+# likewise through views.
 function _pixelRowSums(K::AbstractMatrix, a::AbstractVector, weights,
                        M::AbstractMatrix)::AbstractMatrix
     T = promote_type(eltype(a), eltype(M))
     total = fill!(similar(M, T, size(K, 1), size(M, 2)), 0)
     for w in axes(K, 2)
         index = view(K, :, w)
-        factor = weights === nothing ? conj.(a[index]) :
-                                       conj.(a[index]) .* weights[index]
-        total .+= factor .* M[index, :]
+        if weights === nothing
+            total .+= conj.(view(a, index)) .* view(M, index, :)
+        else
+            total .+= conj.(view(a, index)) .* view(weights, index) .*
+                      view(M, index, :)
+        end
     end
     return total
 end
