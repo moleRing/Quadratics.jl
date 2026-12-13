@@ -52,7 +52,7 @@ The checks of level two's shape that the review of 2026-11-28 listed (the labels
 ## Experiments
 
 - `blockScaling.jl` again, to $G = 10^{4}$, each path against `blockScaling-b9445ae.txt`, and `blockTasks.jl` with a border.
-- A block-structured Lagrangian in a dual loop, which nothing has run yet (subSetSum-playground's dual solve is on one block, and the instances above are quadratics): a lifting of subset sum or knapsack with a block and a family per item, at the sizes where today's path takes seconds per check.
+- A block-structured Lagrangian in a dual loop with a border (a knapsack's capacity across the items), once the border is built; without one it was run with step 5 (developer notes §9, "A Lagrangian's slots on the block path").
 - The crossovers between the whole program, the block path and the grouped path, in the number and size of the chunks and the border's order, for `:auto`.
 
 ## Risks
