@@ -32,10 +32,13 @@
 # The shifted systems of a quadratic with rule parts (`_ShiftedSystems`): the
 # package side's pairs and groups on them as without rules, the couplings to
 # the rules as vectors, the scales, and the package's compression when it
-# holds at every shift. Throws when the parts do not compose or a rule has no
+# holds at every shift. `norms`, each rule term's norms that no parameter
+# changes (`_RuleNorms`), from a caller that holds them; formed here
+# otherwise. Throws when the parts do not compose or a rule has no
 # factorization.
 function _ruleShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
-                             plan::BlockPlan)::_ShiftedSystems where {T}
+                             plan::BlockPlan; norms = nothing
+                             )::_ShiftedSystems where {T}
     RealT = real(T)
     _checkComposable(q, "the direct methods")
     _checkCountable(q, method)
@@ -43,9 +46,10 @@ function _ruleShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
     onPairs = q.pointwise === nothing ? nothing :
               _groupsOnPairs(q, pairs, workspace)
     scale = _pointwiseNorm(q)
-    # The rules' norms that no parameter changes, once for the call: for ‖A‖,
-    # the scale, and each shift's rule solves (`_ruleSolveError`).
-    norms = _keptRuleNorms(q)
+    # The rules' norms that no parameter changes, once for the call (or the
+    # caller's, a Lagrangian's): for ‖A‖, the scale, and each shift's rule
+    # solves (`_ruleSolveError`).
+    norms === nothing && (norms = _keptRuleNorms(q))
     ruleNorms = _ruleNorms(q, norms)
     normA = _normBound(q, scale, ruleNorms; norms)
     ruleScale = maximum(ruleNorms)

@@ -115,7 +115,8 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
         Ŷ, Ŵ = K == 0 ? (nothing, nothing) :
                          (view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
         stationary, fields, setup =
-            _solveKeepingSetup!(s.x, Ŷ, q, Ŵ, method, ws, s.setupWorkspace)
+            _solveKeepingSetup!(s.x, Ŷ, q, Ŵ, method, ws, s.setupWorkspace;
+                                norms = _keptNorms(L, q))
         s.setup = setup
     elseif K == 0
         stationary = solve!(s.x, q; method, workspace = ws, deflation)
@@ -266,7 +267,8 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
     # what the kept setup gives.
     result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart, rng,
                                  ws, _keptSystems(s, method, ws);
-                                 plan = blockPlan(s.quadratic; path = :whole))
+                                 plan = blockPlan(s.quadratic; path = :whole),
+                                 norms = _keptNorms(L, s.quadratic))
     s.hasWall = result.w !== nothing
     s.hasLastWall |= s.hasWall
     s.check = result
@@ -521,7 +523,8 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                  _energyHessian(_slotSetup(s, method, ws), s.quadratic, G, m,
                                 K, ws) :
                  method isa DirectSolve ?
-                 _solvedHessian(s.quadratic, G, m, K, method, ws) :
+                 _solvedHessian(s.quadratic, G, m, K, method, ws;
+                                norms = _keptNorms(L, s.quadratic)) :
                  _quadratureHessian(s.quadratic, G, m, K, indices, layout,
                                     method,
                                     something(tolerance, method.tolerance),
@@ -578,6 +581,9 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T},
             err isa SingularException || rethrow()
             fill!(Z, NaN)            # A_λ is singular: so is the solve's Z
         end
+    elseif method isa DirectSolve        # with the rules' kept norms
+        _solve!(method, s.quadratic, Z, Ĝ.body, ws;
+                norms = _keptNorms(L, s.quadratic))
     else
         solve!(Z, s.quadratic, Ĝ.body; method, workspace = ws)
     end
@@ -1498,10 +1504,14 @@ end
 # method with rule parts (developer notes §11), and the reference of the
 # tests and experiments.
 function _solvedHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
-                        K::Integer, method::SolveMethod, workspace::Workspace
+                        K::Integer, method::SolveMethod, workspace::Workspace;
+                        norms = nothing
                         )::Tuple{Matrix, HessianReport} where {T}
     Z = workspaceArray(workspace, (:lagrangian, :hessianZ), G, T, size(G)...)
-    result = solve!(Z, q, G; method, workspace)
+    # A direct method with the rules' kept norms (`norms`, from a Lagrangian).
+    result = method isa DirectSolve ?
+             _solve!(method, q, Z, G, workspace; norms) :
+             solve!(Z, q, G; method, workspace)
     Hm = zeros(real(T), m, m)
     for k in 0:K
         columns = k*m+1:(k+1)*m

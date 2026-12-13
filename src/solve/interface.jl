@@ -304,12 +304,13 @@ end
 
 # definiteCheck and definiteCheck!, with their checks, for a direct method on
 # `systems` from an earlier direct call at the same quadratic when given
-# (`_ShiftedSystems(systems, method, workspace)`; built here when nothing).
+# (`_ShiftedSystems(systems, method, workspace)`; built here when nothing,
+# with the rules' kept norms `norms` when given).
 function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
                                rng::AbstractRNG, workspace::Workspace,
                                systems;
-                               plan::Union{Nothing, BlockPlan} = nothing
-                               )::EigenResult
+                               plan::Union{Nothing, BlockPlan} = nothing,
+                               norms = nothing)::EigenResult
     _checkRules(q, "definiteCheck")
     q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
     warmStart === nothing || size(warmStart, 1) == q.n ||
@@ -330,7 +331,7 @@ function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
         plan = _planOf(q, plan)
         _isChunked(plan) &&
             return _chunkedCheck(method, q, plan, rng, workspace)
-        systems = _ShiftedSystems(q, method, workspace, plan)
+        systems = _ShiftedSystems(q, method, workspace, plan; norms)
     end
     systems === nothing &&
         return _definiteCheck(method, q, warmStart, rng, workspace)
@@ -340,15 +341,15 @@ end
 function _definiteCheckInto!(w::AbstractVector, q::Quadratic,
                              method::EigenMethod, warmStart, rng::AbstractRNG,
                              workspace::Workspace, systems;
-                             plan::Union{Nothing, BlockPlan} = nothing
-                             )::EigenResult
+                             plan::Union{Nothing, BlockPlan} = nothing,
+                             norms = nothing)::EigenResult
     length(w) == q.n || throw(DimensionMismatch(
         "w has length $(length(w)); expected n = $(q.n)"))
     eltype(w) == eltype(q) || throw(ArgumentError(
         "w has element type $(eltype(w)); the eigenvector has the " *
         "quadratic's, $(eltype(q))"))
     result = _checkedDefiniteCheck(q, method, warmStart, rng, workspace,
-                                   systems; plan)
+                                   systems; plan, norms)
     result.w === nothing && return result
     like = _deviceArray(q)
     like === nothing || _sameDevice(like, w) || _warnDeviceCopy(

@@ -601,9 +601,12 @@ function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
                         workspace::Workspace)::EigenResult where {T}
     RealT = real(T)
     pointwiseNorm = _pointwiseNorm(q)
-    # The rule terms' norms, for ‖A‖ and for the congruence at every shift.
-    ruleNorms = _ruleNorms(q)
-    normA = _normBound(q, pointwiseNorm, ruleNorms)
+    # The rule terms' norms, for ‖A‖ and for the congruence at every shift,
+    # from the norms no parameter changes, each formed once (a coupled
+    # port's serves its rule's bound and its couplings').
+    norms = _keptRuleNorms(q)
+    ruleNorms = _ruleNorms(q, norms)
+    normA = _normBound(q, pointwiseNorm, ruleNorms; norms)
     # In the problem's precision: a Float64 target would promote the
     # confirming runs, and the returned vector, of a Float32 problem.
     target = RealT(method.tolerance) * normA
