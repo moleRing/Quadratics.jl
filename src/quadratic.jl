@@ -645,18 +645,7 @@ function applyA!(out::AbstractVecOrMat, q::Quadratic,
                                applyA!(_similarOnDeviceOf(like, out), q, V))
         return out
     end
-    if q.D !== nothing
-        out .= q.D.diag .* V
-    else
-        fill!(out, 0)
-    end
-    q.couplings === nothing || _applyCouplings!(out, q, V)
-    if q.lowRank !== nothing
-        for group in q.lowRank
-            Z = multiply(group.C, _measure(q.layout, group, V))   # C Uᴴ V
-            _addFactorProduct!(out, q.layout, group, Z, true)
-        end
-    end
+    _applyStored!(out, q, V)
     q.rules === nothing || _applyRules!(out, q, V)
     return out
 end
@@ -1828,6 +1817,28 @@ end
 # -----------------------------------------------------------------------------
 # Products and norms behind the operations
 # -----------------------------------------------------------------------------
+
+# out = (D + Ξ + UCUᴴ)·V, the product with the stored parts: the diagonal,
+# the plain couplings and the factor groups, without the rule parts (whose
+# terms and port couplings `_applyRules!` adds). applyA!'s body, and with the
+# port couplings the coupling blocks C and Cᴴ of the Davidson methods
+# (`_productWithoutRules!`, src/rules/davidson.jl).
+function _applyStored!(out::AbstractVecOrMat, q::Quadratic,
+                       V::AbstractVecOrMat)::AbstractVecOrMat
+    if q.D !== nothing
+        out .= q.D.diag .* V
+    else
+        fill!(out, 0)
+    end
+    q.couplings === nothing || _applyCouplings!(out, q, V)
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            Z = multiply(group.C, _measure(q.layout, group, V))   # C Uᴴ V
+            _addFactorProduct!(out, q.layout, group, Z, true)
+        end
+    end
+    return out
+end
 
 # The product restricted to the rows of `support`: F̂ has the rows of that
 # support's stacking (zero implied elsewhere) and Ĝ receives the same rows of

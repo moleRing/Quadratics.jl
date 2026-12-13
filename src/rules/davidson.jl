@@ -378,13 +378,7 @@ end
 # (the couplings on rule ports stay), for the coupling blocks C and Cᴴ.
 function _productWithoutRules!(out::AbstractVecOrMat, q::Quadratic,
                                V::AbstractVecOrMat)::AbstractVecOrMat
-    q.D === nothing ? fill!(out, 0) : (out .= q.D.diag .* V)
-    q.couplings === nothing || _applyCouplings!(out, q, V)
-    for group in something(q.lowRank, ())
-        _addFactorProduct!(out, q.layout, group,
-                           multiply(group.C, _measure(q.layout, group, V)),
-                           true)
-    end
+    _applyStored!(out, q, V)
     _applyPortCouplings!(out, q, V, true)
     return out
 end
@@ -416,27 +410,21 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
         return RealT(values[1]), vectors[:, 1], CV
     end
     work = _subWorkspace(workspace, :rayleighFunctional)
-    resolution(σ) = method.newtonTolerance * max(abs(σ), scale)
     vanishes(g) = abs(g) <= method.tolerance * scale
     lo, hi = RealT(-Inf), RealT(upper)
     σ = RealT(σ₀)
     left = nothing             # the last point left of the root and the pole
     for step in 1:method.newtonSteps
-        factor, compressed, σᵦ = _shifted(Qsystems, σ, work)
-        system = _solvingSystem(Qsystems, factor, compressed, σᵦ, σ)
-        countQ = _inertiaCount(compressed, system)
-        Z = similar(CV, _shiftedEltype(factor, compressed, CV))
-        _solvedOffSpectrum!(Z, factor, compressed, system, Qy, CV, work) ||
-            return nothing                 # σ on Q's spectrum, to rounding
+        countQ, Z = _packageSolve(Qsystems, Qy, CV, σ, work)
+        Z === nothing && return nothing    # σ on Q's spectrum, to rounding
         M = H - σ * I - Array(multiply(CV', Z))
         values, vectors = hermitianEigen((M + M') / 2)
         countP = countQ + count(<(0), values)
         countP == 0 ? (lo = max(lo, σ)) : (hi = min(hi, σ))
         if countQ == 0
             g, c = RealT(values[1]), vectors[:, 1]
-            Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
-            σnext = σ + g / (1 + RealT(norm(Zc))^2)
-            abs(σnext - σ) <= resolution(σ) &&
+            σnext, _ = _newtonStep(σ, g, Z, c)
+            _newtonResolved(method, σ, σnext, scale) &&
                 return vanishes(g) ? (σ, c, Z) : nothing
             countP == 0 && (left = (σ, c, Z, g))
             if lo < σnext < hi
@@ -444,7 +432,7 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
                 continue
             end
         end
-        if hi - lo <= resolution(hi)
+        if hi - lo <= method.newtonTolerance * max(abs(hi), scale)
             (left === nothing || !vanishes(left[4])) && return nothing
             return left[1], left[2], left[3]
         end
@@ -481,24 +469,19 @@ function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
     work = _subWorkspace(workspace, :deflatedRoot)
     σ = min(RealT(upper), RealT(λQ))
     for step in 1:method.deflatedNewtonSteps
-        factor, compressed, σᵦ = _shifted(Qdsystems, σ, work)
-        system = _solvingSystem(Qdsystems, factor, compressed, σᵦ, σ)
-        _inertiaCount(compressed, system) == 0 || return nothing
-        Z = similar(PCV, _shiftedEltype(factor, compressed, PCV))
         # Singular: λ_Q is a multiple eigenvalue (a cluster to deflate).
-        _solvedOffSpectrum!(Z, factor, compressed, system, Qd, PCV, work) ||
-            return nothing
+        count, Z = _packageSolve(Qdsystems, Qd, PCV, σ, work;
+                                 belowOnly = true)
+        (count == 0 && Z !== nothing) || return nothing
         Z .-= multiply(q₁, multiply(q₁', Z))           # P⊥
         M = [H - σ * I - Array(multiply(PCV', Z))  b;
              Matrix(b')                            RealT(λQ) - σ]
         values, vectors = hermitianEigen((M + M') / 2)
         g, c, α = RealT(values[1]), vectors[1:k, 1], vectors[k+1, 1]
-        Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
-        σnext = σ + g / (1 + RealT(norm(Zc))^2)
+        σnext, Zc = _newtonStep(σ, g, Z, c)
         isfinite(σnext) || return nothing
         # Converged, or left of the root (a step to the right).
-        if abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale) ||
-           σnext >= σ
+        if _newtonResolved(method, σ, σnext, scale) || σnext >= σ
             abs(g) <= method.tolerance * scale || return nothing
             return σ, c, α .* q₁ .- Zc, PCV, Z
         end
@@ -507,18 +490,43 @@ function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
     return nothing
 end
 
-# Z = (Q − σ)⁻¹B by the package's direct solve at the shift of `system`;
-# false, Z untouched in meaning, when Q − σ is singular there.
-function _solvedOffSpectrum!(Z::AbstractMatrix, factor, compressed, system,
-                             Qy, B::AbstractMatrix, workspace::Workspace)::Bool
+# The package's solve at the shift σ, from its shifted systems `systems`
+# (of the package quadratic Qy): the count of its eigenvalues below σ and
+# Z = (Q − σ)⁻¹B by its direct method, or nothing where Q − σ is singular
+# there (σ on Q's spectrum, to rounding). With `belowOnly` the solve is made
+# only when the count is zero (σ below λ_min(Q)), where the callers need it.
+function _packageSolve(systems::_ShiftedSystems, Qy::Quadratic,
+                       B::AbstractMatrix, σ::Real, workspace::Workspace;
+                       belowOnly::Bool = false)::Tuple
+    factor, compressed, σᵦ = _shifted(systems, σ, workspace)
+    system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
+    count = _inertiaCount(compressed, system)
+    (belowOnly && count > 0) && return count, nothing
+    Z = similar(B, _shiftedEltype(factor, compressed, B))
     try
         _shiftedSolve!(Z, factor, compressed, system, Qy, B, false, workspace)
     catch err
         err isa SingularException || rethrow()
-        return false
+        return count, nothing
     end
-    return true
+    return count, Z
 end
+
+# The Newton step of the root from σ, at which g(σ) = λ_min of the projected
+# T(σ) has the unit eigenvector c and Z = (Q − σ)⁻¹CV: σ + g/(1 + ‖Zc‖²),
+# since g′(σ) = −‖ũ‖² for the completed vector ũ = (c, −Zc); returned with
+# Zc.
+function _newtonStep(σ::RealT, g::RealT, Z::AbstractMatrix,
+                     c::AbstractVector)::Tuple where {RealT<:Real}
+    Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
+    return σ + g / (1 + RealT(norm(Zc))^2), Zc
+end
+
+# Whether Newton's step from σ to σnext lies within the root's resolution,
+# `newtonTolerance` relative to max(|σ|, the scale of A's diagonal).
+_newtonResolved(method::TwoPathDavidson, σ::Real, σnext::Real,
+                scale::Real)::Bool =
+    abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale)
 
 # The package's bottom eigenpair (q₁ as an n_y × 1 block, λ_Q), by its
 # direct method, with the deflated package Q̃ = Q + τ q₁q₁ᴴ (τ = the scale,
@@ -698,18 +706,11 @@ function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
         q₁, _, Qy, Qsystems = deflation
         CHt = CHt .- multiply(q₁, multiply(q₁', CHt))
     end
-    work = _subWorkspace(workspace, :couplingCorrection)
-    factor, compressed, σᵦ = _shifted(Qsystems, θ, work)
-    system = _solvingSystem(Qsystems, factor, compressed, σᵦ, θ)
-    _inertiaCount(compressed, system) == 0 || return nothing
-    Z = similar(CHt, _shiftedEltype(factor, compressed, CHt))
-    try
-        _shiftedSolve!(Z, factor, compressed, system, Qy, copy(CHt), false,
-                       work)
-    catch err
-        err isa SingularException || rethrow()
-        return nothing                     # θ on the package's spectrum
-    end
+    # Nothing where θ is not below the package's spectrum, or on it.
+    count, Z = _packageSolve(Qsystems, Qy, CHt, θ,
+                             _subWorkspace(workspace, :couplingCorrection);
+                             belowOnly = true)
+    (count == 0 && Z !== nothing) || return nothing
     deflation === nothing ||
         (Z .-= multiply(deflation[1], multiply(deflation[1]', Z)))
     Y = fill!(similar(X), 0)
