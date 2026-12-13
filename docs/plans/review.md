@@ -47,10 +47,8 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   and BLAS 1.0 to 2.2 times faster for out += UW (§9); choosing per shape
   splits the CPU pipeline, a decision for the group.
 - **Smaller ones**: the Krylov buffers double to 64 columns for a
-  `krylovDimension` of 40 and regrow four times per call; `_hMul!` with
-  offsets allocates 2nm temporaries; `traceInner` allocates `d₁ .* d₂`, as
-  `_explicitConstant` does; the quadrature's `_columnAbsDots(Z, G)` forms an
-  n × m(1 + K) array.
+  `krylovDimension` of 40 and regrow four times per call; the quadrature's
+  `_columnAbsDots(Z, G)` forms an n × m(1 + K) array.
 
 ## Structure (pure refactors unless said)
 

@@ -1908,13 +1908,17 @@ function _hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted, includeLowRank::Bool,
     if q.offsets !== nothing       # [oᴴD(f − oτ); −D(f − oτ)] for f̂ = (τ, f)
         # Outside the support f vanishes, and what is left of the top row
         # there is the constant −oᴴDo τ of those blocks.
+        # One n × m array per part, f − oτ, weighted in place (the same
+        # expression, entry by entry) for the top row's sums once the body
+        # has read it.
         outside = setdiff(_allBlocks(q.layout), support)
         for part in q.offsets
             d = _supportRows(part.d, q.layout, support)
             o = _supportRows(part.o, q.layout, support)
             centred = B .- o .* transpose(t)
-            Ĝ.top .+= vec(sum(conj.(o) .* d .* centred; dims = 1))
             Ĝ.body .-= d .* centred
+            centred .= conj.(o) .* d .* centred
+            Ĝ.top .+= vec(sum(centred; dims = 1))
             isempty(outside) && continue
             d = _supportRows(part.d, q.layout, outside)
             o = _supportRows(part.o, q.layout, outside)
