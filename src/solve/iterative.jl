@@ -998,8 +998,10 @@ function _lanczosRun(applyN, X̃₀, method::PreconditionedLanczos,
         nextᴴNnext = Array(multiply(next', Nnext))
         projected = [projected VᴴNnext;
                      VᴴNnext' (nextᴴNnext + nextᴴNnext') / 2]
-        V = _appendColumns(workspace, :krylovBasis, V, next)
-        NV = _appendColumns(workspace, :krylovImage, NV, Nnext)
+        V = _appendColumns(workspace, :krylovBasis, V, next;
+                           capacity = method.krylovDimension)
+        NV = _appendColumns(workspace, :krylovImage, NV, Nnext;
+                            capacity = method.krylovDimension)
         newest = Nnext
     end
 end
@@ -1014,18 +1016,22 @@ end
 
 # [V next] as `hcat` forms it (the promoted element type, the same values),
 # as a view of a workspace buffer that `role` keeps per element type and
-# grows by doubling: V is the run's first block, which is copied in, or
-# already a view of that buffer. Its columns are contiguous, so products read
-# the view as they would the matrix.
+# grows by doubling, to `capacity` columns at most where that holds [V next]
+# (a run's Krylov dimension, which its basis never exceeds): V is the run's
+# first block, which is copied in, or already a view of that buffer. Its
+# columns are contiguous, so products read the view as they would the
+# matrix.
 function _appendColumns(workspace::Workspace, role, V::AbstractMatrix,
-                        next::AbstractMatrix)::AbstractMatrix
+                        next::AbstractMatrix;
+                        capacity::Integer = typemax(Int))::AbstractMatrix
     T = promote_type(eltype(V), eltype(next))
     n, k, b = size(V, 1), size(V, 2), size(next, 2)
     key = (role, T, typeof(_storage(next)).name.wrapper)
     buffer = get(workspace.arrays, key, nothing)
     inBuffer = buffer !== nothing && V isa SubArray && parent(V) === buffer
     if buffer === nothing || size(buffer, 1) != n || size(buffer, 2) < k + b
-        columns = max(k + b, 2 * (buffer === nothing ? 0 : size(buffer, 2)))
+        doubled = 2 * (buffer === nothing ? 0 : size(buffer, 2))
+        columns = max(k + b, min(doubled, capacity))
         grown = similar(_storage(next), T, n, columns)
         copyto!(view(grown, :, 1:k), V)
         workspace.arrays[key] = buffer = grown

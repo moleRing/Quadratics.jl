@@ -20,19 +20,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 - **faer or BLAS by product shape**: faer is 1.0 to 2.3 times faster for UᴴV
   and BLAS 1.0 to 2.2 times faster for out += UW (§9); choosing per shape
   splits the CPU pipeline, a decision for the group.
-- **Smaller ones**: the Krylov buffers double to 64 columns for a
-  `krylovDimension` of 40 and regrow four times per call; the quadrature's
-  `_columnAbsDots(Z, G)` forms an n × m(1 + K) array.
-
-## Structure (pure refactors unless said)
-
-- **Merge `_cgSolve!` into `_quadratureSolve!`**, the case without a node.
-- **One `_explicitLinear!`** for `homogeneousMatrix` and
-  `_stationaryRightHandSide!`, which repeat `_explicitConstant` and
-  `_explicitLinear` (moves the rounding of Q̂[1, 1]).
-- **The direct setups**: three paths into one (`_directSolves!`), and a
-  struct for conjugate gradients' setup in place of a NamedTuple whose
-  `rules = []` is a `Vector{Any}`.
 
 ## Tests
 

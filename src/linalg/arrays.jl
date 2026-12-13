@@ -3,6 +3,11 @@
 # temporaries (developer notes §9). All are broadcasts and reductions, so they
 # run on GPU arrays.
 
+# The entries of the broadcast that `_columnSums` forms at a time on the host:
+# the temporary's size only, the sums being the same bits for any block of
+# columns (Base sums each column of an array on its own).
+const _COLUMN_SUM_ENTRIES = 2^20
+
 # -----------------------------------------------------------------------------
 # Copies and magnitudes
 # -----------------------------------------------------------------------------
@@ -53,14 +58,21 @@ end
 # The sums of f(args…) over the columns of their broadcast, as a 1 × m
 # array on the arguments' device. On a device one reduction of the broadcast
 # along its first dimension, which forms no n × m array; on the host the
-# reduction of the array formed, Base's columns pairwise, as before. The
-# device's order along the columns is not the formed array's for every shape,
-# so its results move within rounding (developer notes §9).
+# reduction of the array formed, Base's columns pairwise, as before, a block
+# of columns at a time (at most `_COLUMN_SUM_ENTRIES` entries, or one
+# column), which changes no bit. The device's order along the columns is not
+# the formed array's for every shape, so its results move within rounding
+# (developer notes §9).
 function _columnSums(f::F,
                      args::Vararg{Any, N})::AbstractMatrix where {F, N}
     broadcast = _lazy(f, args...)
     _isDeviceBroadcast(broadcast) && return sum(broadcast; dims = 1)
-    return sum(f.(args...); dims = 1)
+    n, m = length(axes(broadcast, 1)), length(axes(broadcast, 2))
+    width = max(1, _COLUMN_SUM_ENTRIES ÷ max(n, 1))
+    width >= m && return sum(f.(args...); dims = 1)
+    return reduce(hcat, [sum(f.(map(arg -> _columnsOf(arg, block), args)...);
+                             dims = 1)
+                         for block in Iterators.partition(1:m, width)])
 end
 
 # The largest values of f(args…) over the columns of their broadcast, as a
@@ -102,6 +114,12 @@ function _columnOf(argument::SubArray{<:Any, 2, <:AbstractMatrix},
     return view(parent(argument), rows,
                 columns[size(argument, 2) == 1 ? 1 : j])
 end
+
+# Columns `block` of a matrix argument (itself when it has one column, which
+# the broadcast repeats), or the argument itself for a vector or a number.
+_columnsOf(argument, ::AbstractUnitRange)::Any = argument
+_columnsOf(argument::AbstractMatrix, block::AbstractUnitRange)::AbstractMatrix =
+    size(argument, 2) == 1 ? argument : view(argument, :, block)
 
 # The summand of an inner product of arrays, conj(a) b, and of its
 # magnitudes, |a||b|.
