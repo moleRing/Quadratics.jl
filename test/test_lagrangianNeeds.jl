@@ -632,6 +632,20 @@ end
         @test definiteCheck(cancelling;
                             method = InertiaCount(T)).status === :definite
     end
+    # A coreTolerance far above the rounding collapses the columns within
+    # it: u and u + w/20 with w ⊥ u, ‖w‖ = ‖u‖, are parallel to 0.05, so
+    # 0.1 takes them as one column (the filter of candidates took only pairs
+    # within 5nε of parallel, and kept these two), and 100ε does not.
+    u = rnd(rng, T, n)
+    w = rnd(rng, T, n)
+    w .-= (dot(u, w) / dot(u, u)) .* u
+    w .*= norm(u) / norm(w)
+    near = B.to(Quadratic{T}(n; D = Diagonal(ones(real(T), n)),
+                             lowRank = LowRank(hcat(u, u .+ w ./ 20),
+                                               zeros(T, 2),
+                                               Matrix{T}(I, 2, 2))))
+    @test length(Quadratics._compress(near, 0.1).Λhost) == 1
+    @test length(Quadratics._compress(near, 100 * ε(T)).Λhost) == 2
 end
 
 @testset "columns that add nothing to A leave the compression, their \

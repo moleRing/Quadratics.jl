@@ -295,10 +295,14 @@ function _reduceGroup(group, G::AbstractMatrix,
              vec(Array(_columnMaxima(abs, group.U[:, possible]))) .== 0)
     into = collect(1:r)                     # u_c = α_c u_(into c)
     α = ones(eltype(G), r)
-    # Parallel columns have cos² = |gᵢⱼ|²/(gᵢᵢgⱼⱼ) within the Gram matrix's
-    # rounding of 1, about nε, so only pairs above 1 − 5nε (or 1/2) are tried
-    # by the residual itself: a filter that saves work and decides nothing.
-    candidate = max(1 - 5 * size(group.U, 1) * eps(real(eltype(G))), 1 / 2)
+    # The residual test below takes a pair whose sin² is at most tolerance²,
+    # and the Gram matrix gives cos² = |gᵢⱼ|²/(gᵢᵢgⱼⱼ) to its rounding, about
+    # nε, so only pairs above 1 − tolerance² − 5nε (or 1/2) are tried by the
+    # residual itself: a filter that saves work and decides nothing, at any
+    # tolerance (it took 1 − 5nε, which excluded pairs a tolerance above
+    # about √(5nε) would collapse).
+    candidate = max(1 - 5 * size(group.U, 1) * eps(real(eltype(G))) -
+                    tolerance^2, 1 / 2)
     for a in 1:r, b in a+1:r
         (into[a] == a && into[b] == b && norms²[a] > 0 && norms²[b] > 0) ||
             continue

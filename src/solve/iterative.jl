@@ -868,6 +868,9 @@ function _startBlock(q::Quadratic{T}, blockSize, warmStart,
     target = min(blockSize, q.n)
     X = warmStart === nothing ? _zerosLike(proto, T, q.n, 0) :
         _orthonormalize(_copyAs(T, _asMatrix(warmStart)))
+    # In Float32 a block that fills the space loses a column to the
+    # dependence test about once in 300 fills and takes a second attempt;
+    # none took a third (developer notes §9, 2026-12-12).
     for attempt in 1:5
         size(X, 2) >= target && break
         X = hcat(X, _orthonormalize(_projectOut(
