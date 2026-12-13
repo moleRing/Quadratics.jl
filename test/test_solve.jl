@@ -591,7 +591,10 @@ end
         @test all(iszero, Array(fields.x)[:, 2])
         @test relativeError(fields.x, A \ big.(Wc)) <=
               10 * condition * method.tolerance
-        @test fields.products == 3 * (fields.iterations + 1)
+        # Only the active columns are multiplied: the zero column never, the
+        # other two at every iteration (a last one beside a stale one), and
+        # all three for the final residual.
+        @test fields.products == 2 * fields.iterations + 3
     end
     # With |D| preconditioning, A = D + (rank r), D ≻ 0, converges in about r +
     # 1 steps.
