@@ -19,7 +19,6 @@ The plan's four routes, in its order:
 
 - **Decoupling preconditioner builders.** The first one is built (2026-11-26): Jacobi's for a port rule from `portDiagonal` and `portColumnNorms`, which one probe gives for a Green function and which on the photonic toy matched Jacobi with the exact diagonal. Left: the plan's sparse approximate inverses of the reduced rule block (path 1) and of the rule at its own parameter with the coupling correction (path 2), built from a rule's sparse model (the FDFD stencil and the absorbing closure of §12 of the developer notes) rather than by each rule's author; the toy's spectral preconditioner, at about two thirds of Jacobi's solves, bounds what they can gain there.
 - **Rebuild policies.** When the dual loop moves the multipliers, the preconditioner (and a rule factorization) at the old parameter may serve again: the lazy refactorization measured in the experiments of §12 of the developer notes is the candidate. `TwoPathDavidson` rebuilds the path-1 preconditioner at $`\boldsymbol{\vartheta}_{\text{eff}}(\theta)`$ at every iteration; keeping it while $\theta$ moves by less than a fraction of the gap is the first saving to measure.
-- **The default path.** On the 2D toy (developer notes §11) `:both` took about 1.6 times the solves of `:reduced` on every instance: `:reduced` is the better default on that evidence, a change left to the group with the plan's path-1 decision.
 
 ## Rules and parameters
 

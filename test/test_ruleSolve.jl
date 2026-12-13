@@ -359,7 +359,14 @@ end
         w = Array(check.w)
         @test norm(w) ≈ 1
         @test norm(A * w - check.λ * w) <= 10 * tolerance * opnorm(A)
+        # The default path is :reduced (the group's decision of
+        # 2026-12-13, developer notes §11).
+        if paths === :reduced
+            default = definiteCheck(q; method = TwoPathDavidson(T; tolerance))
+            @test default.λ == check.λ && default.products == check.products
+        end
     end
+    @test TwoPathDavidson(T).paths === :reduced
 end
 
 @testset "two-path Davidson: the Rayleigh functional's root" begin
@@ -474,10 +481,10 @@ end
 
 @testset "two-path Davidson: restarts in deflated mode: $(B.name), $T" for
         B in BACKENDS, T in B.eltypes
-    # A basis of 6 restarted to 2 restarts in deflated mode. Restarted from
-    # T(θ) without its border, the method had dropped the Ritz vector and
-    # handed over to Lanczos (84 products, and Lanczos's bracket); from the
-    # bordered T̃(θ) it converges in 8 or 9.
+    # A basis of 6 restarted to 2 restarts in deflated mode (both paths, two
+    # directions a step). Restarted from T(θ) without its border, the method
+    # had dropped the Ritz vector and handed over to Lanczos (84 products,
+    # and Lanczos's bracket); from the bordered T̃(θ) it converges in 8 or 9.
     rng = Xoshiro(523)
     tolerance = real(T) <: Union{Float32, Float64} ? 1e-10 : 1e-14
     for trial in 1:2
@@ -488,7 +495,7 @@ end
                  hermitianEigen(JuliaBackend(), A)[1]
         λmin = minimum(values)
         check = definiteCheck(B.to(qc); method = TwoPathDavidson(
-            T; tolerance, basisSize = 6, restartSize = 2))
+            T; tolerance, basisSize = 6, restartSize = 2, paths = :both))
         @test check.status === :converged
         @test abs(check.λ - λmin) <= 1e2 * tolerance * opnorm(A)
         @test check.residual <= tolerance
@@ -832,11 +839,12 @@ end
           Array(Quadratics._orthonormalize(Quadratics._projectOut(fresh, V)))
     # A basis that spans the whole rule side: nothing is added, and the
     # method converges there (a stress instance: 8 pixels, no preconditioner,
-    # a coupling of 10⁻³).
+    # a coupling of 10⁻³, both paths, whose directions are the nearly
+    # parallel pair above).
     qc = ownVectorCase(Xoshiro(533), Float64; m = 8, κ = 1e-3, δ = 0.6,
                        preconditioner = :identity)
     λmin = eigmin(Hermitian(denseRuleA(qc)))
-    check = definiteCheck(B.to(qc); method = TwoPathDavidson())
+    check = definiteCheck(B.to(qc); method = TwoPathDavidson(; paths = :both))
     @test check.status === :converged && check.iterations <= 12
     @test check.λ ≈ λmin rtol = 1e-10
 end
