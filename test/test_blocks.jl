@@ -198,14 +198,20 @@ function denseHomogeneous(q)
 end
 
 # spectrumBounds(q) holds the spectrum of the dense A (a BigFloat reference),
-# to the rounding of the pointwise part's sums, within ∓normBound(q).
+# to the rounding of the pointwise part's sums, within ∓normBound(q) but for
+# the rounding of the two where the parts are semidefinite and normBound(q)
+# is the norm itself: its widening, 8rε‖U|C|Uᴴ‖ for r columns, and as much
+# again for the eigenvalue that normBound(q) takes.
 function holdsSpectrum(q, A)
     exact = hermitianEigen(JuliaBackend(), A)[1]
     lower, upper = BigFloat.(spectrumBounds(q))
     bound = BigFloat(normBound(q))
     slack = 4 * eps(real(eltype(q))) * bound
+    r = q.lowRank === nothing ? 0 : sum(group -> size(group.U, 2), q.lowRank)
+    widening = 16 * r * eps(real(eltype(q))) * bound
     return lower <= first(exact) + slack && upper >= last(exact) - slack &&
-           -bound - slack <= lower && upper <= bound + slack
+           -bound - widening - slack <= lower &&
+           upper <= bound + widening + slack
 end
 
 # A random quadratic on the layout `sizes`, with one factor group of rank
@@ -332,7 +338,8 @@ end
         @test Array(applyA(q, B.to(V[:, 1]))) ≈ A * V[:, 1] rtol = tol
 
         # normBound bounds ‖A‖₂, and is the bound of the zero-padded single
-        # group; spectrumBounds holds the spectrum, within ∓normBound.
+        # group; spectrumBounds holds the spectrum, within ∓normBound but
+        # for its widening (`holdsSpectrum`).
         @test normBound(q) >=
               Float64(maximum(abs, hermitianEigen(JuliaBackend(), A)[1])) *
               (1 - 1e-12)
@@ -386,32 +393,46 @@ end
     @test homogeneousMatrix(q1) ≈ expected rtol = 1e-14
 end
 
-@testset "factor groups: normBound is today's value for one group" begin
+@testset "factor groups: normBound is max|dᵢ| + ‖U|C|Uᴴ‖, on blocks as on \
+          one" begin
     rng = Xoshiro(8)
     for T in (Float64, ComplexF64)
         M = rnd(rng, T, 3, 3)
         U, d = rnd(rng, T, 7, 3), rnd(rng, real(T), 7)
-        q = Quadratic{T}(7; D = Diagonal(d),
-                         lowRank = LowRank(U, Hermitian(M + M')),
+        C = Matrix(Hermitian(M + M'))
+        q = Quadratic{T}(7; D = Diagonal(d), lowRank = LowRank(U, C),
                          blockSizes = [3, 4])
-        # The formula and the calls of the code before blocks: max|dᵢ| +
-        # ‖C‖₂·λ_max(UᴴU).
-        C = only(q.lowRank).C
-        today = maximum(abs, d) +
-                maximum(abs, hermitianEigen(Array(C))[1]) *
-                max(last(hermitianEigen(Array(multiply(U', U)))[1]), 0)
-        @test normBound(q) == today
+        # The same parts on one block give the same bound, bit for bit; it
+        # is max|dᵢ| + ‖U|C|Uᴴ‖ (|C| from C's eigendecomposition), a bound
+        # on ‖A‖ and at most the bound of before, ‖D‖ + ‖C‖‖U‖².
+        @test normBound(q) ==
+              normBound(Quadratic{T}(7; D = Diagonal(d),
+                                     lowRank = LowRank(U, C)))
+        λ, V = eigen(Hermitian(C))
+        @test normBound(q) ≈ maximum(abs, d) +
+                             opnorm(U * V * Diagonal(abs.(λ)) * V' * U')
+                             rtol = 1e-13
+        @test opnorm(Diagonal(d) + U * C * U') <= normBound(q) * (1 + 1e-13)
+        @test normBound(q) <=
+              (maximum(abs, d) + opnorm(C) * opnorm(U)^2) * (1 + 1e-13)
     end
+    # Two groups of different scales: 10³e₁ under the core 10⁻⁶ and e₂
+    # under 1 make A = diag(1, 1, 0), whose bound ‖C‖‖U‖² was 10⁶.
+    e(i) = Float64.(1:3 .== i)
+    q = Quadratic(3; lowRank = [LowRank(1e3 .* e(1), 0.0, 1e-6),
+                                LowRank(e(2), 0.0, 1.0)])
+    @test normBound(q) ≈ 1 rtol = 1e-15
 end
 
-@testset "spectrumBounds: the factored part's own extremes, where \
-          normBound multiplies the groups' scales: $(B.name), $T" for
-        B in BACKENDS, T in B.eltypes
+@testset "spectrumBounds: the factored part's own extremes, groups of \
+          different scales: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     # Two factor groups of norm one each, the first with a large U and a
     # small core, on overlapping supports, over a diagonal in [−0.2, 0.1]:
-    # normBound multiplies the second's ‖C‖₂ by the first's ‖U‖₂², 10⁶
-    # times the norm, where spectrumBounds is the pointwise interval plus
-    # the factored part's extreme eigenvalues, to their rounding.
+    # ‖C‖₂‖U‖₂² pairs the second's core with the first's U, 10⁶ times the
+    # norm (normBound took it until 2026-12-12, and spectrumBounds widened
+    # by rε times it), where normBound is now ‖D‖ + ‖U|C|Uᴴ‖ and
+    # spectrumBounds the pointwise interval plus the factored part's extreme
+    # eigenvalues, to rε‖U|C|Uᴴ‖.
     rng = Xoshiro(81)
     sizes = [4, 3, 5]
     n = sum(sizes)
@@ -428,7 +449,7 @@ end
     exact = hermitianEigen(JuliaBackend(), A)[1]
     lower, upper = spectrumBounds(q)
     @test holdsSpectrum(q, A)
-    @test normBound(q) > 1e5 * maximum(abs, exact)
+    @test maximum(abs, exact) <= normBound(q) < 3 * maximum(abs, exact)
     # The factored part alone: its two nonzero eigenvalues, with zero.
     factored = B.to(Quadratic{T}(n; blockSizes = sizes,
                                  lowRank = adapt(Array, q).lowRank))

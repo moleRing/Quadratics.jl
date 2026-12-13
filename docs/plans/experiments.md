@@ -39,40 +39,22 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    partial pivoting leaves open. *Measure*: the near-wall campaign at
    targets below 3 × 10⁻¹⁴ d_max, where counts start to disagree with the
    exact sign, with both pivotings.
-4. **A sharper `normBound` for the factored part.** ‖C‖‖U‖² pairs the
-   largest core value with the longest column; λ_max(|Λ|^½ UᴴU |Λ|^½) is
-   ‖U|Λ|Uᴴ‖, exact for a definite core, from the Gram matrix the
-   compression forms anyway (`_factoredScale`, the direct methods' d_max
-   without a diagonal since 2026-12-12; developer notes §6, "The scale
-   without a diagonal"). Every relative residual is measured against
-   `normBound`, so this moves every certificate's scale (they tighten):
-   a decision for the group, with `moves` on the whole harness.
-   *Measured* (2026-12-12, the harness's instances in Float64): the bound
-   would tighten by factors of 1.0 to 2.1 on the random instances (5.1 on
-   "blocks, three groups") and not at all on the graded subset-sum
-   Lagrangians, whose one rank-one group with a core of ±1 it already
-   gives exactly; every certificate scaled by it would move by that
-   factor. The cost is that of the norm now, one largest eigenvalue of
-   the Gram matrix scaled by |C|^½, with the core's eigenvectors where it
-   is not diagonal. *Recommended*: take it, so that the certificates are
-   relative to ‖A‖'s scale rather than to a pairing of its largest
-   pieces, and d_max without a diagonal and `normBound` are one number
-   again.
 5. **The Gram matrix of a wide factored part, kept with the slot.**
-   `normBound`'s factored term is ‖C‖‖U‖², ‖U‖² the largest eigenvalue of
-   the Gram matrix UᴴU, which every setup of a direct method forms
-   (`_compress`; the core's norm is read off a diagonal core since
-   2026-12-12, developer notes §9). With as many columns as coordinates the
-   Gram matrix and its eigenvalues are most of the setup: on Max-Cut's form
-   (an n × n factor for the objective, a diagonal core) the slot's solve
-   takes 98 ms at n = 800 and 1.35 s at n = 2000, of which forming UᴴU and
-   its eigenvalues are about two thirds. Both depend on U alone, which a
-   Lagrangian's slot keeps between solves while only multipliers change:
-   kept with the slot (and dropped with whatever rewrites its columns,
-   `updateRepresentative!`, `compress!`), neither would be formed again, bit
-   for bit. Eigenvalues without eigenvectors are the same bits below order
-   128 and no faster on these matrices, whose tridiagonalization is the
-   work. *Measure*: the slot's solve on Max-Cut's form at n = 800 and 2000.
+   `normBound`'s factored term is ‖U|C|Uᴴ‖ = λ_max(S UᴴU S), S the
+   block-diagonal |C_g|^½, from the Gram matrix UᴴU that every setup of a
+   direct method forms (`_compress`, `_factoredScale`; developer notes §2,
+   "The norm bound"). With as many columns as coordinates the Gram matrix
+   and that eigenvalue are most of the setup: on Max-Cut's form (an n × n
+   factor for the objective, a diagonal core) the slot's solve takes 98 ms
+   at n = 800 and 1.35 s at n = 2000, about two thirds of it theirs. UᴴU
+   depends on U alone, which a Lagrangian's slot keeps between solves
+   while only multipliers change, and S on the cores, which the
+   multipliers scale family by family: the Gram matrix kept with the slot
+   (and dropped with whatever rewrites its columns,
+   `updateRepresentative!`, `compress!`) would not be formed again, bit for
+   bit, and the eigenvalue only where a core moved (on Max-Cut's form
+   never: its one group is the objective's). *Measure*: the slot's solve
+   on Max-Cut's form at n = 800 and 2000.
 6. **A hyperbolic Jacobi method for A = UΛUᴴ.** The factored eigenproblem
    goes through the Gram matrix of the balanced columns, which squares
    their condition number: nearly parallel columns with graded cores lose

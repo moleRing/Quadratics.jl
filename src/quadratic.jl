@@ -673,13 +673,14 @@ end
     normBound(q)
 
 An upper bound on the spectral norm of A from its structure,
-`‖D + Ξ‖ + ‖C‖₂·‖U‖₂²`, plus the rule parts' bounds: the pointwise part by
+`‖D + Ξ‖ + ‖U|C|Uᴴ‖`, plus the rule parts' bounds: the pointwise part by
 row sums, maxᵢ (|dᵢ| + Σ |ξ| over the couplings at i), which is max|dᵢ|
-without couplings; ‖C‖₂ = max_g ‖C_g‖₂ over the factor groups and ‖U‖₂² the
-largest eigenvalue of the Gram matrix of the stacked U, from small
-eigendecompositions on the host; and for each rule part
-[`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupling on its port j.
-The solvers use it as the scale ‖A‖ of their tolerances and residuals.
+without couplings; the factor groups by ‖U|C|Uᴴ‖ = λ_max(S UᴴU S), with U
+the stacked columns and S the block-diagonal |C_g|^½, from the Gram matrix
+UᴴU and the cores on the host (equal to ‖UCUᴴ‖ for definite cores); and for
+each rule part [`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupling
+on its port j. The solvers use it as the scale ‖A‖ of their tolerances and
+residuals.
 """
 normBound(q::Quadratic)::Real = _normBound(q, _pointwiseNorm(q))
 
@@ -690,8 +691,7 @@ normBound(q::Quadratic)::Real = _normBound(q, _pointwiseNorm(q))
 function _normBound(q::Quadratic{T}, pointwiseNorm::Real,
                     ruleNorms = nothing)::real(T) where {T}
     _checkRules(q, "normBound")
-    normC, normU² = _factorNorms(q)
-    bound = pointwiseNorm + normC * normU²
+    bound = pointwiseNorm + _factoredNorm(q)
     q.rules === nothing && return bound
     # (Not `something(ruleNorms, _ruleNorms(q))`, which would estimate anyway.)
     ruleNorms === nothing && (ruleNorms = _ruleNorms(q))
@@ -704,19 +704,20 @@ end
 Bounds (lower, upper) on the spectrum of A from its structure,
 lower·I ⪯ A ⪯ upper·I: the pointwise part by the Gershgorin intervals of
 its rows, minᵢ (dᵢ − Σ |ξ|) and maxᵢ (dᵢ + Σ |ξ|) over the couplings at i;
-the factored part by its extreme eigenvalues with zero between them, those
-of the core in an orthonormal basis of the stacked U, from the
-eigendecompositions of the stacked U's Gram matrix and of that core on the
-host, widened by their rounding; and the rule parts by their bounds, as in
-[`normBound`](@ref), on both sides (for a rule that gives no norm bound
+the factored part by its extreme eigenvalues with zero between them, from
+the eigendecompositions on the host of the stacked U's Gram matrix balanced
+by the cores and of the cores' signs in its basis, widened by their
+rounding, 8rε‖U|C|Uᴴ‖ for r columns; and the rule parts by their bounds, as
+in [`normBound`](@ref), on both sides (for a rule that gives no norm bound
 they are an estimate's, as there, and bound nothing).
 
-They are sharper than ∓`normBound(q)`, which multiplies the largest ‖C_g‖₂
-by ‖U‖₂² of every group together, where the factor groups differ in scale
-or the spectrum is far from symmetric about zero. For the change of an
-operator, such as a Lagrangian's `directionQuadratic!`, `-lower` bounds its
-largest decrease and `upper` its largest increase (developer notes §7,
-"The carried split").
+They are sharper than ∓`normBound(q)`, which adds each group's |C_g| on its
+directions, where the cores' signs cancel or the spectrum is far from
+symmetric about zero; where the parts are semidefinite `normBound(q)` is
+the norm itself, and they can exceed it by their widening. For the change
+of an operator, such as a Lagrangian's `directionQuadratic!`, `-lower`
+bounds its largest decrease and `upper` its largest increase (developer
+notes §7, "The carried split").
 """
 function spectrumBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     _checkRules(q, "spectrumBounds")
@@ -765,26 +766,31 @@ function _couplingRadii(q::Quadratic{T})::AbstractVector{real(T)} where {T}
     return radii
 end
 
-# The extreme eigenvalues of the factored part Σ_g U_gC_gU_gᴴ, with zero
-# between them: those of K = XᴴCX for the stacked U's Gram matrix
-# UᴴU = XXᴴ (X = WΛ^{1/2} from its eigendecomposition on the host), which
-# has the part's nonzero eigenvalues, widened by the rounding of the two
-# decompositions, of order rε‖C‖₂‖U‖₂²; zeros when the part is absent.
+# The extreme eigenvalues of the factored part Σ_g U_gC_gU_gᴴ = (US)J(US)ᴴ,
+# with zero between them: those of K = XᴴJX for the balanced Gram matrix
+# S UᴴU S = XXᴴ (`_balancedGram`; X = WΛ^{1/2} from its eigendecomposition
+# on the host), which has the part's nonzero eigenvalues, widened by the
+# rounding of the two decompositions, of order rε‖U|C|Uᴴ‖ (‖J‖ ≤ 1; the
+# unbalanced Gram matrix's took rε‖C‖₂‖U‖₂² until 2026-12-12, developer
+# notes §2, "The norm bound"); zeros when the part is absent, and the whole
+# line for a core that is not finite.
 function _factorBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     RealT = real(T)
     (q.lowRank === nothing || _rank(q.lowRank) == 0) &&
         return zero(RealT), zero(RealT)
-    Λ, W = hermitianEigen(_stackedGram(q.layout, q.lowRank))
+    balanced = _balancedGram(q.lowRank, _stackedGram(q.layout, q.lowRank))
+    balanced === nothing && return RealT(-Inf), RealT(Inf)
+    M, signs = balanced
+    Λ, W = hermitianEigen(M)
     Λ = max.(Λ, zero(RealT))
     X = W .* transpose(sqrt.(Λ))
     K = zeros(eltype(X), size(X, 2), size(X, 2))
-    for (group, columns) in zip(q.lowRank, _groupColumns(q.lowRank))
+    for (J, columns) in zip(signs, _groupColumns(q.lowRank))
         isempty(columns) && continue
-        K .+= X[columns, :]' * Array(group.C) * X[columns, :]
+        K .+= X[columns, :]' * J * X[columns, :]
     end
     δ = hermitianEigen((K + K') / 2)[1]
-    rounding = 8 * length(Λ) * eps(RealT) * _coreNorm(q.lowRank, RealT) *
-               RealT(last(Λ))
+    rounding = 8 * length(Λ) * eps(RealT) * RealT(last(Λ))
     return min(RealT(first(δ)), zero(RealT)) - rounding,
            max(RealT(last(δ)), zero(RealT)) + rounding
 end
@@ -1732,8 +1738,8 @@ end
 
 # ‖U‖₂² from the Gram matrix UᴴU of a stacked U (its lower triangle read):
 # its largest eigenvalue, from the eigenvalues alone, and at least zero; zero
-# for no columns. The direct methods' ‖A‖ and normBound(q) both take it, so
-# they agree bit for bit.
+# for no columns. `_factoredScale` takes it of S UᴴU S, which normBound(q) and
+# the direct methods' ‖A‖ share, so they agree bit for bit.
 function _gramNorm²(gram::AbstractMatrix)::Real
     RealT = real(eltype(gram))
     isempty(gram) && return zero(RealT)
@@ -1899,25 +1905,76 @@ function _gram(q::Quadratic, F̂::Lifted, includeLowRank::Bool,
     return conj.(F̂.top) .* transpose(Ĝ.top) .+ multiply(F̂.body', Ĝ.body)
 end
 
-# The norms of the factored part's pieces: ‖C‖₂ = max_g ‖C_g‖₂ (the core is
-# block diagonal) and ‖U‖₂², the largest eigenvalue of the Gram matrix of the
-# stacked U, from eigenvalue problems on the host; zeros when the part is
-# absent. With one group these are those of the r × r C and UᴴU.
-function _factorNorms(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
+# The factored part's term of normBound(q), ‖U|C|Uᴴ‖ of its stacked groups
+# (`_factoredScale`); zero when the part is absent.
+function _factoredNorm(q::Quadratic{T})::real(T) where {T}
     RealT = real(T)
-    (q.lowRank === nothing || _rank(q.lowRank) == 0) &&
-        return zero(RealT), zero(RealT)
-    return _coreNorm(q.lowRank, RealT),
-           RealT(_gramNorm²(_stackedGram(q.layout, q.lowRank)))
+    (q.lowRank === nothing || _rank(q.lowRank) == 0) && return zero(RealT)
+    return RealT(_factoredScale(q.lowRank,
+                                _stackedGram(q.layout, q.lowRank)))
+end
+
+# ‖U|C|Uᴴ‖ = λ_max(S UᴴU S) of factor groups (anything with fields U and C),
+# from the Gram matrix of their stacked U, S the block-diagonal |C_g|^½
+# (`_balancedGram`; developer notes §2, "The norm bound"): a bound on ‖UCUᴴ‖
+# (−|C| ⪯ C ⪯ |C|) that equals it for a definite core and exceeds it only by
+# what the core's signs cancel, where ‖C‖‖U‖² paired the largest core value
+# with the longest column whatever their own product. Zero for no columns,
+# and infinite for a core that is not finite (which the direct methods then
+# refuse, on every backend, where the backends' eigensolvers fail each its
+# own way). normBound(q), the compression's ‖A‖ and its d_max without a
+# diagonal all take it.
+function _factoredScale(groups, gram::AbstractMatrix)::Real
+    RealT = real(eltype(gram))
+    isempty(gram) && return zero(RealT)
+    balanced = _balancedGram(groups, gram)
+    balanced === nothing && return RealT(Inf)
+    M = first(balanced)
+    isdiag(M) && return max(RealT(maximum(real, diag(M))), zero(RealT))
+    return RealT(_gramNorm²(M))
+end
+
+# The stacked groups' Gram matrix balanced by their cores, S UᴴU S with S the
+# block-diagonal |C_g|^½, and each core as S_g J_g S_g: J_g the signs of a
+# diagonal core, and otherwise V sign(Λ) Vᴴ from C_g = VΛVᴴ, Hermitian and
+# of norm at most one, so that UCUᴴ = (US) J (US)ᴴ. A diagonal core scales
+# its rows and columns by |cᵢ|^½, the diagonal itself being |cᵢ|·gᵢᵢ, so that
+# orthonormal columns under a diagonal core (an objective stored by its
+# eigendecomposition) give its |cᵢ| exactly; any other core by its
+# eigendecomposition. Returns (M, [J_g]), or nothing for a core that is not
+# finite.
+function _balancedGram(groups,
+                       gram::AbstractMatrix)::Union{Nothing, Tuple}
+    M = copy(gram)
+    signs = Matrix[]
+    for (group, columns) in zip(groups, _groupColumns(groups))
+        C = Array(group.C)
+        all(isfinite, C) || return nothing
+        if isdiag(C)
+            c = real.(diag(C))
+            s = sqrt.(abs.(c))
+            M[columns, :] .*= s
+            M[:, columns] .*= transpose(s)
+            for (j, column) in enumerate(columns)
+                M[column, column] = real(gram[column, column]) * abs(c[j])
+            end
+            push!(signs, Matrix{eltype(C)}(Diagonal(sign.(c))))
+        else
+            λ, V = hermitianEigen(C)
+            S = V * Diagonal(sqrt.(abs.(λ))) * V'
+            M[columns, :] .= S * M[columns, :]
+            M[:, columns] .= M[:, columns] * S
+            push!(signs, V * Diagonal(sign.(λ)) * V')
+        end
+    end
+    return M, signs
 end
 
 # ‖C‖₂ = max_g ‖C_g‖₂ of factor groups (anything with a field C), on the
-# host: max |C_ii| for a diagonal core, exactly (an objective stored by its
-# eigendecomposition has an n × n one), and otherwise from the eigenvalues of
-# C_g alone; zero for no columns, and infinite for a core that is not finite
-# (which the direct methods then refuse, on every backend, where the
-# backends' eigensolvers fail each its own way). normBound(q) and the direct
-# methods' compression share it, so their ‖A‖ agree bit for bit.
+# host: max |C_ii| for a diagonal core, exactly, and otherwise from the
+# eigenvalues of C_g alone; zero for no columns, and infinite for a core that
+# is not finite. The split certificate's lift takes its core from it
+# (normBound's factored term is `_factoredScale`).
 function _coreNorm(groups, ::Type{RealT})::RealT where {RealT}
     normC = zero(RealT)
     for group in groups

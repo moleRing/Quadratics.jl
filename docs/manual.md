@@ -248,7 +248,7 @@ Quad.traceInner(q, q) ≈ tr(Quad.homogeneousMatrix(q)^2)   # true
 ### 2.5 The operator: `applyA`, `normBound`, `spectrumBounds`, `hasNormBound`
 
 `applyA(q, V)` and `applyA!(out, q, V)` are $\mathbf{A}\mathbf{V}$ for a vector or a matrix, column by column: the only access the iterative methods have to $\mathbf{A}$ (rule parts enter it through their own products, §7).
-`normBound(q)` bounds $\lVert\mathbf{A}\rVert_{2}$ by the parts: $\lVert\mathbf{D} + \boldsymbol{\Xi}\rVert$ from row sums plus $`\max_{g}\lVert\mathbf{C}_{g}\rVert`$ times $\lambda_{\max}$ of the Gram matrix of the stacked directions, plus the rule parts' bounds; the solvers scale their tolerances by it.
+`normBound(q)` bounds $\lVert\mathbf{A}\rVert_{2}$ by the parts: $\lVert\mathbf{D} + \boldsymbol{\Xi}\rVert$ from row sums plus $`\lVert\mathbf{U}\lvert\mathbf{C}\rvert\mathbf{U}^{\dagger}\rVert`$ for the stacked directions and the cores' absolute values (the norm of the factored part itself where the cores are definite), plus the rule parts' bounds; the solvers scale their tolerances by it.
 `spectrumBounds(q)` bounds the spectrum on each side, $\mathtt{lower}\cdot\mathbf{I}\preceq\mathbf{A}\preceq\mathtt{upper}\cdot\mathbf{I}$: Gershgorin's intervals for $\mathbf{D} + \boldsymbol{\Xi}$, the factored part's own extreme eigenvalues (from a small eigenproblem of the order of its columns, on the host) with zero between them, and the rule parts' bounds on both sides. For the change of an operator its lower end, negated, bounds the largest decrease, which is what a carried certificate needs (§3.3).
 
 ```julia
@@ -261,7 +261,7 @@ Quad.applyA!(out, q, [1.0 0.0; 0.0 1.0; 0.0 0.0])   # D's first two columns
 ```
 
 - **!** `normBound` is an upper bound from the structure, not the norm; for a rule that gives no norm bound it rests on a power-iteration estimate, a scale rather than a bound (§7.1). `hasNormBound(q)` says which: true without rule parts and where every rule gives its bounds, false where one is estimated; a certificate that needs a bound (the change a carried certificate allows for, §3.3) should rest on it only where it is true, which nothing checks.
-- **!** `normBound` multiplies the largest $`\lVert\mathbf{C}_{g}\rVert`$ by the norm of all the groups' directions together, so with factor groups of different scales it can exceed the norm by orders of magnitude ($10^{3}$ to $10^{5}$ times on the direction quadratics of a knapsack Lagrangian, developer notes §7); `spectrumBounds` does not, and is the bound to use for a difference of operators. Neither is a bound with a rule whose norm is an estimate.
+- **!** `normBound` adds each group's $`\lvert\mathbf{C}_{g}\rvert`$ on its directions, so where the cores' signs cancel, as in a difference of operators, it can exceed the norm by orders of magnitude; `spectrumBounds` does not, and is the bound to use for a difference of operators. Neither is a bound with a rule whose norm is an estimate.
 - **!** `out` must not share memory with `V` (an `ArgumentError` otherwise).
 
 ### 2.6 Combining: `weightedSum`, `scale`
