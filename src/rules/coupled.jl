@@ -77,9 +77,13 @@ function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
                              structure.ruleCouplings]))
     G = fill!(similar(_prototype(q), T, q.n, length(columnOf)), 0)
     for (position, (_, r, port, _)) in enumerate(structure.ruleCouplings)
-        (packageSide, _), a = _portEntries(q, position)
+        (packageSide, _), ξ, conjugated = _portEntries(q, position)
         column = findfirst(==((r, port)), columnOf)
-        view(G, packageSide, column) .+= a
+        if conjugated
+            view(G, packageSide, column) .+= conj.(ξ)
+        else
+            view(G, packageSide, column) .+= ξ
+        end
     end
     diagonals = q.D === nothing ? nothing :
                 [q.D.diag[range] for range in rows]

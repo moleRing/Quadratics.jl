@@ -376,8 +376,11 @@ end
 # components that touch each pixel (a device m × w index matrix, padded with
 # the sentinel n + 1), and `portPairs`, the pairs (j, l), j ≤ l, of ports that
 # one component touches at one pixel: the entries of ϑ that eliminations
-# update. `problem` is empty when the parts compose for the direct methods
-# (developer notes §11), and otherwise says why not.
+# update. `portGroups` holds the rules' couplings on ports j ≥ 2 grouped by
+# (rule, port), in that order: (rule, port, their positions in
+# `ruleCouplings`), which the products read. `problem` is empty when the
+# parts compose for the direct methods (developer notes §11), and otherwise
+# says why not.
 struct _RuleStructure{TI, TM}
     ruleOf::Vector{Int}
     packageCouplings::Vector{Int}
@@ -386,6 +389,7 @@ struct _RuleStructure{TI, TM}
     pixelOf::Vector{TI}
     touching::Vector{TM}
     portPairs::Vector{Vector{Tuple{Int, Int}}}
+    portGroups::Vector{Tuple{Int, Int, Vector{Int}}}
     problem::String
 end
 

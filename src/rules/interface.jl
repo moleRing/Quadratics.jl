@@ -278,16 +278,17 @@ function applyRule!(Y, rule::PortRule, ϑ, X)::AbstractVecOrMat
         "(define applyRule! for it)"))
     r = portCount(rule)
     T = promote_type(eltype(ϑ.blocks), eltype(X))
-    Z = Any[X]
-    for l in 2:r
-        push!(Z, _applied(applyPort!, similar(X, T), rule, l, X))
+    # The ports' values LₗX, l ≥ 2 (port 1's is X).
+    Z = [similar(X, T) for _ in 2:r]
+    for (l, Zₗ) in zip(2:r, Z)
+        applyPort!(Zₗ, rule, l, X)
     end
-    _portCombination!(Y, ϑ, Z, 1)
+    _portCombination!(Y, ϑ, X, Z, 1)
     if r > 1
         W = similar(Y, T)
         product = similar(Y, T)
         for j in 2:r
-            _portCombination!(W, ϑ, Z, j)
+            _portCombination!(W, ϑ, X, Z, j)
             applyPortAdjoint!(product, rule, j, W)
             Y .+= product
         end
@@ -634,12 +635,13 @@ _collectArrays!(arrays::Vector{AbstractArray},
     _collectArrays!(arrays, parameterArrays(term.ϑ))
 
 # Wⱼ = Σₗ ϑⱼₗ ∘ Zₗ, the pointwise combination of the ports' values that port
-# j receives, into W.
-function _portCombination!(W::AbstractVecOrMat, ϑ::PortParameter, Z,
+# j receives, into W: X on port 1 and Z[l − 1] = LₗX on port l ≥ 2.
+function _portCombination!(W::AbstractVecOrMat, ϑ::PortParameter,
+                           X::AbstractVecOrMat, Z::AbstractVector,
                            j::Integer)::AbstractVecOrMat
-    W .= view(ϑ.blocks, :, j, 1) .* Z[1]
-    for l in 2:length(Z)
-        W .+= view(ϑ.blocks, :, j, l) .* Z[l]
+    W .= view(ϑ.blocks, :, j, 1) .* X
+    for l in 2:length(Z) + 1
+        W .+= view(ϑ.blocks, :, j, l) .* Z[l - 1]
     end
     return W
 end
