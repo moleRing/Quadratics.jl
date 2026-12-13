@@ -85,11 +85,6 @@ a change keeps the certificates. Related lists: `review.md` (the review of
     confirmation would have bought nothing there; clustered and graded rule
     spectra (a Green function's) are the place to look before paying for it
     (about one more pair's convergence per call).
-11. **A block of deflated package vectors.** A cluster at the bottom of the
-    package (equal blocks, a symmetry) still hands over to Lanczos, at about
-    ten times the products (9775 against 896 per 120 instances in the
-    audit). Deflating q₁, …, q_r borders the projected problem by r columns
-    instead of one; the package's `DirectEigen` gives the cluster.
 12. **The Newton steps of the root.** Each step refactors the package at a
     new σ and solves k right-hand sides. Count the steps per outer iteration
     on the photonic toy first; if they are many, a secant between the
