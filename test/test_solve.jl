@@ -677,6 +677,32 @@ end
     end
 end
 
+@testset "conjugate gradients at 30 bits in $T: one answer on both CPU \
+          backends" for T in (EXTENDED ? (Float32, ComplexF32) : (Float32,))
+    # The stiff column's coarse matrix, about |Λ|‖s‖⁴, overflows Float32
+    # when formed from the column as given: faer's eigenvalues of it were
+    # NaN, and the solve went on without deflating (a residual NaN), where
+    # LAPACK's refused it with an ArgumentError. Formed from the column
+    # scaled by a power of two it is finite, and both deflate it: Float32
+    # then resolves no curvature on the complement, at 30 bits as at 20
+    # (developer notes §7).
+    results = map((FaerBackend(), LapackBackend())) do backend
+        previous = setCPUBackend!(backend)
+        try
+            rng = Xoshiro(52)
+            q = stiffQuadratic(rng, T, 40, 30)
+            method = ConjugateGradient(T)
+            (solve(q; method), solve(q, rnd(rng, T, 40, 2); method))
+        finally
+            setCPUBackend!(previous)
+        end
+    end
+    for (x, fields) in results
+        @test x.status === :unresolvedCurvature && isfinite(x.residual)
+        @test fields.status === :unresolvedCurvature
+    end
+end
+
 # Near the wall: a diagonal on [1, 2] and a factored part of rank r with a
 # negative core, the diagonal shifted (in BigFloat) so that λ_min(A) = θ.
 # Returns q and the exact eigendecomposition of A, ascending.

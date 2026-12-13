@@ -498,19 +498,26 @@ function _stiffColumns(method::ConjugateGradient, q::Quadratic{T},
     p == 0 && return nothing
     pointwiseNorm = _pointwiseNorm(q)
     dScale = pointwiseNorm > 0 ? pointwiseNorm : RealT(normA)
-    weights = zeros(RealT, p)
+    weights, norms = zeros(RealT, p), zeros(RealT, p)
     offsets = zeros(eltype(compressed.prototype), p)
     for group in compressed.groups
+        norms[group.columns] .= _columnNorms(group.U)
         weights[group.columns] .= abs.(compressed.Λhost[group.columns]) .*
-                                  _columnNorms(group.U) .^ 2
+                                  norms[group.columns] .^ 2
         offsets[group.columns] .= Array(group.β)
     end
     stiff = findall(>=(RealT(method.stiffness) * dScale), weights)
     isempty(stiff) && return nothing
     k = length(stiff)
+    # Z is the stiff columns times one power of two s, which brings the
+    # longest to a norm in [1/2, 1): exactly, so that E and ZᴴZ are those of
+    # the columns as given times s², and every solve with them the same
+    # bits, where E ≈ |Λ|‖u‖⁴ may overflow (subset-sum weights of 30 bits in
+    # Float32; developer notes §7). Z's offsets βZ scale with it.
+    s = inv(_powerOfTwo(maximum(norms[stiff])) * 2)
     selection = zeros(eltype(compressed.prototype), p, k)
     for (j, i) in enumerate(stiff)
-        selection[i, j] = 1
+        selection[i, j] = s
     end
     TZ = promote_type(T, eltype(compressed.prototype))
     Z = _factorTimes!(similar(compressed.prototype, TZ, q.n, k), compressed,
@@ -522,8 +529,10 @@ function _stiffColumns(method::ConjugateGradient, q::Quadratic{T},
     gramZ = (gramZ + gramZ') / 2
     # Coarse systems that do not resolve their own smallest values would do
     # harm (stiff columns that are nearly dependent in A's inner product):
-    # then nothing is deflated.
+    # then nothing is deflated, nor where one is not finite (an overflow on
+    # the way), whose eigenvalues each backend would give its own way.
     for M in (E, gramZ)
+        all(isfinite, M) || return nothing
         values = abs.(hermitianEigen(M)[1])
         minimum(values) > method.coreTolerance * maximum(values) ||
             return nothing
@@ -531,8 +540,8 @@ function _stiffColumns(method::ConjugateGradient, q::Quadratic{T},
     rest = setdiff(1:p, stiff)
     scale = pointwiseNorm + sum(weights[rest]; init = zero(RealT)) +
             eps(RealT) * sum(weights[stiff])
-    return (; Z, AZ, E, gramZ, βZ = offsets[stiff], scale, compressed, stiff,
-            offsets)
+    return (; Z, AZ, E, gramZ, βZ = s .* offsets[stiff], scale, compressed,
+            stiff, offsets)
 end
 
 # The stationarity error of solve(q) at x_p, where the stiff columns'

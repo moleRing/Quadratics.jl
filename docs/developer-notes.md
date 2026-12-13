@@ -807,6 +807,9 @@ Full precision needs the stiff part applied to the complement algebraically, whi
 The Hessian's quadrature (§10) keeps its own iteration, undeflated: its Gauss–Radau bounds rest on the plain recursion.
 Rule parts are not deflated yet.
 
+**$\mathbf{Z}$ is the stiff columns times one power of two** (2026-12-12; `_stiffColumns`), which brings the longest to a norm in $[1/2, 1)$, with $\boldsymbol{\beta}_{Z}$ scaled alike: exactly, so $\mathbf{E}$ and $\mathbf{Z}^{\dagger}\mathbf{Z}$ are those of the columns as given times that power's square and every solve with them gives the same bits, while $\mathbf{E}\approx\lvert\Lambda\rvert\lVert\mathbf{u}\rVert^{4}$ of the columns as given overflowed Float32 at subset-sum weights of 30 bits.
+There faer's eigenvalues of the infinite $\mathbf{E}$ were NaN and the solve went on without deflating, to `:unresolvedCurvature` with a residual NaN for `solve(q)`, where LAPACK refused the matrix with an `ArgumentError`; now both deflate and end alike, at `:unresolvedCurvature` as at 20 bits (Float32 resolves no curvature on the complement beside a column of that weight), and a coarse matrix that is not finite deflates nothing on either.
+
 **What is not finite is never a solution** (2026-12-07, found by the audit's stress runs; `_finiteRightHandSide`, `_nonFiniteSolve`).
 A column whose right-hand side holds a NaN or an infinity never entered the iteration (its norm compares false with everything, so it was never active) and came back as $\mathbf{x} = \mathbf{0}$ with the status `:converged`; and a solve that overflowed on its way kept `:converged` beside a residual that was not a number.
 A right-hand side that is not finite now returns `:singular` with $\mathbf{x}$ NaN and the residual `Inf`, without a product, as the direct solve reports a breakdown, and `:converged` beside a residual that is not finite becomes `:singular`.
