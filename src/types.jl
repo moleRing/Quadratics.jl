@@ -376,8 +376,11 @@ end
 # components that touch each pixel (a device m × w index matrix, padded with
 # the sentinel n + 1), and `portPairs`, the pairs (j, l), j ≤ l, of ports that
 # one component touches at one pixel: the entries of ϑ that eliminations
-# update. `problem` is empty when the parts compose for the direct methods
-# (developer notes §11), and otherwise says why not.
+# update. `portGroups` holds the rules' couplings on ports j ≥ 2 grouped by
+# (rule, port), in that order: (rule, port, their positions in
+# `ruleCouplings`), which the products read. `problem` is empty when the
+# parts compose for the direct methods (developer notes §11), and otherwise
+# says why not.
 struct _RuleStructure{TI, TM}
     ruleOf::Vector{Int}
     packageCouplings::Vector{Int}
@@ -386,7 +389,21 @@ struct _RuleStructure{TI, TM}
     pixelOf::Vector{TI}
     touching::Vector{TM}
     portPairs::Vector{Vector{Tuple{Int, Int}}}
+    portGroups::Vector{Tuple{Int, Int, Vector{Int}}}
     problem::String
+end
+
+# Internal: a rule's norms that no parameter changes (developer notes §11,
+# "Norms and preconditioners formed once"): ‖R₀‖ of an operator rule and
+# ‖Lⱼ‖ of its ports j ≥ 2 (at j − 1), each the rule's bound or the package's
+# estimate from products, `nothing` where not formed. An estimate depends on
+# the rule and on the element type and device of its vectors, never on the
+# parameter's values, so one formed beside one parameter serves every other
+# of the same rule, bit for bit (src/rules/interface.jl). A call's shifted
+# systems keep one per rule term (`_RuleBase`), a Lagrangian one per rule.
+struct _RuleNorms
+    operator::Union{Nothing, Real}
+    ports::Vector{Union{Nothing, Real}}
 end
 
 """
@@ -1476,9 +1493,11 @@ end
 # on the device; the couplings to the rules as vectors over the flat x, one
 # column per (rule, port) that receives couplings, gⱼ = Σᵢ Ξ[(j, i), :]ᴴ
 # (columns of `couplingColumns`, their (rule, port) in `columnOf`); the
-# rule blocks' rows of D (nothing without D); and the package side's
+# rule blocks' rows of D (nothing without D); the package side's
 # factorization and compression when they hold at every shift (no couplings
-# among package blocks, or pairs only: (factor or nothing, compressed)).
+# among package blocks, or pairs only: (factor or nothing, compressed)); and
+# each rule term's norms that no parameter changes (`_RuleNorms`), for its
+# norm at every shift's reduced parameter.
 struct _RuleBase{TM, TG, TD, TF}
     rows::Vector{UnitRange{Int}}
     mask::TM
@@ -1486,6 +1505,7 @@ struct _RuleBase{TM, TG, TD, TF}
     columnOf::Vector{Tuple{Int, Int}}
     diagonals::TD
     fixedPackage::TF
+    norms::Vector{_RuleNorms}
 end
 
 # Internal: one rule block in a coupled bordered system at a shift: the rule
@@ -1537,7 +1557,9 @@ end
 # (src/rules/iterative.jl): it solves (`ldiv!`) but does not count. It keeps
 # the most iterations a solve took and whether every solve met the tolerance,
 # and for the cost measures the iterations summed over its solves and the
-# products with R(ϑ) they took (one per column per iteration).
+# products with R(ϑ) they took (one per column per iteration). Its solves
+# keep their buffers, and a port rule's products their temporaries, in
+# `workspace` (one solve at a time).
 struct _KrylovRuleSolve{R, P, M, RealT}
     rule::R
     ϑ::P
@@ -1549,6 +1571,7 @@ struct _KrylovRuleSolve{R, P, M, RealT}
     converged::Base.RefValue{Bool}
     iterationSum::Base.RefValue{Int}
     products::Base.RefValue{Int}
+    workspace::Workspace
 end
 
 # What every right-hand side of a direct solve shares, at σ = 0
@@ -2008,6 +2031,9 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const compressed::Vector{Union{Nothing, Quadratic}}
     const folded::Vector{Bool}           # ν_{f,j} active: Q_{f,j} folded into
     const into::Vector{Vector{Int}}      # where each family's blocks go
+    # Each rule's norms that no parameter changes, by the rule object
+    # (`_RuleNorms`; src/qcqp/evalSlots.jl, `_lagrangianRuleNorms`).
+    const ruleNorms::IdDict{RulePart, _RuleNorms}
     const evalSlots::Vector{S}
     current::Int
     const workspaces::Vector{Workspace}

@@ -130,8 +130,14 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
     blockSize = method.blockSize
     if method.startMethod !== nothing &&
        !(method.startMethod isa TwoPathDavidson && q.rules === nothing)
-        start = _definiteCheck(method.startMethod, q, warmStart, rng,
-                               _subWorkspace(workspace, :shiftInvertStart))
+        startWorkspace = _subWorkspace(workspace, :shiftInvertStart)
+        startSystems = _startSystems(systems, method.startMethod,
+                                     startWorkspace)
+        start = startSystems === nothing ?
+                _definiteCheck(method.startMethod, q, warmStart, rng,
+                               startWorkspace) :
+                _definiteCheck(method.startMethod, q, warmStart, rng,
+                               startWorkspace, startSystems)
         cost.startIterations, cost.startProducts = start.iterations,
                                                    start.products
         cost.products += start.products
@@ -298,6 +304,21 @@ _details(cost::_ShiftInvertCost)::NamedTuple =
      startIterations = cost.startIterations,
      startProducts = cost.startProducts)
 
+# The shifted systems of the start method, shared with the iteration's own
+# (`_ShiftedSystems(systems, method, workspace)`: the pairs, the scales, the
+# rule blocks' base with the rules' kept norms, and the factorization at
+# zero and the compression where they hold at every shift), for a two-path
+# start that factors and compresses as the iteration does (the default
+# start does); nothing for another, which builds its own. Its results are
+# those of its own systems, bit for bit.
+function _startSystems(systems::_ShiftedSystems, start,
+                       workspace::Workspace)::Union{Nothing, _ShiftedSystems}
+    start isa TwoPathDavidson || return nothing
+    (_sharesCompression(systems, start) &&
+     systems.method.pointwise == start.pointwise) || return nothing
+    return _ShiftedSystems(systems, start, workspace)
+end
+
 # The start: the warm start, each rule's witnesses on its block's rows, and
 # random vectors, to the block size, orthonormal (a larger warm start is
 # kept whole, up to n).
@@ -315,6 +336,9 @@ function _shiftInvertStart(q::Quadratic{T}, blockSize, warmStart,
         _rowView(embedded, blockRange(q.layout, term.block)) .= W
         X = hcat(X, _orthonormalize(_projectOut(embedded, X)))
     end
+    # Five attempts, a guard: one filled every block measured in Float64 and
+    # ComplexF64; in Float32 a fill of the whole space of 200 took a second
+    # in 885 of 1000 starts and a third in one (developer notes §11).
     for attempt in 1:5
         size(X, 2) >= target && break
         X = hcat(X, _orthonormalize(_projectOut(
@@ -476,10 +500,11 @@ end
 
 # The border's solves at a shift (`_coupledSystem`): MINRES preconditioned
 # with the rule's preconditioner at (ϑ_eff, σ), to the border's tolerance.
-_krylovRuleSolve(rule::RulePart, ϑ, σ::Real,
-                 method::ShiftInvertDavidson)::_KrylovRuleSolve =
+_krylovRuleSolve(rule::RulePart, ϑ, σ::Real, method::ShiftInvertDavidson,
+                 workspace::Workspace)::_KrylovRuleSolve =
     _krylovRuleSolve(rule, ϑ, σ, rulePreconditioner(rule, ϑ, σ),
-                     method.borderTolerance, method.borderIterations)
+                     method.borderTolerance, method.borderIterations,
+                     workspace)
 
 # The coupled system with each rule block that MINRES solves taking the
 # expansions' iterations and tolerance instead of the border's, with the
@@ -491,7 +516,7 @@ function _innerSystem(system::_CoupledSystem,
         F isa _KrylovRuleSolve || return block
         inner = _krylovRuleSolve(F.rule, F.ϑ, F.σ, F.preconditioner,
                                  method.innerTolerance,
-                                 method.innerIterations)
+                                 method.innerIterations, F.workspace)
         return _RuleBlockSystem(block.index, block.rows, block.rule, block.ϑ,
                                 inner, block.W, block.Z, block.columns,
                                 block.ports, block.touching, block.pixelOf)
@@ -551,6 +576,9 @@ end
 function _appendDirections(q::Quadratic, V::AbstractMatrix, AV::AbstractMatrix,
                            t::AbstractMatrix,
                            cost::_ShiftInvertCost)::Tuple
+    # Its further passes: none at the default tolerances; in Float32
+    # below its resolution one on 54 to 70% of the expansions, never two
+    # (developer notes §11).
     new = _orthonormalAgainst(V, t)
     size(new, 2) == 0 && return V, AV
     cost.products += size(new, 2)

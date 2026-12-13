@@ -201,12 +201,19 @@ function _ruleStructure(layout::BlockLayout, couplings, rules,
              (layout.offsets[x.l] .+ x.cols, x.rows);
          (_indexSet(like, packageSide), _indexSet(like, pixels)))
         for (c, _, _, block) in ruleCouplings]
+    # The couplings on ports j ≥ 2 by (rule, port), in order.
+    grouped = Dict{Tuple{Int, Int}, Vector{Int}}()
+    for (position, (_, r, port, _)) in enumerate(ruleCouplings)
+        port >= 2 && push!(get!(grouped, (r, port), Int[]), position)
+    end
+    portGroups = [(r, port, positions) for ((r, port), positions) in
+                  sort!(collect(grouped); by = first)]
     problem = isempty(problems) ? "" :
               join(unique(problems)[1:min(end, 3)], "; ") *
               (length(unique(problems)) > 3 ? "; …" : "")
     return _RuleStructure{TI, TM}(ruleOf, packageCouplings, ruleCouplings,
                                   indices, pixelOf, touching, portPairs,
-                                  problem)
+                                  portGroups, problem)
 end
 
 # The pointwise structure of the package side: the couplings between package

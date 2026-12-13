@@ -64,20 +64,9 @@ cores are copied, never rounded, and equal fixed columns are merged by the
 plan. The stage becomes `:assembled`; the label stays, since the multipliers
 do.
 """
-function assemble!(L::Lagrangian{T, RealT},
-                   evalSlot::Integer)::Lagrangian where {T, RealT}
+function assemble!(L::Lagrangian, evalSlot::Integer)::Lagrangian
     s = _evalSlot(L, evalSlot)
-    F = length(L.families)
-    m = s.multipliers
-    α = ones(RealT, 1 + F)
-    for (f, family) in enumerate(L.families)
-        if _isScalar(family)
-            α[1 + f] = m[L.offsets[f]+1]
-        else
-            _familyTerm!(s.copies[f], L, f, m)
-        end
-    end
-    weightedSum!(s.quadratic, α, s.plan)
+    _assembleInto!(s.quadratic, s.plan, s.copies, L, s.multipliers, true)
     s.stage = :assembled
     s.setup = nothing                # kept only while the slot is solved
     return L
@@ -200,7 +189,8 @@ end
 
 """
     definiteCheck!(L, evalSlot; workspace = 1, method = L.eigenMethod,
-                   warmStart = :auto, startPerturbation = 0.05)
+                   warmStart = :auto, startPerturbation = 0.05,
+                   rng = Xoshiro(0))
 
 The definite check of the evaluation slot's assembled quadratic, the only
 operation that sets the labels `:verified` and `:singular`. Returns the
@@ -218,13 +208,15 @@ the bottom of the spectrum moves little from one point to the next. Where
 the method's starting block is that one vector (`blockSize = 1`, or a
 `ShiftInvertDavidson` started by such a method) the start gains
 `startPerturbation` times its norm along a random unit vector, so that it has
-a component along every eigenvector, the new bottom one included. A slot
-that has found no wall direction yet gives no start, and Lanczos starts from
-[x Ŷ] when the evaluation slot is solved, and the split certificate from
-[x Ŷ] and the slot's last wall direction. `warmStart = nothing` starts every
-method from its own start; a vector or a block of vectors with n rows on the
-quadratic's device (one elsewhere is copied there, with a warning) starts it
-there, as in [`definiteCheck`](@ref).
+a component along every eigenvector, the new bottom one included; `rng`
+draws that direction and the random vectors that fill a method's start, as
+in [`definiteCheck`](@ref). A slot that has found no wall direction yet
+gives no start, and Lanczos starts from [x Ŷ] when the evaluation slot is
+solved, and the split certificate from [x Ŷ] and the slot's last wall
+direction. `warmStart = nothing` starts every method from its own start; a
+vector or a block of vectors with n rows on the quadratic's device (one
+elsewhere is copied there, with a warning) starts it there, as in
+[`definiteCheck`](@ref).
 
 The label follows from the result:
 
@@ -260,11 +252,11 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                         workspace::Integer = 1,
                         method::EigenMethod = L.eigenMethod,
                         warmStart = :auto,
-                        startPerturbation::Real = 0.05)::EigenResult
+                        startPerturbation::Real = 0.05,
+                        rng::AbstractRNG = Xoshiro(0))::EigenResult
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :assembled, "definiteCheck!")
-    rng = Xoshiro(0)
     # The caller's start is checked and read before the eigenvector is
     # written into the wall direction, which it may be.
     warmStart === :auto && (warmStart = _automaticStart(
@@ -1078,8 +1070,9 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     for f in (finite ? (1:F) : (1:0))
         x, Yf = _familyRows(L, f, s.x, Y, workspace)
         fieldNorms = K == 0 ? RealT[] : RealT.(_columnNorms(Yf))
-        bound(q) = _pairErrorBound(q, RealT(norm(x)), displacement,
-                                   fieldNorms, fieldDisplacements)
+        bound(q) = _pairErrorBound(q, _keptNormBound(L, q), RealT(norm(x)),
+                                   displacement, fieldNorms,
+                                   fieldDisplacements)
         for j in L.offsets[f]+1:L.offsets[f]+L.instances[f]
             L.written[j] && (gradientError = max(
                 gradientError, bound(L.representatives[j])))
@@ -1196,12 +1189,12 @@ _extendedType(::Type{<:AbstractFloat})::Type = BigFloat
 # ‖ỹₖ‖ and the displacements δ ≥ ‖x⊛ − x̃‖ and δₖ ≥ ‖yₖ − ỹₖ‖:
 # 2(‖b_q‖ + ‖A_q‖‖x̃‖)δ + ‖A_q‖δ² + Σₖ (2‖A_q‖‖ỹₖ‖δₖ + ‖A_q‖δₖ²), with ‖b_q‖
 # the linear term's norm, bounded part by part (`_linearTermBound`, which
-# forms no vector), and ‖A_q‖ the norm bound. A zero factor keeps its term
+# forms no vector), and ‖A_q‖ the norm bound `normA` (normBound(q), from the
+# Lagrangian's kept norms, `_keptNormBound`). A zero factor keeps its term
 # zero.
-function _pairErrorBound(q::Quadratic, xNorm::Real, δ::Real,
+function _pairErrorBound(q::Quadratic, normA::Real, xNorm::Real, δ::Real,
                          fieldNorms::AbstractVector,
                          fieldDisplacements::AbstractVector)::Real
-    normA = normBound(q)
     times(a, b) = iszero(a) || iszero(b) ? zero(a * b) : a * b
     linear = _linearTermBound(q) + normA * xNorm
     bound = 2 * times(linear, δ) + times(normA, δ^2)
@@ -1220,20 +1213,71 @@ end
 function _dualScale(L::Lagrangian{T, RealT}, s::_EvalSlot,
                     workspace::Workspace)::RealT where {T, RealT}
     F, M = length(L.families), length(L.representatives)
-    scale = _evaluationScale(L.objective, s.x)
+    partScale(q, x) = _evaluationScale(q, x, _keptRulesBound(L, q))
+    scale = partScale(L.objective, s.x)
     for f in 1:F
         x = _familyRows(L, f, s.x, workspace, :familyX)
         for j in L.offsets[f]+1:L.offsets[f]+L.instances[f]
             L.written[j] || continue
-            scale += abs(s.multipliers[j]) *
-                     _evaluationScale(L.representatives[j], x)
+            scale += abs(s.multipliers[j]) * partScale(L.representatives[j], x)
         end
         for k in L.storeOffsets[f]+1:L.storeOffsets[f]+L.stores[f]
             L.folded[k] && (scale += abs(s.multipliers[M + k]) *
-                                     _evaluationScale(L.compressed[k], x))
+                                     partScale(L.compressed[k], x))
         end
     end
     return RealT(scale)
+end
+
+# The norms that no parameter changes of every rule of the Lagrangian, by
+# the rule object (`_RuleNorms`), formed once at its construction from its
+# objective and its families' first representatives: the rules that every
+# instance, compressed constraint and evaluation slot holds (copies and sums
+# share their rules), and no update changes a rule, only its parameters.
+# Every weight's ‖R₀‖ (the multipliers move the weights), and every port's
+# norm that a bound or a coupling reads.
+function _lagrangianRuleNorms(objective::Quadratic,
+                              firsts::Vector{Quadratic}
+                              )::IdDict{RulePart, _RuleNorms}
+    # Each rule beside its first term, with the ports that carry couplings
+    # in any of the quadratics.
+    terms = IdDict{RulePart, Tuple{Any, AbstractVector, Vector{Int}}}()
+    for q in Iterators.flatten(((objective,), firsts))
+        q.rules === nothing && continue
+        ports = _couplingPorts(q)
+        for (r, term) in enumerate(q.rules)
+            ϑ, like, coupled = get(terms, term.rule,
+                                   (term.ϑ, _typedPrototype(q), Int[]))
+            terms[term.rule] = (ϑ, like, union(coupled, ports[r]))
+        end
+    end
+    kept = IdDict{RulePart, _RuleNorms}()
+    for (rule, (ϑ, like, ports)) in terms
+        kept[rule] = _RuleNorms(rule, ϑ, like, ports; everyWeight = true)
+    end
+    return kept
+end
+
+# Each rule term's kept norms (`L.ruleNorms`), in term order: none for a rule
+# the Lagrangian did not keep, whose norms are then formed as without them.
+function _keptNorms(L::Lagrangian, q::Quadratic)::Vector{_RuleNorms}
+    q.rules === nothing && return _RuleNorms[]
+    return [get(() -> _RuleNorms(nothing, Union{Nothing, Real}[
+                          nothing for _ in 2:portCount(term.rule)]),
+                L.ruleNorms, term.rule) for term in q.rules]
+end
+
+# normBound(q) of a quadratic of the Lagrangian (its objective, an instance,
+# a compressed constraint or an evaluation slot's sum), its rules' norms read
+# from the Lagrangian's kept ones: the same value bit for bit.
+_keptNormBound(L::Lagrangian, q::Quadratic)::Real =
+    _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q))
+
+# The rule parts' bound of `_evaluationScale` likewise (nothing without
+# rule parts, where it reads none).
+function _keptRulesBound(L::Lagrangian, q::Quadratic)::Union{Nothing, Real}
+    q.rules === nothing && return nothing
+    return _rulesNormBound(q; norms = _keptNorms(L, q))
 end
 
 function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot,
@@ -1291,15 +1335,15 @@ function _slotSetup(s::_EvalSlot, method::DirectSolve,
                     workspace::Workspace)::_DirectSetup
     kept = s.setup
     kept !== nothing && _sameSetup(kept.systems.method, method) && return kept
-    return _directSetup(DirectSolve(method.smallDiagonal, method.coreTolerance,
-                                    method.singularTolerance,
-                                    method.refinementSteps, method.pointwise,
-                                    false, method.ruleTolerance,
-                                    method.ruleIterations,
-                                    method.ruleRefinementSteps),
-                        s.quadratic, workspace,
+    return _directSetup(_withoutStatusCounts(method), s.quadratic, workspace,
                         blockPlan(s.quadratic; path = :whole))
 end
+
+# The method with `statusCounts = false` and every other option as it is
+# (field by field, so that an option added to DirectSolve is kept too).
+_withoutStatusCounts(method::DirectSolve)::DirectSolve =
+    DirectSolve((name === :statusCounts ? false : getfield(method, name)
+                 for name in fieldnames(DirectSolve))...)
 
 _sameSetup(a::DirectSolve, b::DirectSolve)::Bool =
     a.smallDiagonal == b.smallDiagonal &&
@@ -1499,15 +1543,30 @@ end
 # broadcast runs in another), and those of inactive multipliers are not read.
 function _termSum!(scratch::_WorkspaceScratch, L::Lagrangian{T, RealT},
                    w::AbstractVector{<:Real})::Quadratic where {T, RealT}
-    weights = convert(Vector{RealT}, w)
+    return _assembleInto!(scratch.quadratic, scratch.plan, scratch.copies, L,
+                          convert(Vector{RealT}, w), false)
+end
+
+# Σⱼ wⱼqⱼ assembled into `quadratic` by its sum plan, as assemble! does at an
+# evaluation slot's multipliers and _termSum! at a direction's weights: each
+# family's term by its combine rule into its copy of the structure (weight
+# one in the sum), each scalar constraint by its weight in the sum, and the
+# objective, the plan's first term, with weight one when `objective` (an
+# evaluation slot's) and zero otherwise (a workspace's structure, whose first
+# term is an empty quadratic). The weights `w` are laid out as the
+# multipliers, in the Lagrangian's precision. Returns `quadratic`.
+function _assembleInto!(quadratic::Quadratic, plan::SumPlan, copies::Vector,
+                        L::Lagrangian{T, RealT}, w::AbstractVector{RealT},
+                        objective::Bool)::Quadratic where {T, RealT}
     α = zeros(RealT, 1 + length(L.families))
+    α[1] = objective ? one(RealT) : zero(RealT)
     for (f, family) in enumerate(L.families)
         if _isScalar(family)
-            α[1 + f] = weights[L.offsets[f]+1]
+            α[1 + f] = w[L.offsets[f]+1]
         else
-            _familyTerm!(scratch.copies[f], L, f, weights)
+            _familyTerm!(copies[f], L, f, w)
             α[1 + f] = 1
         end
     end
-    return weightedSum!(scratch.quadratic, α, scratch.plan)
+    return weightedSum!(quadratic, α, plan)
 end

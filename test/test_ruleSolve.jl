@@ -970,3 +970,30 @@ end
           :violated
     @test occursin("details", sprint(show, counted))
 end
+
+@testset "a complex operator rule known by products: $(B.name), $T" for
+        B in BACKENDS, T in unique(complex.(machineTypes(B)))
+    # Its norm is estimated on vectors of the quadratic's element type. On
+    # those of its real diagonal parameter (until 2026-12-12) a complex R₀
+    # threw, an InexactError on the host and a kernel's on a device, in
+    # every operation that reads the norm: the solves, the bounds and the
+    # kit's checks.
+    rng = Xoshiro(613)
+    m, n = 12, 15
+    R₀ = randomHermitian(rng, T, m)
+    d = 3 .+ rand(rng, m)
+    rule = ProductsOnlyRule(B.to(R₀))
+    ϑ = DiagonalParameter(1.5, B.to(d))
+    b = rnd(rng, T, n)
+    q = Quadratic(n; D = B.to(ones(n)), b = B.to(b), blockSizes = [m, 3],
+                  rules = RuleTerm(1, rule, ϑ))
+    A = Matrix{T}(I, n, n)
+    A[1:m, 1:m] .+= 1.5 .* R₀ .+ Diagonal(d)
+    # The estimate of ‖R₀‖ is a scale: thirty power steps and a factor 1.1.
+    @test 0.5 * opnorm(A) <= normBound(q) <= 2 * (1 + 1.5 * opnorm(R₀) +
+                                                 maximum(d))
+    r = solve(q)
+    @test r.status === :converged
+    @test Array(r.x) ≈ A \ b rtol = 1e-8
+    @test Quadratics.checkRule(rule, ϑ; T).passed
+end

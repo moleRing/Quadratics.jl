@@ -2,7 +2,7 @@
 
 The first steps of the plan "Rule blocks coupled to the package's parts" (discussions of 2026-11-24 and 2026-11-25) are built and documented in the developer notes, §11: the interface with its traits, rule terms in quadratics, ports on pointwise couplings, the closure check, the elimination solve with the generalized bordered system and its Haynsworth count, MINRES in place of a missing factorization, the two-path Davidson method, the reference rules, the conformance kit, and the Lagrangian with rule families.
 This file keeps the rest of the plan, and what building the first steps turned up, until each item is built; its decisions then move into §11 and the item leaves this file.
-The review of 2026-11-28 found more on the rules, kept with its other findings in `docs/plans/review.md`: rule products allocate, and the rule's norm, estimated once per solver call since 2026-12-07 (developer notes §11, "Norms and preconditioners formed once"), is still estimated three times per call by `ShiftInvertDavidson` and again by a Lagrangian's `certificates` and recombination; a rule with a parameter of its own, and `TwoPathDavidson`'s restart in deflated mode, were fixed on 2026-11-29 (developer notes §11).
+The review of 2026-11-28 found more on the rules, kept with its other findings in `docs/plans/review.md`; what it found there is built: the rule products' allocations and the rule's norm, estimated once per call and kept by a Lagrangian (2026-12-12; developer notes §11, "Measurements" and "Norms and preconditioners formed once"), a rule with a parameter of its own, and `TwoPathDavidson`'s restart in deflated mode (2026-11-29, developer notes §11).
 
 ## Certificates without a factorization
 
@@ -43,7 +43,7 @@ Built 2026-11-28 from the group's plan of that day (`ShiftInvertDavidson`, devel
 - **Prune or keep** (the group's call of 2026-11-29: kept until it meets real problems, a candidate for pruning; `TwoPathDavidson` stays the products-only method). The test that decides is the factored regime on a real problem: two factorizations against `DirectEigen`'s 4 to 25 on the toy, where the two-path method certifies nothing, with the augmented system's sparse factorization of §12. If it does not hold there, the method goes, with its measurements kept in the notes as LOBPCG's are in §7.
 - **Across a dual loop.** The previous wall direction as the start, and the shift's factorization (or border) kept while the multipliers move by less than a fraction of the gap: §12's lazy refactorization, which the counts here guard; to measure with the dual policies.
 - **The start's tolerance** is relative to $\lVert\mathbf{A}\rVert$, loose for graded spectra (at $10^{-4}$ graded instances took up to 21 factorizations, at $10^{-6}$ every instance two); a tolerance relative to the bottom of the spectrum, or a start that stops once the lowest pair is resolved, would follow the spectrum rather than the norm.
-- **On a GPU**: MINRES makes seven transfers per iteration (the review), and the inner effort pays them; fused reductions of its column dots would cut them (`gpuCounts.jl`, developer notes §9).
+- **On a GPU**: MINRES makes four transfers per iteration (two uploads of its coefficients since 2026-12-12, where it made seven, and the two downloads of its column dots), and the inner effort pays them; a fused reduction of the two column dots would cut the downloads to one (`gpuCounts.jl`, developer notes §9 and §11).
 - **Clusters at the bottom of A** (not of the package): one direction per step, the cluster's members resolved by Rayleigh–Ritz; a block expansion if a cluster is slow.
 
 ## Experiments
@@ -53,6 +53,4 @@ Built 2026-11-28 from the group's plan of that day (`ShiftInvertDavidson`, devel
 
 ## GPU and allocation follow-ups found while building
 
-- Rule products allocate their temporaries per call (the `similar(X)` handed to `_applied`, and the port values and combinations of `applyRule!` for a `PortRule`); move them into the workspaces as the package's own products do (§9), measured by the harness's allocation counts.
-- `_portCouplingGroups` builds a `Dict` in every product with port couplings; build it once with the rule structure.
 - `checkRule`'s coupled checks and the reference rules' factorizations run on the host by design (dense, for tests); a rule for production factors on its own device or not at all.

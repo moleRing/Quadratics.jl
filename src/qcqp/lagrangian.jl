@@ -174,10 +174,11 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                                  copy(start), wallCapacity, like)
                     for _ in 1:evalSlots]
     Ŵ = _zerosLike(like, T, objective.n, wallCapacity)
+    ruleNorms = _lagrangianRuleNorms(q₀, firsts)
     L = Lagrangian{T, RealT, typeof(q₀), eltype(evalSlotList), typeof(Ŵ),
                    typeof(solveMethod), typeof(eigenMethod)}(
         q₀, families, counts, offsets, representatives, written, storeCounts,
-        storeOffsets, compressed, falses(length(compressed)), into,
+        storeOffsets, compressed, falses(length(compressed)), into, ruleNorms,
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces], Ŵ,

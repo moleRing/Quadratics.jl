@@ -454,3 +454,23 @@ end
         end
     end
 end
+
+@testset "rule Lagrangian: the definite check's random start takes an rng \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # definiteCheck!(L, k; rng) draws the start's random vectors from rng, as
+    # definiteCheck does (Xoshiro(0) by default, the same results as before
+    # the keyword); another rng finds the same λ_min to the tolerance.
+    L, = localLagrangians(722, T, B.to; forms = (true,))
+    assemble!(L, 1)
+    method = TwoPathDavidson(T; tolerance = 1e-10)
+    first = definiteCheck!(L, 1; method, warmStart = nothing)
+    again = definiteCheck!(L, 1; method, warmStart = nothing,
+                           rng = Xoshiro(0))
+    @test again.λ == first.λ && again.products == first.products
+    other = definiteCheck!(L, 1; method, warmStart = nothing,
+                           rng = Xoshiro(7))
+    λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+        adapt(Array, quadratic(L, 1))))))
+    @test other.status === :converged
+    @test abs(other.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
+end

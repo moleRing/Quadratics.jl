@@ -170,3 +170,27 @@ EXTENDED && @testset "conformance kit: broken rules fail their checks" begin
     @test occursin("RuleReport: passed", sprint(show, report))
     @test occursin("FAIL", sprint(show, checkRule(SquaredWeightRule(R₀), ϑ)))
 end
+
+@testset "conformance kit: the MINRES route keeps the rule's optional \
+          methods" begin
+    # The kit withholds a rule's factorization by a wrapper, which must
+    # forward everything else: the witnesses that start the Davidson
+    # methods, the ports' diagonals and column norms, and whether the norm
+    # is a bound (an estimate stays one through the wrapper's own
+    # ruleNormBound).
+    rng = Xoshiro(602)
+    m = 7
+    withheld(rule) = Quadratics._WithoutFactorization(rule)
+    circulant = CirculantRule(m, true)
+    ϑ = DiagonalParameter(-0.5, zeros(m))
+    @test Quadratics.ruleWitnesses(withheld(circulant), ϑ, 1) ==
+          Quadratics.ruleWitnesses(circulant, ϑ, 1)
+    port = DiagonalKnowingPortRule(randn(rng, m, m))
+    @test Quadratics.portDiagonal(withheld(port), 2) == diag(port.L)
+    @test Quadratics.portColumnNorms(withheld(port), 2) ==
+          Quadratics.portColumnNorms(port, 2)
+    R₀ = randomHermitian(rng, Float64, m)
+    estimated, bounded = ProductsOnlyRule(R₀), DenseRule(R₀)
+    @test !Quadratics._ruleBounded(withheld(estimated), ϑ)
+    @test Quadratics._ruleBounded(withheld(bounded), ϑ)
+end

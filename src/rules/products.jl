@@ -33,31 +33,46 @@ function _ruleEnergy(q::Quadratic, F::AbstractVecOrMat)::Real
                      term.rule, term.ϑ, Fb)
         energy += real(_sumOf(_innerTerm, Fb, Y))
     end
-    for (port, (r, j, couplings)) in _portCouplingGroups(q)
+    for (r, j, couplings) in _portCouplingGroups(q)
         Z = _portValues(q, r, j, F)
         for c in couplings
-            (packageSide, pixels), a = _portEntries(q, c)
-            energy += 2 * real(_sumOf(_couplingTerm, _rowView(F, packageSide),
-                                      a, _rowView(Z, pixels)))
+            (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
+            Fp, Zp = _rowView(F, packageSide), _rowView(Z, pixels)
+            energy += 2 * real(conjugated ?
+                               _sumOf(_conjugateCouplingTerm, Fp, ξ, Zp) :
+                               _sumOf(_couplingTerm, Fp, ξ, Zp))
         end
     end
     return energy
 end
 
-# A bound on ‖R_q‖₂: each term's (`ruleNorms`, by default `_ruleNorms(q)`)
-# and each port coupling's, max|a|·‖Lⱼ‖ (its block [0 B; Bᴴ 0] has the norm
-# of B, a selection of rows of Lⱼ scaled by a). With a rule that gives no
-# bounds, an estimate (on the quadratic's device and in its element type for
-# a parameter of one's own).
-function _rulesNormBound(q::Quadratic{T},
-                         ruleNorms = _ruleNorms(q))::real(T) where {T}
+# conj(a) conj(ξ) b, the coupling term of an entry conj(ξ) (`_portEntries`).
+_conjugateCouplingTerm(a::Number, ξ::Number, b::Number)::Number =
+    _couplingTerm(a, conj(ξ), b)
+
+# A bound on ‖R_q‖₂: each term's (`ruleNorms`, `_ruleNorms(q, norms)` when
+# nothing) and each port coupling's, max|a|·‖Lⱼ‖ (its block [0 B; Bᴴ 0] has
+# the norm of B, a selection of rows of Lⱼ scaled by a), with ‖Lⱼ‖ from each
+# term's norms that no parameter changes, `norms` (`_RuleNorms`). With a rule
+# that gives no bounds, an estimate (on the quadratic's device and in its
+# element type); without `ruleNorms` and `norms` they are formed here, each
+# once (`_keptRuleNorms`: a port's norm serves its rule's bound and its
+# couplings').
+function _rulesNormBound(q::Quadratic{T}, ruleNorms = nothing;
+                         norms = nothing)::real(T) where {T}
     RealT = real(T)
     q.rules === nothing && return zero(RealT)
+    # (Not a default `ruleNorms = _ruleNorms(q, norms)`: norms come later.)
+    if ruleNorms === nothing
+        norms === nothing && (norms = _keptRuleNorms(q))
+        ruleNorms = _ruleNorms(q, norms)
+    end
     like = _typedPrototype(q)
     bound = sum(ruleNorms; init = zero(RealT))
-    for (_, (r, j, couplings)) in _portCouplingGroups(q)
+    for (r, j, couplings) in _portCouplingGroups(q)
         term = q.rules[r]
-        normL = RealT(_portNorm(term.rule, term.ϑ, j, like))
+        normL = RealT(_portNorm(term.rule, term.ϑ, j, like,
+                                norms === nothing ? nothing : norms[r]))
         for c in couplings
             coupling = q.couplings[q.ruleStructure.ruleCouplings[c][1]]
             bound += _maxAbs(coupling.ξ) * normL
@@ -69,13 +84,37 @@ end
 # Each rule term's bound on ‖R(ϑ)‖₂ (ruleNormBound), in term order: an
 # estimate from products for a rule that gives no bounds, so a caller that
 # needs them more than once forms them once and passes them on
-# (`_normBound`, `_rulesNormBound`, `_scaleRuleRows!`).
-function _ruleNorms(q::Quadratic{T})::Vector{real(T)} where {T}
+# (`_normBound`, `_rulesNormBound`, `_scaleRuleRows!`); with each term's
+# norms that no parameter changes from `norms` (`_RuleNorms`) when given.
+function _ruleNorms(q::Quadratic{T},
+                    norms = nothing)::Vector{real(T)} where {T}
     RealT = real(T)
     q.rules === nothing && return RealT[]
     like = _typedPrototype(q)
-    return RealT[RealT(_ruleNormBound(term.rule, term.ϑ, like))
-                 for term in q.rules]
+    return RealT[RealT(_ruleNormBound(term.rule, term.ϑ, like,
+                                      norms === nothing ? nothing : norms[r]))
+                 for (r, term) in enumerate(q.rules)]
+end
+
+# Each rule term's norms that no parameter changes (`_RuleNorms`), each
+# formed once: those its bound reads, and those of the ports that carry
+# couplings. `everyWeight` as for `_RuleNorms`.
+function _keptRuleNorms(q::Quadratic;
+                        everyWeight::Bool = false)::Vector{_RuleNorms}
+    q.rules === nothing && return _RuleNorms[]
+    like = _typedPrototype(q)
+    ports = _couplingPorts(q)
+    return [_RuleNorms(term.rule, term.ϑ, like, ports[r]; everyWeight)
+            for (r, term) in enumerate(q.rules)]
+end
+
+# The ports j ≥ 2 of each rule term that carry couplings, in term order.
+function _couplingPorts(q::Quadratic)::Vector{Vector{Int}}
+    ports = [Int[] for _ in something(q.rules, ())]
+    for (r, j, _) in _portCouplingGroups(q)
+        push!(ports[r], j)
+    end
+    return ports
 end
 
 # Whether `_rulesNormBound(q)` is a bound (`hasNormBound`): every rule
@@ -83,27 +122,22 @@ end
 # every port that carries a coupling.
 function _rulesBounded(q::Quadratic)::Bool
     all(term -> _ruleBounded(term.rule, term.ϑ), q.rules) || return false
-    return all(group -> portNormBound(q.rules[group[2][1]].rule,
-                                      group[2][2]) !== nothing,
+    return all(((r, j, _),) -> portNormBound(q.rules[r].rule, j) !== nothing,
                _portCouplingGroups(q))
 end
 
-# Whether `ruleNormBound(rule, ϑ)` is a bound, by the method that applies:
-# the generic one estimates; the built-in kinds' bound where the rule gives
-# ‖R₀‖ (or its weight is zero) or every port's norm, at a parameter of their
-# kind; a rule's own is a bound by the interface's contract.
-function _ruleBounded(rule::RulePart, ϑ)::Bool
-    method = which(ruleNormBound, Tuple{typeof(rule), typeof(ϑ)})
-    method === which(ruleNormBound, Tuple{RulePart, Any}) && return false
-    method === which(ruleNormBound, Tuple{OperatorRule, Any}) &&
-        return ϑ isa DiagonalParameter &&
-               (iszero(ϑ.weight) || operatorNormBound(rule) !== nothing)
-    method === which(ruleNormBound, Tuple{PortRule, Any}) &&
-        return ϑ isa PortParameter &&
-               all(j -> portNormBound(rule, j) !== nothing,
-                   2:portCount(rule))
-    return true
-end
+# Whether `ruleNormBound(rule, ϑ)` is a bound: a rule's own is, by the
+# interface's contract; the package's (`_packageNormBound`) is for the
+# built-in kinds at a parameter of their kind where the rule gives ‖R₀‖ (or
+# its weight is zero) or every port's norm, and the power estimate is not.
+_ruleBounded(rule::RulePart, ϑ)::Bool =
+    !_genericNormBound(rule, ϑ) || _packageBounded(rule, ϑ)
+
+_packageBounded(rule::RulePart, ϑ)::Bool = false
+_packageBounded(rule::OperatorRule, ϑ::DiagonalParameter)::Bool =
+    iszero(ϑ.weight) || operatorNormBound(rule) !== nothing
+_packageBounded(rule::PortRule, ϑ::PortParameter)::Bool =
+    all(j -> portNormBound(rule, j) !== nothing, 2:portCount(rule))
 
 # Q[2:end, 2:end] −= R_q, densely (homogeneousMatrix: tests and small
 # examples): each term by products with the identity of its block, each port
@@ -118,13 +152,14 @@ function _subtractDenseRules!(Q::AbstractMatrix, q::Quadratic{T}
                      identity)
         view(Q, 1 .+ rows, 1 .+ rows) .-= R
     end
-    for (_, (r, j, couplings)) in _portCouplingGroups(q)
+    for (r, j, couplings) in _portCouplingGroups(q)
         term = q.rules[r]
         rows = blockRange(q.layout, term.block)
         identity = _identityOn(Q, T, length(rows))
         L = _applied(applyPort!, similar(identity), term.rule, j, identity)
         for c in couplings
-            (packageSide, pixels), a = _portEntries(q, c)
+            (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
+            a = conjugated ? conj.(ξ) : ξ
             B = a .* view(L, pixels, :)              # A[package, rule block]
             view(Q, 1 .+ packageSide, 1 .+ rows) .-= B
             view(Q, 1 .+ rows, 1 .+ packageSide) .-= B'
@@ -143,15 +178,21 @@ end
 # coupling, one coupling after another), and out_b += α LⱼᴴY.
 function _applyPortCouplings!(out::AbstractVecOrMat, q::Quadratic,
                               V::AbstractVecOrMat, α::Real)::AbstractVecOrMat
-    for (_, (r, j, couplings)) in _portCouplingGroups(q)
+    for (r, j, couplings) in _portCouplingGroups(q)
         term = q.rules[r]
         rows = blockRange(q.layout, term.block)
         Z = _portValues(q, r, j, V)
         Y = fill!(similar(Z), 0)
         for c in couplings
-            (packageSide, pixels), a = _portEntries(q, c)
-            _rowView(out, packageSide) .+= α .* a .* _rowView(Z, pixels)
-            _rowView(Y, pixels) .+= conj.(a) .* _rowView(V, packageSide)
+            (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
+            if conjugated                          # a = conj(ξ)
+                _rowView(out, packageSide) .+=
+                    α .* conj.(ξ) .* _rowView(Z, pixels)
+                _rowView(Y, pixels) .+= ξ .* _rowView(V, packageSide)
+            else                                   # a = ξ
+                _rowView(out, packageSide) .+= α .* ξ .* _rowView(Z, pixels)
+                _rowView(Y, pixels) .+= conj.(ξ) .* _rowView(V, packageSide)
+            end
         end
         product = _applied(applyPortAdjoint!, similar(Y), term.rule, j, Y)
         _rowView(out, rows) .+= α .* product
@@ -159,18 +200,12 @@ function _applyPortCouplings!(out::AbstractVecOrMat, q::Quadratic,
     return out
 end
 
-# The couplings on rule ports j ≥ 2, grouped by (rule, port): an iterator of
-# (key, (rule, port, positions in ruleCouplings)); empty for a quadratic
-# without them.
-function _portCouplingGroups(q::Quadratic)::Vector
-    q.ruleStructure === nothing && return []
-    groups = Dict{Tuple{Int, Int}, Vector{Int}}()
-    for (position, (_, r, port, _)) in enumerate(q.ruleStructure.ruleCouplings)
-        port >= 2 && push!(get!(groups, (r, port), Int[]), position)
-    end
-    return [key => (key[1], key[2], positions)
-            for (key, positions) in sort!(collect(groups); by = first)]
-end
+# The couplings on rule ports j ≥ 2, grouped by (rule, port), in that order:
+# (rule, port, positions in ruleCouplings), formed with the rule structure;
+# empty for a quadratic without them.
+_portCouplingGroups(q::Quadratic)::Vector{Tuple{Int, Int, Vector{Int}}} =
+    q.ruleStructure === nothing ? _NO_PORT_GROUPS : q.ruleStructure.portGroups
+const _NO_PORT_GROUPS = Tuple{Int, Int, Vector{Int}}[]      # never written
 
 # The values LⱼF_b of port j of rule r for the columns of F (over the flat
 # x), m × k (or m).
@@ -183,13 +218,14 @@ function _portValues(q::Quadratic, r::Integer, j::Integer,
 end
 
 # The index sets of the rule coupling at `position` (its package side in the
-# flat x, its pixels) and its entries a = A[package, (port, pixel)]: ξ when
-# the package side is the coupling's first block, conj(ξ) otherwise.
+# flat x, its pixels), its values ξ, and whether its entries
+# a = A[package, (port, pixel)] are conj(ξ) (the package side is the
+# coupling's second block) rather than ξ: the products conjugate inside their
+# broadcasts, where a conjugated copy cost an array per coupling and call.
 function _portEntries(q::Quadratic, position::Integer)::Tuple
     c, _, _, block = q.ruleStructure.ruleCouplings[position]
     x = q.couplings[c]
-    a = x.k == block ? x.ξ : conj.(x.ξ)
-    return q.ruleStructure.indices[position], a
+    return q.ruleStructure.indices[position], x.ξ, x.k != block
 end
 
 # The rows of a vector or matrix over one block, contiguous (a view when they

@@ -38,19 +38,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   block and sweeps the whole sparse factor per group per shift; `_fillGroup!`
   merges with one launch per merged column and a transfer per member core at
   every `weightedSum!`; `_accumulate!` and `_sumOffsetPart!` copy per block.
-- **The rule's norm is estimated at every call site** that needs a scale.
-  Since 2026-12-07 each solver call estimates once (developer notes §11,
-  "Norms and preconditioners formed once": Lanczos 524 → 254 rule products
-  on an operator rule of 40 pixels without a norm bound, `TwoPathDavidson`
-  164 → 104). Left: `ShiftInvertDavidson`'s three estimates per call and a
-  Lagrangian's per `certificates` and recombination
-  (`docs/plans/experiments.md`, items 13 and 14).
-- **Rule products allocate**: `applyA!` with a two-port `DensePortRule`
-  allocates 37 times (34 kB) per call, 67 times (62 kB) with a coupling on a
-  port. `_portCouplingGroups` builds a dictionary per call (precompute the
-  groups with the rule structure), `_portEntries` conjugates ξ per product,
-  `Z = Any[X]` is type-unstable, `_pixelSums` gathers per column, and
-  `_minres!` makes seven transfers per iteration.
 - **faer or BLAS by product shape**: faer is 1.0 to 2.3 times faster for UᴴV
   and BLAS 1.0 to 2.2 times faster for out += UW (§9); choosing per shape
   splits the CPU pipeline, a decision for the group.
@@ -71,20 +58,12 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 - **The direct setups**: three paths into one (`_directSolves!`), and a
   struct for conjugate gradients' setup in place of a NamedTuple whose
   `rules = []` is a `Vector{Any}`.
-- **Rules**: `_productWithoutRules!` repeats `applyA!`'s body (one
-  `_applyStored!`); `davidson.jl` writes the package's solve at a shift three
-  times and the Newton resolution twice; the wrapper does not forward
-  `ruleWitnesses`.
 - **Placement**: the lead rule term found three times, the combine call and
   the constant's sum twice, the `SumPlan` rebuilt positionally twice, and
   `_weightedSum!`'s 40 lines of checks (one `_checkDestination`).
 - **Devices**: two vocabularies for the same copies (`_onDeviceOf` and
   `_readableOn` against `_copyToDeviceOf` and `_movedTo`;
   `_familyOnDeviceOf` repeats `_movedTo`).
-- **The Lagrangian**: `assemble!` and `hessianTimes!` run the same loop (one
-  `_assembleInto!`); `L.representatives` and `L.into` are redundant fields;
-  `_slotSetup` rebuilds a `DirectSolve` positionally (a
-  `_withoutStatusCounts`).
 
 ## Tests
 

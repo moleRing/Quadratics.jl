@@ -389,12 +389,29 @@ rulePreconditioner(wrapper::_WithoutFactorization, ϑ, σ)::Any =
     rulePreconditioner(wrapper.rule, ϑ, σ)
 ruleNormBound(wrapper::_WithoutFactorization, ϑ)::Real =
     ruleNormBound(wrapper.rule, ϑ)
-_ruleNormBound(wrapper::_WithoutFactorization, ϑ, like)::Real =
-    _ruleNormBound(wrapper.rule, ϑ, like)
+_ruleNormBound(wrapper::_WithoutFactorization, ϑ, like,
+               norms = nothing)::Real =
+    _ruleNormBound(wrapper.rule, ϑ, like, norms)
+_RuleNorms(wrapper::_WithoutFactorization, ϑ, like, ports = Int[];
+           everyWeight::Bool = false)::_RuleNorms =
+    _RuleNorms(wrapper.rule, ϑ, like, ports; everyWeight)
 portNormBound(wrapper::_WithoutFactorization,
               j::Integer)::Union{Nothing, Real} =
     portNormBound(wrapper.rule, j)
+portDiagonal(wrapper::_WithoutFactorization,
+             j)::Union{Nothing, AbstractVector} =
+    portDiagonal(wrapper.rule, j)
+portColumnNorms(wrapper::_WithoutFactorization,
+                j)::Union{Nothing, AbstractVector} =
+    portColumnNorms(wrapper.rule, j)
+ruleWitnesses(wrapper::_WithoutFactorization, ϑ,
+              count)::Union{Nothing, AbstractMatrix} =
+    ruleWitnesses(wrapper.rule, ϑ, count)
 _ruleEltype(wrapper::_WithoutFactorization)::Type = _ruleEltype(wrapper.rule)
+# Whether its norm is a bound is its rule's (the wrapper's own ruleNormBound
+# only forwards, and would otherwise count as a bound of its own).
+_ruleBounded(wrapper::_WithoutFactorization, ϑ)::Bool =
+    _ruleBounded(wrapper.rule, ϑ)
 
 # Y = LⱼX (or LⱼᴴX) for port j of any rule, X itself for port 1.
 function _portProduct(rule::RulePart, j::Integer, X::AbstractVecOrMat,

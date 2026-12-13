@@ -43,26 +43,29 @@ function _ruleShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
     onPairs = q.pointwise === nothing ? nothing :
               _groupsOnPairs(q, pairs, workspace)
     scale = _pointwiseNorm(q)
-    ruleNorms = _ruleNorms(q)              # once, for ‖A‖ and for the scale
-    normA = _normBound(q, scale, ruleNorms)
+    # The rules' norms that no parameter changes, once for the call: for ‖A‖,
+    # the scale, and each shift's rule solves (`_ruleSolveError`).
+    norms = _keptRuleNorms(q)
+    ruleNorms = _ruleNorms(q, norms)
+    normA = _normBound(q, scale, ruleNorms; norms)
     ruleScale = maximum(ruleNorms)
     dMax = max(scale, ruleScale)
     dMax > 0 || (dMax = normA)
     factorizationError = Ref(0.0)
     coreRank = Ref(-1)
     base = _ruleBase(q, method, workspace, pairs, onPairs, normA, scale,
-                     factorizationError, coreRank)
+                     factorizationError, coreRank, norms)
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, nothing,
                            normA, scale, dMax, factorizationError, coreRank,
                            base, plan)
 end
 
 # What does not depend on the shift: the rule rows and their mask, the
-# coupling vectors, the rule blocks' rows of D, and the package's
-# compression when it holds at every shift.
+# coupling vectors, the rule blocks' rows of D, the package's compression
+# when it holds at every shift, and the rules' kept norms `norms`.
 function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
-                   onPairs, normA, scale, factorizationError,
-                   coreRank)::_RuleBase where {T}
+                   onPairs, normA, scale, factorizationError, coreRank,
+                   norms::Vector{_RuleNorms})::_RuleBase where {T}
     RealT = real(T)
     structure = q.ruleStructure
     rows = [blockRange(q.layout, term.block) for term in q.rules]
@@ -74,9 +77,13 @@ function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
                              structure.ruleCouplings]))
     G = fill!(similar(_prototype(q), T, q.n, length(columnOf)), 0)
     for (position, (_, r, port, _)) in enumerate(structure.ruleCouplings)
-        (packageSide, _), a = _portEntries(q, position)
+        (packageSide, _), ξ, conjugated = _portEntries(q, position)
         column = findfirst(==((r, port)), columnOf)
-        view(G, packageSide, column) .+= a
+        if conjugated
+            view(G, packageSide, column) .+= conj.(ξ)
+        else
+            view(G, packageSide, column) .+= ξ
+        end
     end
     diagonals = q.D === nothing ? nothing :
                 [q.D.diag[range] for range in rows]
@@ -93,7 +100,7 @@ function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
         coreRank[] = length(compressed.Λhost)
         fixedPackage = (factor, compressed)
     end
-    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage)
+    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage, norms)
 end
 
 # The compression of q's factor groups beside the package's diagonal (in the
@@ -195,7 +202,8 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
         ϑ = _reducedParameter(q, base, r, Vpad, inverse)
         F = hasRuleFactorization(term.rule) ?
             ruleFactorization(term.rule, ϑ, σ) :
-            _krylovRuleSolve(term.rule, ϑ, σ, systems.method)
+            _krylovRuleSolve(term.rule, ϑ, σ, systems.method,
+                             _subWorkspace(workspace, (:ruleSolve, r)))
         # W = [Φᴴ Ξ̃_S, U_x − Φᴴ Ξ̃_S̄ D_S̄⁻¹ Ũ_S̄].
         TW = promote_type(T, TU, eltype(Vpad))
         W = fill!(_scratch(workspace, (:ruleBorder, r), _prototype(q), TW,
@@ -237,8 +245,9 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
         sum(block -> ruleInertia(block.factorization)[2], blocks; init = 0)
     perturbed = sum(block -> perturbedPivots(block.factorization), blocks;
                     init = 0)
-    error = maximum(block -> _ruleSolveError(q, block, σ), blocks;
-                    init = 0.0)
+    error = maximum(block -> _ruleSolveError(q, block, σ,
+                                             base.norms[block.index]),
+                    blocks; init = 0.0)
     systems.factorizationError[] = max(systems.factorizationError[], error)
     return _CoupledSystem(package, part, blocks, Vpad, B, equilibration,
                           negativeRules, perturbed, counted,
@@ -277,7 +286,8 @@ end
 # estimate where a rule gives no bounds; bisection widens a bound that a count
 # refutes), and above the smallest Rayleigh quotient among the package's
 # coordinate vectors, dᵢ + (UCUᴴ)ᵢᵢ (couplings and rules have no diagonal
-# there), and that of one random vector.
+# there), and that of one random vector (from a fixed seed: others moved the
+# bisection by a twentieth of a step at most; developer notes §11).
 function _ruleBracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     q = systems.q
     T, RealT = eltype(q), real(eltype(q))
@@ -465,8 +475,10 @@ end
 
 # Per pixel i, α Σ_w conj(a[K[i, w]]) b[K[i, w]] w[K[i, w]] over the row i of
 # the index matrix K (sentinel entries hit the zero row): the sum over the
-# coordinates of the components that touch each pixel, as one gather per
-# column of K. `weights` is a padded vector, or nothing for ones.
+# coordinates of the components that touch each pixel, as one broadcast per
+# column of K that reads through views of the gathered entries (a gather per
+# operand was an array and a launch each). `weights` is a padded vector, or
+# nothing for ones.
 function _pixelSums(K::AbstractMatrix, a::AbstractVector, b::AbstractVector,
                     weights, α::Real)::AbstractVector
     T = promote_type(eltype(a), eltype(b))
@@ -474,9 +486,10 @@ function _pixelSums(K::AbstractMatrix, a::AbstractVector, b::AbstractVector,
     for w in axes(K, 2)
         index = view(K, :, w)
         if weights === nothing
-            total .+= conj.(a[index]) .* b[index]
+            total .+= conj.(view(a, index)) .* view(b, index)
         else
-            total .+= conj.(a[index]) .* b[index] .* weights[index]
+            total .+= conj.(view(a, index)) .* view(b, index) .*
+                      view(weights, index)
         end
     end
     total .*= α
@@ -484,16 +497,20 @@ function _pixelSums(K::AbstractMatrix, a::AbstractVector, b::AbstractVector,
 end
 
 # Per pixel i, Σ_w conj(a[K[i, w]]) w[K[i, w]] M[K[i, w], :], the rows of the
-# padded matrix M summed over the coordinates that touch each pixel (m × k).
+# padded matrix M summed over the coordinates that touch each pixel (m × k),
+# likewise through views.
 function _pixelRowSums(K::AbstractMatrix, a::AbstractVector, weights,
                        M::AbstractMatrix)::AbstractMatrix
     T = promote_type(eltype(a), eltype(M))
     total = fill!(similar(M, T, size(K, 1), size(M, 2)), 0)
     for w in axes(K, 2)
         index = view(K, :, w)
-        factor = weights === nothing ? conj.(a[index]) :
-                                       conj.(a[index]) .* weights[index]
-        total .+= factor .* M[index, :]
+        if weights === nothing
+            total .+= conj.(view(a, index)) .* view(M, index, :)
+        else
+            total .+= conj.(view(a, index)) .* view(weights, index) .*
+                      view(M, index, :)
+        end
     end
     return total
 end
@@ -538,9 +555,13 @@ end
 # The backward error of a rule block's solves: the factorization's own when
 # it reports one, and otherwise the residual of one random combination of the
 # border's solves, ‖(R(ϑ_eff) − σ)z − w‖/(‖R‖‖z‖ + ‖w‖), from one product
-# (one random right-hand side when the border is empty).
-function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem,
-                         σ::Real)::Float64
+# (one random right-hand side when the border is empty), with ‖R‖ at ϑ_eff
+# from the rule's kept norms `norms` (`_RuleNorms`: no product for the
+# built-in kinds; for a parameter of one's own an estimate at ϑ_eff). Its
+# seed is fixed: others gave estimates within a factor of two of its
+# (developer notes §11).
+function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem, σ::Real,
+                         norms::_RuleNorms)::Float64
     reported = backwardError(block.factorization)
     reported === nothing || return Float64(reported)
     term = q.rules[block.index]
@@ -556,7 +577,7 @@ function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem,
     end
     Rz = _applied(applyRule!, similar(z), term.rule, block.ϑ, z)
     residual = norm(Rz .- σ .* z .- w)
-    scale = _ruleNormBound(term.rule, block.ϑ, _typedPrototype(q)) *
+    scale = _ruleNormBound(term.rule, block.ϑ, _typedPrototype(q), norms) *
             norm(z) + norm(w)
     return scale > 0 ? Float64(residual / scale) : 0.0
 end
