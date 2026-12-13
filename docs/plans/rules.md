@@ -2,7 +2,7 @@
 
 The first steps of the plan "Rule blocks coupled to the package's parts" (discussions of 2026-11-24 and 2026-11-25) are built and documented in the developer notes, §11: the interface with its traits, rule terms in quadratics, ports on pointwise couplings, the closure check, the elimination solve with the generalized bordered system and its Haynsworth count, MINRES in place of a missing factorization, the two-path Davidson method, the reference rules, the conformance kit, and the Lagrangian with rule families.
 This file keeps the rest of the plan, and what building the first steps turned up, until each item is built; its decisions then move into §11 and the item leaves this file.
-The review of 2026-11-28 found more on the rules, kept with its other findings in `docs/plans/review.md`; what it found there is built: the rule products' allocations and the rule's norm, estimated once per call and kept by a Lagrangian (2026-12-12; developer notes §11, "Measurements" and "Norms and preconditioners formed once"), a rule with a parameter of its own, and `TwoPathDavidson`'s restart in deflated mode (2026-11-29, developer notes §11).
+The review of 2026-11-28 found more on the rules; what it found is built: the rule products' allocations and the rule's norm, estimated once per call and kept by a Lagrangian (2026-12-12; developer notes §11, "Measurements" and "Norms and preconditioners formed once"), a rule with a parameter of its own, and `TwoPathDavidson`'s restart in deflated mode (2026-11-29, developer notes §11).
 
 ## Certificates without a factorization
 

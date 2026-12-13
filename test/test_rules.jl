@@ -305,7 +305,7 @@ end
     # the factor groups (merged columns accumulate their cores), the
     # couplings and the rule parameters. Until 2026-12-12 the offsets, the
     # merged cores and the parameters accumulated in the destination's type,
-    # rounding at every term (docs/plans/review.md).
+    # rounding at every term (the review of 2026-11-28, developer notes §9).
     rng = Xoshiro(405)
     S = T <: Complex ? ComplexF32 : Float32
     narrowed(q) = Quadratic{S}(q.n; c = q.c, b = q.b,

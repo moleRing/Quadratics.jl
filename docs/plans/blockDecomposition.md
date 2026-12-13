@@ -48,7 +48,7 @@ Steps 1 to 3 (the plan with one chunk, the pairs of groups from its graph, and p
 4. The grouped path, then the border, then `:auto` from the crossovers measured.
 5. The Lagrangian (added 2026-12-11): a plan made once at construction and held, and the block path for its evaluation slots, whose Hessian and checks read the setup's bordered system through the energy split (`_energySplit!`, `_splitSolve!`), which would sum over the chunks; until then the slots take `:whole`, with the pairs of step 2.
 
-Alongside: the checks of level two's shape that `docs/plans/review.md` lists ("Level two's shape": the labels scanned at every operation, the block indices built by a quadratic fold).
+The checks of level two's shape that the review of 2026-11-28 listed (the labels scanned at every operation, the block indices built by a quadratic fold) were built on 2026-12-12 (developer notes §9, "The review's loose ends in the core").
 
 ## Experiments
 
