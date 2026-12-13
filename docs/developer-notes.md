@@ -1614,6 +1614,12 @@ On the benchmark's Lagrangians that are positive definite, with $\lVert\mathbf{A
   Since "The scale without a diagonal" (§6, 2026-12-12) the window is $\pm 1.1\times 10^{-5}$ and the count 3, on both paths; `DirectEigen`, which does not read $d_{\max}$ there, counted 3 on `main` too.
 - The extended tier's campaigns on many groups report no finding now, in either type (300 seeds each).
 
+**A session's first definite check, inferred in seconds again** (2026-12-13; found by the worker on the install without Rust, bisected on this branch).
+
+- **The regression.** The first `definiteCheck` of a session spent minutes in type inference, the main thread in `typeinf → finish_cycle`, whatever the quadratic and the backend: on three blocks chained by couplings about thirty minutes, on two coupled blocks more than ten, against 10.7 and 11.2 s on `main` at 4177718; the second call took no time and the results were right. The test tier and the harness did not show it, since their earlier calls had inferred the rest.
+- **Bisected** to 6888855 ("Rule norms: formed once per call and kept by a Lagrangian"), and within it to one change: `TwoPathDavidson`'s `_definiteCheck` took the shifted systems as a sixth argument, as `DirectEigen`'s does, so that ShiftInvertDavidson could start it from its own. With that method the first check's inference ran into the two-path check's rule machinery; restoring the file alone took the chained check back to 10.7 s.
+- **The fix.** The check from given systems is a function of its own, `_twoPathCheck`, which only ShiftInvertDavidson's start calls, and `_definiteCheck` with six arguments is `DirectEigen`'s and `InertiaCount`'s again. The first `definiteCheck` takes 10.4 s on the three chained blocks, 11.3 s on two coupled ones and 13.2 s on one block; the start still shares the iteration's systems, and every result is the same, bit for bit (the code is the same).
+
 **The bordered system and its counts** (2026-12-13, `docs/plans/experiments.md`, "The bordered system and its counts", items 1 and 2; against the branch point, 6bba61c, all 3519 results of the harness identical).
 
 - **The LBLᴴ factorization with its solve, on every backend, built and reverted** (§8; 96bd0d8, reverted by 7b757ea): `hermitianInertia` through it was bit for bit (`compare`: all 3519 results identical); the patch is subSetSum-playground's `results/borderedLblt-lbltSolve-96bd0d8.patch`.
