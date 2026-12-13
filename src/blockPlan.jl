@@ -43,13 +43,22 @@ share one.
   the cheaper split. A quadratic of one chunk and no border has nothing to
   split and takes `:whole`, and one with rule parts cannot take `:blocks`
   (refused);
-- `:auto`: `:blocks` without a border where there are several chunks and no
-  rule parts, `:whole` otherwise.
+- `:grouped`: `:blocks` with the small components merged, consecutive ones
+  sharing a chunk up to the order of core at which a call costs least per
+  column (§6, "Many small chunks"), so that many small components do not
+  each pay a call;
+- `:auto`: the cheapest of `:whole` and the splits of `:grouped` (without
+  the border and with it) by a cost model of the structure (§6, "Who
+  decides the path"), and `:whole` with rule parts. Small quadratics stay
+  on `:whole`, as they were before plans, and the estimate does not depend
+  on the threads, so that a plan, and every result through it, is the same
+  on every machine.
 
-`border`, for the block path, is `:auto` (the groups the structure offers:
-those whose closures reach three blocks or more, and those that join to
-other blocks a block that more than two such groups meet) or the factor
-groups to set aside, by their indices in q's groups, used as given.
+`border` is `:auto` (the groups the structure offers: those whose closures
+reach three blocks or more, and those that join to other blocks a block that
+more than two such groups meet) or the factor groups to set aside, by their
+indices in q's groups, used as given wherever they split the structure (an
+empty vector: no border).
 
 Pass the plan to [`solve`](@ref), [`solve!`](@ref) and
 [`definiteCheck`](@ref) as `plan`; a call without one makes one with
@@ -60,9 +69,9 @@ what is computed and to which tolerances. The iterative methods ignore it.
 function blockPlan(q::Quadratic; path::Symbol = :auto,
                    border::Union{Symbol, AbstractVector{<:Integer}} = :auto
                    )::BlockPlan
-    path in (:auto, :whole, :blocks) || throw(ArgumentError(
-        "path must be :auto, :whole or :blocks; got :$path"))
-    path === :blocks && q.rules !== nothing && throw(ArgumentError(
+    path in (:auto, :whole, :blocks, :grouped) || throw(ArgumentError(
+        "path must be :auto, :whole, :blocks or :grouped; got :$path"))
+    path in (:blocks, :grouped) && q.rules !== nothing && throw(ArgumentError(
         "a quadratic with rule parts cannot take the block path: its " *
         "chunks would need the rule's couplings across them; use :whole"))
     border isa Symbol && border !== :auto && throw(ArgumentError(
@@ -82,21 +91,26 @@ function blockPlan(q::Quadratic; path::Symbol = :auto,
                   _chunkRuns(chunks), border, loose)
     # The components decide only between the paths, so :whole skips them.
     (path === :whole || q.rules !== nothing) && return plan(whole)
+    # :blocks takes each component for a chunk; :grouped and :auto merge
+    # the small ones (`_mergedComponents`).
+    merge = path !== :blocks
     components = _blockComponents(q, closures)
+    merge && (components = _mergedComponents(q, components, supports))
     blocks = length(components) == 1 ? nothing :
              _blockChunks(q, components, supports)
-    path === :auto && return plan(something(blocks, whole))
-    # The block path: with the border where it splits the structure,
-    # without where it does not, the cheaper by their estimated work
-    # (`_planCost`).
+    given = border isa AbstractVector && !isempty(border)
     bordered = border === :auto ?
                _borderedChunks(q, closures, supports,
-                               _borderCandidates(q, closures)) :
-               _borderedChunks(q, closures, supports,
-                               sort!(unique(collect(Int, border)));
-                               exact = true)
+                               _borderCandidates(q, closures); merge) :
+               given ? _borderedChunks(q, closures, supports,
+                                       sort!(unique(collect(Int, border)));
+                                       exact = true, merge) : nothing
+    # The options by their estimated cost (`_planCost`), the first of the
+    # cheapest taken: the whole path first for :auto, so that it keeps a
+    # tie; the chunks without a border unless a border is given and splits.
     options = Tuple{Float64, BlockPlan}[]
-    blocks === nothing ||
+    path === :auto && push!(options, (_planCost(q, pairs, whole), plan(whole)))
+    (blocks === nothing || (given && bordered !== nothing)) ||
         push!(options, (_planCost(q, pairs, blocks), plan(blocks)))
     bordered === nothing ||
         push!(options, (_planCost(q, pairs, bordered...),
@@ -508,7 +522,9 @@ end
 # cross the chunks (whose factor bases are their own), with the whole
 # quadratic's scales; for each chunk the compressed border groups that reach
 # it, their columns in Λ_b and their rows on its coordinates (on the device);
-# and the mask of the loose coordinates.
+# and the mask of the loose coordinates. The groups' blocks are walked once,
+# each to its chunk, so that a group over every block costs its blocks and
+# not the blocks for every chunk.
 function _borderParts(q::Quadratic{T}, plan::BlockPlan, method,
                       scales::NamedTuple)::_Border where {T}
     RealT = real(T)
@@ -521,16 +537,30 @@ function _borderParts(q::Quadratic{T}, plan::BlockPlan, method,
                            _zerosLike(first(groups).U, T, q.n, 0);
                            normA = scales.normA, dMax = scales.dMax,
                            bracket = false, pairs)
+    chunkOf = zeros(Int, blockCount(layout))
+    for (c, chunk) in enumerate(plan.chunks)
+        chunkOf[chunk.blocks] .= c
+    end
+    # Each chunk's (group, block, the group's rows before the block), in
+    # increasing group and block.
+    meetings = [NTuple{3, Int}[] for _ in plan.chunks]
+    for (j, group) in enumerate(compressed.groups)
+        row = 0
+        for k in group.support
+            chunkOf[k] > 0 && push!(meetings[chunkOf[k]], (j, k, row))
+            row += layout.sizes[k]
+        end
+    end
     reaching, columns, rows = Vector{Int}[], Vector{Int}[], Any[]
-    for chunk in plan.chunks
-        reach = [j for (j, group) in enumerate(compressed.groups)
-                 if !isdisjoint(group.support, chunk.blocks)]
+    for (c, chunk) in enumerate(plan.chunks)
+        reach = unique!([first(meeting) for meeting in meetings[c]])
         cols = reduce(vcat, (collect(compressed.groups[j].columns)
                              for j in reach); init = Int[])
         push!(reaching, reach)
         push!(columns, cols)
         push!(rows, isempty(reach) ? nothing :
-                    _borderRows(layout, compressed, reach, chunk.blocks))
+                    _borderRows(layout, compressed, reach, meetings[c],
+                                chunk.blocks))
     end
     loose = fill!(similar(_prototype(q), Bool, q.n), false)
     for k in plan.loose
@@ -540,24 +570,42 @@ function _borderParts(q::Quadratic{T}, plan::BlockPlan, method,
 end
 
 # The rows of the compressed border groups `reach` on a chunk's blocks, in
-# the chunk's stacking (n_c × their columns, on the groups' device).
+# the chunk's stacking (n_c × their columns, on the groups' device), from
+# the chunk's `meetings` (`_borderParts`), copied in runs of consecutive
+# blocks.
 function _borderRows(layout::BlockLayout, compressed::_Compressed,
-                     reach::Vector{Int}, blocks::Vector{Int})::AbstractMatrix
+                     reach::Vector{Int}, meetings::Vector{NTuple{3, Int}},
+                     blocks::Vector{Int})::AbstractMatrix
     groups = compressed.groups[reach]
     U = first(groups).U
     out = fill!(similar(U, promote_type(map(g -> eltype(g.U), groups)...),
                         _supportSize(layout, blocks),
                         sum(g -> size(g.U, 2), groups)), 0)
-    column = 0
-    for group in groups
-        r = size(group.U, 2)
-        for (rowsGroup, rowsChunk) in _sharedRuns(layout, group.support,
-                                                  blocks)
-            view(out, rowsChunk, column+1:column+r) .=
-                view(group.U, rowsGroup, :)
-        end
-        column += r
+    # The chunk's rows before each of its blocks, and each group's first
+    # column.
+    chunkStart = cumsum([0; layout.sizes[blocks]])
+    firstColumn = Dict(zip(reach,
+                           cumsum([0; [size(g.U, 2) for g in groups]])))
+    function copyRun(j, groupRows, chunkRows)::Nothing
+        Uj = compressed.groups[j].U
+        columns = firstColumn[j]+1:firstColumn[j]+size(Uj, 2)
+        view(out, chunkRows, columns) .= view(Uj, groupRows, :)
+        return nothing
     end
+    run = nothing                            # (j, last block, rows, rows)
+    for (j, k, row) in meetings
+        place = searchsortedfirst(blocks, k)
+        groupRows = row+1:row+layout.sizes[k]
+        chunkRows = chunkStart[place]+1:chunkStart[place+1]
+        if run !== nothing && run[1] == j && run[2] == k - 1
+            run = (j, k, first(run[3]):last(groupRows),
+                   first(run[4]):last(chunkRows))
+        else
+            run === nothing || copyRun(run[1], run[3], run[4])
+            run = (j, k, groupRows, chunkRows)
+        end
+    end
+    run === nothing || copyRun(run[1], run[3], run[4])
     return out
 end
 
@@ -950,18 +998,54 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
     counted(σ)::Int = !iszero(σ) ? below(σ) :
                       countAtZero[] >= 0 ? countAtZero[] :
                       (countAtZero[] = below(σ))
-    resolved(lo, hi)::Bool =
-        hi - lo <= tolerance * max(abs(lo), abs(hi), scales.dMax)
+    resolution(x...)::Real = tolerance * max(maximum(abs, x), scales.dMax)
+    resolved(lo, hi)::Bool = hi - lo <= resolution(lo, hi)
+    solveAt(rhs, shift)::AbstractMatrix =
+        _composedSolve!(similar(rhs, T, size(rhs)...), shift, border,
+                        quadratics, plan, q, rhs, false, workspaces,
+                        borderWorkspace)
     lo, hi = _borderBracket(q, scales)
     step = max(tolerance * scales.dMax, floatmin(RealT))
     lo = _widen(lo, -step, σ -> counted(σ) > 0)
     hi = _widen(hi, step, σ -> counted(σ) == 0)
+    # The bisection accelerated as where every count refactors
+    # (`_acceleratedBisection`): every composed count refactors every chunk,
+    # and its solve of the current vector gives the next, and the next shift,
+    # its Rayleigh quotient; once that settles, two counts around it close the
+    # bracket.
+    w = _randomBlock(rng, _prototype(q), T, q.n, 1)
+    w ./= norm(w)
+    ρ = nothing
     bisections = 0
     while !resolved(lo, hi) && bisections < method.maxBisections
-        σ = _bisectionPoint(lo, hi)
+        σ = (ρ !== nothing && lo < ρ < hi) ? ρ : _bisectionPoint(lo, hi)
         (σ <= lo || σ >= hi) && break        # no representable point inside
-        counted(σ) >= 1 ? (hi = σ) : (lo = σ)
+        shift = shiftAt(σ)
+        count = shift === nothing ? _countBelow(wholeSystems(), σ) :
+                                    shift.count
+        count == 0 ? (lo = σ) : (hi = σ)
         bisections += 1
+        ρ = nothing
+        shift === nothing && continue        # the whole quadratic's: bisect
+        y = try
+            solveAt(w, shift)
+        catch err
+            err isa SingularException || rethrow()
+            nothing                          # σ is an eigenvalue to rounding
+        end
+        # (Scaled: ‖y‖² can underflow or overflow.)
+        yNorm = y === nothing ? zero(RealT) : RealT(norm(y))
+        (isfinite(yNorm) && yNorm > 0) || continue
+        y ./= yNorm
+        ρ = σ + real(only(_columnDots(y, w))) / yNorm
+        w = y
+        δ = RealT(0.45) * resolution(ρ)
+        abs(ρ - σ) <= δ || continue
+        for σc in (ρ - δ, ρ + δ)             # settled: certify around ρ
+            lo < σc < hi || continue
+            counted(σc) == 0 ? (lo = σc) : (hi = σc)
+            bisections += 1
+        end
     end
     σ = _bisectionPoint(lo, hi)
     status = (resolved(lo, hi) || σ <= lo || σ >= hi) ? :converged :
@@ -969,11 +1053,8 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
     λ = (lo + hi) / 2
     negativeCount = counted(zero(RealT))
     w, residual, products = _composedInverseIteration(
-        q, method, scales, λ, lo, hi, rng, shiftAt,
-        (rhs, shift) -> _composedSolve!(similar(rhs, T, size(rhs)...), shift,
-                                        border, quadratics, plan, q, rhs,
-                                        false, workspaces, borderWorkspace),
-        wholeSystems)
+        q, method, scales, λ, lo, hi, rng, shiftAt, solveAt, wholeSystems;
+        start = w)
     return EigenResult(λ, w, residual, status, bisections, products,
                        negativeCount, factorizationError(), coreRank(),
                        (lo, hi))
@@ -981,18 +1062,18 @@ end
 
 # Inverse iteration with the shift σ just below the bracket, through the
 # composition at σ (`shiftAt`, `solveAt(rhs, shift)`), on the ladder of
-# shifts of `_inverseIteration`; where the composition cannot be trusted at
-# a shift, the rest of the ladder is the whole quadratic's (`wholeSystems`).
+# shifts of `_inverseIteration`, from `start` (the bisection's last vector);
+# where the composition cannot be trusted at a shift, the rest of the ladder
+# is the whole quadratic's (`wholeSystems`).
 function _composedInverseIteration(q::Quadratic{T}, method::DirectEigen,
                                    scales::NamedTuple, λ, lo, hi, rng,
-                                   shiftAt, solveAt, wholeSystems
+                                   shiftAt, solveAt, wholeSystems;
+                                   start::AbstractMatrix
                                    )::Tuple{AbstractVector, Float64,
                                             Int} where {T}
     RealT = real(T)
     target = RealT(method.tolerance) * max(abs(λ), scales.dMax)
     gap = max(hi - lo, target, floatmin(RealT))
-    start = _randomBlock(rng, _prototype(q), T, q.n, 1)
-    start ./= norm(start)
     products = 0
     offsets = [gap * RealT(4)^k for k in 0:20]
     append!(offsets, filter(>(last(offsets)),
@@ -1186,11 +1267,12 @@ const _SHARED_GROUPS = 2
 # one component joins nothing and stays with its chunk, unless the border is
 # the caller's (`exact`). Nothing where no group is left in the border, or
 # where it leaves no chunk, or fewer than two parts (the loose blocks
-# counting as one) for a border of the structure's.
+# counting as one) for a border of the structure's. With `merge`, the small
+# components share chunks (`_mergedComponents`).
 function _borderedChunks(q::Quadratic, closures::Vector{Vector{Int}},
                          supports::Vector{Vector{Int}},
-                         candidates::Vector{Int};
-                         exact::Bool = false)::Union{Nothing, Tuple}
+                         candidates::Vector{Int}; exact::Bool = false,
+                         merge::Bool = false)::Union{Nothing, Tuple}
     isempty(candidates) && return nothing
     inBorder = falses(length(closures))
     inBorder[candidates] .= true
@@ -1210,67 +1292,134 @@ function _borderedChunks(q::Quadratic, closures::Vector{Vector{Int}},
     border = findall(inBorder)
     (isempty(border) || isempty(components) ||
      (!exact && length(components) + !isempty(loose) < 2)) && return nothing
+    merge && (components = _mergedComponents(q, components, supports;
+                                             skip = inBorder))
     return _blockChunks(q, components, supports; skip = inBorder), border,
            loose
 end
 
+# The components merged into chunks (the grouped path, developer notes §6,
+# "Many small chunks"): consecutive components share a chunk while their
+# columns (of the groups not in `skip`) stay within `_MERGED_COLUMNS`, the
+# order at which a call's fixed cost and its dense algebra cost least per
+# column; a component with more stays alone. Merging within that order
+# lowers the estimated cost (`_planCost`), whatever the components' sizes,
+# since their passes over coordinates and groups add either way. The merged
+# blocks are sorted, as a chunk's are.
+function _mergedComponents(q::Quadratic, components::Vector{Vector{Int}},
+                           supports::Vector{Vector{Int}};
+                           skip::AbstractVector{Bool} =
+                               falses(length(supports))
+                           )::Vector{Vector{Int}}
+    component = zeros(Int, blockCount(q.layout))
+    for (c, blocks) in enumerate(components)
+        component[blocks] .= c
+    end
+    columns = zeros(Int, length(components))
+    for (g, support) in enumerate(supports)
+        (isempty(support) || skip[g]) && continue
+        c = component[first(support)]
+        c > 0 && (columns[c] += size(q.lowRank[g].U, 2))
+    end
+    merged, current, held = Vector{Int}[], Int[], 0
+    for (c, blocks) in enumerate(components)
+        if !isempty(current) && held + columns[c] > _MERGED_COLUMNS
+            push!(merged, sort!(current))
+            current, held = Int[], 0
+        end
+        append!(current, blocks)
+        held += columns[c]
+    end
+    isempty(current) || push!(merged, sort!(current))
+    return merged
+end
+
 # An estimate of the time of a direct solve with its count on a plan's
 # chunks, in about nanoseconds of one thread (developer notes §6, "Who
-# decides the path"), from the structure alone: each chunk's call, its
-# passes over its coordinates per column, the dense algebra of its core and
-# its pairs of groups (of the plan's `pairs`); with a border, each chunk's
-# solves of the border's rows that reach it, and the border's own system
-# over the loose blocks and the border's columns. Independent of the
-# threads, so that a plan, and the results through it, are the same on every
-# machine.
-function _planCost(q::Quadratic, pairs::Vector{Tuple{Int, Int}},
-                   chunks::Vector{_PlanChunk}, border::Vector{Int} = Int[],
-                   loose::Vector{Int} = Int[])::Float64
+# decides the path"): the features of `_planFeatures` weighed by the
+# constants `_PLAN_COSTS` measured for them. It depends on the structure
+# alone and not on the threads, so that a plan, and the results through it,
+# are the same on every machine.
+_planCost(q::Quadratic, pairs::Vector{Tuple{Int, Int}},
+          chunks::Vector{_PlanChunk}, border::Vector{Int} = Int[],
+          loose::Vector{Int} = Int[])::Float64 =
+    sum(_planFeatures(q, pairs, chunks, border, loose) .* _PLAN_COSTS)
+
+# The features of a plan's cost, summed over its direct calls (each chunk's,
+# and with a border the border's own system over the loose blocks and the
+# border's columns): the calls; their coordinates n; the entries of their
+# groups' rows, Σ n_g r_g; the square and the cube of their columns p (the
+# dense algebra of the core); and their pairs of groups (of the plan's
+# `pairs`). With a border, the chunks it reaches (whose systems are formed
+# for solving at every shift) and their solves of the border's r_b,c columns
+# that reach them, r_b,c (n_c + Σ n_g r_g). Each border group's blocks are
+# walked once, so that the cost is the size of the supports.
+function _planFeatures(q::Quadratic, pairs::Vector{Tuple{Int, Int}},
+                       chunks::Vector{_PlanChunk},
+                       border::Vector{Int} = Int[],
+                       loose::Vector{Int} = Int[])::Vector{Float64}
     layout = q.layout
-    ranks = q.lowRank === nothing ? Int[] : [size(g.U, 2) for g in q.lowRank]
+    groups = something(q.lowRank, LowRank[])
+    ranks = [size(group.U, 2) for group in groups]
+    blocksOf = [_supportBlocks(layout, group.support) for group in groups]
     rows(blocks)::Int = sum(k -> layout.sizes[k], blocks; init = 0)
+    entries = [rows(blocksOf[g]) * ranks[g] for g in eachindex(groups)]
     # Each group's chunk (0 in the border), and the pairs within each.
-    chunkOf = zeros(Int, length(ranks))
+    chunkOfGroup = zeros(Int, length(groups))
     for (c, chunk) in enumerate(chunks), g in chunk.groups
-        chunkOf[g] = c
+        chunkOfGroup[g] = c
     end
     within = zeros(Int, length(chunks) + 1)  # the last: the border's
     for (g, h) in pairs
-        c = chunkOf[g]
-        c == chunkOf[h] && (within[c == 0 ? end : c] += 1)
+        c = chunkOfGroup[g]
+        c == chunkOfGroup[h] && (within[c == 0 ? end : c] += 1)
     end
-    cost = 0.0
+    # The border's columns that reach each chunk.
+    chunkOfBlock = zeros(Int, blockCount(layout))
     for (c, chunk) in enumerate(chunks)
-        p = sum(g -> ranks[g], chunk.groups; init = 0)
-        reach = isempty(border) ? 0 :
-                sum(g -> ranks[g], _reaching(q, chunk, border); init = 0)
-        cost += _callCost(rows(chunk.blocks), p, within[c]) +
-                _ENTRY_COST * (rows(chunk.blocks) * reach * (1 + p) + reach^2)
+        chunkOfBlock[chunk.blocks] .= c
     end
-    isempty(border) && return cost
-    r = sum(g -> ranks[g], border; init = 0)
-    return cost + _callCost(rows(loose), r, within[end])
+    reach, seen = zeros(Int, length(chunks)), zeros(Int, length(chunks))
+    for g in border, k in blocksOf[g]
+        c = chunkOfBlock[k]
+        (c > 0 && seen[c] != g) || continue
+        seen[c] = g
+        reach[c] += ranks[g]
+    end
+    features = zeros(8)
+    function call!(n, groupEntries, p, callPairs)::Nothing
+        features[1:6] .+= (1, n, groupEntries, Float64(p)^2, Float64(p)^3,
+                           callPairs)
+        return nothing
+    end
+    for (c, chunk) in enumerate(chunks)
+        n = rows(chunk.blocks)
+        groupEntries = sum(g -> entries[g], chunk.groups; init = 0)
+        call!(n, groupEntries, sum(g -> ranks[g], chunk.groups; init = 0),
+              within[c])
+        reach[c] > 0 || continue
+        features[7] += 1
+        features[8] += reach[c] * (n + groupEntries)
+    end
+    isempty(border) ||
+        call!(rows(loose), sum(g -> entries[g], border; init = 0),
+              sum(g -> ranks[g], border; init = 0), within[end])
+    return features
 end
 
-# The estimated time of one direct call on n coordinates with p columns and
-# the given number of pairs of groups: its fixed cost, a pass over the
-# coordinates per column, the dense algebra of order p (the bordered
-# system's two factorizations and the Gram matrix's eigenvalues) and the
-# loops over the pairs (measured in §9's record, "The border").
-_callCost(n::Integer, p::Integer, pairs::Integer)::Float64 =
-    _CALL_COST + _ENTRY_COST * n * (1 + p) + _CUBIC_COST * Float64(p)^3 +
-    _PAIR_COST * pairs
+# The cost of each feature of `_planFeatures`, in nanoseconds of one thread:
+# fitted by least squares on the relative error of solve and InertiaCount on
+# one thread, over 118 plans of 99 quadratics (§9's record, "The border").
+# Every plan of a quadratic passes over each coordinate once, so that their
+# cost, fitted as zero, cannot tell its plans apart.
+const _PLAN_COSTS = [2.7e4, 0.0, 15.0, 83.0, 0.016, 2.4e3, 3.5e4, 11.0]
 
-const _CALL_COST = 3.0e4
-const _ENTRY_COST = 1.0
-const _CUBIC_COST = 0.25
-const _PAIR_COST = 5.0e3
-
-# The border groups whose supports reach a chunk's blocks.
-_reaching(q::Quadratic, chunk::_PlanChunk, border::Vector{Int})::Vector{Int} =
-    [g for g in border
-     if !isdisjoint(_supportBlocks(q.layout, q.lowRank[g].support),
-                    chunk.blocks)]
+# The order p of a call's core at which its fixed cost and its dense algebra,
+# a + bp² + cp³ of `_PLAN_COSTS`, cost least per column: the most columns
+# the grouped path merges into one chunk (`_mergedComponents`).
+const _MERGED_COLUMNS = argmin(
+    p -> (_PLAN_COSTS[1] + _PLAN_COSTS[4] * p^2 + _PLAN_COSTS[5] * p^3) / p,
+    1:4096)
 
 # The chunk of every block, for the path :whole.
 _wholeChunk(q::Quadratic, supports)::_PlanChunk =

@@ -2226,7 +2226,7 @@ end
     # the solve kept gives, bit for bit, as on the whole path.
     RealT = real(T)
     rng = Xoshiro(2214)
-    byChunks = chunkedLagrangian(Xoshiro(2213), T, B.to; path = :auto)
+    byChunks = chunkedLagrangian(Xoshiro(2213), T, B.to; path = :blocks)
     whole = chunkedLagrangian(Xoshiro(2213), T, B.to; path = :whole)
     @test length(blockPlan(byChunks).chunks) == 3
     @test length(blockPlan(whole).chunks) == 1
