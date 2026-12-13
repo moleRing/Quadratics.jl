@@ -337,6 +337,11 @@ _solutionLike(A, B)::AbstractVecOrMat =
 
 # The inertia of a block diagonal Hermitian B with real diagonal `d` and
 # subdiagonal `s`, a nonzero s[i] marking the 2 × 2 block at (i, i + 1).
+# The signs are added one by one rather than counted over a tuple of the
+# block's values: `count` on a tuple goes through Base's `mapfoldl`, which
+# the compiler took for a recursion of a caller's own `foldl` over a value
+# it did not know (developer notes §9, "The script that did not finish
+# compiling").
 function _blockInertia(d::AbstractVector{<:Real},
                        s::AbstractVector)::NTuple{3, Int}
     positive = negative = 0
@@ -344,12 +349,14 @@ function _blockInertia(d::AbstractVector{<:Real},
     while i <= length(d)
         if i < length(d) && !iszero(s[i])
             μ₁, μ₂ = _eigen2(d[i], d[i+1], conj(s[i]))
-            values, i = (μ₁, μ₂), i + 2
+            positive += (μ₁ > 0) + (μ₂ > 0)
+            negative += (μ₁ < 0) + (μ₂ < 0)
+            i += 2
         else
-            values, i = (d[i],), i + 1
+            positive += d[i] > 0
+            negative += d[i] < 0
+            i += 1
         end
-        positive += count(>(0), values)
-        negative += count(<(0), values)
     end
     return positive, negative, length(d) - positive - negative
 end
