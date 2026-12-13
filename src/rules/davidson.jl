@@ -149,8 +149,9 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     # the pole of (Q − σ)⁻¹.
     belowQ = nothing
     best = nothing
-    # The package's bottom eigenpair (q₁, λ_Q), deflated once the root sits
-    # at the package's pole (the bottom eigenvector of A the package's own).
+    # The package's bottom eigenpairs (Q₁, Λ: q₁ and λ_Q but for a cluster),
+    # deflated once the root sits at the package's pole (the bottom
+    # eigenvector of A the package's own).
     deflation = nothing
     # The largest backward error of the package's own direct checks (its
     # lower bound and its bottom eigenpair), for the certificate.
@@ -266,7 +267,7 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                                          deflation)
         if size(V, 2) + size(directions, 2) > method.basisSize
             # Deflated, the restart keeps the Ritz vector through the
-            # border (CVᴴq₁, λ_Q) of the projected problem.
+            # border (CVᴴQ₁, Λ) of the projected problem.
             border = deflation === nothing ? nothing :
                      (Array(multiply(CV', deflation[1])), deflation[2])
             V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ,
@@ -679,7 +680,7 @@ end
 
 # The completed Ritz vector ũ = (V c, y), unit, and its product
 # A ũ = AV c + (A without rules)·(0, y), with y the package part (−Z c, or
-# α q₁ − Z⊥c deflated; nothing without a package side). With `unit = false`
+# Q₁α − Z⊥c deflated; nothing without a package side). With `unit = false`
 # the vector is left as it is formed.
 function _completedVector(q::Quadratic{T}, side, V, AV, c, y;
                           unit::Bool = true)::Tuple where {T}
@@ -822,10 +823,10 @@ function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
     X = fill!(similar(t, T, q.n, size(t, 2)), 0)
     _rowView(X, side.rules) .= t
     CHt = _denseRows(_productWithoutRules!(similar(X), q, X), side.package)
-    # Deflated, the package's part off q₁: P⊥(Q̃ − θ)⁻¹P⊥ (θ may be λ_Q).
+    # Deflated, the package's part off Q₁: P⊥(Q̃ − θ)⁻¹P⊥ (θ may be λ₁).
     if deflation !== nothing
-        q₁, _, Qy, Qsystems = deflation
-        CHt = CHt .- multiply(q₁, multiply(q₁', CHt))
+        Q₁, _, Qy, Qsystems = deflation
+        CHt = CHt .- multiply(Q₁, multiply(Q₁', CHt))
     end
     # Nothing where θ is not below the package's spectrum, or on it.
     count, Z = _packageSolve(Qsystems, Qy, CHt, θ,
