@@ -10,27 +10,43 @@
 
 # R(ϑ) − σ by MINRES preconditioned with the rule's preconditioner at (ϑ, σ),
 # to the tolerance and iterations of a DirectSolve, or of the border of a
-# ShiftInvertDavidson's coupled system (src/rules/shiftInvert.jl).
-function _krylovRuleSolve(rule::RulePart, ϑ, σ::Real,
-                          method::DirectSolve)::_KrylovRuleSolve
+# ShiftInvertDavidson's coupled system (src/rules/shiftInvert.jl), with its
+# buffers in `workspace`.
+function _krylovRuleSolve(rule::RulePart, ϑ, σ::Real, method::DirectSolve,
+                          workspace::Workspace)::_KrylovRuleSolve
     return _krylovRuleSolve(rule, ϑ, σ, rulePreconditioner(rule, ϑ, σ),
-                            method.ruleTolerance, method.ruleIterations)
+                            method.ruleTolerance, method.ruleIterations,
+                            workspace)
 end
 
 function _krylovRuleSolve(rule::RulePart, ϑ, σ::Real, preconditioner,
-                          tolerance::Real,
-                          maxIterations::Integer)::_KrylovRuleSolve
+                          tolerance::Real, maxIterations::Integer,
+                          workspace::Workspace)::_KrylovRuleSolve
     return _KrylovRuleSolve(rule, ϑ, σ, preconditioner, Float64(tolerance),
                             Int(maxIterations), Ref(0), Ref(true), Ref(0),
-                            Ref(0))
+                            Ref(0), workspace)
 end
 
 function LinearAlgebra.ldiv!(Y::AbstractVecOrMat, F::_KrylovRuleSolve,
                              X::AbstractVecOrMat)::AbstractVecOrMat
-    apply!(out, Z) = (applyRule!(out, F.rule, F.ϑ, Z); out .-= F.σ .* Z)
+    # The rule's product, a port rule's with its temporaries in the workspace
+    # where the package forms it (decided at the first product, by the
+    # arrays' types).
+    package = Ref{Union{Nothing, Bool}}(nothing)
+    function apply!(out, Z)
+        package[] === nothing &&
+            (package[] = _packageProduct(out, F.rule, F.ϑ, Z))
+        if package[]
+            _portRuleProduct!(out, F.rule, F.ϑ, Z, _scratchBuffer(F.workspace))
+        else
+            applyRule!(out, F.rule, F.ϑ, Z)
+        end
+        out .-= F.σ .* Z
+        return out
+    end
     iterations, converged = _minres!(_asMatrix(Y), apply!, F.preconditioner,
                                      _asMatrix(X); F.tolerance,
-                                     F.maxIterations)
+                                     F.maxIterations, F.workspace)
     F.iterations[] = max(F.iterations[], iterations)
     F.converged[] &= converged
     F.iterationSum[] += iterations
@@ -50,68 +66,87 @@ perturbedPivots(::_KrylovRuleSolve)::Int = 0
 # block per iteration, and stops once its residual in the M⁻¹ norm, |η|, is
 # at most `tolerance` times its first; a stopped column's coefficients are
 # zero, so it stays as it is. A is any Hermitian matrix, definite or not.
-# Returns the iterations and whether every column met the tolerance.
+# Returns the iterations and whether every column met the tolerance. The
+# n × k buffers are kept in `workspace` when one is given. The coefficients
+# reach the device in two uploads per iteration, as the rows of one array
+# each: the Lanczos step's once δ is known, and the rotation's with the next
+# step's scaling once γ is (they were seven, one per row). The recurrence's
+# scalars are vectors over the columns, formed by broadcasts: a closure
+# (a comprehension) over a variable that the loop reassigns boxes it, which
+# made the loop's arithmetic dynamic (some 150 allocations per iteration).
 function _minres!(X::AbstractMatrix, apply!, M, B::AbstractMatrix;
-                  tolerance::Real, maxIterations::Integer)::Tuple{Int, Bool}
+                  tolerance::Real, maxIterations::Integer,
+                  workspace::Union{Nothing, Workspace} = nothing
+                  )::Tuple{Int, Bool}
     T = promote_type(eltype(X), eltype(B))
     RealT = real(T)
-    k = size(B, 2)
+    zeroR = zero(RealT)
+    buffer(role) = workspace === nothing ? similar(B, T) :
+                   _scratch(workspace, (:minres, role), B, T, size(B)...)
     fill!(X, 0)
-    V, Vprevious = copyto!(similar(B, T), B), fill!(similar(B, T), 0)
-    Z = similar(B, T)
+    V, Vprevious = copyto!(buffer(:V), B), fill!(buffer(:Vprevious), 0)
+    Z = buffer(:Z)
     ldiv!(Z, M, V)
-    W, Wprevious = fill!(similar(B, T), 0), fill!(similar(B, T), 0)
-    AZ, Vnext, Znext = similar(B, T), similar(B, T), similar(B, T)
-    γ = sqrt.(max.(real.(_columnDots(Z, V)), zero(RealT)))
+    W, Wprevious = fill!(buffer(:W), 0), fill!(buffer(:Wprevious), 0)
+    AZ, Vnext, Znext = buffer(:AZ), buffer(:Vnext), buffer(:Znext)
+    γ = sqrt.(max.(real.(_columnDots(Z, V)), zeroR))
     initial, η = copy(γ), copy(γ)
-    γprevious = ones(RealT, k)
-    s, sprevious = zeros(RealT, k), zeros(RealT, k)
-    c, cprevious = ones(RealT, k), ones(RealT, k)
-    active = [isfinite(g) && g > 0 for g in γ]
+    γprevious = ones(RealT, size(B, 2))
+    s, sprevious = zeros(RealT, size(B, 2)), zeros(RealT, size(B, 2))
+    c, cprevious = ones(RealT, size(B, 2)), ones(RealT, size(B, 2))
+    active = isfinite.(γ) .& (γ .> 0)
+    # 1/γ, the scaling of the next step's z (a row of the last rotation's
+    # upload after the first).
+    scaling = _deviceRow(Z, ifelse.(active, inv.(γ), zeroR))
     iterations = 0
     while any(active) && iterations < maxIterations
         iterations += 1
-        Z .*= _deviceRow(Z, [active[j] ? inv(γ[j]) : zero(RealT)
-                             for j in 1:k])
+        Z .*= scaling
         apply!(AZ, Z)
         δ = real.(_columnDots(AZ, Z))
-        Vnext .= AZ .- V .* _deviceRow(V, [active[j] ? δ[j] / γ[j] :
-                                           zero(RealT) for j in 1:k]) .-
-                 Vprevious .* _deviceRow(V, [active[j] ?
-                                             γ[j] / γprevious[j] :
-                                             zero(RealT) for j in 1:k])
+        step = _onDeviceOf(V, vcat(
+            transpose(ifelse.(active, δ ./ γ, zeroR)),
+            transpose(ifelse.(active, γ ./ γprevious, zeroR))))
+        Vnext .= AZ .- V .* view(step, 1:1, :) .-
+                 Vprevious .* view(step, 2:2, :)
         ldiv!(Znext, M, Vnext)
-        γnext = sqrt.(max.(real.(_columnDots(Znext, Vnext)), zero(RealT)))
+        γnext = sqrt.(max.(real.(_columnDots(Znext, Vnext)), zeroR))
         α₀ = c .* δ .- cprevious .* s .* γ
         α₁ = sqrt.(α₀ .^ 2 .+ γnext .^ 2)
         α₂ = s .* δ .+ cprevious .* c .* γ
         α₃ = sprevious .* γ
-        live = [active[j] && α₁[j] > 0 && isfinite(α₁[j]) for j in 1:k]
-        cnext = [live[j] ? α₀[j] / α₁[j] : zero(RealT) for j in 1:k]
-        snext = [live[j] ? γnext[j] / α₁[j] : zero(RealT) for j in 1:k]
-        inverseα₁ = [live[j] ? inv(α₁[j]) : zero(RealT) for j in 1:k]
+        live = active .& (α₁ .> 0) .& isfinite.(α₁)
+        cnext = ifelse.(live, α₀ ./ α₁, zeroR)
+        snext = ifelse.(live, γnext ./ α₁, zeroR)
+        inverseα₁ = ifelse.(live, inv.(α₁), zeroR)
+        ηnext = ifelse.(live, .-snext .* η, η)
+        activeNext = live .& (abs.(ηnext) .> tolerance .* initial) .&
+                     (γnext .> 0)
+        # α₃, α₂, 1/α₁, the step of x and the next step's scaling.
+        rotation = _onDeviceOf(Z, vcat(
+            transpose(α₃), transpose(α₂), transpose(inverseα₁),
+            transpose(ifelse.(live, cnext .* η, zeroR)),
+            transpose(ifelse.(activeNext, inv.(γnext), zeroR))))
         # w⁽ʲ⁺¹⁾ = (z⁽ʲ⁾ − α₃w⁽ʲ⁻¹⁾ − α₂w⁽ʲ⁾)/α₁, into Wprevious, which is
         # then the newest.
-        Wprevious .= (Z .- Wprevious .* _deviceRow(Z, α₃) .-
-                      W .* _deviceRow(Z, α₂)) .* _deviceRow(Z, inverseα₁)
+        Wprevious .= (Z .- Wprevious .* view(rotation, 1:1, :) .-
+                      W .* view(rotation, 2:2, :)) .* view(rotation, 3:3, :)
         W, Wprevious = Wprevious, W
-        X .+= W .* _deviceRow(X, [live[j] ? cnext[j] * η[j] : zero(RealT)
-                                  for j in 1:k])
-        η = [live[j] ? -snext[j] * η[j] : η[j] for j in 1:k]
+        X .+= W .* view(rotation, 4:4, :)
+        scaling = view(rotation, 5:5, :)
+        η = ηnext
         V, Vprevious, Vnext = Vnext, V, Vprevious
         Z, Znext = Znext, Z
         γprevious, γ = γ, γnext
         sprevious, s = s, snext
         cprevious, c = c, cnext
-        active = [live[j] && abs(η[j]) > tolerance * initial[j] &&
-                  γ[j] > 0 for j in 1:k]
+        active = activeNext
     end
     # Met the tolerance (a breakdown at an invariant Krylov space leaves
     # η = 0; one by rounding does not). A zero right-hand side is solved
     # exactly; a non-finite one never is.
-    converged = all(j -> initial[j] == 0 ||
-                         (isfinite(initial[j]) &&
-                          abs(η[j]) <= tolerance * initial[j]), 1:k)
+    converged = all((initial .== 0) .|
+                    (isfinite.(initial) .& (abs.(η) .<= tolerance .* initial)))
     return iterations, converged
 end
 

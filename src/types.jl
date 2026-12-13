@@ -1557,7 +1557,9 @@ end
 # (src/rules/iterative.jl): it solves (`ldiv!`) but does not count. It keeps
 # the most iterations a solve took and whether every solve met the tolerance,
 # and for the cost measures the iterations summed over its solves and the
-# products with R(ϑ) they took (one per column per iteration).
+# products with R(ϑ) they took (one per column per iteration). Its solves
+# keep their buffers, and a port rule's products their temporaries, in
+# `workspace` (one solve at a time).
 struct _KrylovRuleSolve{R, P, M, RealT}
     rule::R
     ϑ::P
@@ -1569,6 +1571,7 @@ struct _KrylovRuleSolve{R, P, M, RealT}
     converged::Base.RefValue{Bool}
     iterationSum::Base.RefValue{Int}
     products::Base.RefValue{Int}
+    workspace::Workspace
 end
 
 # What every right-hand side of a direct solve shares, at σ = 0

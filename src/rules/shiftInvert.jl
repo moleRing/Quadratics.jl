@@ -497,10 +497,11 @@ end
 
 # The border's solves at a shift (`_coupledSystem`): MINRES preconditioned
 # with the rule's preconditioner at (ϑ_eff, σ), to the border's tolerance.
-_krylovRuleSolve(rule::RulePart, ϑ, σ::Real,
-                 method::ShiftInvertDavidson)::_KrylovRuleSolve =
+_krylovRuleSolve(rule::RulePart, ϑ, σ::Real, method::ShiftInvertDavidson,
+                 workspace::Workspace)::_KrylovRuleSolve =
     _krylovRuleSolve(rule, ϑ, σ, rulePreconditioner(rule, ϑ, σ),
-                     method.borderTolerance, method.borderIterations)
+                     method.borderTolerance, method.borderIterations,
+                     workspace)
 
 # The coupled system with each rule block that MINRES solves taking the
 # expansions' iterations and tolerance instead of the border's, with the
@@ -512,7 +513,7 @@ function _innerSystem(system::_CoupledSystem,
         F isa _KrylovRuleSolve || return block
         inner = _krylovRuleSolve(F.rule, F.ϑ, F.σ, F.preconditioner,
                                  method.innerTolerance,
-                                 method.innerIterations)
+                                 method.innerIterations, F.workspace)
         return _RuleBlockSystem(block.index, block.rows, block.rule, block.ϑ,
                                 inner, block.W, block.Z, block.columns,
                                 block.ports, block.touching, block.pixelOf)

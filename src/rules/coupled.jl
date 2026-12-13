@@ -202,7 +202,8 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
         ϑ = _reducedParameter(q, base, r, Vpad, inverse)
         F = hasRuleFactorization(term.rule) ?
             ruleFactorization(term.rule, ϑ, σ) :
-            _krylovRuleSolve(term.rule, ϑ, σ, systems.method)
+            _krylovRuleSolve(term.rule, ϑ, σ, systems.method,
+                             _subWorkspace(workspace, (:ruleSolve, r)))
         # W = [Φᴴ Ξ̃_S, U_x − Φᴴ Ξ̃_S̄ D_S̄⁻¹ Ũ_S̄].
         TW = promote_type(T, TU, eltype(Vpad))
         W = fill!(_scratch(workspace, (:ruleBorder, r), _prototype(q), TW,

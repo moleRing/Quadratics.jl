@@ -270,23 +270,32 @@ function applyRule!(Y, rule::OperatorRule, ϑ, X)::AbstractVecOrMat
     return Y
 end
 
-# Σⱼₗ Lⱼᴴ (ϑⱼₗ ∘ LₗX): the ports' values Zₗ = LₗX (Z₁ = X), then per port j
-# the pointwise combination Wⱼ = Σₗ ϑⱼₗ Zₗ, and Y = W₁ + Σⱼ LⱼᴴWⱼ.
 function applyRule!(Y, rule::PortRule, ϑ, X)::AbstractVecOrMat
     ϑ isa PortParameter || throw(ArgumentError(
         "a PortRule takes a PortParameter; got a $(nameof(typeof(ϑ))) " *
         "(define applyRule! for it)"))
+    return _portRuleProduct!(Y, rule, ϑ, X, _newBuffer)
+end
+
+# Σⱼₗ Lⱼᴴ (ϑⱼₗ ∘ LₗX): the ports' values Zₗ = LₗX (Z₁ = X), then per port j
+# the pointwise combination Wⱼ = Σₗ ϑⱼₗ Zₗ, and Y = W₁ + Σⱼ LⱼᴴWⱼ, with the
+# temporaries from `buffer(role, like, T)`: new arrays (`_newBuffer`), or a
+# workspace's for a caller that applies the rule at every iteration
+# (`_scratchBuffer`, MINRES).
+function _portRuleProduct!(Y::AbstractVecOrMat, rule::RulePart,
+                           ϑ::PortParameter, X::AbstractVecOrMat,
+                           buffer)::AbstractVecOrMat
     r = portCount(rule)
     T = promote_type(eltype(ϑ.blocks), eltype(X))
     # The ports' values LₗX, l ≥ 2 (port 1's is X).
-    Z = [similar(X, T) for _ in 2:r]
+    Z = [buffer((:portValues, l), X, T) for l in 2:r]
     for (l, Zₗ) in zip(2:r, Z)
         applyPort!(Zₗ, rule, l, X)
     end
     _portCombination!(Y, ϑ, X, Z, 1)
     if r > 1
-        W = similar(Y, T)
-        product = similar(Y, T)
+        W = buffer(:portCombination, Y, T)
+        product = buffer(:portProduct, Y, T)
         for j in 2:r
             _portCombination!(W, ϑ, X, Z, j)
             applyPortAdjoint!(product, rule, j, W)
@@ -295,6 +304,22 @@ function applyRule!(Y, rule::PortRule, ϑ, X)::AbstractVecOrMat
     end
     return Y
 end
+
+# The temporaries of `_portRuleProduct!`: a new array like `like` in T, or
+# the workspace's under the role.
+(_newBuffer(role, like::AbstractArray, ::Type{T})::AbstractArray{T}) where {T} =
+    similar(like, T)
+_scratchBuffer(workspace::Workspace)::Function =
+    (role, like, T) -> _scratch(workspace, (:portRule, role), like, T,
+                                size(like)...)
+
+# Whether the product of `rule` at ϑ with arrays like Y and X is the
+# package's port rule product (`_portRuleProduct!`), rather than a rule's own
+# applyRule!.
+_packageProduct(Y, rule::RulePart, ϑ, X)::Bool =
+    ϑ isa PortParameter &&
+    which(applyRule!, Tuple{typeof(Y), typeof(rule), typeof(ϑ), typeof(X)}) ===
+    which(applyRule!, Tuple{Any, PortRule, Any, Any})
 
 # =============================================================================
 # The parameter's protocol
