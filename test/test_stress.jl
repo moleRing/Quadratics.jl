@@ -231,20 +231,33 @@ function foundationProbe!(findings, seed, rng, q, T)
     return findings
 end
 
-# The solvers and definite checks of a quadratic against its exact system.
-function solverProbe!(findings, seed, q, T)
-    report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
+# A quadratic's exact system and spectrum, in BigFloat from its dense
+# reference: A and the right-hand side, the eigenvalues of A with its norm,
+# the window τ = 10³ε‖A‖ within which an eigenvalue's sign is rounding, and
+# the eigenvalues below it and within it. A count of negative eigenvalues is
+# right to that resolution when it lies in negatives:negatives + ambiguous
+# (`counted`): an eigenvalue within τ of zero, such as the exactly zero
+# ones of a singular A, may be counted either way.
+function exactSpectrum(q, T)
     Q, _ = denseHomogeneous(q)
     A, rhs = -Q[2:end, 2:end], Q[2:end, 1]
     λ = real.(hermitianEigen(JuliaBackend(), (A + A') / 2)[1])
-    λmin, normA = λ[1], maximum(abs, λ)
+    normA = maximum(abs, λ)
+    τ = 1e3 * eps(real(T)) * max(normA, big(floatmin(Float64)))
+    negatives, ambiguous = count(v -> v < -τ, λ), count(v -> abs(v) <= τ, λ)
+    counted(count) = negatives <= count <= negatives + ambiguous
+    return (; A, rhs, λ, normA, τ, negatives, ambiguous, counted)
+end
+
+# The solvers and definite checks of a quadratic against its exact system.
+function solverProbe!(findings, seed, q, T)
+    report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
+    (; A, rhs, λ, normA, τ, negatives, ambiguous, counted) =
+        exactSpectrum(q, T)
+    λmin = λ[1]
     ε = eps(real(T))
     bound = big(normBound(q))
     tiny = big(floatmin(Float64))
-    τ = 1e3 * ε * max(normA, tiny)
-    ambiguous = count(v -> abs(v) <= τ, λ)
-    negatives = count(v -> v < -τ, λ)
-    counted(count) = negatives <= count <= negatives + ambiguous
     bound >= normA * (1 - 1e-12) || report(
         "normBound below ‖A‖", detail("%.3e < %.3e", bound, normA))
     attempt(name, check) = try
@@ -364,9 +377,13 @@ end
 
 # Many groups on many blocks: the block path, which the default plan takes
 # where the blocks fall into several chunks, against the dense reference
-# (`solverProbe!`) and against the whole quadratic as one chunk: the counts
-# and statuses the same where λ_min is resolved, λ_min and the stationary
-# point within rounding.
+# (`solverProbe!`) and against the whole quadratic as one chunk: λ_min and
+# the stationary point within rounding, the statuses the same where λ_min is
+# resolved, and both paths' counts right to the exact spectrum's resolution
+# (`exactSpectrum`), which makes them equal where no eigenvalue lies within
+# rounding of zero. (Equal counts wherever λ_min was resolved failed on the
+# zero eigenvalues of the spread groups' singular instances, which either
+# path counts either way: 20 such findings in 300 seeds of each type.)
 function blockStressProbe(seed, T)
     rng = Xoshiro(seed)
     K = rand(rng, 3:8)
@@ -383,9 +400,12 @@ function blockStressProbe(seed, T)
         "the block path's λ_min", detail("%.17g for %.17g, ‖A‖ %.3e",
                                           eigen.λ, reference.λ, normA))
     resolved = abs(reference.λ) > 1e6 * ε * normA
-    resolved && eigen.negativeCount != reference.negativeCount && report(
+    exact = exactSpectrum(q, T)
+    (exact.counted(eigen.negativeCount) &&
+     exact.counted(reference.negativeCount)) || report(
         "the block path's negativeCount",
-        "$(eigen.negativeCount) for $(reference.negativeCount)")
+        "$(eigen.negativeCount), whole $(reference.negativeCount), for " *
+        "$(exact.negatives) (+$(exact.ambiguous) unresolved)")
     counts = definiteCheck(q; method = InertiaCount(T), plan)
     wholeCounts = definiteCheck(q; method = InertiaCount(T), plan = whole)
     resolved && counts.status !== wholeCounts.status && report(
