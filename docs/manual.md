@@ -17,12 +17,13 @@ and the value in a comment is what the line returns (`test/test_manual.jl` runs 
 
 ### 1.1 Installing
 
-The package calls [faer](https://github.com/sarah-quinones/faer-rs) for its CPU linear algebra through a small Rust library, which `Pkg.build("Quadratics")` compiles; it needs Rust's `cargo` (the README says how to install it).
-Without the library, select the LAPACK route, which needs nothing built: set `QUADRATICS_CPU_BACKEND=lapack` before loading the package, or call `Quad.setCPUBackend!(Quad.LapackBackend())` (§3.5).
-Julia 1.10 or later.
+`Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")` installs the package, with or without Rust; Julia 1.10 or later.
+Its CPU linear algebra runs on [faer](https://github.com/sarah-quinones/faer-rs) through a small Rust library, which the package's build (`Pkg.build("Quadratics")`, run by `Pkg.add`) compiles where Rust's `cargo` is installed (the README says how to install it).
+Without `cargo` the build compiles nothing, and the package runs the same routines on LAPACK, through Julia's LinearAlgebra, which needs nothing built (§3.5); `QUADRATICS_BUILD_FAER=false` makes the build skip faer where `cargo` is installed.
+`Quad.cpuBackend()` says which is in use.
 
-- **!** Nothing rebuilds the library after changes to `rust/`: run `Pkg.build()` again, and restart Julia: a session that has called into faer keeps the library it loaded (one that found none picks up a new build at its next call).
-- **!** Without the library, faer's routines stop with "The faer library is not built": for `Float32`, `Float64`, `ComplexF32` and `ComplexF64` on CPU arrays and in GPU arrays' small factorizations, and in every element type for couplings that join three or more coordinates (their ordering). The LAPACK route needs none of it.
+- **!** The backend is chosen when the package loads: after building the library, restart Julia (or select faer, `Quad.setCPUBackend!(Quad.FaerBackend())`). Nothing rebuilds it after changes to `rust/`: run `Pkg.build()` again, and restart Julia, since a session that has called into faer keeps the library it loaded.
+- **!** faer selected without its library (`QUADRATICS_CPU_BACKEND=faer`, `setCPUBackend!` or a `FaerBackend()` argument) stops with "The faer library is not built": for `Float32`, `Float64`, `ComplexF32` and `ComplexF64` on CPU arrays and in GPU arrays' small factorizations, and in every element type for couplings that join three or more coordinates (their ordering). Without the library the default is LAPACK, which needs none of it.
 
 ### 1.2 Conventions
 
@@ -425,16 +426,17 @@ The direct methods are the ground truth and work in $O(n)$ per count on diagonal
 The dense work that remains once the structure is used (small factorizations, products with the directions) goes through one interface: `multiply` and `multiply!`, `innerProduct`, `solveLU` and `factorLU`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianEigenvalues` (the eigenvalues alone, where the vectors are not needed) and `hermitianInertia`.
 Each takes an optional first argument, the backend (a `LinearAlgebraBackend`), chosen otherwise by `linearAlgebraBackend(arrays...)` from the arrays and element types:
 
-- `FaerBackend`: CPU arrays of machine floats, through the Rust library (the default);
-- `LapackBackend`: the same through Julia's LinearAlgebra (BLAS and LAPACK);
+- `FaerBackend`: CPU arrays of machine floats, through the Rust library (the default where it is built);
+- `LapackBackend`: the same through Julia's LinearAlgebra (BLAS and LAPACK; the default where the Rust library is not built);
 - `DeviceBackend`: GPU arrays (products on the device, small factorizations on the host);
 - `JuliaBackend`: everything else, in particular `Double64` and `BigFloat`, by plain loops, as an independent reference.
 
 `setCPUBackend!(backend)` chooses between faer and LAPACK for the whole process, and `cpuBackend()` says which is in use.
+When the package loads, `QUADRATICS_CPU_BACKEND` (`faer` or `lapack`) chooses; without it, faer where its library is built and LAPACK where it is not (§1.1).
 
 ```julia
-Quad.cpuBackend()                              # FaerBackend() by default
-Quad.linearAlgebraBackend(rand(3, 3)) isa Quad.FaerBackend          # true
+Quad.cpuBackend()                     # FaerBackend() where its library is built
+Quad.linearAlgebraBackend(rand(3, 3)) === Quad.cpuBackend()       # true
 Quad.linearAlgebraBackend(rand(Quad.Double64, 3, 3))   # JuliaBackend()
 Quad.hermitianInertia([1.0 0 0; 0 -2.0 0; 0 0 0])     # (i₊, i₋, i₀) = (1, 1, 1)
 A = [4.0 1.0; 1.0 3.0]
@@ -1227,7 +1229,7 @@ warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 | `RuleUnsupportedError` | a method needs what a rule does not provide: counts without a factorization, `traceInner` with rules (§7.2, §7.3) | the message names the route that works |
 | `StaleEvalSlotError` | an operation on an evaluation slot before the stage it needs (§6.3) | `assemble!` and `solve!` the slot |
 | `SingularException`, `PosDefException` | `solveLU` on an exactly singular matrix, `choleskySolve` on one that is not positive definite (§3.5) | |
-| `ErrorException` | faer's bridge failed: its library is not built, a routine panicked, or the Hermitian eigensolver did not converge | the message says which; `Pkg.build("Quadratics")` builds the library, and `setCPUBackend!(LapackBackend())` runs the same routines through LAPACK |
+| `ErrorException` | faer's bridge failed: its library is not built (with faer selected), a routine panicked, or the Hermitian eigensolver did not converge | the message says which; `Pkg.build("Quadratics")` builds the library, and `setCPUBackend!(LapackBackend())` runs the same routines through LAPACK |
 
 ```julia
 try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
