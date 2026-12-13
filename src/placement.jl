@@ -905,11 +905,23 @@ end
 function _sumCouplingValues!(ξ, α, plan::SumPlan, members)::AbstractVector
     fill!(ξ, 0)
     for (t, j, reversed) in members
-        x = plan.terms[t].couplings[j]
-        reversed ? (ξ .+= α[t] .* conj.(x.ξ)) : (ξ .+= α[t] .* x.ξ)
+        _addCouplingValues!(ξ, α[t], plan.terms[t].couplings[j].ξ, reversed)
     end
     return ξ
 end
+
+# The storage of a term's couplings' values, added to `storage`.
+function _couplingStorage!(storage::Set{UInt}, q::Quadratic)::Set{UInt}
+    for x in something(q.couplings, ())
+        union!(storage, Base.dataids(x.ξ))
+    end
+    return storage
+end
+
+# ξ += α ξₜ, or α conj(ξₜ) where placement reversed the blocks: compiled for
+# the term's values, which a plan's abstractly typed terms do not give.
+_addCouplingValues!(ξ, α, ξₜ, reversed::Bool)::AbstractVector =
+    reversed ? (ξ .+= α .* conj.(ξₜ)) : (ξ .+= α .* ξₜ)
 
 _sumCouplings(α, plan::SumPlan)::Union{Nothing, Vector{<:PointwiseCoupling}} =
     isempty(plan.couplings) ? nothing :
@@ -967,13 +979,16 @@ function _sumCouplings!(couplings, α,
                                               Vector{<:PointwiseCoupling}}
     couplings === nothing && return nothing
     # `_freshSum`'s test, with the terms' storage gathered once (a sum at
-    # level two has hundreds of patterns).
-    storage = Set(id for (_, members) in plan.couplings
-                     for (t, j, _) in members
-                     for id in Base.dataids(plan.terms[t].couplings[j].ξ))
+    # level two has thousands of patterns), and each pattern's type that of
+    # its members' quadratics (their couplings have it), the terms' common
+    # type when they share one.
+    storage = Set{UInt}()
+    foreach(q -> _couplingStorage!(storage, q), plan.terms)
+    types = Type[eltype(q) for q in plan.terms]
+    common = allequal(types) ? first(types) : nothing
     direct = all(zip(couplings, plan.couplings)) do (x, (_, members))
-        T = mapreduce(((t, j, _),) -> eltype(plan.terms[t].couplings[j]),
-                      promote_type, members)
+        T = common !== nothing ? common :
+            mapreduce(((t, _, _),) -> types[t], promote_type, members)
         eltype(x.ξ) == T && !any(in(storage), Base.dataids(x.ξ))
     end
     if direct
