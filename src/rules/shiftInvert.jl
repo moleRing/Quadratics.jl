@@ -87,8 +87,10 @@ rule block inside MINRES and in the error checks of the rule's solves (one
 per column); `details` has the shifts, the factorizations (a rule's, at
 each shift and closing count), the counts, the MINRES iterations of the
 expansions (`innerIterations`) and of the borders (`borderIterations`), the
-rule products among `products`, the elimination's port products, and the
-start's iterations and products. `factorizationError` is that of the
+rule products among `products`, the elimination's port products, the
+start's iterations and products, and the start's `ruleVector` where it
+verified the rule side (a start for the next point's check, as
+[`TwoPathDavidson`](@ref)'s). `factorizationError` is that of the
 factorizations (the package's pointwise part, the rules', the start's); a
 rule block's MINRES solves are inexact by design and are not in it.
 """
@@ -127,7 +129,10 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
 
     # Started by another method: its vector alone starts the basis, so that
     # the first margin is its residual rather than a gap to a random vector.
+    # Its verification's vector (TwoPathDavidson's, where it verified the
+    # rule side) goes into the result's details, for the next point's start.
     blockSize = method.blockSize
+    ruleVector = nothing
     if method.startMethod !== nothing &&
        !(method.startMethod isa TwoPathDavidson && q.rules === nothing)
         startWorkspace = _subWorkspace(workspace, :shiftInvertStart)
@@ -144,6 +149,7 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
         systems.factorizationError[] = max(systems.factorizationError[],
                                            start.factorizationError)
         warmStart, blockSize = start.w, 1
+        ruleVector = get(start.details, :ruleVector, nothing)
     end
     V = _shiftInvertStart(q, blockSize, warmStart, rng)
     AV = applyA(q, V)
@@ -289,20 +295,24 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
     return EigenResult(λ, vec(u), residual, status, iterations,
                        cost.products, negativeCount,
                        systems.factorizationError[], coreRank,
-                       (lower, min(RealT(λ), upper)), _details(cost))
+                       (lower, min(RealT(λ), upper)),
+                       _details(cost, ruleVector))
 end
 
 # =============================================================================
 # Helpers
 # =============================================================================
 
-_details(cost::_ShiftInvertCost)::NamedTuple =
-    (shifts = cost.shifts, factorizations = cost.factorizations,
-     counts = cost.counts, innerIterations = cost.innerIterations,
-     borderIterations = cost.borderIterations,
-     ruleProducts = cost.ruleProducts, portProducts = cost.portProducts,
-     startIterations = cost.startIterations,
-     startProducts = cost.startProducts)
+function _details(cost::_ShiftInvertCost, ruleVector)::NamedTuple
+    details = (shifts = cost.shifts, factorizations = cost.factorizations,
+               counts = cost.counts, innerIterations = cost.innerIterations,
+               borderIterations = cost.borderIterations,
+               ruleProducts = cost.ruleProducts,
+               portProducts = cost.portProducts,
+               startIterations = cost.startIterations,
+               startProducts = cost.startProducts)
+    return ruleVector === nothing ? details : (; details..., ruleVector)
+end
 
 # The shifted systems of the start method, shared with the iteration's own
 # (`_ShiftedSystems(systems, method, workspace)`: the pairs, the scales, the

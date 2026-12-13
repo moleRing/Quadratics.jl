@@ -19,7 +19,8 @@ layout of [`multipliers`](@ref); an inactive multiplier must be zero (the λ
 of an instance not yet written, the ν of a store not yet folded into). The
 stage becomes `:multipliers`, the label `:unverified`, and the wall direction
 is dropped as the current point's (it stays the Davidson methods' default
-start, [`definiteCheck!`](@ref)).
+start, with the verification's vector that came with it,
+[`definiteCheck!`](@ref)).
 """
 function setMultipliers!(L::Lagrangian, evalSlot::Integer,
                          m::AbstractVector{<:Real})::Lagrangian
@@ -208,17 +209,22 @@ default (`:auto`) the Davidson methods start from the slot's last wall
 direction, the eigenvector of its last check or a solve's direction of
 negative curvature, found at the slot's earlier multipliers: in a dual loop
 the bottom of the spectrum moves little from one point to the next. Where
-the method's starting block is that one vector (`blockSize = 1`, or a
-`ShiftInvertDavidson` started by such a method) the start gains
-`startPerturbation` times its norm along a random unit vector, so that it has
-a component along every eigenvector, the new bottom one included; `rng`
-draws that direction and the random vectors that fill a method's start, as
-in [`definiteCheck`](@ref). A slot that has found no wall direction yet
-gives no start, and Lanczos starts from [x Ŷ] when the evaluation slot is
-solved, and the split certificate from [x Ŷ] and the slot's last wall
-direction. `warmStart = nothing` starts every method from its own start; a
-vector or a block of vectors with n rows on the quadratic's device (one
-elsewhere is copied there, with a warning) starts it there, as in
+the check that found it verified the rule side, its eigenvector the other
+blocks' own (`details.ruleVector` of [`TwoPathDavidson`](@ref)), the slot
+keeps that verification's vector too, and a method whose starting block
+holds two vectors or more starts from both, as they are, so that the
+verification starts near the rule side's bottom. A starting block of one
+vector (`blockSize = 1`, or a `ShiftInvertDavidson` started by such a
+method) is the wall direction plus `startPerturbation` times its norm along
+a random unit vector, so that the start has a component along every
+eigenvector, the new bottom one included; `rng` draws that direction and the
+random vectors that fill a method's start, as in [`definiteCheck`](@ref). A
+slot that has found no wall direction yet gives no start, and Lanczos
+starts from [x Ŷ] when the evaluation slot is solved, and the split
+certificate from [x Ŷ] and the slot's last wall direction.
+`warmStart = nothing` starts every method from its own start; a vector or a
+block of vectors with n rows on the quadratic's device (one elsewhere is
+copied there, with a warning) starts it there, as in
 [`definiteCheck`](@ref).
 
 The label follows from the result:
@@ -277,6 +283,7 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                                  norms = _keptNorms(L, s.quadratic), keptGram)
     s.hasWall = result.w !== nothing
     s.hasLastWall |= s.hasWall
+    s.hasWall && _keepRuleVector!(s, result)
     s.check = result
     s.definiteness = _definitenessLabel(result, method)
     return result
@@ -984,12 +991,15 @@ end
 
 # The start of definiteCheck!(L, k) without the caller's (`warmStart =
 # :auto`): for the Davidson methods the slot's last wall direction, found at
-# earlier multipliers, and for a starting block of that one vector plus
-# `perturbation` of its norm along a random unit vector, so that the start
-# has a component along every eigenvector (developer notes §11, "A start
-# from the previous point"); for Lanczos on a solved slot [x Ŷ], by
-# broadcasts (hcat is not GPU safe), and for the split certificate the last
-# wall direction after them; otherwise none.
+# earlier multipliers, with the verification's vector that came with it
+# where the method's starting block holds two vectors or more (developer
+# notes §11, "The verification's vector, carried to the next point"), and
+# for a starting block of that one vector plus `perturbation` of its norm
+# along a random unit vector, so that the start has a component along every
+# eigenvector (developer notes §11, "A start from the previous point"); for
+# Lanczos on a solved slot [x Ŷ], by broadcasts (hcat is not GPU safe), and
+# for the split certificate the last wall direction after them; otherwise
+# none.
 function _automaticStart(L::Lagrangian{T}, s::_EvalSlot, method::EigenMethod,
                          workspace::Workspace, rng::AbstractRNG,
                          perturbation::Real)::Union{Nothing,
@@ -997,6 +1007,13 @@ function _automaticStart(L::Lagrangian{T}, s::_EvalSlot, method::EigenMethod,
     n = length(s.x)
     if method isa Union{TwoPathDavidson, ShiftInvertDavidson}
         s.hasLastWall || return nothing
+        if s.hasRuleVector && _startBlockSize(method) >= 2
+            start = workspaceArray(workspace, (:lagrangian, :lastWall), s.x,
+                                   T, n, 2)
+            view(start, :, 1) .= s.wall
+            view(start, :, 2) .= s.ruleVector
+            return start
+        end
         start = workspaceArray(workspace, (:lagrangian, :lastWall), s.x, T,
                                n, 1)
         start .= s.wall
@@ -1017,6 +1034,20 @@ function _automaticStart(L::Lagrangian{T}, s::_EvalSlot, method::EigenMethod,
     K > 0 && (view(start, :, 2:1+K) .= view(s.Ŷ, :, 1:K))
     W > 0 && (view(start, :, 2 + K) .= s.wall)
     return start
+end
+
+# The verification's vector of a check that found an eigenvector
+# (`details.ruleVector`: TwoPathDavidson's, and ShiftInvertDavidson's from
+# its start), kept with the slot beside the wall direction as the Davidson
+# methods' start, in the slot's own storage: the result the caller holds and
+# the slot's start never share it. A check without one drops it.
+function _keepRuleVector!(s::_EvalSlot, result::EigenResult)::_EvalSlot
+    v = get(result.details, :ruleVector, nothing)
+    s.hasRuleVector = v !== nothing
+    v === nothing && return s
+    s.ruleVector === nothing && (s.ruleVector = similar(s.wall))
+    copyto!(s.ruleVector, v)
+    return s
 end
 
 # The number of vectors a method starts from: a Davidson method's block, or

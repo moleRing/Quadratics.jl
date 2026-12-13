@@ -1421,10 +1421,12 @@ certificates:
   `details.split`, by which [`certificates`](@ref) bounds the dual's
   correction ([`SplitLanczos`](@ref)). `ShiftInvertDavidson`: `shifts`,
   `factorizations`, `counts`, `innerIterations`, `borderIterations`,
-  `ruleProducts` and `portProducts`. `TwoPathDavidson`, where it verified
-  the rule side under a vector of the other blocks alone:
-  `verificationSteps`, `ruleMargin` and `ruleVector`, the verification's
-  vector (a start for the next point's check beside the eigenvector).
+  `ruleProducts`, `portProducts`, `startIterations` and `startProducts`,
+  and its start's `ruleVector` where the start verified the rule side.
+  `TwoPathDavidson`, where it verified the rule side under a vector of the
+  other blocks alone: `verificationSteps`, `ruleMargin` and `ruleVector`,
+  the verification's vector (a start for the next point's check beside the
+  eigenvector, which a Lagrangian's evaluation slot keeps for this).
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
@@ -2032,8 +2034,9 @@ end
 # of the families' structures (nothing for scalar constraints, which enter by
 # their representative), the assembled quadratic and the plan of its sum, the
 # moment factor [x Ŷ] with Ŷ allocated for K_max sources (replaced when the
-# capacity grows, `growWalls!`), the wall direction, the results of its last
-# solve and definite check, its definiteness label and its stage; the setup
+# capacity grows, `growWalls!`), the wall direction (with the verification's
+# vector that came with it), the results of its last solve and definite
+# check, its definiteness label and its stage; the setup
 # of its last direct solve, valid while it is solved, in storage of its own,
 # the report of its last Hessian, and the Gram matrix of its factor groups
 # kept across solves (`_KeptGram`). Built and documented in
@@ -2054,6 +2057,13 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     # this slot, at any multipliers: the Davidson methods' default start
     # (definiteCheck!, src/qcqp/evalSlots.jl). New multipliers keep it.
     hasLastWall::Bool
+    # Beside it, the vector of the verification of the rule side that the
+    # check which found it made (TwoPathDavidson's `details.ruleVector`),
+    # the second vector of that start: in storage of the slot's own,
+    # allocated at the first, valid while hasRuleVector. New multipliers keep
+    # it too (`_keepRuleVector!`, src/qcqp/evalSlots.jl).
+    ruleVector::Union{Nothing, V}
+    hasRuleVector::Bool
     stationary::Union{Nothing, SolveResult}
     fields::Union{Nothing, SolveResult}
     check::Union{Nothing, EigenResult}

@@ -12,7 +12,7 @@ Steps 1 to 3 made the direct methods scale in the factor groups too where the gr
 The direct methods of §6 treat the factor groups as one stacked $\mathbf{U}$ with $p = \sum_{g}r_{g}$ columns:
 
 - **A dense bordered system.** $\mathbf{B}$ over the small set $S$ and the cores is assembled dense, of order $\lvert S\rvert + p$, and factored twice per count (LU for its solves, Bunch–Kaufman for its inertia): $O((\lvert S\rvert + p)^{3})$, block diagonal or not.
-- **Dense eigenvalues for the norm** (without the eigenvectors since 2026-12-12): of the $p\times p$ Gram in `_compress` and in `_factorNorms`, and of `gram₊` for the bracket, $O(p^{3})$ each (`docs/plans/experiments.md`, items 4 and 5).
+- **Dense eigenvalues for the norm** (without the eigenvectors since 2026-12-12): of the $p\times p$ Gram in `_compress` and in `_factorNorms`, and of `gram₊` for the bracket, $O(p^{3})$ each (developer notes §2, "The norm bound", and §10, "The Gram matrix of a wide factor", which a slot keeps across its setups since 2026-12-13).
 
 ## What the plan still lacks
 

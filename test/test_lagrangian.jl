@@ -3278,3 +3278,41 @@ end
     @test davidson(:converged, (0.5, 1.0)) === :verified
     @test davidson(:converged, (-Inf, -1.0)) === :violated
 end
+
+@testset "evaluation slots: without rule parts the Davidson methods start \
+          from the wall direction alone ($(B.name), $T)" for B in BACKENDS,
+          T in B.eltypes
+    # No check of a quadratic without rule parts verifies a rule side, so
+    # the slot keeps no verification's vector (developer notes §11, "The
+    # verification's vector, carried to the next point"): the default start
+    # of a Davidson method stays the last wall direction, bit for bit the
+    # start by hand.
+    rng = Xoshiro(318)
+    n = 12
+    objective = Quadratic{T}(n; b = rnd(rng, T, n),
+                             D = real(T).(1 .+ rand(rng, n)),
+                             lowRank = LowRank(rnd(rng, T, n, 2),
+                                               rnd(rng, T, 2),
+                                               T[1 0; 0 -1] ./ 2))
+    family = DiagonalFamily(zeros(real(T), n), zeros(T, n),
+                            real(T).(rand(rng, n)); label = :equality)
+    L = Lagrangian(B.to(objective), [family]; multipliers = [0.5],
+                   evalSlots = 1)
+    tolerance = real(T) <: Union{Float32, Float64} ? 1e-10 : 1e-14
+    method = Quadratics.ShiftInvertDavidson(T; tolerance)
+    assemble!(L, 1)
+    last = definiteCheck!(L, 1; method)
+    s = L.evalSlots[1]
+    @test !s.hasRuleVector && s.ruleVector === nothing
+    w = copy(last.w)
+    setMultipliers!(L, 1, real(T)[0.55, 0])
+    assemble!(L, 1)
+    @test Array(Quadratics._automaticStart(L, s, method, Workspace(),
+                                           Xoshiro(0), 0.05)) ==
+          reshape(Array(w), :, 1)
+    auto = definiteCheck!(L, 1; method)
+    λ, products, eigenvector = auto.λ, auto.products, Array(auto.w)
+    byHand = definiteCheck!(L, 1; method, warmStart = w)
+    @test byHand.λ == λ && byHand.products == products &&
+          Array(byHand.w) == eigenvector
+end

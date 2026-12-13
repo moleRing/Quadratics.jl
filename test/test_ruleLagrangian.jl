@@ -418,6 +418,72 @@ end
           abs(perturbed.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
 end
 
+@testset "rule Lagrangian: the slot carries the verification's vector to \
+          its next check ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # Where the slot's eigenvector is the package's own (a package block
+    # below the rule block, which a diagonal family moves), the check
+    # verifies the rule side and the slot keeps the verification's vector
+    # (details.ruleVector) across new multipliers: the next check starts
+    # from the wall direction and that vector, as they are (developer notes
+    # §11, "The verification's vector, carried to the next point"), and its
+    # verification takes fewer steps than from the wall direction alone.
+    # ShiftInvertDavidson carries its start's vector; a check without the
+    # vector drops it.
+    rng = Xoshiro(723)
+    machine = real(T) <: Union{Float32, Float64}
+    tolerance = machine ? 1e-10 : 1e-14
+    RealT = real(T)
+    method = TwoPathDavidson(T; tolerance)
+    steps = zeros(Int, 2)
+    for m in (8, 40), κ in (0.0, 1e-3)
+        objective = ownVectorCase(rng, T; m, κ, δ = -0.6)
+        # A·(1 + λ·randn) on the rule block's diagonal.
+        moves = RealT.(objective.D.diag[1:m] .* randn(rng, m))
+        family = DiagonalFamily(zeros(RealT, m), zeros(T, m), moves;
+                                label = :equality, into = [1])
+        L = Lagrangian(B.to(objective), [family]; multipliers = [0.0],
+                       evalSlots = 1)
+        assemble!(L, 1)
+        last = definiteCheck!(L, 1; method)
+        s = L.evalSlots[1]
+        @test last.details.verificationSteps >= 1
+        @test s.hasRuleVector &&
+              Array(s.ruleVector) == Array(last.details.ruleVector)
+        @test B.name == "CPU" || s.ruleVector isa B.array
+        w, v = Array(last.w), Array(last.details.ruleVector)
+        setMultipliers!(L, 1, RealT[1e-2, 0])         # the next point
+        @test wallDirection(L, 1) === nothing && s.hasRuleVector
+        assemble!(L, 1)
+        start = Array(Quadratics._automaticStart(L, s, method, Workspace(),
+                                                 Xoshiro(0), 0.05))
+        @test start == hcat(w, v)
+        values = eigvals(Hermitian(ComplexF64.(denseRuleA(
+            adapt(Array, quadratic(L, 1))))))
+        λmin, normA = values[1], maximum(abs, values)
+        carried = definiteCheck!(L, 1; method)
+        alone = definiteCheck!(L, 1; method, warmStart = B.to(w))
+        for check in (carried, alone)
+            @test check.status === :converged
+            @test abs(check.λ - λmin) <= 1e-8 * normA
+        end
+        steps .+= (carried.details.verificationSteps,
+                   alone.details.verificationSteps)
+        # Shift-and-invert Davidson, started by the two-path method,
+        # carries its start's vector.
+        shifted = definiteCheck!(L, 1; method = ShiftInvertDavidson(
+            T; tolerance))
+        @test s.hasRuleVector ==
+              haskey(shifted.details, :ruleVector) == true
+        @test abs(shifted.λ - λmin) <= 1e-8 * normA
+        # A check that finds an eigenvector without the vector drops it.
+        definiteCheck!(L, 1; method = PreconditionedLanczos())
+        @test !s.hasRuleVector
+        @test size(Quadratics._automaticStart(L, s, method, Workspace(),
+                                              Xoshiro(0), 0.05), 2) == 1
+    end
+    @test steps[1] < steps[2]
+end
+
 @testset "rule Lagrangian: a family in another element type keeps its \
           rule" begin
     rng = Xoshiro(730)

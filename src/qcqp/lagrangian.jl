@@ -886,7 +886,9 @@ function _invalidate!(s::_EvalSlot)::_EvalSlot
     s.stage = :multipliers
     s.definiteness = :unverified
     # The wall direction, the last check, the Hessian's report and the setup
-    # belong to the quadratic that is about to change.
+    # belong to the quadratic that is about to change; the last wall
+    # direction and the verification's vector stay, as the Davidson
+    # methods' start (definiteCheck!), which certifies nothing.
     s.hasWall = false
     s.check = nothing
     s.hessian = nothing
@@ -906,8 +908,9 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      _zerosLike(like, T, q₀.n),
                      _zerosLike(like, T, q₀.n, wallCapacity),
                      _zerosLike(like, T, q₀.n), false, false, nothing,
-                     nothing, nothing, :unverified, :multipliers,
-                     Workspace(), nothing, nothing, 0, -1, nothing)
+                     false, nothing, nothing, nothing, :unverified,
+                     :multipliers, Workspace(), nothing, nothing, 0, -1,
+                     nothing)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'
