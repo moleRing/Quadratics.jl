@@ -378,6 +378,70 @@ end
     @test isequal(hostParts(dest), hostParts(weightedSum(2 .* ones(7), terms)))
 end
 
+@testset "weightedSum: a new sum is the quadratic the constructor makes of \
+          its parts, each formed once ($(B.name), $T)" for B in BACKENDS,
+                                                           T in B.eltypes
+    # Until 2026-12-12 the parts of a new sum went through the keyword
+    # constructor, which copied them again (developer notes §4): the sum is
+    # that quadratic, field by field and type by type (`sameStructure`,
+    # test_pointwise.jl), and weightedSum! into it gives the new sum.
+    rng = Xoshiro(207)
+    RealT = real(T)
+    # A narrower term, whose parts are formed in its type and converted.
+    S = T in (Float64, ComplexF64) ? (T <: Complex ? ComplexF32 : Float32) : T
+    m = 4
+    M = rnd(rng, T, 2, 2)
+    wide = Quadratic{T}(
+        3m; c = randn(rng), b = rnd(rng, T, 3m),
+        D = [OffsetDiagonal(RealT.(1 .+ rand(rng, 3m)), rnd(rng, T, 3m)),
+             OffsetDiagonal(RealT.(rand(rng, 3m)), rnd(rng, T, 3m);
+                            support = [2])],
+        lowRank = [LowRank(rnd(rng, T, 2m, 2), rnd(rng, T, 2), M + M';
+                           support = [1, 3]),
+                   LowRank(rnd(rng, T, 3m, 1), rnd(rng, T, 1),
+                           ones(T, 1, 1))],
+        blockSizes = [m, m, m],
+        couplings = [PointwiseCoupling(1, 2, rnd(rng, T, m)),
+                     PointwiseCoupling(2, 3, [1, 3], [2, 4],
+                                       rnd(rng, T, 2))])
+    narrow = Quadratic{S}(
+        2m; b = rnd(rng, S, 2m), D = real(S).(rand(rng, 2m)),
+        lowRank = LowRank(rnd(rng, S, m, 1), rnd(rng, S, 1), ones(S, 1, 1);
+                          support = [2]),
+        blockSizes = [m, m],
+        couplings = PointwiseCoupling(1, 2, [2, 4], [1, 3], rnd(rng, S, 2)))
+    H = rnd(rng, T, m, m)
+    rule = Quadratics.DenseRule((H + H') / 2)
+    ruled(weight) = Quadratic{T}(
+        2m; D = RealT.(randn(rng, 2m)), blockSizes = [m, m],
+        couplings = PointwiseCoupling(1, 2, [1, 2, 4], [1, 2, 3],
+                                      rnd(rng, T, 3)),
+        rules = Quadratics.RuleTerm(
+            1, rule, Quadratics.DiagonalParameter(RealT(weight),
+                                                  RealT.(randn(rng, m)))))
+    # Placed, the narrow term's blocks reversed (its coupling conjugated).
+    cases = [[wide, place(narrow, [3, 1])], [ruled(1.5), ruled(0.5)]]
+    for terms in cases
+        terms = [t isa Quadratic ? B.to(t) : place(B.to(t.q), t.into)
+                 for t in terms]
+        α = rnd(rng, RealT, length(terms))
+        sum = weightedSum(α, terms)
+        @test eltype(sum) == T
+        built = Quadratic{T}(
+            sum.n; c = sum.c, b = sum.b,
+            D = sum.offsets === nothing ? sum.D : sum.offsets,
+            lowRank = sum.lowRank, blockSizes = sum.layout.sizes,
+            couplings = sum.couplings, rules = sum.rules,
+            completeSquares = false)
+        @test sameStructure(sum, built)
+        plan = sumPlan(terms)
+        @test sameStructure(weightedSum(α, plan), sum)
+        β = rnd(rng, RealT, length(terms))
+        @test sameStructure(weightedSum!(weightedSum(α, plan), β, plan),
+                            weightedSum(β, plan))
+    end
+end
+
 # =============================================================================
 # Core compression per connected component, and the numerical rank
 # =============================================================================

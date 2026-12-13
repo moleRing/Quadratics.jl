@@ -391,11 +391,19 @@ function _placeCoupling(::Type{T}, layout::BlockLayout,
         "a real quadratic needs real coupling values; use a complex " *
         "quadratic"))
     ξ = _copyAs(T, T <: Real ? real.(x.ξ) : x.ξ)
-    rows, cols = layout.offsets[x.k] .+ x.rows, layout.offsets[x.l] .+ x.cols
+    return _coupling(x.k, x.l, copy(x.rows), copy(x.cols), ξ,
+                     _globalIndices(layout, x.k, x.l, x.rows, x.cols, ξ)...,
+                     x.ports)
+end
+
+# The global indices of a coupling's gathers on `layout`, on the device of ξ:
+# ranges where they are contiguous, and device vectors otherwise (both when
+# only one side is contiguous, so that the two have one type).
+function _globalIndices(layout::BlockLayout, k::Integer, l::Integer,
+                        rows::AbstractVector{Int}, cols::AbstractVector{Int},
+                        ξ::AbstractVector)::Tuple
+    rows, cols = layout.offsets[k] .+ rows, layout.offsets[l] .+ cols
     globalRows, globalCols = _indexSet(ξ, rows), _indexSet(ξ, cols)
-    if typeof(globalRows) != typeof(globalCols)  # one contiguous: both devices
-        globalRows, globalCols = _onDeviceOf(ξ, rows), _onDeviceOf(ξ, cols)
-    end
-    return _coupling(x.k, x.l, copy(x.rows), copy(x.cols), ξ, globalRows,
-                     globalCols, x.ports)
+    typeof(globalRows) == typeof(globalCols) && return globalRows, globalCols
+    return _onDeviceOf(ξ, rows), _onDeviceOf(ξ, cols)
 end

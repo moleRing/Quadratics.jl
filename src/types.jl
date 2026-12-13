@@ -504,9 +504,11 @@ end
 # =============================================================================
 
 # Internal: marks the inner constructors that take their parts as given: of
-# Quadratic, the keyword constructor's arguments by position, and of LowRank,
-# parts that are already checked and of type T, shared rather than copied
-# (a block plan's chunks, src/blockPlan.jl).
+# Quadratic, the keyword constructor's arguments by position, and parts that
+# are already checked, of its types and its own, with their labels and
+# structures (a weighted sum's, src/placement.jl); and of LowRank, parts that
+# are already checked and of type T, shared rather than copied (a block
+# plan's chunks, src/blockPlan.jl; a sum's groups).
 struct _GivenParts end
 
 # A factored part, −(Uᴴx + β)ᴴ C (Uᴴx + β): the directions U (the rows of the
@@ -635,11 +637,21 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
         if completeSquares && b !== nothing && lowRank !== nothing
             c, b, lowRank = _completeSquares(c, b, lowRank, layout)
         end
+        return Quadratic{T}(_GivenParts(), layout, labels, c, b, D, offsets,
+                            lowRank, couplings, pointwise, rules,
+                            ruleStructure)
+    end
+    function Quadratic{T}(::_GivenParts, layout::BlockLayout,
+                          labels::Matrix{Symbol}, c::Real, b, D, offsets,
+                          lowRank, couplings, pointwise, rules, ruleStructure
+                          )::Quadratic{T} where {T<:Number}
+        RealT = real(T)
         return new{T, RealT, typeof(b), typeof(D), typeof(lowRank),
                    typeof(couplings), typeof(pointwise), typeof(offsets),
                    typeof(rules), typeof(ruleStructure)}(
-            n, c, b, D, lowRank, layout, couplings, labels, pointwise,
-            offsets, rules, ruleStructure, _firstUndefinedRule(labels, rules))
+            _dimension(layout), RealT(c), b, D, lowRank, layout, couplings,
+            labels, pointwise, offsets, rules, ruleStructure,
+            _firstUndefinedRule(labels, rules))
     end
     # Internal: a quadratic with the layout, labels and the structures of
     # `like` and new values for its parts, which have its structure (`copy`).

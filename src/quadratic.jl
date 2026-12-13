@@ -1107,36 +1107,41 @@ function _quadraticParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes,
     lowRank = _resolveGroups(T, layout, lowRank, like)
     couplings = _resolveCouplings(T, layout, couplings, like)
     rules = _resolveRules(T, layout, rules, like)
-    _checkPorts(layout, couplings, rules)
-    if rules === nothing
-        ruleStructure = nothing
-        pointwise = couplings === nothing ? nothing :
-                    _pointwiseStructure(layout, couplings, lowRank,
-                                        first(couplings).ξ)
-    else
-        # A rule's block is labelled :rule; the package's pointwise
-        # structure leaves the couplings that touch rule blocks out.
-        foreach(term -> (labels[term.block, term.block] = :rule), rules)
-        ruleStructure = _ruleStructure(layout, couplings, rules,
-                                       like === nothing ? Int[] : like)
-        pointwise = _packagePointwise(layout, couplings, lowRank,
-                                      ruleStructure)
-    end
+    (; pointwise, ruleStructure) =
+        _quadraticStructures(layout, labels, lowRank, couplings, rules, like)
     return (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
             rules, ruleStructure)
 end
 
+# The structures of a new quadratic's parts (checked, of its types, on the
+# device of `like`): the ports checked, the block of each rule labelled
+# :rule in `labels` (which this writes), and the pointwise and rule
+# structures; the package's pointwise structure leaves the couplings that
+# touch rule blocks out.
+function _quadraticStructures(layout::BlockLayout, labels::Matrix{Symbol},
+                              lowRank, couplings, rules, like)::NamedTuple
+    _checkPorts(layout, couplings, rules)
+    if rules === nothing
+        pointwise = couplings === nothing ? nothing :
+                    _pointwiseStructure(layout, couplings, lowRank,
+                                        first(couplings).ξ)
+        return (; pointwise, ruleStructure = nothing)
+    end
+    foreach(term -> (labels[term.block, term.block] = :rule), rules)
+    ruleStructure = _ruleStructure(layout, couplings, rules,
+                                   like === nothing ? Int[] : like)
+    return (; pointwise = _packagePointwise(layout, couplings, lowRank,
+                                            ruleStructure),
+            ruleStructure)
+end
+
 # The diagonal given as parts with offsets: each part checked and copied as T
 # (its entries real) on the device of `like`, zero outside its support, then
-# merged into the parts before it where their offsets agree on the blocks both
-# cover (`_mergeOffsets!`), and D, the sum of the parts' entries in their
-# order. The parts are dropped when every offset is zero: D is then the whole
-# diagonal part, stored as without offsets.
+# merged as `_mergedDiagonal` merges them.
 function _diagonalParts(::Type{T}, layout::BlockLayout, given::AbstractVector,
                         like)::Tuple where {T}
     RealT, n = real(T), _dimension(layout)
-    merged = OffsetDiagonal[]
-    for part in given
+    parts = map(given) do part
         (length(part.d) == n && length(part.o) == n) ||
             throw(DimensionMismatch(
                 "an OffsetDiagonal has entries and offsets of lengths " *
@@ -1155,8 +1160,20 @@ function _diagonalParts(::Type{T}, layout::BlockLayout, given::AbstractVector,
             foreach(k -> (fill!(view(d, blockRange(layout, k)), 0);
                           fill!(view(o, blockRange(layout, k)), 0)), outside)
         end
-        _mergeOffsets!(merged, OffsetDiagonal(d, o, support), layout)
+        OffsetDiagonal(d, o, support)
     end
+    return _mergedDiagonal(layout, parts)
+end
+
+# The diagonal of parts with offsets that are checked, of the quadratic's
+# types, zero outside their supports and its own (the constructor's copies,
+# a sum's): each merged into the parts before it where their offsets agree
+# on the blocks both cover (`_mergeOffsets!`), and D, the sum of the parts'
+# entries in their order. The parts are dropped when every offset is zero:
+# D is then the whole diagonal part, stored as without offsets.
+function _mergedDiagonal(layout::BlockLayout, parts)::Tuple
+    merged = OffsetDiagonal[]
+    foreach(part -> _mergeOffsets!(merged, part, layout), parts)
     D = Diagonal(_sumEntries(merged))
     (length(merged) == 1 && all(iszero, only(merged).o)) && return D, nothing
     # A concrete element type when the parts share one.

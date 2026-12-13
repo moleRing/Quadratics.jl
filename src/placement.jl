@@ -292,8 +292,7 @@ Base.:*(q::Quadratic, α::Real)::Quadratic = scale(α, q)
 
 # The terms of a weighted sum on the device of `like` (as they are when it is
 # nothing, or when one is not a quadratic, which _sumPlan refuses): those
-# elsewhere are copied there by adapt, which rebuilds them, their pointwise
-# structure included.
+# elsewhere are copied there by adapt (`_movedTo`), structures included.
 _termsOnDeviceOf(::Nothing, terms)::Union{AbstractVector, Tuple} = terms
 function _termsOnDeviceOf(like::AbstractArray,
                           terms)::Union{AbstractVector, Tuple}
@@ -561,27 +560,42 @@ end
 
 # The sum of a plan's terms as a new quadratic, and into dest after checking
 # its structure against the plan (every check before anything is written).
+# A new sum forms each part once, in the element type of the terms that have
+# it, then converts it to the sum's T where that differs (as the constructor
+# converts given parts), and gives the parts to the quadratic as they are: it
+# builds only the labels and structures, and keeps the terms' parts as they
+# are summed (no completed squares). Until 2026-12-12 the parts went through
+# the keyword constructor, which copied each again (developer notes §4).
 function _weightedSum(α, plan::SumPlan)::Quadratic
     α = collect(α)
     T = mapreduce(eltype, promote_type, plan.terms)
+    RealT = real(T)
     c = _sumConstant(α, plan)
     b = _sumVectors(α, plan, _linearPart)
+    b === nothing || eltype(b) === T || (b = _copyAs(T, b))
     if isempty(plan.offsets)
         d = _sumVectors(α, plan, _diagonalPart)
-        D = d === nothing ? nothing : Diagonal(d)
+        d === nothing || eltype(d) === RealT || (d = _copyAs(RealT, d))
+        D, offsets = d === nothing ? nothing : Diagonal(d), nothing
     else                             # the parts with offsets, merged as planned
         everyBlock = blockCount(plan.layout)
-        D = [OffsetDiagonal(_sumOffsetPart(α, plan, members, T)...,
+        D, offsets = _mergedDiagonal(
+            plan.layout,
+            [OffsetDiagonal(_sumOffsetPart(α, plan, members, T)...,
                             length(support) == everyBlock ? nothing : support)
-             for (support, members) in plan.offsets]
+             for (support, members) in plan.offsets])
     end
-    # A sum keeps its terms' parts: no completed squares.
-    return Quadratic{T}(_dimension(plan.layout); c, b, D,
-                        lowRank = _sumGroups(α, plan),
-                        blockSizes = plan.layout.sizes,
-                        couplings = _sumCouplings(α, plan),
-                        rules = _sumRules(α, plan, T),
-                        completeSquares = false)
+    lowRank = _sumGroups(α, plan, T)
+    couplings = _sumCouplings(α, plan, T)
+    rules = _sumRules(α, plan, T)
+    labels = _checkLabels(nothing, blockCount(plan.layout))
+    (; pointwise, ruleStructure) = _quadraticStructures(
+        plan.layout, labels, lowRank, couplings, rules,
+        _meetingArray("weightedSum", b, D, lowRank, couplings, rules))
+    # Compiled for the parts that arrive (src/types.jl).
+    build = Base.inferencebarrier(Quadratic{T})
+    return build(_GivenParts(), plan.layout, labels, c, b, D, offsets,
+                 lowRank, couplings, pointwise, rules, ruleStructure)
 end
 
 function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
@@ -804,20 +818,24 @@ function _sumOffsetPart!(d::AbstractVector, o::AbstractVector, α,
 end
 
 # The factor groups of the sum: U = [U₁ U₂ …] and β = [β₁; β₂; …] copied with
-# their row blocks re-sorted, C = blockdiag(αₜCₜ).
-function _sumGroups(α, plan::SumPlan)::Union{Nothing, Vector{<:LowRank}}
+# their row blocks re-sorted, C = blockdiag(αₜCₜ), each in its members'
+# element type S and converted to the sum's T where that differs.
+function _sumGroups(α, plan::SumPlan,
+                    ::Type{T})::Union{Nothing, Vector{<:LowRank}} where {T}
     isempty(plan.groups) && return nothing
     return map(enumerate(plan.groups)) do (i, (support, members))
         factors = [plan.terms[t].lowRank[g] for (t, g, _) in members]
-        T = mapreduce(eltype, promote_type, factors)
+        S = mapreduce(eltype, promote_type, factors)
         r = _planRank(plan, i)
         lead = first(factors)
         rows = _supportSize(plan.layout, support)
-        U = similar(lead.U, T, rows, r)
-        β = similar(lead.β, T, r)
-        C = similar(lead.C, T, r, r)
+        U = similar(lead.U, S, rows, r)
+        β = similar(lead.β, S, r)
+        C = similar(lead.C, S, r, r)
         _fillGroup!(U, β, C, α, plan, members, plan.merges[i])
-        LowRank{T}(U, β, C; support)
+        S === T && return LowRank{T}(_GivenParts(), U, β, C, copy(support))
+        LowRank{T}(_GivenParts(), _copyAs(T, U), _copyAs(T, β),
+                   _copyAs(T, C), copy(support))
     end
 end
 
@@ -893,12 +911,12 @@ function _sumGroups!(groups, α, plan::SumPlan,
 end
 
 # The values Σₜ αₜ ξₜ of one coupling pattern (conj(ξₜ) where placement
-# reversed the blocks), in a fresh array, or in `ξ`.
-function _sumCouplingValues(α, plan::SumPlan, members)::AbstractVector
-    T = mapreduce(((t, j, _),) -> eltype(plan.terms[t].couplings[j]),
-                  promote_type, members)
+# reversed the blocks), in a fresh array of element type S (`_patternTypes`),
+# or in `ξ`.
+function _sumCouplingValues(α, plan::SumPlan, members,
+                            ::Type{S})::AbstractVector where {S}
     t, j, _ = first(members)
-    return _sumCouplingValues!(similar(plan.terms[t].couplings[j].ξ, T), α,
+    return _sumCouplingValues!(similar(plan.terms[t].couplings[j].ξ, S), α,
                                plan, members)
 end
 
@@ -923,11 +941,47 @@ end
 _addCouplingValues!(ξ, α, ξₜ, reversed::Bool)::AbstractVector =
     reversed ? (ξ .+= α .* conj.(ξₜ)) : (ξ .+= α .* ξₜ)
 
-_sumCouplings(α, plan::SumPlan)::Union{Nothing, Vector{<:PointwiseCoupling}} =
-    isempty(plan.couplings) ? nothing :
-    [PointwiseCoupling(pattern[1:4]..., _sumCouplingValues(α, plan, members);
-                       ports = pattern[5])
-     for (pattern, members) in plan.couplings]
+# The element type in which each coupling pattern's sum is formed: its
+# members' quadratics' (a coupling has its quadratic's type), the terms'
+# common type when they share one, read from the terms once (a sum at level
+# two has thousands of patterns).
+function _patternTypes(plan::SumPlan)::Vector{Type}
+    types = Type[eltype(q) for q in plan.terms]
+    allequal(types) && return Type[first(types) for _ in plan.couplings]
+    return Type[mapreduce(((t, _, _),) -> types[t], promote_type, members)
+                for (_, members) in plan.couplings]
+end
+
+# The couplings of a new sum: each pattern's values formed in its type and
+# converted to the sum's T where that differs, and placed: the pattern's maps
+# (the terms', shared as `copy` shares them: nothing writes a pattern) and
+# their global indices on the container.
+function _sumCouplings(α, plan::SumPlan, ::Type{T}
+                       )::Union{Nothing,
+                                Vector{<:PointwiseCoupling}} where {T}
+    isempty(plan.couplings) && return nothing
+    types = _patternTypes(plan)
+    return map(eachindex(plan.couplings)) do i
+        pattern, members = plan.couplings[i]
+        t, j, _ = first(members)
+        _sumCoupling(α, plan, pattern, members, types[i], T,
+                     plan.terms[t].couplings[j].ξ)
+    end
+end
+
+# One coupling of a new sum, compiled for the array type of its first
+# member's values (`like`), which a plan's abstractly typed terms do not
+# give: at level two a sum has thousands.
+function _sumCoupling(α, plan::SumPlan, pattern::_CouplingPattern, members,
+                      ::Type{S}, ::Type{T},
+                      like::AbstractVector)::PointwiseCoupling where {S, T}
+    k, l, rows, cols, ports = pattern
+    ξ = _sumCouplingValues!(similar(like, S), α, plan, members)
+    S === T || (ξ = _copyAs(T, ξ))
+    return _coupling(k, l, rows, cols, ξ,
+                     _globalIndices(plan.layout, k, l, rows, cols, ξ)...,
+                     ports)
+end
 
 # Whether an in-place sum forms a built-in parameter in fresh storage of the
 # element type a new sum of type T forms it in (`_sumRules`: T, real on a
@@ -979,17 +1033,14 @@ function _sumCouplings!(couplings, α,
                                               Vector{<:PointwiseCoupling}}
     couplings === nothing && return nothing
     # `_freshSum`'s test, with the terms' storage gathered once (a sum at
-    # level two has thousands of patterns), and each pattern's type that of
-    # its members' quadratics (their couplings have it), the terms' common
-    # type when they share one.
+    # level two has thousands of patterns), and each pattern's type read
+    # from the terms once (`_patternTypes`).
     storage = Set{UInt}()
     foreach(q -> _couplingStorage!(storage, q), plan.terms)
-    types = Type[eltype(q) for q in plan.terms]
-    common = allequal(types) ? first(types) : nothing
-    direct = all(zip(couplings, plan.couplings)) do (x, (_, members))
-        T = common !== nothing ? common :
-            mapreduce(((t, _, _),) -> types[t], promote_type, members)
-        eltype(x.ξ) == T && !any(in(storage), Base.dataids(x.ξ))
+    types = _patternTypes(plan)
+    direct = all(eachindex(couplings)) do i
+        x = couplings[i]
+        eltype(x.ξ) === types[i] && !any(in(storage), Base.dataids(x.ξ))
     end
     if direct
         foreach(((x, (_, members)),) ->
@@ -997,8 +1048,8 @@ function _sumCouplings!(couplings, α,
                 zip(couplings, plan.couplings))
         return couplings
     end
-    sums = [_sumCouplingValues(α, plan, members)
-            for (_, members) in plan.couplings]
+    sums = [_sumCouplingValues(α, plan, members, S)
+            for ((_, members), S) in zip(plan.couplings, types)]
     for (x, ξ) in zip(couplings, sums)
         copyto!(x.ξ, ξ)
     end

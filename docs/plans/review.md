@@ -17,9 +17,6 @@ moves (§9).
 
 Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 
-- **`weightedSum` copies its parts two or three times**: 313 MiB allocated
-  for a result of 107 MiB, 160 to 190 ms against 26 ms for `weightedSum!`
-  with a plan. Build the destination's arrays once and sum into them.
 - **The pointwise factorization on a device** moves every coupling's values
   and D's sparse rows to the host at every shift (`_factorPointwise`), where
   once per call would do; `_groupInFactorBasis` zero-fills an nₛ × r host
