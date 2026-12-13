@@ -37,19 +37,20 @@ end
 # a caller that keeps it: a Lagrangian's evaluation slot, for its Hessian and
 # its definite checks. The arrays must live on the quadratic's device (no copy
 # is made), and the results are those of solve! bit for bit. The slot's
-# Hessian and checks read the whole quadratic's setup as it is, unscaled.
-# `norms`: the rules' kept norms (`_ShiftedSystems`), or nothing.
+# Hessian and checks read the whole quadratic's setup as it is, unscaled,
+# with `plan` its whole quadratic's. `norms` and `keptGram`: what the caller
+# keeps (`_ShiftedSystems`), or nothing.
 function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
                              method::DirectSolve, workspace::Workspace,
                              setupWorkspace::Workspace;
-                             norms = nothing)::Tuple
+                             plan::BlockPlan = blockPlan(q; path = :whole),
+                             norms = nothing, keptGram = nothing)::Tuple
     _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     Y === nothing || _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, (Y === nothing ? (x,) : (x, Y))...)
     return _directSolves!(x, Y, q, W, method, workspace, setupWorkspace,
-                          blockPlan(q; path = :whole); rescale = false,
-                          norms)
+                          plan; rescale = false, norms, keptGram)
 end
 
 # The direct solves of one call from one setup, built in `setupWorkspace`:
@@ -59,12 +60,13 @@ end
 # rescaled by powers of two (`_rangeExponents`), with W, which leaves the
 # solutions as they are; with `rescale = false`, for a caller that keeps the
 # setup, it is refused instead (developer notes §6, "The range by powers of
-# two"). `norms`, the rules' kept norms (`_ShiftedSystems`), are q's own: a
-# quadratic with rule parts is never rescaled.
+# two"). `norms` and `keptGram` (`_ShiftedSystems`) are q's own, and are
+# not used when q is rescaled (with rule parts it never is).
 function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
                         workspace::Workspace, setupWorkspace::Workspace,
                         plan::Union{Nothing, BlockPlan};
-                        rescale::Bool = true, norms = nothing)::Tuple
+                        rescale::Bool = true, norms = nothing,
+                        keptGram = nothing)::Tuple
     a, k = _rangeExponents(q)
     if !iszero(a) || any(!iszero, k)
         rescale || throw(ArgumentError(
@@ -72,8 +74,9 @@ function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
             "unscaled in $(real(eltype(q))): rescale the objective and the " *
             "constraints"))
         q, W = _rescaled(q, a, k), _rescaledRightHandSide(W, a)
+        norms = keptGram = nothing
     end
-    setup = _directSetup(method, q, setupWorkspace, plan; norms)
+    setup = _directSetup(method, q, setupWorkspace, plan; norms, keptGram)
     stationary = x === nothing ? nothing :
                  _directSolve!(x, setup, method, q, nothing, workspace)
     fields = Y === nothing ? nothing :
@@ -87,18 +90,19 @@ end
 # the solves use, the count of negative eigenvalues and the status from the
 # counts.
 # `scales`, when given, are a larger quadratic's (a block plan's chunk takes
-# the whole quadratic's), and `norms` the rules' kept norms
+# the whole quadratic's), and `norms` and `keptGram` what a caller keeps
 # (`_ShiftedSystems`).
 function _directSetup(method::DirectSolve, q::Quadratic{T},
                       workspace::Workspace,
                       plan::Union{Nothing, BlockPlan} = nothing;
                       scales::Union{Nothing, NamedTuple} = nothing,
-                      norms = nothing
+                      norms = nothing, keptGram = nothing
                       )::Union{_DirectSetup, _ChunkedSetup} where {T}
     RealT = real(T)
     plan = _planOf(q, plan)
     _isChunked(plan) && return _chunkedSetup(method, q, workspace, plan)
-    systems = _ShiftedSystems(q, method, workspace, plan; scales, norms)
+    systems = _ShiftedSystems(q, method, workspace, plan; scales, norms,
+                              keptGram)
     factor, compressed, _ = _shifted(systems, zero(RealT))
     systems.rules === nothing ||
         return _ruleDirectSetup(method, systems, factor, compressed)
@@ -370,11 +374,15 @@ end
 # InertiaCount, for smallDiagonal, coreTolerance and pointwise; `workspace`
 # holds the storage of the bordered systems and solves. `norms`, with rule
 # parts, are their norms that no parameter changes from a caller that holds
-# them (a Lagrangian's, `_keptNorms`), which spare their estimates.
+# them (a Lagrangian's, `_keptNorms`), which spare their estimates; and
+# `keptGram`, without couplings, the factor groups' stacked Gram matrix over
+# `plan.pairs` and its factored term from a caller that keeps them (a
+# Lagrangian's evaluation slot, `_slotGram`), which spare forming them.
 function _ShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
                          plan::BlockPlan = blockPlan(q; path = :whole);
                          scales::Union{Nothing, NamedTuple} = nothing,
-                         norms = nothing)::_ShiftedSystems where {T}
+                         norms = nothing, keptGram = nothing
+                         )::_ShiftedSystems where {T}
     RealT = real(T)
     # With rule parts: the coupled systems (src/rules/coupled.jl).
     q.rules === nothing ||
@@ -382,7 +390,8 @@ function _ShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
                                                 norms))
     if q.pointwise === nothing
         compressed = scales === nothing ?
-                     _compress(q, method.coreTolerance; pairs = plan.pairs) :
+                     _compress(q, method.coreTolerance; pairs = plan.pairs,
+                               keptGram) :
                      _compress(q, method.coreTolerance; pairs = plan.pairs,
                                scales.normA, scales.dMax)
         _checkFinite(compressed.normA)

@@ -27,11 +27,14 @@
 # (`_balancedComponent`). Every decision is relative to the scale of what it
 # is about, never to the other groups' or components' (developer notes §6).
 # `normA` and `dMax`, when given, are a larger quadratic's (a block plan's
-# chunk takes the whole quadratic's scales).
+# chunk takes the whole quadratic's scales); `keptGram`, the groups' stacked
+# Gram matrix over `pairs` and normBound's factored term from a caller that
+# keeps them (a Lagrangian's evaluation slot, `_slotGram`), or nothing.
 function _compress(q::Quadratic{T}, coreTolerance::Real;
                    bracket::Bool = true,
                    pairs = _defaultPairs(q.layout, q.lowRank),
-                   normA = nothing, dMax = nothing)::_Compressed where {T}
+                   normA = nothing, dMax = nothing,
+                   keptGram = nothing)::_Compressed where {T}
     RealT = real(T)
     d = q.D === nothing ? _zerosLike(_prototype(q), RealT, q.n) :
                           q.D.diag                    # read only
@@ -41,7 +44,7 @@ function _compress(q::Quadratic{T}, coreTolerance::Real;
     dMax === nothing && largest > 0 && (dMax = largest)
     return _compress(q.layout, d, q.lowRank, largest, coreTolerance,
                      _zerosLike(like, T, q.n, 0); normA, dMax, bracket,
-                     pairs)
+                     pairs, keptGram)
 end
 
 # The structure of q in the factor basis of P − σ = T D_T Tᴴ: the diagonal is
@@ -81,12 +84,17 @@ end
 # transformed groups is not that of the raw ones, and d_max is the scale of
 # D + Ξ), and are then not computed. The Gram matrix of U₊, which only
 # DirectEigen's bracket reads (`_normU²`), is formed only with `bracket`.
+# `keptGram` (a `_KeptGram`): the groups' stacked Gram matrix over `pairs` and
+# its factored term as `_stackedGram` and `_factoredScale` form them, from a
+# caller that keeps them, which are read and never written; formed here when
+# nothing.
 function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
                    coreTolerance::Real, prototype::AbstractMatrix{T};
                    normA = nothing, dMax = nothing,
                    workspace::Union{Nothing, Workspace} = nothing,
                    bracket::Bool = true,
-                   pairs = _defaultPairs(layout, groups))::_Compressed where {T}
+                   pairs = _defaultPairs(layout, groups),
+                   keptGram = nothing)::_Compressed where {T}
     RealT = real(T)
     TU = typeof(prototype)
     TB = typeof(_zerosLike(prototype, T, 0))
@@ -99,11 +107,13 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
                            RealT[],
                            zeros(T, 0, 0), normA, dMax, nothing)
     end
-    gram = _stackedGram(layout, groups, pairs)
+    gram = keptGram === nothing ? _stackedGram(layout, groups, pairs) :
+                                  keptGram.gram
     # normBound(q), and d_max without a diagonal, from the Gram matrix of the
     # stacked U formed once: both take ‖U|C|Uᴴ‖ (`_factoredScale`).
-    factored = normA === nothing || dMax === nothing ?
-               RealT(_factoredScale(groups, gram)) : zero(RealT)
+    factored = normA !== nothing && dMax !== nothing ? zero(RealT) :
+               keptGram === nothing ? RealT(_factoredScale(groups, gram)) :
+                                      RealT(keptGram.factored)
     normA === nothing && (normA = pointwiseNorm + factored)
     if dMax === nothing
         largest = _maxAbs(d)

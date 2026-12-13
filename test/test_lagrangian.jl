@@ -1375,6 +1375,9 @@ end
                       for name in fieldnames(SolveResult))
         end
         @test L.evalSlots[1].setup !== nothing
+        # Below _KEPT_GRAM_COLUMNS columns (or with couplings) the slot keeps
+        # no Gram matrix of its factor.
+        @test L.evalSlots[1].keptGram === nothing
         # The solve factored the setup's bordered matrix, and the Hessian
         # and its products solve with that factorization.
         kept = L.evalSlots[1].setup.system.factorization
@@ -1427,6 +1430,103 @@ end
         solve!(L, 1; method = ConjugateGradient(T))
         @test L.evalSlots[1].setup === nothing
     end
+end
+
+@testset "the kept Gram matrix: a slot's wide factor keeps it while its \
+          columns stay and its norm while its cores do, bit for bit \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(334)
+    RealT = real(T)
+    # Max-Cut's form, n orthonormal columns under a diagonal core, with level
+    # one's families: the product families' written columns move with their
+    # multipliers and updates, the scalar interval's core with its own.
+    n = Quadratics._KEPT_GRAM_COLUMNS + 6
+    s = Float64.(rand(rng, 1:2^12, n))
+    _, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0,
+                           u = 4.0)
+    V = Matrix(qr(randn(rng, n, n)).Q)
+    objective = Quadratic{T}(n; b = rnd(rng, T, n), lowRank = LowRank(
+        T.(V), zeros(T, n), Matrix{T}(Diagonal(-rand(rng, n)))))
+    L = Lagrangian(B.to(objective), families;
+                   multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001],
+                   wallCapacity = 1)
+    addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.1)
+    slot = L.evalSlots[1]
+    method = DirectSolve(T; statusCounts = false)
+    # Each solve is the plain solve of the slot's quadratic (as in the kept
+    # setup's testset, LAPACK's residual to an ulp), and its ‖A‖ normBound's;
+    # returns the Gram matrix kept.
+    same(name, u, v) = isequal(u, v) ||
+                       !onFaer() && name === :residual &&
+                       abs(u - v) <= eps(RealT)
+    function solvedAsPlain(λ)
+        m = multipliers(L, 1)
+        m[1:6] .= λ
+        setMultipliers!(L, 1, m)
+        assemble!(L, 1)
+        results = solve!(L, 1)
+        q, W = copy(quadratic(L, 1)), wallSources(L)[1]
+        x, Y = similar(slot.x), similar(W)
+        plain = solve!(x, Y, q, W; method)
+        @test isequal(Array(moments(L, 1)[1]), Array(x)) &&
+              isequal(Array(moments(L, 1)[2]), Array(Y))
+        for (a, b) in zip(results, plain)
+            @test all(name === :x || same(name, getfield(a, name),
+                                          getfield(b, name))
+                      for name in fieldnames(SolveResult))
+        end
+        @test isequal(slot.setup.systems.normA, normBound(q))
+        return slot.keptGram
+    end
+    λ = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001]
+    first = solvedAsPlain(λ)
+    @test first !== nothing
+    # The binary family's multiplier moves the diagonal alone: all is kept.
+    λ[1] = 2.5
+    @test solvedAsPlain(λ) === first
+    # The interval's moves its core: the Gram matrix is kept, its norm
+    # formed again.
+    λ[6] = 0.003
+    cores = solvedAsPlain(λ)
+    @test cores.gram === first.gram &&
+          all(isequal(Array(group.C), Array(C))
+              for (group, C) in zip(quadratic(L, 1).lowRank, cores.C))
+    # A product family's moves its written column, and so does an update:
+    # both formed again.
+    λ[2] = 0.04
+    moved = solvedAsPlain(λ)
+    @test moved.gram !== cores.gram
+    updateRepresentative!(L, 3, B.to(rand(rng, RealT, n)))
+    @test solvedAsPlain(λ).gram !== moved.gram
+    # A direct check of the assembled slot, without a kept setup, from the
+    # kept Gram matrix: that of a fresh call, bit for bit.
+    λ[1] = 2.75
+    m = multipliers(L, 1)
+    m[1:6] .= λ
+    setMultipliers!(L, 1, m)
+    assemble!(L, 1)
+    for check in (InertiaCount(T), DirectEigen(T))
+        kept = definiteCheck!(L, 1; method = check)
+        alone = definiteCheck(copy(quadratic(L, 1)); method = check)
+        @test all(isequal(getfield(kept, name), getfield(alone, name))
+                  for name in fieldnames(EigenResult) if name !== :w)
+    end
+    # Beyond the range, columns U·2ᵏ over a core C·2⁻²ᵏ whose Gram matrix
+    # overflows, none is kept: the slot's solve refuses as it did, and its
+    # check rescales, as a fresh one does.
+    k = (exponent(floatmax(RealT)) - 3) ÷ 2
+    far = Lagrangian(B.to(Quadratic{T}(n; lowRank = LowRank(
+                         rnd(rng, T, n, n) .* exp2(RealT(k)), zeros(T, n),
+                         Matrix{T}(Diagonal(-exp2(RealT(-2k)) .*
+                                            rand(rng, n)))))),
+                     [binaryFamily(T, n)]; multipliers = [3.0])
+    assemble!(far, 1)
+    @test_throws "rescale the objective" solve!(far, 1)
+    @test far.evalSlots[1].keptGram === nothing
+    kept = definiteCheck!(far, 1)
+    alone = definiteCheck(copy(quadratic(far, 1)))
+    @test all(isequal(getfield(kept, name), getfield(alone, name))
+              for name in fieldnames(EigenResult) if name !== :w)
 end
 
 @testset "the Hessian by the energy split, against the exact compression of \

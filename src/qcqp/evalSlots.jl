@@ -114,9 +114,11 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
     if method isa DirectSolve
         Ŷ, Ŵ = K == 0 ? (nothing, nothing) :
                          (view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
+        plan = blockPlan(q; path = :whole)
         stationary, fields, setup =
             _solveKeepingSetup!(s.x, Ŷ, q, Ŵ, method, ws, s.setupWorkspace;
-                                norms = _keptNorms(L, q))
+                                plan, norms = _keptNorms(L, q),
+                                keptGram = _slotGram(s, plan))
         s.setup = setup
     elseif K == 0
         stationary = solve!(s.x, q; method, workspace = ws, deflation)
@@ -264,11 +266,15 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
         L, s, method, ws, rng, startPerturbation))
     # Without a kept setup the direct methods take the path of the slot's
     # solve, the whole quadratic (`_slotSetup`), so that a fresh start gives
-    # what the kept setup gives.
+    # what the kept setup gives, from the Gram matrix the slot keeps.
+    systems = _keptSystems(s, method, ws)
+    plan = blockPlan(s.quadratic; path = :whole)
+    keptGram = systems === nothing &&
+               method isa Union{DirectEigen, InertiaCount} ?
+               _slotGram(s, plan) : nothing
     result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart, rng,
-                                 ws, _keptSystems(s, method, ws);
-                                 plan = blockPlan(s.quadratic; path = :whole),
-                                 norms = _keptNorms(L, s.quadratic))
+                                 ws, systems; plan,
+                                 norms = _keptNorms(L, s.quadratic), keptGram)
     s.hasWall = result.w !== nothing
     s.hasLastWall |= s.hasWall
     s.check = result
@@ -1341,8 +1347,69 @@ function _slotSetup(s::_EvalSlot, method::DirectSolve,
                     workspace::Workspace)::_DirectSetup
     kept = s.setup
     kept !== nothing && _sameSetup(kept.systems.method, method) && return kept
+    plan = blockPlan(s.quadratic; path = :whole)
     return _directSetup(_withoutStatusCounts(method), s.quadratic, workspace,
-                        blockPlan(s.quadratic; path = :whole))
+                        plan; keptGram = _slotGram(s, plan))
+end
+
+# The columns from which an evaluation slot keeps its factor groups' Gram
+# matrix across its direct setups (`_slotGram`). Comparing the groups with
+# the copies reads every entry of U twice, which at 32 columns costs from
+# half as much as forming the Gram matrix and its eigenvalue again to as
+# much, and at 64 from a third to a half (on the host, n = 10⁴ to 10⁵;
+# developer notes §9); below, the copies would double the factor's memory
+# for nothing.
+const _KEPT_GRAM_COLUMNS = 64
+
+# The stacked Gram matrix of the slot's factor groups over `plan.pairs` and
+# its factored term (`_KeptGram`), for a direct setup of the slot's quadratic
+# over `plan` (`_compress`'s `keptGram`): the ones the slot keeps, while the
+# groups' columns and cores are bit for bit those they were formed from; the
+# factored term formed again from the kept Gram matrix where only cores moved
+# (a family's factor, which its multiplier scales); both formed anew
+# otherwise, into the slot's copies. They are formed by the calls the setup
+# makes, so that its results are those of a fresh setup bit for bit, and are
+# checked against the groups at every setup, so that nothing that writes the
+# groups (an assembly, a representative's update, a fold, a caller's write
+# into the objective) needs to drop them. Nothing where a setup forms no such
+# Gram matrix (rule parts take the coupled systems, pointwise couplings the
+# factor basis) and below `_KEPT_GRAM_COLUMNS` columns.
+function _slotGram(s::_EvalSlot, plan::BlockPlan)::Union{Nothing, _KeptGram}
+    q = s.quadratic
+    groups = q.lowRank
+    (q.rules === nothing && q.pointwise === nothing &&
+     _rank(groups) >= _KEPT_GRAM_COLUMNS) || return nothing
+    kept = s.keptGram
+    if kept !== nothing && kept.pairs == plan.pairs &&
+       all(isequal(group.U, U) for (group, U) in zip(groups, kept.U))
+        all(isequal(group.C, C) for (group, C) in zip(groups, kept.C)) &&
+            return kept
+        foreach(copyto!, kept.C, (group.C for group in groups))
+        s.keptGram = _KeptGram(kept.U, kept.C, kept.pairs, kept.gram,
+                               _factoredScale(groups, kept.gram))
+        return s.keptGram
+    end
+    if kept === nothing
+        U = [copy(group.U) for group in groups]
+        C = [copy(group.C) for group in groups]
+    else
+        U, C = kept.U, kept.C
+        foreach(copyto!, U, (group.U for group in groups))
+        foreach(copyto!, C, (group.C for group in groups))
+    end
+    gram = _stackedGram(q.layout, groups, plan.pairs)
+    # Not finite, the quadratic is beyond the direct methods' range (the
+    # solve refuses it and the check rescales it before any Gram matrix,
+    # `_rangeExponents`) or its columns are: none is kept, and the setup
+    # goes on as without one, its eigenvalue not taken here first (faer's
+    # eigensolver does not converge on infinities, LAPACK's refuses them).
+    if !all(isfinite, gram)
+        s.keptGram = nothing
+        return nothing
+    end
+    s.keptGram = _KeptGram(U, C, copy(plan.pairs), gram,
+                           _factoredScale(groups, gram))
+    return s.keptGram
 end
 
 # The method with `statusCounts = false` and every other option as it is

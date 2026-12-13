@@ -39,22 +39,7 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    partial pivoting leaves open. *Measure*: the near-wall campaign at
    targets below 3 × 10⁻¹⁴ d_max, where counts start to disagree with the
    exact sign, with both pivotings.
-5. **The Gram matrix of a wide factored part, kept with the slot.**
-   `normBound`'s factored term is ‖U|C|Uᴴ‖ = λ_max(S UᴴU S), S the
-   block-diagonal |C_g|^½, from the Gram matrix UᴴU that every setup of a
-   direct method forms (`_compress`, `_factoredScale`; developer notes §2,
-   "The norm bound"). With as many columns as coordinates the Gram matrix
-   and that eigenvalue are most of the setup: on Max-Cut's form (an n × n
-   factor for the objective, a diagonal core) the slot's solve takes 98 ms
-   at n = 800 and 1.35 s at n = 2000, about two thirds of it theirs. UᴴU
-   depends on U alone, which a Lagrangian's slot keeps between solves
-   while only multipliers change, and S on the cores, which the
-   multipliers scale family by family: the Gram matrix kept with the slot
-   (and dropped with whatever rewrites its columns,
-   `updateRepresentative!`, `compress!`) would not be formed again, bit for
-   bit, and the eigenvalue only where a core moved (on Max-Cut's form
-   never: its one group is the objective's). *Measure*: the slot's solve
-   on Max-Cut's form at n = 800 and 2000.
+
 ## The Davidson methods
 
 8. **The verification from bounds.** A package's own vector is accepted once

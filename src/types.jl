@@ -2012,6 +2012,21 @@ struct HessianReport
     iterations::Int
 end
 
+# The stacked Gram matrix UᴴU of an evaluation slot's factor groups over the
+# pairs of its setups' plan, and normBound's factored term ‖U|C|Uᴴ‖ formed
+# from it (`_stackedGram`, `_factoredScale`), kept with the slot between the
+# direct setups of its quadratic, with copies of the groups' columns and
+# cores they were formed from, which validate them bit for bit
+# (`_slotGram`, src/qcqp/evalSlots.jl).
+struct _KeptGram{VU<:AbstractVector, VC<:AbstractVector, G<:AbstractMatrix,
+                 RealT<:Real}
+    U::VU                             # each group's columns
+    C::VC                             # each group's core
+    pairs::Vector{Tuple{Int, Int}}
+    gram::G                           # on the host
+    factored::RealT
+end
+
 # One evaluation slot of a Lagrangian: its multipliers (λ, ν), its copies T_f
 # of the families' structures (nothing for scalar constraints, which enter by
 # their representative), the assembled quadratic and the plan of its sum, the
@@ -2019,7 +2034,8 @@ end
 # capacity grows, `growWalls!`), the wall direction, the results of its last
 # solve and definite check, its definiteness label and its stage; the setup
 # of its last direct solve, valid while it is solved, in storage of its own,
-# and the report of its last Hessian. Built and documented in
+# the report of its last Hessian, and the Gram matrix of its factor groups
+# kept across solves (`_KeptGram`). Built and documented in
 # src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
@@ -2052,6 +2068,9 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     # for the cluster test across the reset until the slot is assembled
     # again or the sources change (src/qcqp/lagrangian.jl).
     held::Int
+    # Valid while its copies match the quadratic's groups, whatever happens
+    # to the slot in between: no reset drops it.
+    keptGram::Union{Nothing, _KeptGram}
 end
 
 # What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:
