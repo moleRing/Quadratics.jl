@@ -38,13 +38,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   block and sweeps the whole sparse factor per group per shift; `_fillGroup!`
   merges with one launch per merged column and a transfer per member core at
   every `weightedSum!`; `_accumulate!` and `_sumOffsetPart!` copy per block.
-- **The rule's norm is estimated at every call site** that needs a scale.
-  Since 2026-12-07 each solver call estimates once (developer notes §11,
-  "Norms and preconditioners formed once": Lanczos 524 → 254 rule products
-  on an operator rule of 40 pixels without a norm bound, `TwoPathDavidson`
-  164 → 104). Left: `ShiftInvertDavidson`'s three estimates per call and a
-  Lagrangian's per `certificates` and recombination
-  (`docs/plans/experiments.md`, items 13 and 14).
 - **Rule products allocate**: `applyA!` with a two-port `DensePortRule`
   allocates 37 times (34 kB) per call, 67 times (62 kB) with a coupling on a
   port. `_portCouplingGroups` builds a dictionary per call (precompute the

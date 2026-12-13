@@ -306,7 +306,7 @@ function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
     errors = workspaceArray(workspace, (:walls, :errors), L.Ŵ, T,
                             L.objective.n, K)
     _solveErrors!(errors, s.quadratic, Ŷ, Ŵ)
-    residuals = _residuals(errors, Ŷ, normBound(s.quadratic),
+    residuals = _residuals(errors, Ŷ, _keptNormBound(L, s.quadratic),
                            ones(real(T), K))
     old = s.fields
     iterations, products = 0, K
@@ -350,7 +350,7 @@ function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
     candidate = copyto!(similar(Ŷ), Ŷ)
     view(candidate, :, columns) .+= Δ
     _solveErrors!(errors, s.quadratic, candidate, Ŵ)
-    after = _residuals(errors, candidate, normBound(s.quadratic),
+    after = _residuals(errors, candidate, _keptNormBound(L, s.quadratic),
                        ones(real(T), K))
     # (A residual that is not finite is never lower.)
     better = after .< residuals

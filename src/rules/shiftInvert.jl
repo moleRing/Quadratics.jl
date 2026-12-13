@@ -130,8 +130,14 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
     blockSize = method.blockSize
     if method.startMethod !== nothing &&
        !(method.startMethod isa TwoPathDavidson && q.rules === nothing)
-        start = _definiteCheck(method.startMethod, q, warmStart, rng,
-                               _subWorkspace(workspace, :shiftInvertStart))
+        startWorkspace = _subWorkspace(workspace, :shiftInvertStart)
+        startSystems = _startSystems(systems, method.startMethod,
+                                     startWorkspace)
+        start = startSystems === nothing ?
+                _definiteCheck(method.startMethod, q, warmStart, rng,
+                               startWorkspace) :
+                _definiteCheck(method.startMethod, q, warmStart, rng,
+                               startWorkspace, startSystems)
         cost.startIterations, cost.startProducts = start.iterations,
                                                    start.products
         cost.products += start.products
@@ -297,6 +303,21 @@ _details(cost::_ShiftInvertCost)::NamedTuple =
      ruleProducts = cost.ruleProducts, portProducts = cost.portProducts,
      startIterations = cost.startIterations,
      startProducts = cost.startProducts)
+
+# The shifted systems of the start method, shared with the iteration's own
+# (`_ShiftedSystems(systems, method, workspace)`: the pairs, the scales, the
+# rule blocks' base with the rules' kept norms, and the factorization at
+# zero and the compression where they hold at every shift), for a two-path
+# start that factors and compresses as the iteration does (the default
+# start does); nothing for another, which builds its own. Its results are
+# those of its own systems, bit for bit.
+function _startSystems(systems::_ShiftedSystems, start,
+                       workspace::Workspace)::Union{Nothing, _ShiftedSystems}
+    start isa TwoPathDavidson || return nothing
+    (_sharesCompression(systems, start) &&
+     systems.method.pointwise == start.pointwise) || return nothing
+    return _ShiftedSystems(systems, start, workspace)
+end
 
 # The start: the warm start, each rule's witnesses on its block's rows, and
 # random vectors, to the block size, orthonormal (a larger warm start is

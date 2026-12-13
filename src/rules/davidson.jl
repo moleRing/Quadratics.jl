@@ -110,14 +110,19 @@ TwoPathDavidson(T::Type{<:Number} = Float64;
                     poleMargin, ownWeight, marginResolution, smallDiagonal,
                     coreTolerance, pointwise)
 
+# `systems` may come from an earlier call at the same quadratic
+# (`_ShiftedSystems(systems, method, workspace)`: ShiftInvertDavidson's,
+# starting it).
 function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
-                        rng, workspace::Workspace)::EigenResult where {T}
+                        rng, workspace::Workspace,
+                        systems::Union{Nothing, _ShiftedSystems} = nothing
+                        )::EigenResult where {T}
     RealT = real(T)
     q.rules === nothing && throw(ArgumentError(
         "TwoPathDavidson is for quadratics with rule parts; use DirectEigen " *
         "or PreconditionedLanczos"))
     _checkComposable(q, "TwoPathDavidson")
-    systems = _ShiftedSystems(q, method, workspace)
+    systems === nothing && (systems = _ShiftedSystems(q, method, workspace))
     normA = systems.normA                  # normBound(q), formed once
     target = RealT(method.tolerance) * normA      # in the problem's precision
     side = _ruleSide(q, systems.rules)

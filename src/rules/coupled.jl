@@ -43,26 +43,29 @@ function _ruleShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
     onPairs = q.pointwise === nothing ? nothing :
               _groupsOnPairs(q, pairs, workspace)
     scale = _pointwiseNorm(q)
-    ruleNorms = _ruleNorms(q)              # once, for ‖A‖ and for the scale
-    normA = _normBound(q, scale, ruleNorms)
+    # The rules' norms that no parameter changes, once for the call: for ‖A‖,
+    # the scale, and each shift's rule solves (`_ruleSolveError`).
+    norms = _keptRuleNorms(q)
+    ruleNorms = _ruleNorms(q, norms)
+    normA = _normBound(q, scale, ruleNorms; norms)
     ruleScale = maximum(ruleNorms)
     dMax = max(scale, ruleScale)
     dMax > 0 || (dMax = normA)
     factorizationError = Ref(0.0)
     coreRank = Ref(-1)
     base = _ruleBase(q, method, workspace, pairs, onPairs, normA, scale,
-                     factorizationError, coreRank)
+                     factorizationError, coreRank, norms)
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, nothing,
                            normA, scale, dMax, factorizationError, coreRank,
                            base, plan)
 end
 
 # What does not depend on the shift: the rule rows and their mask, the
-# coupling vectors, the rule blocks' rows of D, and the package's
-# compression when it holds at every shift.
+# coupling vectors, the rule blocks' rows of D, the package's compression
+# when it holds at every shift, and the rules' kept norms `norms`.
 function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
-                   onPairs, normA, scale, factorizationError,
-                   coreRank)::_RuleBase where {T}
+                   onPairs, normA, scale, factorizationError, coreRank,
+                   norms::Vector{_RuleNorms})::_RuleBase where {T}
     RealT = real(T)
     structure = q.ruleStructure
     rows = [blockRange(q.layout, term.block) for term in q.rules]
@@ -93,7 +96,7 @@ function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
         coreRank[] = length(compressed.Λhost)
         fixedPackage = (factor, compressed)
     end
-    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage)
+    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage, norms)
 end
 
 # The compression of q's factor groups beside the package's diagonal (in the
@@ -237,8 +240,9 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
         sum(block -> ruleInertia(block.factorization)[2], blocks; init = 0)
     perturbed = sum(block -> perturbedPivots(block.factorization), blocks;
                     init = 0)
-    error = maximum(block -> _ruleSolveError(q, block, σ), blocks;
-                    init = 0.0)
+    error = maximum(block -> _ruleSolveError(q, block, σ,
+                                             base.norms[block.index]),
+                    blocks; init = 0.0)
     systems.factorizationError[] = max(systems.factorizationError[], error)
     return _CoupledSystem(package, part, blocks, Vpad, B, equilibration,
                           negativeRules, perturbed, counted,
@@ -538,9 +542,11 @@ end
 # The backward error of a rule block's solves: the factorization's own when
 # it reports one, and otherwise the residual of one random combination of the
 # border's solves, ‖(R(ϑ_eff) − σ)z − w‖/(‖R‖‖z‖ + ‖w‖), from one product
-# (one random right-hand side when the border is empty).
-function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem,
-                         σ::Real)::Float64
+# (one random right-hand side when the border is empty), with ‖R‖ at ϑ_eff
+# from the rule's kept norms `norms` (`_RuleNorms`: no product for the
+# built-in kinds; for a parameter of one's own an estimate at ϑ_eff).
+function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem, σ::Real,
+                         norms::_RuleNorms)::Float64
     reported = backwardError(block.factorization)
     reported === nothing || return Float64(reported)
     term = q.rules[block.index]
@@ -556,7 +562,7 @@ function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem,
     end
     Rz = _applied(applyRule!, similar(z), term.rule, block.ϑ, z)
     residual = norm(Rz .- σ .* z .- w)
-    scale = _ruleNormBound(term.rule, block.ϑ, _typedPrototype(q)) *
+    scale = _ruleNormBound(term.rule, block.ϑ, _typedPrototype(q), norms) *
             norm(z) + norm(w)
     return scale > 0 ? Float64(residual / scale) : 0.0
 end

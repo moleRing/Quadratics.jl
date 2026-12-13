@@ -675,16 +675,17 @@ normBound(q::Quadratic)::Real = _normBound(q, _pointwiseNorm(q))
 # normBound(q) from the bound on its pointwise part, `_pointwiseNorm(q)`, for
 # the callers that need that bound too; and from its rule terms' norms
 # (`_ruleNorms(q)`) for those that need these as well: for a rule that gives
-# no bounds each is an estimate from thirty products, to form once.
+# no bounds each is an estimate from thirty products, to form once. `norms`,
+# each rule term's norms that no parameter changes (`_RuleNorms`), spare
+# those products to a caller that holds them (a Lagrangian, `_keptNormBound`;
+# `_rulesNormBound`).
 function _normBound(q::Quadratic{T}, pointwiseNorm::Real,
-                    ruleNorms = nothing)::real(T) where {T}
+                    ruleNorms = nothing; norms = nothing)::real(T) where {T}
     _checkRules(q, "normBound")
     normC, normU² = _factorNorms(q)
     bound = pointwiseNorm + normC * normU²
     q.rules === nothing && return bound
-    # (Not `something(ruleNorms, _ruleNorms(q))`, which would estimate anyway.)
-    ruleNorms === nothing && (ruleNorms = _ruleNorms(q))
-    return bound + _rulesNormBound(q, ruleNorms)
+    return bound + _rulesNormBound(q, ruleNorms; norms)
 end
 
 """
@@ -968,11 +969,12 @@ _absCouplingTerm(a::Number, ξ::Number, b::Number)::Real =
 # adds, |c| + 2Σ|bᵢ||xᵢ| + Σ|dᵢ||xᵢ − oᵢ|² + 2Σ|ξ||x_r||x_c| over the
 # couplings, for each factor group 2zᵀ|Cζ| + |ζ|ᵀ|C||ζ| with ζ = Uᴴx + β and
 # z = |U|ᴴ|x| + |β| (the scale of ζ's rounding), and ‖R‖Σ‖x_b‖² for the rule
-# parts, with ‖R‖ their norm bound. To first order evaluate's rounding is a
-# small multiple of ε times it, and so is the effect on q(x) of rounding the
-# parts themselves (developer notes §1, "Rounding and residuals").
-function _evaluationScale(q::Quadratic{T},
-                          x::AbstractVector)::real(T) where {T}
+# parts, with ‖R‖ their norm bound (`rulesBound`, by default
+# `_rulesNormBound(q)`). To first order evaluate's rounding is a small
+# multiple of ε times it, and so is the effect on q(x) of rounding the parts
+# themselves (developer notes §1, "Rounding and residuals").
+function _evaluationScale(q::Quadratic{T}, x::AbstractVector,
+                          rulesBound = nothing)::real(T) where {T}
     RealT = real(T)
     scale = RealT(abs(q.c))
     q.b === nothing || (scale += 2 * RealT(_sumOf(_absTerm, q.b, x)))
@@ -1001,7 +1003,8 @@ function _evaluationScale(q::Quadratic{T},
     if q.rules !== nothing
         squares = sum(term -> RealT(sum(abs2, _ruleRows(x, blockRange(
                           q.layout, term.block)))), q.rules)
-        scale += _rulesNormBound(q) * squares
+        scale += (rulesBound === nothing ? _rulesNormBound(q) : rulesBound) *
+                 squares
     end
     return scale
 end

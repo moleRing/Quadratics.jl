@@ -44,20 +44,29 @@ function _ruleEnergy(q::Quadratic, F::AbstractVecOrMat)::Real
     return energy
 end
 
-# A bound on ‖R_q‖₂: each term's (`ruleNorms`, by default `_ruleNorms(q)`)
-# and each port coupling's, max|a|·‖Lⱼ‖ (its block [0 B; Bᴴ 0] has the norm
-# of B, a selection of rows of Lⱼ scaled by a). With a rule that gives no
-# bounds, an estimate (on the quadratic's device and in its element type for
-# a parameter of one's own).
-function _rulesNormBound(q::Quadratic{T},
-                         ruleNorms = _ruleNorms(q))::real(T) where {T}
+# A bound on ‖R_q‖₂: each term's (`ruleNorms`, `_ruleNorms(q, norms)` when
+# nothing) and each port coupling's, max|a|·‖Lⱼ‖ (its block [0 B; Bᴴ 0] has
+# the norm of B, a selection of rows of Lⱼ scaled by a), with ‖Lⱼ‖ from each
+# term's norms that no parameter changes, `norms` (`_RuleNorms`). With a rule
+# that gives no bounds, an estimate (on the quadratic's device and in its
+# element type); without `ruleNorms` and `norms` they are formed here, each
+# once (`_keptRuleNorms`: a port's norm serves its rule's bound and its
+# couplings').
+function _rulesNormBound(q::Quadratic{T}, ruleNorms = nothing;
+                         norms = nothing)::real(T) where {T}
     RealT = real(T)
     q.rules === nothing && return zero(RealT)
+    # (Not a default `ruleNorms = _ruleNorms(q, norms)`: norms come later.)
+    if ruleNorms === nothing
+        norms === nothing && (norms = _keptRuleNorms(q))
+        ruleNorms = _ruleNorms(q, norms)
+    end
     like = _typedPrototype(q)
     bound = sum(ruleNorms; init = zero(RealT))
     for (_, (r, j, couplings)) in _portCouplingGroups(q)
         term = q.rules[r]
-        normL = RealT(_portNorm(term.rule, term.ϑ, j, like))
+        normL = RealT(_portNorm(term.rule, term.ϑ, j, like,
+                                norms === nothing ? nothing : norms[r]))
         for c in couplings
             coupling = q.couplings[q.ruleStructure.ruleCouplings[c][1]]
             bound += _maxAbs(coupling.ξ) * normL
@@ -69,13 +78,37 @@ end
 # Each rule term's bound on ‖R(ϑ)‖₂ (ruleNormBound), in term order: an
 # estimate from products for a rule that gives no bounds, so a caller that
 # needs them more than once forms them once and passes them on
-# (`_normBound`, `_rulesNormBound`, `_scaleRuleRows!`).
-function _ruleNorms(q::Quadratic{T})::Vector{real(T)} where {T}
+# (`_normBound`, `_rulesNormBound`, `_scaleRuleRows!`); with each term's
+# norms that no parameter changes from `norms` (`_RuleNorms`) when given.
+function _ruleNorms(q::Quadratic{T},
+                    norms = nothing)::Vector{real(T)} where {T}
     RealT = real(T)
     q.rules === nothing && return RealT[]
     like = _typedPrototype(q)
-    return RealT[RealT(_ruleNormBound(term.rule, term.ϑ, like))
-                 for term in q.rules]
+    return RealT[RealT(_ruleNormBound(term.rule, term.ϑ, like,
+                                      norms === nothing ? nothing : norms[r]))
+                 for (r, term) in enumerate(q.rules)]
+end
+
+# Each rule term's norms that no parameter changes (`_RuleNorms`), each
+# formed once: those its bound reads, and those of the ports that carry
+# couplings. `everyWeight` as for `_RuleNorms`.
+function _keptRuleNorms(q::Quadratic;
+                        everyWeight::Bool = false)::Vector{_RuleNorms}
+    q.rules === nothing && return _RuleNorms[]
+    like = _typedPrototype(q)
+    ports = _couplingPorts(q)
+    return [_RuleNorms(term.rule, term.ϑ, like, ports[r]; everyWeight)
+            for (r, term) in enumerate(q.rules)]
+end
+
+# The ports j ≥ 2 of each rule term that carry couplings, in term order.
+function _couplingPorts(q::Quadratic)::Vector{Vector{Int}}
+    ports = [Int[] for _ in something(q.rules, ())]
+    for (_, (r, j, _)) in _portCouplingGroups(q)
+        push!(ports[r], j)
+    end
+    return ports
 end
 
 # Whether `_rulesNormBound(q)` is a bound (`hasNormBound`): every rule

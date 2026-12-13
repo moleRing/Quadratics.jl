@@ -389,8 +389,12 @@ rulePreconditioner(wrapper::_WithoutFactorization, ϑ, σ)::Any =
     rulePreconditioner(wrapper.rule, ϑ, σ)
 ruleNormBound(wrapper::_WithoutFactorization, ϑ)::Real =
     ruleNormBound(wrapper.rule, ϑ)
-_ruleNormBound(wrapper::_WithoutFactorization, ϑ, like)::Real =
-    _ruleNormBound(wrapper.rule, ϑ, like)
+_ruleNormBound(wrapper::_WithoutFactorization, ϑ, like,
+               norms = nothing)::Real =
+    _ruleNormBound(wrapper.rule, ϑ, like, norms)
+_RuleNorms(wrapper::_WithoutFactorization, ϑ, like, ports = Int[];
+           everyWeight::Bool = false)::_RuleNorms =
+    _RuleNorms(wrapper.rule, ϑ, like, ports; everyWeight)
 portNormBound(wrapper::_WithoutFactorization,
               j::Integer)::Union{Nothing, Real} =
     portNormBound(wrapper.rule, j)

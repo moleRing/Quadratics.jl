@@ -136,17 +136,6 @@ a change keeps the certificates. Related lists: `review.md` (the review of
     last two Z = (Q − σ)⁻¹CV (dZ/dσ = (Q − σ)⁻¹Z costs one more solve per
     column) or a frozen factorization with a few Richardson steps may
     replace factorizations by solves.
-13. **One norm estimate per call for `ShiftInvertDavidson`.** It estimates a
-    rule's norm in its start method's systems, in its own and in
-    `_ruleSolveError` (three times thirty products of 161 on the audit's
-    40-pixel rule): hand the start its systems, and take the solve error's
-    scale from them (the last is at the reduced parameter, so it moves
-    `factorizationError` within its meaning).
-14. **Rule norms kept by a Lagrangian.** `certificates`, the recombinations
-    and the pair-error bounds estimate the rules' norms at every call. The
-    operator's norm ‖R₀‖ does not change with the multipliers: estimate once
-    per rule and keep it with the Lagrangian (an explicit object, as the
-    notes' ground rules ask), thirty products saved per call and rule.
 
 ## The barrier model
 
