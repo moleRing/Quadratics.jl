@@ -166,12 +166,19 @@ end
 function _requireFaer()::Nothing
     Threads.atomic_add!(_faerCalls, 1)
     _faerBuilt[] && return nothing
-    _faerBuilt[] = isfile(_faerLibrary)
+    _faerBuilt[] = _faerLibraryBuilt()
     _faerBuilt[] || error(
-        "The faer library is not built (expected $_faerLibrary). Run " *
-        "`using Pkg; Pkg.build(\"Quadratics\")`, which needs Rust's cargo.")
+        "The faer library is not built (expected $_faerLibrary), and faer " *
+        "was selected. Build it with `using Pkg; Pkg.build(\"Quadratics\")`, " *
+        "which needs Rust's cargo, or select LAPACK, which needs nothing " *
+        "built: `Quadratics.setCPUBackend!(Quadratics.LapackBackend())`, " *
+        "the default without the library unless QUADRATICS_CPU_BACKEND=faer.")
     return nothing
 end
+
+# Whether faer's library is built (deps/build.jl): read when the module loads
+# and by faer's routines until they find it, never at precompilation.
+_faerLibraryBuilt()::Bool = isfile(_faerLibrary)
 
 function _checkFaerStatus(status::Cint, routine::String)::Nothing
     status == _faerOk && return nothing

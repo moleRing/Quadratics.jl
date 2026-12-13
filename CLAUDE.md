@@ -29,8 +29,12 @@ before changing any solver, and keep both documents in step with the code.
   while that host is blocked, `JULIA_PKG_SERVER=""` makes Pkg use the git
   registry.
 - The faer bridge in `rust/` needs Rust's `cargo`; `Pkg.build()` compiles it
-  (`deps/build.jl`), and it must be rebuilt after changes to `rust/`. If
-  `cargo` is missing, say so instead of working around it.
+  (`deps/build.jl`), and it must be rebuilt after changes to `rust/`.
+  Development work needs it: if `cargo` is missing, say so instead of working
+  around it (`QUADRATICS_BUILD_FAER=true` makes the build fail without it).
+  Users may install without Rust: the build then compiles nothing, as it does
+  with `QUADRATICS_BUILD_FAER=false`, and the package runs on LAPACK
+  (developer notes §8).
 - Certificates to rounding (since 2026-11-23): a change may move results only
   within the precision of their element type. Every certificate (the dual
   value, R, ‖e‖∞, λᵀe, residuals, eigenvalue brackets, factorization errors)
@@ -77,10 +81,11 @@ before changing any solver, and keep both documents in step with the code.
   low-level CPU linear algebra through faer, called from Rust, wherever faer
   supports the element type. This includes pre-packaged routines
   (factorizations, solvers, eigendecompositions). faer is the default CPU
-  backend; `LapackBackend` (`setCPUBackend!`, or `QUADRATICS_CPU_BACKEND=lapack`)
-  runs the same routines through Julia's LinearAlgebra, for comparing the full
-  stack and for an install without Rust (developer notes §8). Keep the two in
-  step: new routines go through the shared interface, for both.
+  backend where its library is built; `LapackBackend` (`setCPUBackend!`, or
+  `QUADRATICS_CPU_BACKEND=lapack`) runs the same routines through Julia's
+  LinearAlgebra, for comparing the full stack, and is the default of an
+  install without Rust (developer notes §8). Keep the two in step: new
+  routines go through the shared interface, for both.
 - Keep a separate pure-Julia pipeline for the high-precision tiers, double-double
   (`Double64`) and BigFloat, as an independent reference for testing. faer's own
   double-double (`fx128`) is broken in faer 0.24.4 (developer notes §8); do not
@@ -153,6 +158,11 @@ before changing any solver, and keep both documents in step with the code.
   the full precision grids and the conformance kit's checks of itself. CI
   runs it nightly; before merging a change to how the code dispatches on
   element types or devices, run the files it touches in this tier.
+- CI also runs the default tier nightly without Rust, so on LAPACK with no
+  faer library: a testset that compares faer with LAPACK, or calls faer by
+  name, loops over `CPU_BACKENDS` (`test/helpers.jl`), which holds faer only
+  where its library is built; a claim that holds on faer alone asks
+  `onFaer()`.
 - `QUADRATICS_CUDA=true` adds CuArray to the backends, on a machine with an
   NVIDIA GPU. CUDA.jl is not a test dependency, so those runs go through an
   environment that has it (the README says how), not `Pkg.test()`. Each

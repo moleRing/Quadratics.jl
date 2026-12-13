@@ -4,7 +4,7 @@
 
 const MACHINE_TYPES = (Float32, Float64, ComplexF32, ComplexF64)
 const DOUBLE_TYPES = (Double64, Complex{Double64})  # double-double: pure Julia
-const HOST_BACKENDS = (FaerBackend(), LapackBackend(), JuliaBackend())
+const HOST_BACKENDS = (CPU_BACKENDS..., JuliaBackend())
 
 randomHermitianPD(rng, T, n) = (M = rnd(rng, T, n, n); M * M' + n * I)
 
@@ -37,6 +37,50 @@ hostCases(types) = [(backend, T) for backend in HOST_BACKENDS for T in types
     @test cpuBackend() === other && linearAlgebraBackend(A) === other
     @test setCPUBackend!(cpu) === other
     @test cpuBackend() === cpu
+end
+
+@testset "the CPU backend at load" begin
+    # From QUADRATICS_CPU_BACKEND ("" when it is not set) and whether faer's
+    # library is built: the backend named, and otherwise faer where the
+    # library is built and LAPACK where it is not, the install without Rust
+    # (developer notes §8). A choice of faer stands without the library.
+    choose = Quadratics._cpuBackendFor
+    built = Quadratics._faerLibraryBuilt()
+    @test choose("", true) === FaerBackend()
+    @test choose("", false) === LapackBackend()
+    for library in (true, false)
+        @test choose("faer", library) === FaerBackend()
+        @test choose("FAER", library) === FaerBackend()
+        @test choose("lapack", library) === LapackBackend()
+        @test choose("LAPACK", library) === LapackBackend()
+        @test_throws "must be \"faer\" or \"lapack\"" choose("mkl", library)
+    end
+    # The module chose so when it loaded (the testsets before this one leave
+    # the backend as they found it), and chooses at every load, from the
+    # environment and the library of the time: never in the precompiled
+    # image.
+    @test cpuBackend() ===
+          choose(get(ENV, "QUADRATICS_CPU_BACKEND", ""), built)
+    previous = cpuBackend()
+    try
+        for (value, expected) in (("lapack", LapackBackend()),
+                                  ("faer", FaerBackend()),
+                                  (nothing, choose("", built)))
+            withenv(Quadratics.__init__, "QUADRATICS_CPU_BACKEND" => value)
+            @test cpuBackend() === expected
+        end
+    finally
+        setCPUBackend!(previous)
+    end
+    # faer's routines run where its library is built, and where it is not,
+    # selected anyway, say so and name the way out.
+    A = randn(Xoshiro(27), 3, 3)
+    if built
+        @test multiply(FaerBackend(), A, A) ≈ A * A
+    else
+        @test_throws "faer library is not built" multiply(FaerBackend(), A, A)
+        @test_throws "LapackBackend()" solveLU(FaerBackend(), A, A)
+    end
 end
 
 @testset "LAPACK: operands BLAS cannot read are copied, and counted" begin
@@ -288,7 +332,7 @@ end
 
 @testset "faer, LAPACK and Julia agree" begin
     rng = Xoshiro(23)
-    for T in MACHINE_TYPES, backend in (FaerBackend(), LapackBackend())
+    for T in MACHINE_TYPES, backend in CPU_BACKENDS
         tol = tolerance(T)
         H = randomHermitianPD(rng, T, 8)
         B = rnd(rng, T, 8, 2)

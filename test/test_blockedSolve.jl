@@ -305,7 +305,7 @@ end
 # The LAPACK route on its own: with it selected, every solver path runs
 # without calling faer and without copying an operand that BLAS cannot read
 # (structures built under it included, which take SuiteSparse's ordering), and
-# its results agree with faer's to rounding.
+# its results agree with faer's to rounding, where faer's library is built.
 @testset "the LAPACK route: no faer, no copies, faer's results" begin
     rng = Xoshiro(81)
     for T in (Float64, ComplexF64)
@@ -330,6 +330,7 @@ end
         finally
             setCPUBackend!(previous)
         end
+        FaerBackend() in CPU_BACKENDS || continue
         setCPUBackend!(FaerBackend())
         faer = try
             map(runAll, (Random.seed!(rng, seed); build()))

@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    - cron: '23 5 * * *'           # nightly: the extended tier and LAPACK
+    - cron: '23 5 * * *'           # nightly: the extended tier, without Rust
   workflow_dispatch:                # the same on demand
 
 env:
@@ -21,6 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         version: ['1.10', '1']   # the compat floor and the current release
+    env:
+      QUADRATICS_BUILD_FAER: 'true'  # faer is tested here: fail without cargo
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
@@ -34,15 +36,17 @@ jobs:
       - uses: julia-actions/julia-buildpkg@v1  # runs deps/build.jl, which builds the bridge
       - uses: julia-actions/julia-runtest@v1
 
-  # The LAPACK route (developer notes §8), nightly and on demand: the default
-  # tier with LAPACK selected for every machine-float call, so that the
-  # parallel backend does not rot while faer is the default.
-  lapack:
-    name: Julia 1, LAPACK backend
+  # The install without Rust and the LAPACK route (developer notes §8),
+  # nightly and on demand: on a runner without Rust the build compiles
+  # nothing, the package selects LAPACK when it loads, and the default tier
+  # runs on it, so that neither the install without Rust nor the parallel
+  # backend rots while faer is the default. (The tests that compare the two
+  # run in the jobs above, which build faer.)
+  julia-only:
+    name: Julia 1, without Rust (LAPACK)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
-      QUADRATICS_CPU_BACKEND: lapack
       QUADRATICS_EXTENDED: 'false'
     steps:
       - uses: actions/checkout@v4
@@ -50,9 +54,11 @@ jobs:
         with:
           version: '1'
       - uses: julia-actions/cache@v2
-      - uses: dtolnay/rust-toolchain@stable   # faer is still built: the tests compare the pipelines
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - uses: julia-actions/julia-buildpkg@v1
+      - name: Remove the runner's Rust      # the image has it; a user may not
+        run: |
+          rm -rf "${CARGO_HOME:-$HOME/.cargo}" "${RUSTUP_HOME:-$HOME/.rustup}"
+          if command -v cargo; then echo "cargo is still installed"; exit 1; fi
+      - uses: julia-actions/julia-buildpkg@v1  # deps/build.jl: no cargo, nothing built
+      - name: Check that faer was not built
+        run: test ! -e rust/target
       - uses: julia-actions/julia-runtest@v1

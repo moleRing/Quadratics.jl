@@ -28,26 +28,37 @@ harnesses and experiments (bit-identity, benchmarks, the photonic toy) live,
 in `experiments/`, on this repository as a dependency; it holds nothing
 specific to subset sum.
 
-To use it from another project (adding it builds the faer bridge, which needs
-Rust: see Building):
+## Installing
 
 ```julia
 using Pkg
 Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")
 ```
 
-## Building
+That is all, with or without Rust. Where Rust is installed, adding the
+package also builds the faer bridge (below), and the package runs its CPU
+linear algebra on [faer](https://github.com/sarah-quinones/faer-rs); without
+Rust it builds nothing and runs the same operations on LAPACK, through
+Julia's own LinearAlgebra, with results that agree to rounding (developer
+notes §8). `Quad.cpuBackend()` says which is in use. To install without faer
+where Rust is installed, set `QUADRATICS_BUILD_FAER=false` when adding or
+building the package:
 
-The package calls [faer](https://github.com/sarah-quinones/faer-rs) through a
-small Rust library in `rust/` (the faer bridge). `Pkg.build()` compiles it, so
-you need Rust installed. Without the library, operations on CPU arrays of
-machine floats stop with an error saying so, and so do GPU arrays of machine
-floats (their small factorizations run on the host) and, in any element type,
-couplings joining three or more coordinates; nothing needs it with the LAPACK
-backend, which runs the same operations
-through Julia's own LinearAlgebra (`Quad.setCPUBackend!(Quad.LapackBackend())`,
-or `QUADRATICS_CPU_BACKEND=lapack` before loading the package; developer notes
-§8).
+```julia
+ENV["QUADRATICS_BUILD_FAER"] = "false"     # or in the shell, before julia
+Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")
+```
+
+## Building faer
+
+The package calls faer through a small Rust library in `rust/` (the faer
+bridge), which the package's build (`Pkg.build()`, run by `Pkg.add`) compiles
+where it finds Rust's `cargo`. Without `cargo` the build compiles nothing and
+says so in its log, and the package selects LAPACK when it loads; faer is the
+default wherever its library is built. Either way, the backend can be chosen:
+`Quad.setCPUBackend!(Quad.LapackBackend())`, or `QUADRATICS_CPU_BACKEND=lapack`
+(or `faer`) before loading the package (developer notes §8). To get faer after
+installing without it:
 
 **1. Install Rust.** Skip this if `cargo --version` already works. On macOS and
 Linux:
@@ -66,7 +77,9 @@ needs a recent compiler, so update an existing installation with:
 rustup update
 ```
 
-**2. Build.** From the repository's root:
+**2. Build.** In a project that depends on Quadratics,
+`using Pkg; Pkg.build("Quadratics")`; in a checkout of this repository, from
+its root:
 
 ```bash
 julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.build()'
@@ -74,29 +87,33 @@ julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.build()'
 
 The first build downloads and compiles faer, which takes about a minute. It
 produces `rust/target/release/libfaer_bridge.so` (`.dylib` on macOS,
-`faer_bridge.dll` on Windows); later builds take seconds. A project that
-depends on Quadratics builds it with its own `Pkg.build()`.
+`faer_bridge.dll` on Windows); later builds take seconds. Restart Julia
+afterwards: the backend is chosen when the package loads.
 
 **3. Check it works.**
 
 ```bash
-julia --project=. -e 'import Quadratics as Quad; println(Quad.linearAlgebraBackend(rand(3, 3))); println(Quad.multiply(rand(3, 3), rand(3)))'
+julia --project=. -e 'import Quadratics as Quad; println(Quad.cpuBackend()); println(Quad.multiply(rand(3, 3), rand(3)))'
 ```
 
 The first line should print `Quadratics.FaerBackend()`.
 
 **Troubleshooting.**
 
-- *"cargo was not found"*: Julia cannot see your PATH, usually because Julia or
-  your editor was started before Rust was installed, or from an app that does
-  not read your shell profile. Restart the terminal or editor; in Julia,
-  `Sys.which("cargo")` shows whether it is found.
-- *"The faer library is not built"*: the build did not run or failed. Rerun
-  `Pkg.build()` and read `deps/build.log` for cargo's output.
+- *`cpuBackend()` is still `LapackBackend()`*: the build did not find
+  `cargo`, usually because Julia or your editor was started before Rust was
+  installed, or from an app that does not read your shell profile. Restart
+  the terminal or editor and build again; in Julia, `Sys.which("cargo")` shows
+  whether it is found. The build's messages go to the log whose path
+  `Pkg.build` prints; `Pkg.build("Quadratics"; verbose = true)` shows them
+  instead, and with `QUADRATICS_BUILD_FAER=true` the build fails without
+  `cargo` rather than skipping faer.
+- *"The faer library is not built"*: faer was selected without its library
+  (`QUADRATICS_CPU_BACKEND=faer`, `setCPUBackend!` or a `FaerBackend()`
+  argument). Build it, or select LAPACK.
 - *After pulling changes to `rust/`*: rerun `Pkg.build()`. Nothing rebuilds the
   library automatically. Restart Julia after rebuilding: a session that has
-  called into faer keeps the library it loaded (one that found none looks
-  again at its next call).
+  called into faer keeps the library it loaded.
 
 ## Tests
 
