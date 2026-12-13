@@ -164,14 +164,18 @@ function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
 end
 
 """
-    definiteCheck(q; method = DirectEigen(eltype(q)), warmStart = nothing,
-                  rng = Xoshiro(0), workspace = Workspace(), plan = nothing)
+    definiteCheck(q; method, warmStart = nothing, rng = Xoshiro(0),
+                  workspace = Workspace(), plan = nothing)
 
 The minimum eigenvalue of A and a unit eigenvector, with the convention that
 a positive definite A has positive eigenvalues (q is concave exactly when
 A ⪰ 0). The eigenvector is the wall direction, the candidate wall source.
 Returns an [`EigenResult`](@ref); see [`DirectEigen`](@ref),
-[`PreconditionedLanczos`](@ref) and [`InertiaCount`](@ref).
+[`PreconditionedLanczos`](@ref) and [`InertiaCount`](@ref). The default
+`method` follows q's structure: `DirectEigen(eltype(q))`, whose counts need a
+factorization of every rule, or where a rule is known only by its products
+[`CertifiedDavidson`](@ref)`(eltype(q))`, certified both ways from products
+(developer notes §11, "Defaults by structure").
 
 `warmStart` is a vector or a block of vectors (e.g. `[x⊛ Y]`) that the
 iterative method starts from, filled up with random vectors from `rng` to the
@@ -185,7 +189,7 @@ blocks into chunks; a call without one makes one, and the other methods
 ignore it.
 """
 function definiteCheck(q::Quadratic;
-                       method::EigenMethod = DirectEigen(eltype(q)),
+                       method::EigenMethod = _defaultEigenMethod(q),
                        warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
                        workspace::Workspace = Workspace(),
                        plan::Union{Nothing, BlockPlan} = nothing
@@ -195,8 +199,8 @@ function definiteCheck(q::Quadratic;
 end
 
 """
-    definiteCheck!(w, q; method = DirectEigen(eltype(q)), warmStart = nothing,
-                   rng = Xoshiro(0), workspace = Workspace(), plan = nothing)
+    definiteCheck!(w, q; method, warmStart = nothing, rng = Xoshiro(0),
+                   workspace = Workspace(), plan = nothing)
 
 [`definiteCheck`](@ref) with the unit eigenvector written into the caller's
 vector `w`, of length n and element type `eltype(q)`, and returned as the
@@ -205,7 +209,7 @@ result's `w`; the result is otherwise that of `definiteCheck`, bit for bit.
 than the quadratic, `w` receives a copy, with a warning.
 """
 function definiteCheck!(w::AbstractVector, q::Quadratic;
-                        method::EigenMethod = DirectEigen(eltype(q)),
+                        method::EigenMethod = _defaultEigenMethod(q),
                         warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
                         workspace::Workspace = Workspace(),
                         plan::Union{Nothing, BlockPlan} = nothing

@@ -466,7 +466,7 @@ using Quadratics: RuleTerm, DiagonalParameter, PortParameter, DenseRule,
     RuleUnsupportedError, applyRule!, ruleFactorization, ruleInertia,
     hasRuleFactorization, rulePreconditioner, ruleNormBound, absorb!,
     combineParameters!, parameterSize, absorbsPorts, portCount,
-    TwoPathDavidson, ShiftInvertDavidson
+    TwoPathDavidson, ShiftInvertDavidson, CertifiedDavidson
 
 using Quadratics: checkRule, RuleReport
 

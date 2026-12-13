@@ -25,7 +25,7 @@
     Lagrangian(objective, families; multipliers, instances = 1, stores = 1,
                evalSlots = 2, workspaces = 1, wallCapacity = 0,
                solveMethod = DirectSolve(T; statusCounts = false),
-               eigenMethod = DirectEigen(T), barrier = nothing)
+               eigenMethod, barrier = nothing)
 
 The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
 of the objective q₀ and the [`ConstraintFamily`](@ref)s `families` (a vector
@@ -87,7 +87,11 @@ notes §10).
 - **Methods.** `solveMethod` and `eigenMethod` are the defaults of
   [`solve!`](@ref) and [`definiteCheck!`](@ref) on an evaluation slot: by
   default a direct solve that checks nothing about definiteness beyond its own
-  count at zero, and the direct eigenvalue method.
+  count at zero, and the eigenvalue method that [`definiteCheck`](@ref)
+  takes by default for the slots' structure: `DirectEigen(T)`, or where a
+  rule of the objective or of a family is known only by its products
+  [`CertifiedDavidson`](@ref)`(T)`, certified both ways from products
+  (developer notes §11, "Defaults by structure").
 - **Barrier.** `barrier = BarrierOptions(…)` gives the Lagrangian a barrier
   model that manages its wall sources ([`BarrierOptions`](@ref), manual §6.6).
   A solve or a definite check that finds its slot past the wall says so by
@@ -109,7 +113,10 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                     wallCapacity::Integer = 0,
                     solveMethod::SolveMethod =
                         DirectSolve(T; statusCounts = false),
-                    eigenMethod::EigenMethod = DirectEigen(T),
+                    eigenMethod::EigenMethod = _defaultEigenMethod(
+                        T, (objective, (family.representative
+                                        for family in families
+                                        if family isa ConstraintFamily)...)),
                     barrier::Union{Nothing, BarrierOptions} = nothing
                     )::Lagrangian where {T}
     RealT = real(T)

@@ -734,7 +734,8 @@ end
 _definitenessLabel(result::EigenResult, method::EigenMethod)::Symbol =
     _definitenessLabel(result)
 function _definitenessLabel(result::EigenResult,
-                            ::TwoPathDavidson)::Symbol
+                            ::Union{TwoPathDavidson,
+                                    CertifiedDavidson})::Symbol
     lower, upper = result.bracket
     !(lower > 0) && upper > 0 && return :unverified
     return _definitenessLabel(result)
@@ -1049,6 +1050,12 @@ function _keepRuleVector!(s::_EvalSlot, result::EigenResult)::_EvalSlot
     copyto!(s.ruleVector, v)
     return s
 end
+
+# The composite starts as its search does.
+_automaticStart(L::Lagrangian, s::_EvalSlot, method::CertifiedDavidson,
+                workspace::Workspace, rng::AbstractRNG,
+                perturbation::Real)::Union{Nothing, AbstractMatrix} =
+    _automaticStart(L, s, method.search, workspace, rng, perturbation)
 
 # The number of vectors a method starts from: a Davidson method's block, or
 # for ShiftInvertDavidson that of the method that starts it.

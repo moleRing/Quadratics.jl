@@ -1280,6 +1280,15 @@ struct TwoPathDavidson <: EigenMethod
     end
 end
 
+# The definite check certified both ways from products: a search for λ_min
+# from above (a Davidson method), then a certificate of the lower bound from
+# its vector. Constructor, defaults and documentation:
+# src/rules/certified.jl.
+struct CertifiedDavidson{S<:EigenMethod, C<:EigenMethod} <: EigenMethod
+    search::S
+    certificate::C
+end
+
 # The options of the shift-and-invert Davidson method: Davidson on full
 # vectors, its directions from inexact solves with A − σ through the coupled
 # system of the direct methods. Constructor, defaults and documentation:

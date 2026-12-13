@@ -337,7 +337,7 @@ end
     assemble!(L, 1)
     for solved in (false, true)
         solved && solve!(L, 1)
-        for method in (L.eigenMethod, InertiaCount(T))
+        for method in (DirectEigen(T), InertiaCount(T))
             err = try definiteCheck!(L, 1; method) catch caught; caught end
             @test err isa RuleUnsupportedError &&
                   occursin("SplitLanczos", sprint(showerror, err))
@@ -539,4 +539,40 @@ end
         adapt(Array, quadratic(L, 1))))))
     @test other.status === :converged
     @test abs(other.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
+end
+
+@testset "rule Lagrangian: the default eigenMethod by structure \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # A rule known only by its products makes the default the check
+    # certified both ways (CertifiedDavidson), which labels a definite slot
+    # :verified with a finite dual and an indefinite one :violated; with a
+    # factorization of every rule the default stays DirectEigen. One function
+    # of the structure chooses for definiteCheck(q) and the Lagrangian, and
+    # with rules of both kinds it is the composite (developer notes §11,
+    # "Defaults by structure").
+    factored, = localLagrangians(722, T, B.to; forms = (true,))
+    @test factored.eigenMethod isa DirectEigen
+    L, = localLagrangians(722, T, B.to; forms = (true,),
+                          factorization = false)
+    @test L.eigenMethod isa CertifiedDavidson
+    @test Quadratics._defaultEigenMethod(quadratic(L, 1)) isa
+          CertifiedDavidson
+    @test Quadratics._defaultEigenMethod(T, (quadratic(factored, 1),
+                                             quadratic(L, 1))) isa
+          CertifiedDavidson
+    for scale in (1, 12)
+        m = multipliers(L, 1)
+        m[1:4] .= scale .* real(T)[0.25, -0.15, 0.6, 0.1]
+        setMultipliers!(L, 1, m)
+        assemble!(L, 1)
+        λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+            adapt(Array, quadratic(L, 1))))))
+        @test abs(λmin) > 1e-2
+        check = definiteCheck!(L, 1)
+        @test definiteness(L, 1) === (λmin > 0 ? :verified : :violated)
+        c = solved!(L, 1)
+        @test c.certified == (λmin > 0 && c.inCone)
+        λmin > 0 && @test isfinite(c.dual)
+        λmin > 0 && @test check.bracket[1] > 0
+    end
 end

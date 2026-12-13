@@ -214,12 +214,17 @@ end
     # Port couplings that an operator rule's parameter cannot absorb are
     # refused at construction (no such port); a port rule absorbs them.
 
-    # A rule without a factorization: the counting methods name the route.
+    # A rule without a factorization: the counting methods name the route,
+    # and the default check is the one from products (CertifiedDavidson).
     plain = Quadratic(m; b = ones(m),
                       rules = RuleTerm(1, ProductsOnlyRule(randomHermitian(
                           rng, Float64, m)),
                           DiagonalParameter(4 .+ rand(rng, m))))
-    err = try definiteCheck(plain) catch caught; caught end
+    @test definiteCheck(plain).λ ==
+          definiteCheck(plain; method = CertifiedDavidson()).λ
+    err = try definiteCheck(plain; method = DirectEigen()) catch caught
+        caught
+    end
     @test err isa RuleUnsupportedError && occursin("TwoPathDavidson",
                                                    sprint(showerror, err))
     @test_throws RuleUnsupportedError definiteCheck(plain;
@@ -1115,4 +1120,66 @@ end
     @test r.status === :converged
     @test Array(r.x) ≈ A \ b rtol = 1e-8
     @test Quadratics.checkRule(rule, ϑ; T).passed
+end
+
+@testset "the default definite check by structure: $(B.name), $T" for
+          B in BACKENDS, T in B.eltypes
+    # With a rule known only by its products the default definite check is
+    # certified both ways (CertifiedDavidson): TwoPathDavidson's negative λ
+    # stands, and a positive one is certified below by the certificate from
+    # its vector. With a factorization of every rule, or without rules, the
+    # default stays DirectEigen, bit for bit (developer notes §11, "Defaults
+    # by structure").
+    rng = Xoshiro(517)
+    RealT = real(T)
+    for shape in RULE_SHAPES[[1, 4]], shift in (0.0, 8.0)
+        qc = ruleQuadratic(rng, T; shape..., m = 10, factorization = false,
+                           preconditioner = :diagonal, shift)
+        q = B.to(qc)
+        A = denseRuleA(qc)
+        values = RealT <: Union{Float32, Float64} ?
+                 real.(eigvals(Hermitian(A))) :
+                 hermitianEigen(JuliaBackend(), A)[1]
+        λmin, normA = minimum(values), maximum(abs, values)
+        check = definiteCheck(q)
+        @test check.λ == definiteCheck(q; method = CertifiedDavidson(T)).λ
+        search = definiteCheck(q; method = TwoPathDavidson(T))
+        @test check.details.searchProducts == search.products
+        @test abs(check.λ - λmin) <= 1e-6 * normA
+        if λmin > 0
+            # Certified definite: the lower end is the certificate's.
+            certificate = check.details.certificate
+            @test certificate isa EigenResult
+            @test check.products == search.products + certificate.products
+            @test 0 < check.bracket[1] <= λmin + 1e-8 * normA
+            @test check.bracket[2] == check.λ
+        else
+            # A negative Rayleigh quotient: the search's result stands.
+            @test check.details.certificate === nothing
+            @test check.λ == search.λ && check.products == search.products
+            @test check.bracket == (-Inf, check.λ) && check.λ < 0
+        end
+    end
+    # Explicit stages, and the methods' own checks.
+    method = CertifiedDavidson(TwoPathDavidson(T), PreconditionedLanczos(T))
+    @test method.search isa TwoPathDavidson &&
+          method.certificate isa PreconditionedLanczos
+    qc = ruleQuadratic(rng, T; m = 10, factorization = false, shift = 40.0)
+    @test eigmin(Hermitian(ComplexF64.(denseRuleA(qc)))) > 0
+    @test definiteCheck(B.to(qc); method).bracket[1] > 0
+    # The slot's label: one-sided where the certificate certified nothing.
+    label(bracket) = Quadratics._definitenessLabel(
+        EigenResult(1.0, ones(4) ./ 2, NaN, :converged, 1, 1, nothing, 0.0,
+                    nothing, bracket), CertifiedDavidson())
+    @test label((-Inf, 1.0)) === :unverified
+    @test label((0.25, 1.0)) === :verified
+    @test label((-Inf, -1.0)) === :violated
+    # Factored, or without rules: DirectEigen, bit for bit.
+    for q in (B.to(ruleQuadratic(rng, T; m = 10, shift = 8.0)),
+              B.to(randomQuadratic(rng, T, 12)))
+        check, direct = definiteCheck(q), definiteCheck(q; method =
+                                                         DirectEigen(T))
+        @test check.λ == direct.λ && check.bracket == direct.bracket &&
+              check.products == direct.products
+    end
 end
