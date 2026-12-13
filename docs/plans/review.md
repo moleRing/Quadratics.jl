@@ -78,10 +78,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 - **The direct setups**: three paths into one (`_directSolves!`), and a
   struct for conjugate gradients' setup in place of a NamedTuple whose
   `rules = []` is a `Vector{Any}`.
-- **Rules**: `_productWithoutRules!` repeats `applyA!`'s body (one
-  `_applyStored!`); `davidson.jl` writes the package's solve at a shift three
-  times and the Newton resolution twice; the wrapper does not forward
-  `ruleWitnesses`.
 - **Placement**: the lead rule term found three times, the combine call and
   the constant's sum twice, the `SumPlan` rebuilt positionally twice, and
   `_weightedSum!`'s 40 lines of checks (one `_checkDestination`).
