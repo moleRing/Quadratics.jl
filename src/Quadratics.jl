@@ -233,8 +233,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                choleskySolve, isPositiveDefinite, hermitianEigen,
                hermitianEigenvalues, hermitianInertia
 
-# The CPU backend that QUADRATICS_CPU_BACKEND names, if any, when the module
-# loads.
+# The CPU backend, chosen at every load (faer's library may be built after
+# precompilation): the one QUADRATICS_CPU_BACKEND names, and otherwise faer
+# where its library is built and LAPACK where it is not (developer notes §8).
 __init__()::Nothing = (_cpuBackend[] = _cpuBackendFromEnvironment(); nothing)
 
 end # module

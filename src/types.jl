@@ -42,11 +42,12 @@ abstract type LinearAlgebraBackend end
     FaerBackend()
 
 faer, called from Rust, for CPU arrays of Float32, Float64, ComplexF32 and
-ComplexF64: the default for them. Arrays and strided views are passed by
-pointer and strides, without copies, and faer runs sequentially, so results
-are reproducible run to run. faer's own double-double type (`fx128`) is not
-used: it is broken in faer 0.24.4 (developer notes §8), so double-double runs
-on [`JuliaBackend`](@ref).
+ComplexF64: the default for them where its library is built
+(`Pkg.build("Quadratics")`, which needs Rust's cargo; developer notes §8).
+Arrays and strided views are passed by pointer and strides, without copies,
+and faer runs sequentially, so results are reproducible run to run. faer's own
+double-double type (`fx128`) is not used: it is broken in faer 0.24.4
+(developer notes §8), so double-double runs on [`JuliaBackend`](@ref).
 """
 struct FaerBackend <: LinearAlgebraBackend end
 
@@ -58,10 +59,12 @@ ComplexF64: BLAS for the products and LAPACK for the factorizations (`getrf`,
 `potrf`, `syevr`/`heevr`, `sytrf`/`hetrf`) through libblastrampoline, so
 OpenBLAS by default and MKL when MKL.jl is loaded, and SuiteSparse's AMD for
 the orderings of the sparse factorization. The parallel route to
-[`FaerBackend`](@ref), selected with [`setCPUBackend!`](@ref), with nothing to
-build; its results agree with faer's to rounding. BLAS's thread count is
-process-wide (`BLAS.set_num_threads`): with several computations running in
-Julia threads, set it to 1.
+[`FaerBackend`](@ref), with nothing to build: the default where faer's library
+is not built (an install without Rust), and otherwise selected with
+[`setCPUBackend!`](@ref) or `QUADRATICS_CPU_BACKEND=lapack`; its results agree
+with faer's to rounding. BLAS's thread count is process-wide
+(`BLAS.set_num_threads`): with several computations running in Julia threads,
+set it to 1.
 """
 struct LapackBackend <: LinearAlgebraBackend end
 

@@ -3,8 +3,8 @@
 # libblastrampoline (OpenBLAS by default, MKL when MKL.jl is loaded), and
 # SuiteSparse's AMD for the orderings of the sparse factorization. The
 # parallel route to faer, selected with `setCPUBackend!`: for comparing the
-# full stack on real problems, and for an install without Rust (developer
-# notes §8).
+# full stack on real problems, and the default of an install without Rust,
+# where faer's library is not built (developer notes §8).
 
 # BLAS reads a matrix with unit stride down its columns; Julia's `mul!` sends
 # anything else to its generic loops, much slower, without a word. Such
