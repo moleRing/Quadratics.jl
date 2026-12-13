@@ -333,9 +333,11 @@ end
 
 # The shifted systems A − σ of one call of a direct method, from which its
 # counts, brackets and solves come. What does not depend on the shift is
-# computed once: the compression, the scales, and with couplings the pairs'
-# eigendecompositions and the groups' rows rotated on the pairs. Three cases,
-# by the pointwise part P = D + Ξ:
+# computed once: the compression, the scales, and with couplings what the
+# factorizations share (`_pairEigen`, a `_PointwiseOnce`: the pairs'
+# eigendecompositions and the sparse part's inputs on the host) and the
+# groups' rows rotated on the pairs. Three cases, by the pointwise part
+# P = D + Ξ:
 #
 # - no couplings: q's compression holds at every shift, the bordered systems
 #   take the shift σ, and T is the identity (no factorization);
@@ -395,13 +397,13 @@ end
 # The shifted systems of a later direct call at the same quadratic, from those
 # of an earlier one (a solve's, kept by a Lagrangian's evaluation slot): what
 # depends on neither the shift nor the method's options is shared, read only
-# (the pairs' eigendecompositions, the groups' rows rotated on them and the
-# scales), and so is what `fixed` holds at every shift (the factorization at 0
-# and the compression) when the two methods compress with the same
+# (what the factorizations share, the groups' rows rotated on the pairs and
+# the scales), and so is what `fixed` holds at every shift (the factorization
+# at 0 and the compression) when the two methods compress with the same
 # coreTolerance (`_sharesCompression`); the method, the workspace and the
 # certificates are the later call's, the certificates starting as
-# _ShiftedSystems(q, method, workspace) would start them. Its results are
-# that call's, bit for bit.
+# _ShiftedSystems(q, method, workspace) would start them. Its results are that
+# call's, bit for bit.
 function _ShiftedSystems(systems::_ShiftedSystems, method,
                          workspace::Workspace)::_ShiftedSystems
     _sharesCompression(systems, method) || throw(ArgumentError(
