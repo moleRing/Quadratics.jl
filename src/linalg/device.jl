@@ -11,7 +11,7 @@ function multiply!(::DeviceBackend, C::AbstractVecOrMat, A::AbstractVecOrMat,
                    B::AbstractVecOrMat, α::Real, β::Real)::AbstractVecOrMat
     _checkProduct(C, A, B)
     A, B = _unaliased(C, A, B)
-    return mul!(C, A, B, α, β)
+    return mul!(C, A, _apartFrom(A, B), α, β)
 end
 
 # One reduction of the broadcast aᴴb, which forms no product array
@@ -51,6 +51,22 @@ hermitianEigenvalues(::DeviceBackend, A::AbstractMatrix)::AbstractVector =
 # =============================================================================
 # Helpers: copies between host and device
 # =============================================================================
+
+# B, or a copy of it where one side is the adjoint or transpose of the other:
+# LinearAlgebra takes AᴴA and AAᴴ of one array to syrk or herk, which GPU
+# arrays leave to a generic kernel of one thread per entry, each summing all
+# n rows. On CUDA the Gram matrix of a 10⁶ × 2 column block took 300 ms that
+# way (1 s in ComplexF64), and 4 ms (9 ms) by gemm once the two sides are two
+# arrays (developer notes §9).
+_apartFrom(A::LinearAlgebra.AdjOrTrans,
+           B::AbstractVecOrMat)::AbstractVecOrMat =
+    parent(A) === B ? copy(B) : B
+_apartFrom(A::AbstractVecOrMat,
+           B::LinearAlgebra.AdjOrTrans)::AbstractVecOrMat =
+    parent(B) === A ? copy(B) : B
+_apartFrom(A::LinearAlgebra.AdjOrTrans,
+           B::LinearAlgebra.AdjOrTrans)::AbstractVecOrMat = B
+_apartFrom(A::AbstractVecOrMat, B::AbstractVecOrMat)::AbstractVecOrMat = B
 
 # Copy a host result into a new array on the device of `like`.
 _onDeviceOf(like, X::AbstractArray)::AbstractArray =

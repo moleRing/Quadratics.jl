@@ -51,13 +51,6 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
   groups with the rule structure), `_portEntries` conjugates ξ per product,
   `Z = Any[X]` is type-unstable, `_pixelSums` gathers per column, and
   `_minres!` makes seven transfers per iteration.
-- **Conjugate gradients' transfers**: two or three column reductions per
-  iteration go to the host. Batching them into one transfer cost more
-  launches than it saved (§9); a fused kernel reducing several columns in
-  one launch is what would save, to be measured on a GPU.
-- **Fewer counts on a GPU**: the accelerated bisection (6 or 7 counts where
-  the bisection takes 14 to 31) did not pay on the CPU (§9) but saves
-  transfers; measure on a GPU.
 - **faer or BLAS by product shape**: faer is 1.0 to 2.3 times faster for UᴴV
   and BLAS 1.0 to 2.2 times faster for out += UW (§9); choosing per shape
   splits the CPU pipeline, a decision for the group.
