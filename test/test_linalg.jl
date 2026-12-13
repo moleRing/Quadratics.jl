@@ -250,6 +250,28 @@ end
     @test hermitianInertia(backend, B)[2] == expected
 end
 
+@testset "the reference's Bunch–Kaufman keeps its Schur complements \
+          Hermitian" begin
+    # A zero diagonal makes about every third pivot 2 × 2, whose update
+    # drifted the two triangles apart when each was updated on its own
+    # (developer notes §8): the blocks were off by 2.2 × 10² to 3.4 × 10²ε
+    # in Float64 and 2.6 × 10³ to 6.4 × 10³ε in ComplexF64 against the same
+    # elimination in BigFloat, and are within 80ε now.
+    for T in (Float64, ComplexF64), trial in 1:2
+        rng = Xoshiro(28 + trial)
+        M = randn(rng, T, 150, 150)
+        H = M + M'
+        H[diagind(H)] .= 0
+        d, s = Quadratics._bunchKaufmanBlocks(H)
+        dBig, sBig = Quadratics._bunchKaufmanBlocks(big.(H))
+        @test findall(!iszero, s) == findall(!iszero, sBig)
+        @test max(maximum(abs, d - dBig), maximum(abs, s - sBig)) <=
+              150 * eps() * max(maximum(abs, dBig), maximum(abs, sBig))
+        @test hermitianInertia(JuliaBackend(), H) ==
+              hermitianInertia(LapackBackend(), H)
+    end
+end
+
 @testset "Hermitian inertia on every backend: $(B.name), $T" for B in BACKENDS,
                                                                T in B.eltypes
     # A device's inertia is counted on the host (its matrices are small),

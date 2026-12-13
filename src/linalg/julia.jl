@@ -241,8 +241,15 @@ end
 #   - aᵣᵣ (1 × 1, k and r swapped) if |aᵣᵣ| ≥ αγᵣ;
 #   - [aₖₖ aₖᵣ; aᵣₖ aᵣᵣ] (2 × 2, k + 1 and r swapped) otherwise,
 # which bounds the growth of the entries per step; a 2 × 2 pivot has
-# determinant below −(1 − α²)γ², so one eigenvalue of each sign.
-function hermitianInertia(::JuliaBackend, A::AbstractMatrix)::NTuple{3, Int}
+# determinant below −(1 − α²)γ², so one eigenvalue of each sign. Each step
+# forms the lower triangle of the Schur complement and mirrors it, so that
+# the active part stays exactly Hermitian (developer notes §8).
+hermitianInertia(::JuliaBackend, A::AbstractMatrix)::NTuple{3, Int} =
+    _blockInertia(_bunchKaufmanBlocks(A)...)
+
+# B's diagonal d and subdiagonal s (nonzero at the first row of each 2 × 2
+# block) of the elimination above, for the inertia and the tests.
+function _bunchKaufmanBlocks(A::AbstractMatrix)::Tuple{Vector, Vector}
     n = _checkSquare(A)
     H = _hermitianFromLower(A)
     T, RealT = eltype(H), real(eltype(H))
@@ -266,7 +273,7 @@ function hermitianInertia(::JuliaBackend, A::AbstractMatrix)::NTuple{3, Int}
         if step == 1           # a 1 × 1 pivot p: Hᵢⱼ −= Hᵢₖ conj(Hⱼₖ)/p
             p = d[k] = real(H[k, k])
             if !iszero(p)      # (a zero pivot has a zero column)
-                for j in k+1:n, i in k+1:n
+                for j in k+1:n, i in j:n
                     H[i, j] -= H[i, k] * conj(H[j, k]) / p
                 end
             end
@@ -280,15 +287,28 @@ function hermitianInertia(::JuliaBackend, A::AbstractMatrix)::NTuple{3, Int}
                 H[i, k], H[i, k+1] = (w₁ * c - w₂ * b) / det,
                                      (w₂ * a - w₁ * conj(b)) / det
             end
-            # Hᵢⱼ −= lᵢ₁ conj(Hⱼₖ) + lᵢ₂ conj(Hⱼ,ₖ₊₁); rows k and k + 1 are
-            # untouched.
-            for j in k+2:n, i in k+2:n
+            # Hᵢⱼ −= lᵢ₁ conj(Hⱼₖ) + lᵢ₂ conj(Hⱼ,ₖ₊₁), the conjugates of
+            # the columns before the multipliers replaced them, which rows k
+            # and k + 1 hold.
+            for j in k+2:n, i in j:n
                 H[i, j] -= H[i, k] * H[k, j] + H[i, k+1] * H[k+1, j]
+            end
+        end
+        # The Schur complement's upper triangle, the mirror of the lower one
+        # just formed, which the next pivot's search and a 2 × 2 pivot's
+        # update read. (The triangles were updated apart until 2026-12-13: a
+        # 1 × 1 pivot does that symmetrically, Hᵢₖconj(Hⱼₖ) being the
+        # conjugate of Hⱼₖconj(Hᵢₖ) bit for bit, and a 2 × 2 pivot does not,
+        # so they drifted apart, by 10⁴ε at n = 150.)
+        for j in k+step:n
+            H[j, j] = real(H[j, j])
+            for i in j+1:n
+                H[j, i] = conj(H[i, j])
             end
         end
         k += step
     end
-    return _blockInertia(d, s)
+    return d, s
 end
 
 # =============================================================================
