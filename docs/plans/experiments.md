@@ -47,6 +47,17 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    without a diagonal"). Every relative residual is measured against
    `normBound`, so this moves every certificate's scale (they tighten):
    a decision for the group, with `moves` on the whole harness.
+   *Measured* (2026-12-12, the harness's instances in Float64): the bound
+   would tighten by factors of 1.0 to 2.1 on the random instances (5.1 on
+   "blocks, three groups") and not at all on the graded subset-sum
+   Lagrangians, whose one rank-one group with a core of ±1 it already
+   gives exactly; every certificate scaled by it would move by that
+   factor. The cost is that of the norm now, one largest eigenvalue of
+   the Gram matrix scaled by |C|^½, with the core's eigenvectors where it
+   is not diagonal. *Recommended*: take it, so that the certificates are
+   relative to ‖A‖'s scale rather than to a pairing of its largest
+   pieces, and d_max without a diagonal and `normBound` are one number
+   again.
 5. **The Gram matrix of a wide factored part, kept with the slot.**
    `normBound`'s factored term is ‖C‖‖U‖², ‖U‖² the largest eigenvalue of
    the Gram matrix UᴴU, which every setup of a direct method forms
@@ -69,6 +80,18 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    J-orthogonal Jacobi on G = Û|Λ̃|^½ with J = sign(Λ̃) (Veselić, Slapničar)
    gives every eigenvalue to its own relative accuracy. Worth it only if
    quadratics without a diagonal matter near their wall.
+   *Measured* (2026-12-12; two unit columns at an angle θ with
+   Λ = diag(ρ, −1), n = 5, against BigFloat): `DirectEigen`'s λ_min is off
+   by 4 × 10⁻⁷ relative at θ = 10⁻², ρ = 10⁶, by 0.83 at ρ = 10¹², by a
+   factor of 6100 at θ = 10⁻⁴, ρ = 10¹², and is 0 at θ = 10⁻⁶ (exactly
+   −10⁻¹²), each inside its bracket (relative widths 4 × 10⁻⁴ to
+   4 × 10¹⁰) with the count exact; a prototype of the one-sided method
+   (cyclic sweeps of trigonometric and hyperbolic rotations on G, 40
+   lines) gets each to 3 × 10⁻¹⁵ to 6 × 10⁻¹¹, about ε/θ, at the Gram
+   path's O(nr²) a sweep. *For the group*: no Lagrangian measured meets
+   its wall without a diagonal (its multipliers put one wherever its
+   constraints have one), so build it when one does, the Shor hierarchy's
+   perhaps.
 
 ## The Davidson methods
 
