@@ -149,7 +149,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   CertifiedDavidson (with rule parts, the default by structure)
 #                                                       src/rules/certified.jl
 @compat public SplitLanczos, CarriedSplit, TwoPathDavidson,
-               ShiftInvertDavidson, CertifiedDavidson
+               ShiftInvertDavidson, CertifiedDavidson, FilteredCertificate
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
@@ -167,6 +167,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public Lagrangian, StaleEvalSlotError
 @compat public currentEvalSlot, quadratic, moments, multipliers,
                multiplierIndices, activeMultipliers, labels, definiteness,
+               definitenessFailureProbability,
                wallDirection, wallSources, wallCapacity, hessianReport
 @compat public updateRepresentative!, compress!, addWallSource!,
                removeWallSource!, growWalls!, setWallMagnitudes!, accept!

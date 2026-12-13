@@ -4,23 +4,26 @@
 # (CertificateReport) is in src/types.jl.
 
 """
-    filteredCertificate(q; lower, upper = normBound(q),
+    filteredCertificate(q; lower, upper = normBound(q), below = 0,
                         failureProbability = 1e-10, growth = 2,
                         rng = Xoshiro(0)) -> CertificateReport
 
 Certify, from products with A alone, that A has no eigenvalue at or below
-zero, except with probability at most `failureProbability` over a random
-start. The filter is h(t) = T_d(x(t))², T_d the Chebyshev polynomial of
-degree d and x the affine map of [`lower`, `upper`] onto [−1, 1]: on that
-interval h ≤ 1, and on (−∞, 0] h ≥ `growth`², whatever the interval, since
-|T_d| grows monotonically left of it; d is the least degree that reaches
-the growth at zero, about 0.66·√(upper/lower) for growth 2. Lanczos from a
-random start runs k steps on h(A), which is positive semidefinite, and by
+`below` (zero by default), except with probability at most
+`failureProbability` over a random start. The filter is h(t) = T_d(x(t))²,
+T_d the Chebyshev polynomial of degree d and x the affine map of
+[`lower`, `upper`] onto [−1, 1]: on that interval h ≤ 1, and on
+(−∞, `below`] h ≥ `growth`², whatever the interval, since |T_d| grows
+monotonically left of it; d is the least degree that reaches the growth at
+`below`, about 0.66·√(upper/(lower − below)) for growth 2, so that a
+positive `below` costs about √(lower/(lower − below)) times the products of
+the certificate at zero (1.41 at below = lower/2). Lanczos from a random
+start runs k steps on h(A), which is positive semidefinite, and by
 Kuczyński and Woźniakowski its estimate of λ_max(h(A)) falls below half of
 λ_max with probability at most 1.648√n·exp(−√(1/2)(2k − 1)) (the real
 case's bound; a complex start only does better): with k set by that bound,
 an estimate below `growth`²/2 certifies that h(A) has no eigenvalue as
-large as `growth`², so that A has none at or below zero.
+large as `growth`², so that A has none at or below `below`.
 
 `lower` is a tentative lower bound on λ_min, such as a fraction of the
 λ that [`TwoPathDavidson`](@ref) finds, and `upper` a tentative bound on
@@ -31,13 +34,13 @@ certify falsely. Each Lanczos step costs 2d products, k·2d in all
 the top Ritz vector of h(A): a negative one certifies a negative eigenvalue
 outright, and its vector is a wall direction.
 
-`lower` must exceed what products with A resolve, 100ε·`upper` in the
-element type's ε (an `ArgumentError` otherwise): below it, the rounding of
-the products can move an eigenvalue at zero into [`lower`, `upper`], where
-the filter is small.
+`lower` must exceed `below` by more than what products with A resolve,
+100ε·`upper` in the element type's ε (an `ArgumentError` otherwise): closer,
+the rounding of the products can move an eigenvalue at `below` into
+[`lower`, `upper`], where the filter is small.
 """
 function filteredCertificate(q::Quadratic{T}; lower::Real,
-                             upper::Real = normBound(q),
+                             upper::Real = normBound(q), below::Real = 0,
                              failureProbability::Real = 1e-10,
                              growth::Real = 2,
                              rng::AbstractRNG = Xoshiro(0)
@@ -50,12 +53,16 @@ function filteredCertificate(q::Quadratic{T}; lower::Real,
         "failureProbability must lie in (0, 1)"))
     growth > 1 || throw(ArgumentError("growth must exceed 1"))
     _checkRules(q, "filteredCertificate")
-    lower > _dependenceThreshold(RealT) * upper || throw(ArgumentError(
-        "lower = $lower is below what products with A resolve, " *
-        "$(_dependenceThreshold(RealT)) · upper = " *
-        "$(_dependenceThreshold(RealT) * upper)"))
+    below < lower || throw(ArgumentError(
+        "the certificate needs below < lower; got below = $below, " *
+        "lower = $lower"))
+    lower - below > _dependenceThreshold(RealT) * upper ||
+        throw(ArgumentError(
+            "lower − below = $(lower - below) is below what products with A " *
+            "resolve, $(_dependenceThreshold(RealT)) · upper = " *
+            "$(_dependenceThreshold(RealT) * upper)"))
     center, halfWidth = RealT(lower + upper) / 2, RealT(upper - lower) / 2
-    degree = _filterDegree(lower, upper, growth)
+    degree = _filterDegree(lower - below, upper - below, growth)
     steps = _certificateSteps(q.n, failureProbability)
     threshold = RealT(growth)^2 / 2
     filter(V) = _chebyshevTimes(q, _chebyshevTimes(q, V, degree, center,
@@ -85,7 +92,8 @@ function filteredCertificate(q::Quadratic{T}; lower::Real,
     products = 2 * degree * length(α) + 1
     return CertificateReport(estimate < threshold, Float64(estimate),
                              Float64(threshold), Float64(lower),
-                             Float64(upper), degree, length(α), products,
+                             Float64(upper), Float64(below), degree,
+                             length(α), products,
                              Float64(failureProbability), Float64(quotient),
                              vec(top ./ norm(top)))
 end
@@ -94,7 +102,9 @@ function Base.show(io::IO, report::CertificateReport)::Nothing
     print(io, "CertificateReport(", report.certified ? "certified" :
                                     "inconclusive",
           ": estimate ", round(report.estimate; sigdigits = 3), " vs ",
-          report.threshold, ", degree ", report.degree, ", ", report.steps,
+          report.threshold, iszero(report.below) ? "" :
+          ", below " * string(report.below), ", degree ", report.degree,
+          ", ", report.steps,
           " steps, ", report.products, " products, failure probability ",
           report.failureProbability, ")")
     return nothing

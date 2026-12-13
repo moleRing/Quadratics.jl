@@ -222,7 +222,10 @@ function Base.show(io::IO, c::DualCertificates)::Nothing
           c.penalizedDual, ", P̆ = ", c.shor, ", λᵀe = ", c.gap, ", ‖e‖∞ = ",
           c.pointErrors, ", defect = ", c.defect, ", :", c.definiteness,
           c.inCone ? ", in the cone" : ", outside the cone",
-          c.certified ? ", certified" : "", ", solve :", c.status,
+          !c.certified ? "" :
+          iszero(c.definitenessFailureProbability) ? ", certified" :
+          ", certified except with probability " *
+          string(c.definitenessFailureProbability), ", solve :", c.status,
           " residual ", c.residual, ")")
 end
 
@@ -352,6 +355,21 @@ at its tolerance: the wall).
 """
 definiteness(L::Lagrangian, evalSlot::Integer)::Symbol =
     _evalSlot(L, evalSlot).definiteness
+
+"""
+    definitenessFailureProbability(L, evalSlot)
+
+At most the probability that the evaluation slot's label
+([`definiteness`](@ref)) is wrong, over the random start of the certificate
+that gave it: 0 for every label but a `:verified` one from a probabilistic
+certificate (the filtered certificate as [`CertifiedDavidson`](@ref)'s
+stage, [`FilteredCertificate`](@ref)), and that certificate's failure
+probability there; 0 for the default checks, deterministic. A slot
+`certified` by its [`DualCertificates`](@ref) then bounds the primal except
+with this probability.
+"""
+definitenessFailureProbability(L::Lagrangian, evalSlot::Integer)::Float64 =
+    _definitenessFailureProbability(_evalSlot(L, evalSlot))
 
 """
     wallDirection(L, evalSlot)
@@ -892,6 +910,7 @@ function _invalidate!(s::_EvalSlot)::_EvalSlot
     s.stage === :multipliers || (s.held = -1)
     s.stage = :multipliers
     s.definiteness = :unverified
+    s.definitenessFailureProbability = 0.0
     # The wall direction, the last check, the Hessian's report and the setup
     # belong to the quadratic that is about to change; the last wall
     # direction and the verification's vector stay, as the Davidson
@@ -915,7 +934,7 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      _zerosLike(like, T, q₀.n),
                      _zerosLike(like, T, q₀.n, wallCapacity),
                      _zerosLike(like, T, q₀.n), false, false, nothing,
-                     false, nothing, nothing, nothing, :unverified,
+                     false, nothing, nothing, nothing, :unverified, 0.0,
                      :multipliers, Workspace(), nothing, nothing, 0, -1,
                      nothing)
 end

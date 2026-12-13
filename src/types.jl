@@ -495,12 +495,13 @@ end
     CertificateReport
 
 What [`filteredCertificate`](@ref) found: `certified`, whether A has no
-eigenvalue at or below zero except with probability at most
-`failureProbability` over the random start; the Lanczos `estimate` of
+eigenvalue at or below `below` (zero by default) except with probability at
+most `failureProbability` over the random start; the Lanczos `estimate` of
 λ_max(h(A)) against the `threshold` growth²/2; the interval
-[`lower`, `upper`] of the filter, its `degree`, the Lanczos `steps` and the
-`products` with A; and the Rayleigh `quotient` of A at the top Ritz
-`vector` of h(A) (negative: a negative eigenvalue, certified outright).
+[`lower`, `upper`] of the filter, the level `below`, its `degree`, the
+Lanczos `steps` and the `products` with A; and the Rayleigh `quotient` of A
+at the top Ritz `vector` of h(A) (negative: a negative eigenvalue, certified
+outright).
 """
 struct CertificateReport{TV<:AbstractVector}
     certified::Bool
@@ -508,6 +509,7 @@ struct CertificateReport{TV<:AbstractVector}
     threshold::Float64
     lower::Float64
     upper::Float64
+    below::Float64
     degree::Int
     steps::Int
     products::Int
@@ -1280,11 +1282,36 @@ struct TwoPathDavidson <: EigenMethod
     end
 end
 
+# The filtered certificate as the certifying stage of CertifiedDavidson: the
+# filter's interval from the search's λ (ℓ = fraction·λ, to normBound) and
+# the level it certifies below (belowFraction·ℓ). Constructor, defaults and
+# documentation: src/rules/certified.jl.
+struct FilteredCertificate
+    fraction::Float64
+    belowFraction::Float64
+    failureProbability::Float64
+    growth::Float64
+    function FilteredCertificate(fraction::Real, belowFraction::Real,
+                                 failureProbability::Real,
+                                 growth::Real)::FilteredCertificate
+        0 < fraction <= 1 || throw(ArgumentError(
+            "fraction must lie in (0, 1]; got $fraction"))
+        0 <= belowFraction < 1 || throw(ArgumentError(
+            "belowFraction must lie in [0, 1); got $belowFraction"))
+        0 < failureProbability < 1 || throw(ArgumentError(
+            "failureProbability must lie in (0, 1)"))
+        growth > 1 || throw(ArgumentError("growth must exceed 1"))
+        return new(fraction, belowFraction, failureProbability, growth)
+    end
+end
+
 # The definite check certified both ways from products: a search for λ_min
 # from above (a Davidson method), then a certificate of the lower bound from
 # its vector. Constructor, defaults and documentation:
 # src/rules/certified.jl.
-struct CertifiedDavidson{S<:EigenMethod, C<:EigenMethod} <: EigenMethod
+struct CertifiedDavidson{S<:EigenMethod,
+                         C<:Union{EigenMethod, FilteredCertificate}} <:
+       EigenMethod
     search::S
     certificate::C
 end
@@ -2077,6 +2104,11 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     fields::Union{Nothing, SolveResult}
     check::Union{Nothing, EigenResult}
     definiteness::Symbol    # :unverified, :violated, :verified or :singular
+    # The probability, at most, that the label is wrong, over the random
+    # start of the certificate that gave it: 0 for every deterministic one,
+    # the filtered certificate's failure probability where it verified
+    # (definiteCheck!, src/qcqp/evalSlots.jl); read only under :verified.
+    definitenessFailureProbability::Float64
     stage::Symbol           # :multipliers, :assembled or :solved
     const setupWorkspace::Workspace      # the kept setup's arrays
     setup::Union{Nothing, _DirectSetup}
@@ -2218,10 +2250,18 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   in the second-order form.
 - `definiteness`: the slot's label, `:unverified`, `:violated`, `:verified`
   or `:singular`.
+- `definitenessFailureProbability`: δ, at most the probability that the
+  label is wrong, over the random start of the certificate that gave it
+  ([`definitenessFailureProbability`](@ref)): 0 for every label but a
+  `:verified` one from a probabilistic certificate (the filtered
+  certificate, [`FilteredCertificate`](@ref)), and that certificate's
+  failure probability there.
 - `inCone`: every active inequality multiplier is nonnegative.
 - `certified`: the label is `:verified` and the multipliers are in the cone,
   so `dual` bounds the primal (for valid representatives and folds, which
-  nothing checks); otherwise no bound is certified.
+  nothing checks); with δ > 0 it is a bound except with probability δ, and
+  `dual` is the same value (nothing of δ is folded into it). Otherwise no
+  bound is certified.
 - `status`, `residual`, `factorizationError`, `coreRank`: the solve's: the
   first status that is not `:converged` (the stationary point's first), the
   larger residual and factorization error. The fields' status is
@@ -2256,6 +2296,7 @@ struct DualCertificates{R<:Real}
     gradientError::R
     energyError::R
     definiteness::Symbol
+    definitenessFailureProbability::Float64
     inCone::Bool
     certified::Bool
     status::Symbol
