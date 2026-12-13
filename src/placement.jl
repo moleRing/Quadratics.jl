@@ -541,17 +541,38 @@ function _placedRows(source::BlockLayout, target::BlockLayout, support,
     sourceRow = 0
     for (k, t) in zip(support, targets)
         size = source.sizes[k]
-        from, to = sourceRow+1:sourceRow+size, start[t]+1:start[t]+size
-        if !isempty(copies) && first(from) == last(copies[end][1]) + 1 &&
-           first(to) == last(copies[end][2]) + 1
-            copies[end] = (first(copies[end][1]):last(from),
-                           first(copies[end][2]):last(to))
-        else
-            push!(copies, (from, to))
-        end
+        _extendRuns!(copies, sourceRow+1:sourceRow+size,
+                     start[t]+1:start[t]+size)
         sourceRow += size
     end
     return sorted, copies
+end
+
+# The rows of a term's blocks `blocks` (in order) in its flat x and in the
+# container's, placed by `map`: pairs of ranges, one per run of blocks that
+# stay adjacent and in order (one pair for a term on the container), so that
+# a part over the flat x is summed or copied one run at a time, not one block
+# at a time.
+function _placedRuns(source::BlockLayout, target::BlockLayout, map,
+                     blocks)::_RangePairs
+    runs = Tuple{UnitRange{Int}, UnitRange{Int}}[]
+    foreach(k -> _extendRuns!(runs, blockRange(source, k),
+                              blockRange(target, map[k])), blocks)
+    return runs
+end
+
+# Rows `from` going to rows `to`, added to `runs`: the last run extended when
+# both follow on from it, a new run otherwise.
+function _extendRuns!(runs::_RangePairs, from::UnitRange{Int},
+                      to::UnitRange{Int})::_RangePairs
+    if !isempty(runs) && first(from) == last(runs[end][1]) + 1 &&
+       first(to) == last(runs[end][2]) + 1
+        runs[end] = (first(runs[end][1]):last(from),
+                     first(runs[end][2]):last(to))
+    else
+        push!(runs, (from, to))
+    end
+    return runs
 end
 
 # -----------------------------------------------------------------------------
@@ -714,9 +735,9 @@ function _accumulate!(out, α, plan::SumPlan, part)::AbstractVector
         if plan.onContainer[t]
             out .+= α[t] .* v
         else
-            for (k, target) in enumerate(plan.maps[t])
-                view(out, blockRange(plan.layout, target)) .+=
-                    α[t] .* view(v, blockRange(q.layout, k))
+            for (from, to) in _placedRuns(q.layout, plan.layout,
+                                          plan.maps[t], _allBlocks(q.layout))
+                view(out, to) .+= α[t] .* view(v, from)
             end
         end
     end
@@ -807,9 +828,8 @@ function _sumOffsetPart!(d::AbstractVector, o::AbstractVector, α,
         q = plan.terms[t]
         part = p == 0 ? nothing : q.offsets[p]
         entries = part === nothing ? q.D.diag : part.d
-        for k in _partBlocks(q, part)
-            target = blockRange(plan.layout, plan.maps[t][k])
-            source = blockRange(q.layout, k)
+        for (source, target) in _placedRuns(q.layout, plan.layout,
+                                            plan.maps[t], _partBlocks(q, part))
             view(d, target) .+= α[t] .* view(entries, source)
             part === nothing || copyto!(view(o, target), view(part.o, source))
         end
@@ -854,13 +874,24 @@ function _fillGroup!(U, β, C, α, plan::SumPlan, members, merge::_ColumnMerge
         end
     end
     copyto!(C, core)
-    for (k, (m, j)) in enumerate(merge.sources)
+    # Each merged column from its source, a run of consecutive columns of
+    # one member at a time.
+    sources, k = merge.sources, 1
+    while k <= length(sources)
+        m, j = sources[k]
+        count = 1
+        while k + count <= length(sources) &&
+              sources[k+count] == (m, j + count)
+            count += 1
+        end
         t, g, copies = members[m]
         group = plan.terms[t].lowRank[g]
-        for (from, to) in copies
-            view(U, to, k) .= view(group.U, from, j)
+        columns, from = k:k+count-1, j:j+count-1
+        for (rows, to) in copies
+            view(U, to, columns) .= view(group.U, rows, from)
         end
-        view(β, k:k) .= view(group.β, j:j)
+        view(β, columns) .= view(group.β, from)
+        k += count
     end
     return U, β, C
 end

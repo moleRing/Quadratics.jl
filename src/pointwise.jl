@@ -181,12 +181,13 @@ end
 # The factorization of P − σ
 # -----------------------------------------------------------------------------
 
-# Factor P − σ. `pairs` passes in the pairs' eigendecompositions from an
-# earlier call (they do not depend on σ).
+# Factor P − σ. `pairs` passes in what an earlier factorization of the call
+# computed for every shift (`_pairEigen`: the pairs' eigendecompositions and
+# the sparse part's inputs on the host, which do not depend on σ).
 function _factorPointwise(q::Quadratic{T}, σ::Real,
                           method::PointwiseFactorization;
                           workspace::Workspace = Workspace(),
-                          pairs = _pairEigen(q, workspace)
+                          pairs::_PointwiseOnce = _pairEigen(q, workspace)
                           )::_PointwiseFactor where {T}
     structure = q.pointwise
     RealT = real(T)
@@ -196,25 +197,22 @@ function _factorPointwise(q::Quadratic{T}, σ::Real,
               0) : q.D.diag
     d = (_scratch(workspace, :factorD, D, RealT, q.n) .= D .- σ)
     backward = 0.0
-    if pairs !== nothing
-        view(d, structure.pairs.first) .= pairs.μ₁ .- σ
-        view(d, structure.pairs.second) .= pairs.μ₂ .- σ
-        backward = pairs.backwardError
+    eigen = pairs.pairs
+    if eigen !== nothing
+        view(d, structure.pairs.first) .= eigen.μ₁ .- σ
+        view(d, structure.pairs.second) .= eigen.μ₂ .- σ
+        backward = eigen.backwardError
     end
     sparse = nothing
     if structure.sparse !== nothing
-        s = structure.sparse
-        dHost = (_scratch(workspace, :sparseD, s.coordinates, RealT,
-                          length(s.coordinates)) .=
-                     _hostRows(D, s.deviceCoordinates))
-        ξHost = [_onHost(x.ξ) for x in q.couplings]
+        s, dHost, ξHost = structure.sparse, pairs.sparseD, pairs.sparseξ
         sparse = _sparseFactor(s, dHost, ξHost, σ, method.pivotThreshold, T,
                                workspace)
         view(d, s.deviceCoordinates) .= _movedTo(d, sparse.d)
         backward = max(backward, _sparseBackwardError(s, sparse, dHost, ξHost,
                                                       σ, T, workspace))
     end
-    return _PointwiseFactor(d, pairs, sparse, backward)
+    return _PointwiseFactor(d, eigen, sparse, backward)
 end
 
 # Whether the factorization holds for every shift (D_T − σ): no sparse part,
@@ -242,11 +240,38 @@ _eltype(factor::_PointwiseFactor)::Type =
 # (cond(T) = 1), and the Lanczos congruence there is the spectral one. Each
 # pair is diagonalized by `_eigen2` (src/linalg/backends.jl).
 
+# What a call computes once for every shift it factors P − σ at
+# (`_PointwiseOnce`, named for its first part): the pairs'
+# eigendecompositions, and the sparse part's inputs on the host, D's rows
+# and the values of the couplings that reach it (the others are never read),
+# so that a device moves them once per call, not at every shift (developer
+# notes §5). D's rows, read at every shift, are in contiguous storage on the
+# host (`_denseRows`: a view of a range, scattered rows gathered), what is
+# gathered or moved in an array of the call's own, not workspace storage,
+# which other work may take between the call's shifts.
+function _pairEigen(q::Quadratic{T}, workspace::Workspace = Workspace()
+                    )::_PointwiseOnce where {T}
+    eigen = _pairEigendecompositions(q, workspace)
+    s = q.pointwise.sparse
+    s === nothing && return _PointwiseOnce(eigen, nothing, nothing)
+    D, rows = q.D, s.deviceCoordinates
+    sparseD = D === nothing ? zeros(real(T), length(s.coordinates)) :
+              _isOnDevice(D.diag) ? _hostRows(D.diag, rows) :
+              _denseRows(D.diag, rows)
+    reaches = falses(length(q.couplings))
+    foreach(entry -> (reaches[entry[3]] = true), s.entries)
+    sparseξ = [reaches[c] || !_isOnDevice(x.ξ) ? _onHost(x.ξ) :
+                                               Vector{eltype(x.ξ)}()
+               for (c, x) in enumerate(q.couplings)]
+    return _PointwiseOnce(eigen, sparseD, sparseξ)
+end
+
 # The eigendecompositions of all pairs (`_PairEigen`), or nothing when there
 # are none: one batched closed form on the device, with the largest backward
 # error.
-function _pairEigen(q::Quadratic{T}, workspace::Workspace = Workspace()
-                    )::Union{Nothing, _PairEigen} where {T}
+function _pairEigendecompositions(q::Quadratic{T},
+                                  workspace::Workspace = Workspace()
+                                  )::Union{Nothing, _PairEigen} where {T}
     pairs = q.pointwise.pairs
     N = _pairCount(pairs)
     N == 0 && return nothing
@@ -346,13 +371,17 @@ function _groupOnPairs(pairs, closure::_GroupClosure, group,
     return Z
 end
 
-# Every group's rows rotated on the pairs (nothing without groups).
+# Every group's rows rotated on the pairs (nothing without groups), given
+# the pairs' eigendecompositions or what a call computed once (`_pairEigen`).
 _groupsOnPairs(q::Quadratic, pairs, workspace::Workspace = Workspace()
                )::Union{Nothing, Vector} =
     q.lowRank === nothing ? nothing :
     [_groupOnPairs(pairs, closure, group, q.layout, workspace, g)
      for (g, (group, closure)) in enumerate(zip(q.lowRank,
                                                 q.pointwise.closures))]
+_groupsOnPairs(q::Quadratic, once::_PointwiseOnce,
+               workspace::Workspace = Workspace())::Union{Nothing, Vector} =
+    _groupsOnPairs(q, once.pairs, workspace)
 
 function _groupInFactorBasis(factor::_PointwiseFactor, closure::_GroupClosure,
                              onPairs, workspace::Workspace = Workspace(),

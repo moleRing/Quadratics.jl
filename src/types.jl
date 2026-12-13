@@ -703,7 +703,8 @@ end
 
 # Pairs of row ranges, rows of one stacking against rows of another: the runs
 # of blocks that two supports share (`_sharedRuns`, src/blocks.jl), and the
-# row copies that re-sort a placed group's row blocks (src/placement.jl).
+# row copies that re-sort a placed group's row blocks or place a term's
+# blocks in a sum (`_placedRows`, `_placedRuns`, src/placement.jl).
 const _RangePairs = Vector{Tuple{UnitRange{Int}, UnitRange{Int}}}
 
 # A member of a sum plan's factor group, (term, group, row copies), and a
@@ -872,6 +873,17 @@ struct _PairEigen{TR, TV}
     sn::TR
     φ::TV
     backwardError::Float64
+end
+
+# What the factorization of P − σ computes once per call, for every shift it
+# is needed at (`_pairEigen`, src/pointwise.jl): the pairs'
+# eigendecompositions (nothing without pairs), and the sparse part's inputs
+# on the host (nothing without a sparse part): D on its coordinates, and the
+# couplings' values, those that do not reach it left empty on a device.
+struct _PointwiseOnce{TP, TD, TX}
+    pairs::TP
+    sparseD::TD
+    sparseξ::TX
 end
 
 # The factorization of the sparse part, T = L·blockdiag(Q) over the local
@@ -1474,7 +1486,9 @@ struct _ShiftedSystems{Q, M, P, G, F, RealT, RS}
     q::Q
     method::M
     workspace::Workspace
-    pairs::P             # the pairs' eigendecompositions, or nothing
+    pairs::P             # P − σ's inputs for every shift (`_pairEigen`:
+                         # the pairs' eigendecompositions and the sparse
+                         # part's host values), or nothing
     onPairs::G           # each group's rows rotated on the pairs, or nothing
     fixed::F             # (factor, compressed) for every shift, or nothing
     normA::RealT         # normBound(q)

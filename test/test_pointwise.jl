@@ -462,3 +462,47 @@ Adapt.adapt_storage(::SinglePrecision, X::AbstractArray{ComplexF64}) =
         end
     end
 end
+
+@testset "pointwise: what a call computes once serves every shift: \
+           $(B.name), $T" for B in BACKENDS, T in machineTypes(B)
+    # `_pairEigen` runs once per call: the pairs' eigendecompositions, and
+    # the sparse part's inputs on the host, D's rows and the values of the
+    # couplings that reach it. A coupling of pairs alone (blocks 4 and 5) is
+    # never read there, and a device leaves it empty. Every shift factored
+    # from them is the factorization computed alone, bit for bit, and the
+    # inputs are not changed by it.
+    rng = Xoshiro(37)
+    w = 6
+    q = B.to(Quadratic{T}(5w; D = Diagonal(randn(rng, 5w)),
+                          blockSizes = fill(w, 5),
+                          couplings = [PointwiseCoupling(k, k + 1,
+                                                         rnd(rng, T, w))
+                                       for k in (1, 2, 4)]))
+    @test q.pointwise.sparse !== nothing &&
+          !isempty(q.pointwise.pairs.first)
+    once = Quadratics._pairEigen(q)
+    @test once.pairs isa Quadratics._PairEigen
+    @test !Quadratics._isOnDevice(once.sparseD) &&
+          once.sparseD == Array(q.D.diag)[q.pointwise.sparse.coordinates]
+    @test [Array(once.sparseξ[x]) for x in 1:2] ==
+          [Array(q.couplings[x].ξ) for x in 1:2]
+    @test length(once.sparseξ[3]) == (B.name == "CPU" ? w : 0)
+    inputs = (copy(once.sparseD), Array.(once.sparseξ))
+    method = PointwiseFactorization()
+    for σ in (0.0, 0.7, -1.3)
+        alone = Quadratics._factorPointwise(q, σ, method)
+        given = Quadratics._factorPointwise(q, σ, method; pairs = once)
+        @test isequal(Array(given.d), Array(alone.d))
+        @test isequal(given.sparse.d, alone.sparse.d)
+        @test given.backwardError == alone.backwardError
+        X = B.to(rnd(rng, T, q.n, 2))
+        @test isequal(Array(Quadratics._transform(given, q.pointwise, X,
+                                                  :inverse)),
+                      Array(Quadratics._transform(alone, q.pointwise, X,
+                                                  :inverse)))
+    end
+    @test isequal((once.sparseD, Array.(once.sparseξ)), inputs)
+    # Without a sparse part there is nothing of it to compute.
+    pairsOnly = Quadratics._pairEigen(B.to(pointwiseCase(rng, T, :pairs)))
+    @test pairsOnly.sparseD === nothing && pairsOnly.sparseξ === nothing
+end

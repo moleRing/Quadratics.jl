@@ -17,12 +17,6 @@ moves (§9).
 
 Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 
-- **The pointwise factorization on a device** moves every coupling's values
-  and D's sparse rows to the host at every shift (`_factorPointwise`), where
-  once per call would do; `_groupInFactorBasis` zero-fills an nₛ × r host
-  block and sweeps the whole sparse factor per group per shift; `_fillGroup!`
-  merges with one launch per merged column and a transfer per member core at
-  every `weightedSum!`; `_accumulate!` and `_sumOffsetPart!` copy per block.
 - **The rule's norm is estimated at every call site** that needs a scale.
   Since 2026-12-07 each solver call estimates once (developer notes §11,
   "Norms and preconditioners formed once": Lanczos 524 → 254 rule products
