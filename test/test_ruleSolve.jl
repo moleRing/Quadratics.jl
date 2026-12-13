@@ -457,7 +457,7 @@ end
     H = V' * AV[rows, :]
     H = (H + H') / 2
     CV = AV[package, :]
-    deflation = Quadratics._packageBottom(Qy, method, systems.dMax,
+    deflation = Quadratics._packageBottom(Qy, Qsystems, method, systems.dMax,
                                           workspace, Ref(0.0))
     θ, c, _, PCV, Z = Quadratics._deflatedRoot(
         H, CV, deflation, Qsystems, Qy, eigmin(Hermitian(H)), method,
@@ -495,6 +495,98 @@ end
         # Davidson's own result, no handover.
         @test check.bracket == (-Inf, check.λ)
         @test check.products < 30
+    end
+end
+
+# A cluster at the bottom of the package by a symmetry: `copies` equal
+# package blocks of four coordinates beside a rule block of m pixels (Q has
+# every eigenvalue `copies` times), coupled alike to the rule's first pixels
+# at scale κ (not at all for κ = 0), their lowest entry δ above the rule
+# block's lowest eigenvalue.
+function equalBlocksCase(rng, T; m, κ, δ, copies = 2,
+                         preconditioner = :diagonal)
+    RealT = real(T)
+    n₀ = 4
+    R₀ = randomHermitian(rng, T, m) ./ sqrt(m)
+    d₁ = 0.3 .* randn(rng, m)
+    λrule = eigmin(Hermitian(ComplexF64.(R₀) + Diagonal(d₁)))
+    rule = DenseRule(R₀; factorization = false, preconditioner)
+    d₀ = λrule + δ .+ vcat(0.0, 0.25 .+ rand(rng, n₀ - 1))
+    ξ = κ .* rnd(rng, T, n₀)
+    couplings = κ == 0 ? nothing :
+                [PointwiseCoupling(1 + c, 1, 1:n₀, 1:n₀, ξ) for c in 1:copies]
+    n = m + copies * n₀
+    return Quadratic{T}(n; b = rnd(rng, T, n),
+                        D = RealT.(vcat(d₁, repeat(d₀, copies))), couplings,
+                        blockSizes = vcat(m, fill(n₀, copies)),
+                        rules = RuleTerm(1, rule, DiagonalParameter(
+                            RealT(1), zeros(RealT, m))))
+end
+
+@testset "two-path Davidson: the package's bottom cluster" begin
+    # The package's bottom eigenpairs within poleMargin of its lowest, one
+    # at a time with those before deflated: Q₁ orthonormal, an invariant
+    # subspace of Q to rounding, Q + τQ₁Q₁ᴴ the deflated package; one vector
+    # where the package's bottom is simple, DirectEigen's.
+    rng = Xoshiro(535)
+    method = TwoPathDavidson()
+    for (copies, qc) in ((3, equalBlocksCase(rng, Float64; m = 8, κ = 0.0,
+                                             δ = -0.6, copies = 3)),
+                         (1, deflatedInstance(rng, Float64)))
+        workspace = Workspace()
+        systems = Quadratics._ShiftedSystems(qc, method, workspace)
+        Qy = Quadratics._packageQuadratic(qc)
+        Qsystems = Quadratics._ShiftedSystems(Qy, method, Workspace())
+        packageError = Ref(0.0)
+        Q₁, Λ, Qd, _ = Quadratics._packageBottom(Qy, Qsystems, method,
+                                                 systems.dMax, workspace,
+                                                 packageError)
+        Ay = denseRuleA(Qy)
+        @test size(Q₁, 2) == copies && length(Λ) == copies
+        @test Q₁' * Q₁ ≈ I
+        @test norm(Ay * Q₁ - Q₁ * Diagonal(Λ)) <= 1e-12 * opnorm(Ay)
+        @test Λ ≈ eigvals(Hermitian(Ay))[1:copies] rtol = 1e-12
+        @test denseRuleA(Qd) ≈ Ay + max(systems.dMax, 1) * Q₁ * Q₁'
+        @test 0 <= packageError[] < 1e-10
+        w = definiteCheck(Qy; method = DirectEigen(),
+                          workspace = Workspace()).w
+        copies == 1 && @test vec(Q₁) == w ./ norm(w)
+    end
+end
+
+@testset "two-path Davidson: a cluster at the bottom of the package: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # The package's lowest eigenvalue two or three times (equal blocks), or
+    # twice within 10⁻⁹ (two entries at −50, weakly coupled, both within
+    # the window), at the pole of the root. With one vector deflated, an
+    # equal block's left the deflated pole on the root, and the method
+    # handed over to Lanczos (its bracket, at about ten times the products:
+    # developer notes §11); the cluster deflated as a block converges in
+    # its own iteration, the package's own vectors verified on the rule
+    # side.
+    rng = Xoshiro(536)
+    machine = real(T) <: Union{Float32, Float64}
+    tolerance = machine ? 1e-10 : 1e-14
+    near = ruleQuadratic(rng, T; kind = :operator, m = 8,
+                         factorization = false, preconditioner = :diagonal,
+                         shift = 5.0, couplingScale = 1e-3, groups = false)
+    near.D.diag[near.n] = -50.0
+    near.D.diag[near.n - 1] = -50.0 + 1e-9
+    for qc in (equalBlocksCase(rng, T; m = 8, κ = 0.0, δ = -0.6),
+               equalBlocksCase(rng, T; m = 8, κ = 1e-9, δ = -0.6,
+                               copies = 3),
+               equalBlocksCase(rng, T; m = 8, κ = 0.0, δ = 0.6), near)
+        A = denseRuleA(qc)
+        values = machine ? real.(eigvals(Hermitian(A))) :
+                 hermitianEigen(JuliaBackend(), A)[1]
+        normA = maximum(abs, values)
+        check = definiteCheck(B.to(qc);
+                              method = TwoPathDavidson(T; tolerance))
+        @test check.status === :converged
+        @test abs(check.λ - values[1]) <= 1e2 * tolerance * normA
+        @test check.residual <= tolerance
+        @test check.bracket == (-Inf, check.λ)       # its own: no handover
+        @test check.products < 40
     end
 end
 
@@ -670,6 +762,43 @@ end
     @test TwoPathDavidson().marginResolution == 0.1
     @test_throws ArgumentError TwoPathDavidson(; marginResolution = 1)
     @test_throws ArgumentError TwoPathDavidson(; marginResolution = -0.1)
+end
+
+@testset "two-path Davidson: the verification's vector starts the next \
+          check: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # At a nearby quadratic (the rule block's diagonal moved by 10⁻² of
+    # itself), the last eigenvector is the package's own again, and alone
+    # it starts the verification cold; beside it, the last verification's
+    # vector (details.ruleVector) starts it near the rule side's bottom.
+    rng = Xoshiro(537)
+    machine = real(T) <: Union{Float32, Float64}
+    tolerance = machine ? 1e-10 : 1e-14
+    method = TwoPathDavidson(T; tolerance)
+    steps = zeros(Int, 2)
+    for m in (8, 40), κ in (0.0, 1e-3)
+        qc = ownVectorCase(rng, T; m, κ, δ = -0.6)
+        last = definiteCheck(B.to(qc); method)
+        v = Array(last.details.ruleVector)
+        @test length(v) == qc.n && norm(v) ≈ 1
+        @test sum(abs2, v[1:m]) > 0.5                   # on the rule side
+        qc.D.diag[1:m] .*= 1 .+ 1e-2 .* randn(rng, m)
+        A = denseRuleA(qc)
+        λmin = machine ? eigmin(Hermitian(A)) :
+               hermitianEigen(JuliaBackend(), A)[1][1]
+        q = B.to(qc)
+        cold = definiteCheck(q; method, warmStart = last.w)
+        start = similar(last.w, qc.n, 2)
+        view(start, :, 1) .= last.w
+        view(start, :, 2) .= last.details.ruleVector
+        carried = definiteCheck(q; method, warmStart = start)
+        for check in (cold, carried)
+            @test check.status === :converged
+            @test abs(check.λ - λmin) <= 1e2 * tolerance * opnorm(A)
+        end
+        steps .+= (cold.details.verificationSteps,
+                   carried.details.verificationSteps)
+    end
+    @test steps[2] < steps[1]
 end
 
 @testset "the Davidson methods' expansions stay orthonormal: $(B.name)" for
