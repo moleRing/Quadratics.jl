@@ -1417,7 +1417,7 @@ struct _Compressed{RealT, TD, TP, TG, TL, TGU, TR}
     # formed (the per-shift compressions, `_compress`'s `bracket`).
     gram₊::TGU
     normA::RealT             # normBound(q)
-    dMax::RealT              # max|dᵢ| = ‖D‖, or normBound(q) for D = 0
+    dMax::RealT              # max|dᵢ| = ‖D‖, or ‖U|C|Uᴴ‖ for D = 0 (§6)
     # Σ_g E_gU_gρ_g, the linear part of the columns the compression removed,
     # n, on the device and in the groups' basis; nothing when none.
     remainder::TR

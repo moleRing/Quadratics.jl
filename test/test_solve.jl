@@ -703,6 +703,25 @@ end
     end
 end
 
+@testset "the scale without a diagonal is the factored part's own: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # A large core value on a short column: A = diag(±1, 10¹², 100), whose
+    # ‖C‖‖U‖² is 10³⁰. With that for d_max the singular window was ±2·10¹⁶
+    # in Float64, above ‖A‖, so InertiaCount and solve called A singular, and
+    # its indefinite twin too (developer notes §6, "The scale without a
+    # diagonal").
+    RealT = real(T)
+    U = Matrix{T}(Diagonal(RealT[1, 1e-9, 1e-6]))
+    for (λ₁, status, solveStatus) in ((1, :definite, :converged),
+                                      (-1, :notConcave, :notConcave))
+        C = Matrix{T}(Diagonal(RealT[λ₁, 1e30, 1e14]))
+        q = B.to(Quadratic{T}(3; b = T[1, 2, 3],
+                              lowRank = LowRank(U, zeros(T, 3), C)))
+        @test definiteCheck(q; method = InertiaCount(T)).status === status
+        @test solve(q).status === solveStatus
+    end
+end
+
 # Near the wall: a diagonal on [1, 2] and a factored part of rank r with a
 # negative core, the diagonal shifted (in BigFloat) so that λ_min(A) = θ.
 # Returns q and the exact eigendecomposition of A, ascending.

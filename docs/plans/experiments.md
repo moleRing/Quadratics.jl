@@ -39,18 +39,12 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    partial pivoting leaves open. *Measure*: the near-wall campaign at
    targets below 3 × 10⁻¹⁴ d_max, where counts start to disagree with the
    exact sign, with both pivotings.
-3. **The scale without a diagonal.** With D = 0 the solves and
-   `InertiaCount` take `normBound(q)` for d_max: the bisection's floor, the
-   small set's threshold and the singular window are then relative to a
-   bound that can exceed ‖A‖ by the columns' grading (10³⁰ against 10¹² in
-   the example of §6). `DirectEigen` no longer goes that way (a zero
-   diagonal takes the factored eigenproblem). Candidates for the scale:
-   max|diag(UΛUᴴ)|, which the bracket computes anyway, or the sharper norm
-   of item 4. *Measure*: the stress campaign without diagonals, graded.
 4. **A sharper `normBound` for the factored part.** ‖C‖‖U‖² pairs the
    largest core value with the longest column; λ_max(|Λ|^½ UᴴU |Λ|^½) is
    ‖U|Λ|Uᴴ‖, exact for a definite core, from the Gram matrix the
-   compression forms anyway. Every relative residual is measured against
+   compression forms anyway (`_factoredScale`, the direct methods' d_max
+   without a diagonal since 2026-12-12; developer notes §6, "The scale
+   without a diagonal"). Every relative residual is measured against
    `normBound`, so this moves every certificate's scale (they tighten):
    a decision for the group, with `moves` on the whole harness.
 5. **The Gram matrix of a wide factored part, kept with the slot.**

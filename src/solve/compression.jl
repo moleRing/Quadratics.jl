@@ -106,7 +106,7 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
                                  RealT(_gramNorm²(gram)))
     if dMax === nothing
         largest = _maxAbs(d)
-        dMax = largest > 0 ? largest : normA
+        dMax = largest > 0 ? largest : _factoredScale(groups, gram)
     end
     # A's norm and scale are those of the groups as given; then each group's
     # columns that add nothing to A leave, and its parallel columns collapse,
@@ -414,6 +414,34 @@ function _balancedComponent(core::AbstractMatrix, N::AbstractVector,
                             tolerance::Real)::Tuple{Vector, Matrix}
     values, Q = _pivotedFactor(N .* core .* transpose(N), tolerance)
     return values, Q ./ N
+end
+
+# The scale of a factored part with no diagonal beside it (d_max there;
+# developer notes §6, "The scale without a diagonal"): ‖U|C|Uᴴ‖ =
+# λ_max(S UᴴU S), S the block-diagonal |C_g|^½, from the stacked Gram
+# matrix. It bounds ‖UCUᴴ‖ (−|C| ⪯ C ⪯ |C|), equals it for a definite core,
+# and exceeds it only by what the core's signs cancel, where ‖C‖‖U‖² pairs
+# the largest core value with the longest column whatever their own
+# product; zero for no columns.
+function _factoredScale(groups, gram::AbstractMatrix)::Real
+    RealT = real(eltype(gram))
+    isempty(gram) && return zero(RealT)
+    M = copy(gram)
+    for (group, columns) in zip(groups, _groupColumns(groups))
+        isempty(columns) && continue
+        C = Array(group.C)
+        if isdiag(C)
+            s = sqrt.(abs.(real.(diag(C))))
+            M[columns, :] .*= s
+            M[:, columns] .*= transpose(s)
+        else
+            λ, V = hermitianEigen((C + C') / 2)
+            S = V * Diagonal(sqrt.(abs.(λ))) * V'
+            M[columns, :] .= S * M[columns, :]
+            M[:, columns] .= M[:, columns] * S
+        end
+    end
+    return RealT(_gramNorm²((M + M') / 2))
 end
 
 # Powers of two within a factor of two of the columns' norms, from the
