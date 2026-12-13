@@ -286,7 +286,11 @@ end
 # so the solve of a column is its chunks' side by side, and GᴴA⁻¹G the sum of
 # the chunks' G_cᴴA_c⁻¹G_c, added in chunk order so that the results do not
 # depend on the tasks. Each chunk's rows of C or G are copied into its run's
-# workspace (`_runWorkspaces`), and C and G are not changed.
+# workspace (`_runWorkspaces`), and C and G are not changed. A chunk's sums
+# cover only the indices whose columns are not zero on its rows (a family's
+# terms lie on the family's blocks), since the others add exactly nothing:
+# a family per chunk makes each chunk's part of the Hessian one entry, where
+# the whole m × m on every chunk would cost the number of chunks times m².
 function _splitSolve!(Z::AbstractMatrix, setup::_ChunkedSetup, q::Quadratic,
                       C::AbstractMatrix, workspace::Workspace;
                       overwrite::Bool = false)::AbstractMatrix
@@ -305,19 +309,37 @@ function _splitSolve!(Z::AbstractMatrix, setup::_ChunkedSetup, q::Quadratic,
     return Z
 end
 
-function _energySums(setup::_ChunkedSetup, q::Quadratic, G::AbstractMatrix,
+function _energySums(setup::_ChunkedSetup, q::Quadratic{T}, G::AbstractMatrix,
                      m::Integer, K::Integer,
-                     workspace::Workspace)::NamedTuple
+                     workspace::Workspace)::NamedTuple where {T}
+    RealT = real(T)
     (; plan, quadratics, setups) = setup
     runWorkspace = _runWorkspaces(plan, workspace)
     parts = _inRuns(plan) do c
-        chunkG = _chunkRows(runWorkspace[c], :hessianRows, G,
+        chunkWorkspace = runWorkspace[c]
+        chunkG = _chunkRows(chunkWorkspace, :hessianRows, G,
                             plan.chunks[c].rows)
-        _energySums(setups[c], quadratics[c], chunkG, m, K, runWorkspace[c])
+        nonzero = vec(Array(any(!iszero, chunkG; dims = 1)))
+        active = [i for i in 1:m if any(nonzero[k*m+i] for k in 0:K)]
+        isempty(active) && return (; active, sums = nothing)
+        columns = [k*m + i for k in 0:K for i in active]
+        selected = _scratch(chunkWorkspace, :hessianColumns, chunkG,
+                            eltype(chunkG), size(chunkG, 1), length(columns))
+        selected .= view(chunkG, :, _indexSet(chunkG, columns))
+        return (; active, sums = _energySums(setups[c], quadratics[c],
+                                             selected, length(active), K,
+                                             chunkWorkspace))
     end
-    total(name) = foldl((a, b) -> a .+ b, (part[name] for part in parts))
-    return (; Hm = total(:Hm), signed = total(:signed),
-            magnitude = total(:magnitude))
+    Hm = zeros(RealT, m, m)
+    signed, magnitude = zeros(RealT, m), zeros(RealT, m)
+    for part in parts                       # in chunk order
+        part.sums === nothing && continue
+        (; active, sums) = part
+        view(Hm, active, active) .+= sums.Hm
+        view(signed, active) .+= sums.signed
+        view(magnitude, active) .+= sums.magnitude
+    end
+    return (; Hm, signed, magnitude)
 end
 
 # The chunks' quadratics and the whole quadratic's scales: made at this call
