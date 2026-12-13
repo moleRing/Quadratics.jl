@@ -712,7 +712,11 @@ end
 
 # An estimate of the largest |eigenvalue| of a Hermitian operator `apply` on
 # vectors of size m, by power iteration from a fixed random start (on the
-# device of `like`), with a safety factor: a scale, not a bound.
+# device of `like`), with a safety factor: a scale, not a bound. Thirty steps
+# reached 0.9541 to 1 of the norm from 50 starts on the operators rules meet
+# (twenty 0.9255, ten 0.8757), which the factor lifts above it; scaled by ¼
+# to 4, the estimate moved the methods' results by rounding only (developer
+# notes §11).
 function _powerEstimate(apply, like, m::Integer, isReal::Bool;
                         iterations::Integer = 30)::Real
     T = isReal ? real(float(eltype(like))) : complex(float(eltype(like)))

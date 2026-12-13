@@ -336,6 +336,9 @@ function _shiftInvertStart(q::Quadratic{T}, blockSize, warmStart,
         _rowView(embedded, blockRange(q.layout, term.block)) .= W
         X = hcat(X, _orthonormalize(_projectOut(embedded, X)))
     end
+    # Five attempts, a guard: one filled every block measured in Float64 and
+    # ComplexF64; in Float32 a fill of the whole space of 200 took a second
+    # in 885 of 1000 starts and a third in one (developer notes §11).
     for attempt in 1:5
         size(X, 2) >= target && break
         X = hcat(X, _orthonormalize(_projectOut(
@@ -573,6 +576,9 @@ end
 function _appendDirections(q::Quadratic, V::AbstractMatrix, AV::AbstractMatrix,
                            t::AbstractMatrix,
                            cost::_ShiftInvertCost)::Tuple
+    # Its further passes: none at the default tolerances; in Float32
+    # below its resolution one on 54 to 70% of the expansions, never two
+    # (developer notes §11).
     new = _orthonormalAgainst(V, t)
     size(new, 2) == 0 && return V, AV
     cost.products += size(new, 2)

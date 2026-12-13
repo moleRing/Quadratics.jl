@@ -286,7 +286,8 @@ end
 # estimate where a rule gives no bounds; bisection widens a bound that a count
 # refutes), and above the smallest Rayleigh quotient among the package's
 # coordinate vectors, dᵢ + (UCUᴴ)ᵢᵢ (couplings and rules have no diagonal
-# there), and that of one random vector.
+# there), and that of one random vector (from a fixed seed: others moved the
+# bisection by a twentieth of a step at most; developer notes §11).
 function _ruleBracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     q = systems.q
     T, RealT = eltype(q), real(eltype(q))
@@ -556,7 +557,9 @@ end
 # border's solves, ‖(R(ϑ_eff) − σ)z − w‖/(‖R‖‖z‖ + ‖w‖), from one product
 # (one random right-hand side when the border is empty), with ‖R‖ at ϑ_eff
 # from the rule's kept norms `norms` (`_RuleNorms`: no product for the
-# built-in kinds; for a parameter of one's own an estimate at ϑ_eff).
+# built-in kinds; for a parameter of one's own an estimate at ϑ_eff). Its
+# seed is fixed: others gave estimates within a factor of two of its
+# (developer notes §11).
 function _ruleSolveError(q::Quadratic, block::_RuleBlockSystem, σ::Real,
                          norms::_RuleNorms)::Float64
     reported = backwardError(block.factorization)

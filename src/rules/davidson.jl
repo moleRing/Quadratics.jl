@@ -266,6 +266,9 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
             V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ,
                                      method.restartSize; border)
         end
+        # Its further passes: none at the default tolerances; in Float32
+        # below its resolution one on 54 to 70% of the expansions, never two
+        # (developer notes §11).
         new = _orthonormalAgainst(V, directions)
         if size(new, 2) == 0
             status = :stagnated
@@ -362,6 +365,9 @@ function _davidsonStart(q::Quadratic{T}, side, blockSize, warmStart,
         X = hcat(X, _orthonormalize(_projectOut(embedded, X)))
     end
     size(X, 2) > target && (X = X[:, 1:target])
+    # Five attempts, a guard: one filled every block measured in Float64 and
+    # ComplexF64; in Float32 a fill of the whole space of 200 took a second
+    # in 885 of 1000 starts and a third in one (developer notes §11).
     for attempt in 1:5
         size(X, 2) >= target && break
         X = hcat(X, _orthonormalize(_projectOut(
