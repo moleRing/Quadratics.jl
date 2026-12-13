@@ -357,10 +357,12 @@ end
             for (αₖ, term) in zip(α, terms))
     scale = norm(Q̂) * (1 + norm(Array(x)))^2
     x̂, F̂ = vcat(1, Array(x)), [1 zeros(1, 2); Array(x) Array(Y)]
-    @test abs(evaluate(q, x) - real(x̂' * Q̂ * x̂)) <= 100 * eps(real(T)) * scale
+    @test abs(evaluate(q, x) - real(x̂' * Q̂ * x̂)) <=
+          100 * eps(real(T)) * scale
     @test abs(pair(q, x, Y) - real(tr(F̂' * Q̂ * F̂))) <=
           100 * eps(real(T)) * scale * (1 + norm(Array(Y)))^2
-    @test norm(Array(homogeneousMatrix(q)) - Q̂) <= 100 * eps(real(T)) * norm(Q̂)
+    @test norm(Array(homogeneousMatrix(q)) - Q̂) <=
+          100 * eps(real(T)) * norm(Q̂)
     # The objective's column and offset are copied, never rounded.
     @test Array(only(q.lowRank).U[:, 1]) == T.(s) &&
           Array(only(q.lowRank).β)[1] == T(-(floor(sum(s) / 2) + 1))
