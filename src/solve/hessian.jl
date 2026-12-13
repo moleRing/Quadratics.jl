@@ -177,7 +177,7 @@ end
 # bound), the true residuals G − AZ in workspace storage (not where a
 # curvature stops the iteration, :negativeCurvature or :unresolvedCurvature),
 # and the number of columns active at each iteration.
-function _quadratureSolve!(Z::AbstractMatrix, setup::NamedTuple,
+function _quadratureSolve!(Z::AbstractMatrix, setup::_CGSetup,
                            method::ConjugateGradient, q::Quadratic{T},
                            G::AbstractMatrix, μ::Real,
                            groups::AbstractVector{<:Integer}, tolerance::Real,
@@ -332,7 +332,7 @@ _blockColumns(Z::AbstractMatrix, order::Vector{Int}, a::Integer
 # A's own; after a count that fails, a quarter of it, four times. 0 when no
 # bound is found: without a preconditioner, with an iterative eigenMethod,
 # or where A is not certified positive definite.
-function _preconditionedBound(q::Quadratic{T}, setup::NamedTuple,
+function _preconditionedBound(q::Quadratic{T}, setup::_CGSetup,
                               eigenMethod::EigenMethod,
                               workspace::Workspace)::real(T) where {T}
     RealT = real(T)

@@ -26,12 +26,13 @@ function _solveBoth!(method::ConjugateGradient, q::Quadratic, x, Y, W,
            _cgSolve!(Y, setup, method, q, W, workspace)
 end
 
-# What the right-hand sides share: ‖A‖, the preconditioner, with couplings
-# T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization at 0, and the deflation space: the
-# stiff columns and the caller's directions (`deflation`), or nothing.
+# What the right-hand sides share (`_CGSetup`): ‖A‖, the preconditioner,
+# with couplings T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization at 0, and the deflation
+# space: the stiff columns and the caller's directions (`deflation`), or
+# nothing.
 function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
                   workspace::Workspace; deflate::Bool = true,
-                  deflation = nothing)::NamedTuple where {T}
+                  deflation = nothing)::_CGSetup where {T}
     RealT = real(T)
     normA = normBound(q)
     factor = (method.preconditioner === :diagonal && q.pointwise !== nothing) ?
@@ -39,14 +40,15 @@ function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
              nothing
     Minv = _diagonalPreconditioner(q, method.preconditioner, normA, factor)
     # With rule parts, the rule rows take each rule's preconditioner.
-    rules = method.preconditioner === :diagonal ? _rulePreconditioners(q) : []
+    rules = method.preconditioner === :diagonal && q.rules !== nothing ?
+            _rulePreconditioners(q) : nothing
     space, setupProducts = deflate ?
                            _deflationSpace(method, q, normA, deflation) :
                            (nothing, 0)
-    return (; normA, factor, Minv, rules, deflation = space, setupProducts)
+    return _CGSetup(normA, factor, Minv, rules, space, setupProducts)
 end
 
-function _cgSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
+function _cgSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
                    method::ConjugateGradient, q::Quadratic{T}, W,
                    workspace::Workspace)::SolveResult where {T}
     setup.deflation === nothing ||
@@ -158,7 +160,7 @@ end
 # (`_deflationSpace`): A is not positive definite, and the solve ends before
 # the iteration, as at the iteration's own test, with that direction and the
 # solution zero, whose residual is the right-hand side's.
-function _negativeCurvatureSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
+function _negativeCurvatureSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
                                   q::Quadratic{T}, Wmatrix, products::Integer,
                                   workspace::Workspace
                                   )::SolveResult where {T}
@@ -199,7 +201,7 @@ end
 # subtraction, and where its direction is spent. A caller's direction of
 # negative curvature ends the solve before the iteration, with that
 # direction. Returns what `_cgSolve!` returns.
-function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::NamedTuple,
+function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
                            method::ConjugateGradient, q::Quadratic{T}, W,
                            workspace::Workspace)::SolveResult where {T}
     RealT = real(T)
@@ -592,16 +594,16 @@ end
 # so that a caller whose block of columns shrinks (the quadrature's) keeps
 # one of each.
 function _precondition!(Z::AbstractMatrix, E::AbstractMatrix,
-                        setup::NamedTuple, q::Quadratic, workspace::Workspace;
+                        setup::_CGSetup, q::Quadratic, workspace::Workspace;
                         capacity::Integer = size(E, 2))::AbstractMatrix
     _preconditionPackage!(Z, E, setup, q, workspace; capacity)
-    isempty(setup.rules) || _preconditionRules!(Z, E, setup.rules)
+    setup.rules === nothing || _preconditionRules!(Z, E, setup.rules)
     return Z
 end
 
 # The package rows of `_precondition!` (all rows without rules).
 function _preconditionPackage!(Z::AbstractMatrix, E::AbstractMatrix,
-                               setup::NamedTuple, q::Quadratic,
+                               setup::_CGSetup, q::Quadratic,
                                workspace::Workspace;
                                capacity::Integer = size(E, 2)
                                )::AbstractMatrix
@@ -620,7 +622,7 @@ end
 
 # The element type of M⁻¹E: Minv is real and keeps E's, and the factor basis
 # may promote it.
-function _preconditionedEltype(setup::NamedTuple, E::AbstractArray)::Type
+function _preconditionedEltype(setup::_CGSetup, E::AbstractArray)::Type
     (; factor, Minv) = setup
     Minv === nothing && return eltype(E)
     factor === nothing && return promote_type(eltype(Minv), eltype(E))

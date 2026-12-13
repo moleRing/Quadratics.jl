@@ -1611,8 +1611,9 @@ end
 # (src/solve/direct.jl): the shifted systems, the factorization of the
 # pointwise part (nothing without couplings) and the compression in its factor
 # basis, the partition into S and S̄ and the bordered system, with the count of
-# negative eigenvalues and the status from the counts. A Lagrangian's evaluation slot keeps the setup of its
-# last solve for its Hessian and its definite checks (src/qcqp/evalSlots.jl).
+# negative eigenvalues and the status from the counts. A Lagrangian's
+# evaluation slot keeps the setup of its last solve for its Hessian and its
+# definite checks (src/qcqp/evalSlots.jl).
 struct _DirectSetup{SS<:_ShiftedSystems, F, C<:_Compressed, P<:_Partition,
                     B}
     systems::SS
@@ -1637,6 +1638,25 @@ struct _ChunkedSetup{RealT}
     normA::RealT
     negativeCount::Union{Nothing, Int}
     status::Symbol
+end
+
+# Internal: conjugate gradients.
+
+# What the right-hand sides of a conjugate-gradient solve share (`_cgSetup`,
+# src/solve/iterative.jl), and the Hessian's quadrature with them: ‖A‖, the
+# factorization of the pointwise part at 0 (with couplings, for the
+# preconditioner T⁻ᴴ|D_T|⁻¹T⁻¹; nothing otherwise), the inverse entries of
+# the diagonal preconditioner (nothing without one), each rule block's rows
+# and preconditioner (nothing without rules or a preconditioner), the
+# deflation space (nothing when there is nothing to deflate) and the products
+# the setup took.
+struct _CGSetup{RealT<:Real, F, M, R, S}
+    normA::RealT
+    factor::F
+    Minv::M
+    rules::R
+    deflation::S
+    setupProducts::Int
 end
 
 # Internal: preconditioned Lanczos.

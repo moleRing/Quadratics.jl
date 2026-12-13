@@ -9,39 +9,33 @@
 # =============================================================================
 
 # One right-hand side (x⊛ for W = nothing, or the fields of W) into X, the
-# solution in the shape the caller asked for; or both, from one setup.
-# (A deflation space is a hint for the iterative methods: ignored here.)
-# A quadratic beyond the direct methods' range is solved rescaled by powers
-# of two (`_rangeExponents`), with W, which leaves the solutions as they are.
+# solution in the shape the caller asked for; or both, from one setup
+# (`_directSolves!`). (A deflation space is a hint for the iterative methods:
+# ignored here.)
 function _solve!(method::DirectSolve, q::Quadratic, X, W,
                  workspace::Workspace; deflation = nothing,
                  plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
-    a, k = _rangeExponents(q)
-    if !iszero(a) || any(!iszero, k)
-        q, W = _rescaled(q, a, k), _rescaledRightHandSide(W, a)
-    end
-    return _directSolve!(X, _directSetup(method, q, workspace, plan), method,
-                         q, W, workspace)
+    x, Y = W === nothing ? (X, nothing) : (nothing, X)
+    stationary, fields, _ = _directSolves!(x, Y, q, W, method, workspace,
+                                           workspace, plan)
+    return something(stationary, fields)
 end
 
 function _solveBoth!(method::DirectSolve, q::Quadratic, x, Y, W,
                      workspace::Workspace; deflation = nothing,
                      plan::Union{Nothing, BlockPlan} = nothing
                      )::Tuple{SolveResult, SolveResult}
-    a, k = _rangeExponents(q)
-    if !iszero(a) || any(!iszero, k)
-        q, W = _rescaled(q, a, k), _rescaledRightHandSide(W, a)
-    end
-    setup = _directSetup(method, q, workspace, plan)
-    return _directSolve!(x, setup, method, q, nothing, workspace),
-           _directSolve!(Y, setup, method, q, W, workspace)
+    stationary, fields, _ = _directSolves!(x, Y, q, W, method, workspace,
+                                           workspace, plan)
+    return stationary, fields
 end
 
 # solve!(x, q), and with wall sources solve!(x, Y, q, W), by the direct method
 # with its setup built in `setupWorkspace` and returned with the results, for
 # a caller that keeps it: a Lagrangian's evaluation slot, for its Hessian and
 # its definite checks. The arrays must live on the quadratic's device (no copy
-# is made), and the results are those of solve! bit for bit.
+# is made), and the results are those of solve! bit for bit. The slot's
+# Hessian and checks read the whole quadratic's setup as it is, unscaled.
 function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
                              method::DirectSolve, workspace::Workspace,
                              setupWorkspace::Workspace)::Tuple
@@ -49,18 +43,33 @@ function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
     _checkSolution(q, x, nothing, "x")
     Y === nothing || _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, (Y === nothing ? (x,) : (x, Y))...)
-    # The setup is kept as it is, unscaled, so a quadratic beyond the
-    # direct methods' range is refused, not solved rescaled (developer notes
-    # §6, "The range by powers of two").
+    return _directSolves!(x, Y, q, W, method, workspace, setupWorkspace,
+                          blockPlan(q; path = :whole); rescale = false)
+end
+
+# The direct solves of one call from one setup, built in `setupWorkspace`:
+# x⊛ into x and the fields of W into Y, either of them nothing for no such
+# solve, x⊛ first. Returns their results (nothing for the solve not asked
+# for) and the setup. A quadratic beyond the direct methods' range is solved
+# rescaled by powers of two (`_rangeExponents`), with W, which leaves the
+# solutions as they are; with `rescale = false`, for a caller that keeps the
+# setup, it is refused instead (developer notes §6, "The range by powers of
+# two").
+function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
+                        workspace::Workspace, setupWorkspace::Workspace,
+                        plan::Union{Nothing, BlockPlan};
+                        rescale::Bool = true)::Tuple
     a, k = _rangeExponents(q)
-    (iszero(a) && all(iszero, k)) || throw(ArgumentError(
-        "the quadratic's scales lie beyond what the direct methods hold " *
-        "unscaled in $(real(eltype(q))): rescale the objective and the " *
-        "constraints"))
-    # The slot's Hessian and checks read the whole quadratic's setup.
-    setup = _directSetup(method, q, setupWorkspace,
-                         blockPlan(q; path = :whole))
-    stationary = _directSolve!(x, setup, method, q, nothing, workspace)
+    if !iszero(a) || any(!iszero, k)
+        rescale || throw(ArgumentError(
+            "the quadratic's scales lie beyond what the direct methods hold " *
+            "unscaled in $(real(eltype(q))): rescale the objective and the " *
+            "constraints"))
+        q, W = _rescaled(q, a, k), _rescaledRightHandSide(W, a)
+    end
+    setup = _directSetup(method, q, setupWorkspace, plan)
+    stationary = x === nothing ? nothing :
+                 _directSolve!(x, setup, method, q, nothing, workspace)
     fields = Y === nothing ? nothing :
              _directSolve!(Y, setup, method, q, W, workspace)
     return stationary, fields, setup
