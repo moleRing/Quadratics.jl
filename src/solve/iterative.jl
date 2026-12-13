@@ -48,73 +48,32 @@ function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
     return _CGSetup(normA, factor, Minv, rules, space, setupProducts)
 end
 
+# Conjugate gradients without a deflation space: the iteration of the
+# Hessian's quadrature (`_quadratureSolve!`) without a node, every column
+# stopping at its own tolerance and only the active ones multiplied
+# (developer notes §7), with the certificates of `_cgResult`.
 function _cgSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
                    method::ConjugateGradient, q::Quadratic{T}, W,
                    workspace::Workspace)::SolveResult where {T}
     setup.deflation === nothing ||
         return _deflatedCGSolve!(Xout, setup, method, q, W, workspace)
-    RealT = real(T)
-    (; normA, factor, Minv) = setup
     Wmatrix = _columns(q, W)
     rhs = W === nothing ?
           _asMatrix(_stationaryRightHandSide!(
               _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)) :
           Wmatrix
-    m = size(rhs, 2)
-    TZ = _preconditionedEltype(setup, rhs)
-    precondition!(Z, E)::AbstractMatrix =
-        _precondition!(Z, E, setup, q, workspace)
-
-    # Every column runs its own iteration; E holds the errors rhs − AX of the
-    # recurrence, which drift from the true errors and are recomputed for the
-    # certificate. X, the caller's array, is the result; the rest is
-    # workspace storage.
-    X = fill!(_asMatrix(Xout), 0)
-    E = copyto!(_scratch(workspace, :recurrenceErrors, rhs, eltype(rhs),
-                         size(rhs)...), rhs)
-    Z = precondition!(_scratch(workspace, :preconditioned, rhs, TZ,
-                               size(rhs)...), E)
-    P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...), Z)
-    AP = _scratch(workspace, :directionProducts, rhs, TZ, size(rhs)...)
-    ez = real.(_columnDots(E, Z))                # eᴴM⁻¹e per column
     rhsNorms = _columnNorms(rhs)
     _finiteRightHandSide(rhsNorms, rhs) ||
-        return _nonFiniteSolve(Xout, factor)
-    active = rhsNorms .> 0
-    status = any(active) ? :maxIterations : :converged
-    direction = nothing
-    iterations = 0
-    # The products the setup took (a caller's space, all of it dropped).
-    products = setup.setupProducts
-    while any(active) && iterations < method.maxIterations
-        iterations += 1
-        applyA!(AP, q, P)
-        products += m
-        curvature = real.(_columnDots(P, AP))
-        lengths² = _columnNorms(P) .^ 2
-        stop, direction = _curvatureStop(curvature, lengths², active, P,
-                                         method.curvatureTolerance * normA)
-        stop === nothing || ((status = stop); break)
-        stepLength = _deviceRow(X, [active[k] ? ez[k] / curvature[k] :
-                                                zero(RealT) for k in 1:m])
-        X .+= P .* stepLength
-        E .-= AP .* stepLength
-        active .&= _columnNorms(E) .> method.tolerance .* rhsNorms
-        if !any(active)
-            status = :converged
-            break
-        end
-        precondition!(Z, E)
-        ezNext = real.(_columnDots(E, Z))
-        conjugation = [active[k] ? ezNext[k] / ez[k] : zero(RealT)
-                       for k in 1:m]
-        P .= Z .+ P .* _deviceRow(X, conjugation)
-        ez = ezNext
-    end
-
+        return _nonFiniteSolve(Xout, setup.factor)
+    # X, the caller's array, is the result; the rest is workspace storage.
+    X = _asMatrix(Xout)
+    m = size(rhs, 2)
+    run = _quadratureSolve!(X, setup, method, q, rhs, 0, 1:m, 0, workspace;
+                            errors = false)
     # Certificates from the true errors, not the recurrence.
-    return _cgResult(Xout, X, q, Wmatrix, normA, rhsNorms, status,
-                     iterations, products, direction, factor, workspace)
+    return _cgResult(Xout, X, q, Wmatrix, setup.normA, rhsNorms, run.status,
+                     run.iterations, setup.setupProducts + run.products,
+                     run.direction, setup.factor, workspace)
 end
 
 # The result of a conjugate-gradient solve (`_cgSolve!`,
@@ -575,14 +534,18 @@ end
 # pᴴAp, among the active columns: (:negativeCurvature, the unit direction)
 # where pᴴAp < −flat·‖p‖², which proves A indefinite to the products'
 # rounding; (:unresolvedCurvature, nothing) where |pᴴAp| ≤ flat·‖p‖², a
-# curvature the products cannot resolve; (nothing, nothing) otherwise.
+# curvature the products cannot resolve; (nothing, nothing) otherwise. Of
+# several negative ones, the direction of the column first by `rank` (the
+# right-hand sides' order, for a block that keeps its columns in another).
 function _curvatureStop(curvature::AbstractVector, lengths²::AbstractVector,
                         active::AbstractVector, P::AbstractMatrix,
-                        flat::Real)::Tuple
-    j = findfirst(k -> active[k] && curvature[k] < -flat * lengths²[k],
-                  eachindex(curvature))
-    j === nothing ||
+                        flat::Real; rank = eachindex(curvature))::Tuple
+    negative = filter(k -> active[k] && curvature[k] < -flat * lengths²[k],
+                      eachindex(curvature))
+    if !isempty(negative)
+        j = negative[argmin(rank[negative])]
         return :negativeCurvature, vec(P[:, j:j]) ./ sqrt(lengths²[j])
+    end
     any(k -> active[k] && curvature[k] <= flat * lengths²[k],
         eachindex(curvature)) && return :unresolvedCurvature, nothing
     return nothing, nothing

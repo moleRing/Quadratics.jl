@@ -147,10 +147,11 @@ end
 # The Hessian by conjugate gradients with quadrature bounds
 # =============================================================================
 
-# Conjugate gradients on A Z = G from Z = 0, column by column as in
-# `_cgSolve!`, with each column's energy gᴴA⁻¹g bracketed by Gauss quadrature
-# (developer notes §10). After k steps the Gauss rule ℓ = Σᵢ αᵢ rᵢᴴM⁻¹rᵢ is a
-# lower bound, gᴴA⁻¹g − ℓ = ‖e_k‖²_A being the energy of z_k's error, and for
+# Conjugate gradients on A Z = G from Z = 0, column by column, with each
+# column's energy gᴴA⁻¹g bracketed by Gauss quadrature (developer notes §10);
+# without a node (μ = 0) this is `_cgSolve!`'s iteration. After k steps the
+# Gauss rule ℓ = Σᵢ αᵢ rᵢᴴM⁻¹rᵢ is a lower bound, gᴴA⁻¹g − ℓ = ‖e_k‖²_A
+# being the energy of z_k's error, and for
 # 0 < μ ≤ λ_min(M⁻¹A) the Gauss–Radau rule bounds that energy above,
 # ‖e_k‖²_A ≤ b_k = γ_k r_kᴴM⁻¹r_k (Meurant and Tichý 2013), with γ₀ = 1/μ and
 #
@@ -162,26 +163,30 @@ end
 # that each group's summed energy is bracketed to the relative tolerance. A
 # column without a bound (μ = 0, or γ − α no longer positive, which rounding
 # alone can make so) stops when its recurrence residual reaches
-# method.tolerance relative to its right-hand side, as in solve!. With a
+# method.tolerance relative to its right-hand side, as in solve! (or is not
+# a number), and every column where rᴴM⁻¹r vanishes. With a
 # bound, A ⪰ μM ≻ 0 is certified, and only a curvature pᴴAp ≤ 0 (a breakdown
 # by rounding) stops the iteration as negative: the test of solve!,
 # pᴴAp ≤ curvatureTolerance·‖A‖·‖p‖², would stop it wherever A's condition
 # exceeds 1/curvatureTolerance, as on the stiff columns of subset sum.
 #
-# Only the active columns are multiplied (a last one beside a stale one).
-# They form a block, the first a columns of the workspace's arrays (E, W, P
-# and AP), and a column that stops leaves it for good, the block's last
-# column taking its place (`_leaveBlock!`; developer notes §10). Z, the
-# caller's array, holds each column's iterate in its own place. Returns the
-# status, the iterations and products, each column's ℓ and b (Inf without a
-# bound), the true residuals G − AZ in workspace storage (not where a
-# curvature stops the iteration, :negativeCurvature or :unresolvedCurvature),
-# and the number of columns active at each iteration.
+# Only the active columns are multiplied and preconditioned (a last one
+# beside a stale one). They form a block, the first a columns of the
+# workspace's arrays (E, W, P and AP), and a column that stops leaves it for
+# good, the block's last column taking its place (`_leaveBlock!`; developer
+# notes §10). Z, the caller's array, holds each column's iterate in its own
+# place. Returns the status, the iterations and products, each column's ℓ
+# and b (Inf without a bound), the true residuals G − AZ in workspace storage
+# (with `errors`, and not where a curvature stops the iteration,
+# :negativeCurvature or :unresolvedCurvature), the number of columns active
+# at each iteration, and the unit direction of a negative curvature (of the
+# first such column of G) or nothing.
 function _quadratureSolve!(Z::AbstractMatrix, setup::_CGSetup,
                            method::ConjugateGradient, q::Quadratic{T},
                            G::AbstractMatrix, μ::Real,
                            groups::AbstractVector{<:Integer}, tolerance::Real,
-                           workspace::Workspace)::NamedTuple where {T}
+                           workspace::Workspace;
+                           errors::Bool = true)::NamedTuple where {T}
     RealT = real(T)
     μ = RealT(μ)
     c = size(G, 2)
@@ -209,6 +214,7 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::_CGSetup,
     a = _leaveBlock!(order, c, idle, E, P)
     Zblock = _blockColumns(Z, order, a)
     status = a > 0 ? :maxIterations : :converged
+    direction = nothing
     iterations = products = 0
     activeColumns = Int[]
     flat = μ > 0 ? zero(RealT) : RealT(method.curvatureTolerance * setup.normA)
@@ -235,8 +241,9 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::_CGSetup,
             # A negative curvature proves A indefinite, one within rounding
             # of zero proves nothing (`_curvatureStop`, as in the solves).
             stopLengths² = something(lengths², _columnNorms(Pb) .^ 2)
-            status, _ = _curvatureStop(curvature, stopLengths², trues(a), Pb,
-                                       flat)
+            status, direction = _curvatureStop(curvature, stopLengths²,
+                                               trues(a), Pb, flat;
+                                               rank = columns)
             break
         end
         α = ez[columns] ./ curvature
@@ -244,7 +251,10 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::_CGSetup,
         Zblock .+= Pb .* stepLength
         Eb .-= APb .* stepLength
         lower[columns] .+= α .* ez[columns]
-        _precondition!(Wb, Eb, setup, q, workspace; capacity = c)
+        # As the product: a rule's preconditioner may round one column
+        # apart from several.
+        _precondition!(view(W, :, 1:width), view(E, :, 1:width), setup, q,
+                       workspace; capacity = c)
         ezNext = real.(_columnDots(Eb, Wb))
         for (p, j) in enumerate(columns)
             bounded[j] || continue
@@ -268,8 +278,8 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::_CGSetup,
             done = iszero(ezNext[p]) ||
                    (bounded[j] ? groupSize[j] * upper[j] <=
                                  tolerance * groupLower[groups[j]] :
-                                 residualNorms[p] <=
-                                 method.tolerance * rhsNorms[j])
+                                 !(residualNorms[p] >
+                                   method.tolerance * rhsNorms[j]))
             done || continue
             push!(stops, p)
             iszero(ezNext[p]) && (upper[j] = zero(RealT))
@@ -285,13 +295,13 @@ function _quadratureSolve!(Z::AbstractMatrix, setup::_CGSetup,
             Zblock = _blockColumns(Z, order, a)
         end
     end
-    if !(status in (:negativeCurvature, :unresolvedCurvature))
+    if errors && !(status in (:negativeCurvature, :unresolvedCurvature))
         applyA!(E, q, Z)
         E .= G .- E
         products += c
     end
     return (; status, iterations, products, lower, upper, errors = E,
-            activeColumns)
+            activeColumns, direction)
 end
 
 # The quadrature's block (`_quadratureSolve!`) without the positions `stops`
