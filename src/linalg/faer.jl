@@ -129,40 +129,16 @@ function hermitianEigenvalues(::FaerBackend, A::AbstractMatrix)::Vector
     return issorted(values) ? values : sort!(values)
 end
 
-# faer's LBLᴴ (`PartialDiag`, or `Rook`) in storage that Julia owns: the
-# lower triangle of A, factored in place (L's multipliers below the diagonal,
-# B's diagonal on it), B's subdiagonal, and the symmetric permutation and its
-# inverse, counted from zero. The steps are those of `a.lblt(Side::Lower)`,
-# which `hermitianInertia` called until 2026-12-13, so its counts are the
-# same bit for bit.
-function _factorLBLt(::FaerBackend, A::AbstractMatrix;
-                     rook::Bool = false)::_LBLtFactorization
+function hermitianInertia(::FaerBackend, A::AbstractMatrix)::NTuple{3, Int}
     n = _checkSquare(A)
+    n == 0 && return (0, 0, 0)
     _requireFaer()
-    factors = _lowerTriangle(A)
-    subdiagonal = zeros(eltype(A), n)
-    permutation, inverse = zeros(Csize_t, n), zeros(Csize_t, n)
-    if n > 0
-        status = GC.@preserve factors subdiagonal _faerFactorLBLt!(
-            _faerView(factors), subdiagonal, permutation, inverse, rook)
-        _checkFaerStatus(status, "the LBLᴴ factorization")
-    end
-    inertia, info = _blockInertia(real.(diag(factors)), subdiagonal)
-    return _LBLtFactorization(FaerBackend(), factors,
-                              (subdiagonal, permutation, inverse), inertia,
-                              info)
-end
-
-function _substituteLBLt!(::FaerBackend, F::_LBLtFactorization,
-                          X::AbstractVecOrMat)::AbstractVecOrMat
-    isempty(X) && return X
-    _requireFaer()
-    (; factors) = F
-    subdiagonal, permutation, inverse = F.pivots
-    status = GC.@preserve factors subdiagonal X _faerSolveLBLt!(
-        _faerView(factors), subdiagonal, permutation, inverse, _faerView(X))
-    _checkFaerStatus(status, "the LBLᴴ solve")
-    return X
+    T = eltype(A)
+    diagonal, subdiagonal = Vector{real(T)}(undef, n), Vector{T}(undef, n)
+    A = _factorizable(A)
+    status = GC.@preserve A _faerLblt!(_faerView(A), diagonal, subdiagonal)
+    _checkFaerStatus(status, "hermitianInertia")
+    return _blockInertia(diagonal, subdiagonal)
 end
 
 # Approximate minimum degree ordering (faer) for the pattern of A + Aᵀ, with A
@@ -232,8 +208,7 @@ for (T, suffix) in ((Float32, "F32"), (Float64, "F64"), (ComplexF32, "C32"),
     choleskyName = Symbol("faerCholeskySolve", suffix)
     eigenName = Symbol("faerHermitianEigen", suffix)
     eigenvaluesName = Symbol("faerHermitianEigenvalues", suffix)
-    lbltFactorName = Symbol("faerLbltFactor", suffix)
-    lbltSolveName = Symbol("faerLbltSolve", suffix)
+    lbltName = Symbol("faerLblt", suffix)
     @eval begin
         function _faerMatmul!(C::_FaerView{$T}, A::_FaerView{$T},
                               B::_FaerView{$T}, α::$RealT,
@@ -297,27 +272,13 @@ for (T, suffix) in ((Float32, "F32"), (Float64, "F64"), (ComplexF32, "C32"),
                   A.pointer, A.rows, A.rowStride, A.colStride, values)
         end
 
-        function _faerFactorLBLt!(A::_FaerView{$T}, subdiagonal::Vector{$T},
-                                  permutation::Vector{Csize_t},
-                                  inverse::Vector{Csize_t}, rook::Bool)::Cint
-            ccall(($(QuoteNode(lbltFactorName)), _faerLibrary), Cint,
-                  (Ptr{$T}, Csize_t, Cssize_t, Cssize_t, Ptr{$T},
-                   Ptr{Csize_t}, Ptr{Csize_t}, Bool),
-                  A.pointer, A.rows, A.rowStride, A.colStride, subdiagonal,
-                  permutation, inverse, rook)
-        end
-
-        function _faerSolveLBLt!(A::_FaerView{$T}, subdiagonal::Vector{$T},
-                                 permutation::Vector{Csize_t},
-                                 inverse::Vector{Csize_t},
-                                 X::_FaerView{$T})::Cint
-            ccall(($(QuoteNode(lbltSolveName)), _faerLibrary), Cint,
-                  (Ptr{$T}, Csize_t, Cssize_t, Cssize_t, Ptr{$T},
-                   Ptr{Csize_t}, Ptr{Csize_t}, Ptr{$T}, Csize_t, Cssize_t,
-                   Cssize_t),
-                  A.pointer, A.rows, A.rowStride, A.colStride, subdiagonal,
-                  permutation, inverse, X.pointer, X.cols, X.rowStride,
-                  X.colStride)
+        function _faerLblt!(A::_FaerView{$T}, diagonal::Vector{$RealT},
+                            subdiagonal::Vector{$T})::Cint
+            ccall(($(QuoteNode(lbltName)), _faerLibrary), Cint,
+                  (Ptr{$T}, Csize_t, Cssize_t, Cssize_t, Ptr{$RealT},
+                   Ptr{$T}),
+                  A.pointer, A.rows, A.rowStride, A.colStride, diagonal,
+                  subdiagonal)
         end
     end
 end

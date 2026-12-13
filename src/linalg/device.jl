@@ -39,10 +39,6 @@ isPositiveDefinite(::DeviceBackend, A::AbstractMatrix)::Bool =
 hermitianInertia(::DeviceBackend, A::AbstractMatrix)::NTuple{3, Int} =
     hermitianInertia(Array(A))
 
-_factorLBLt(::DeviceBackend, A::AbstractMatrix;
-            rook::Bool = false)::_LBLtFactorization =
-    _factorLBLt(Array(A); rook)
-
 function hermitianEigen(::DeviceBackend, A::AbstractMatrix
                         )::Tuple{AbstractVector, AbstractMatrix}
     values, vectors = hermitianEigen(Array(A))

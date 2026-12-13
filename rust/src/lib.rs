@@ -11,15 +11,11 @@
 #![allow(non_snake_case)]
 
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::cholesky::lblt::factor::{
-    self as lbltFactor, LbltParams, PivotingStrategy};
-use faer::linalg::cholesky::lblt::solve as lbltSolve;
 use faer::linalg::lu::partial_pivoting::{factor as luFactor, solve as luSolve};
 use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::Solve;
 use faer::perm::PermRef;
-use faer::{c32, c64, Accum, Auto, ColMut, ColRef, Conj, MatMut, MatRef, Par,
-           Side, Spec};
+use faer::{c32, c64, Accum, Conj, MatMut, MatRef, Par, Side};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Status codes, mirrored in `src/linalg/faer.jl`.
@@ -35,8 +31,7 @@ fn guard(f: impl FnOnce() -> i32) -> i32 {
 macro_rules! bridge {
     ($T:ty, $R:ty, $fromReal:expr, $realPart:expr,
      $matmulName:ident, $luFactorName:ident, $luSolveName:ident, $llt:ident,
-     $eigName:ident, $eigvalsName:ident, $lbltFactorName:ident,
-     $lbltSolveName:ident) => {
+     $eigName:ident, $eigvalsName:ident, $lbltName:ident) => {
         /// dst = alpha * op(lhs) * op(rhs), or dst += … when `accumulate`;
         /// op conjugates when the matching flag is set. lhs is m × k, rhs is
         /// k × n and dst is m × n.
@@ -196,74 +191,26 @@ macro_rules! bridge {
             })
         }
 
-        /// The factorization P a Pᵀ = L B Lᴴ of a self-adjoint a (n × n) in
-        /// place, reading its lower triangle (the caller zeroes the upper):
-        /// L's multipliers strictly below the diagonal (L's diagonal is one),
-        /// B's diagonal on the diagonal and B's subdiagonal into `subdiag`
-        /// (length n; a nonzero subdiag[i] marks the 2 × 2 block at
-        /// (i, i + 1)), and the permutation and its inverse, counted from
-        /// zero, into `perm` and `permInv` (length n each). The pivoting is
-        /// faer's default, `PartialDiag` (Bunch–Kaufman's partial pivoting
-        /// that also searches the rest of the diagonal), or `Rook` when
-        /// `rook`; the steps are those of `a.lblt(Side::Lower)`, on the
-        /// caller's storage.
+        /// Bunch–Kaufman factorization P a Pᵀ = L B Lᴴ of a self-adjoint a
+        /// (lower triangle read), returning only the block diagonal B, which
+        /// is all its inertia needs: its (real) diagonal into `diag` and its
+        /// subdiagonal into `subdiag` (both length n), where a nonzero
+        /// subdiag[i] marks the 2 × 2 block at (i, i + 1).
         #[no_mangle]
-        pub unsafe extern "C" fn $lbltFactorName(
-            a: *mut $T, n: usize, aRowStride: isize, aColStride: isize,
-            subdiag: *mut $T, perm: *mut usize, permInv: *mut usize,
-            rook: bool,
+        pub unsafe extern "C" fn $lbltName(
+            a: *const $T, n: usize, aRowStride: isize, aColStride: isize,
+            diag: *mut $R, subdiag: *mut $T,
         ) -> i32 {
             guard(|| {
-                let a = MatMut::<$T>::from_raw_parts_mut(
+                let a = MatRef::<$T>::from_raw_parts(
                     a, n, n, aRowStride, aColStride);
-                let subdiag =
-                    ColMut::<$T>::from_raw_parts_mut(subdiag, n, 1)
-                        .as_diagonal_mut();
-                let perm = std::slice::from_raw_parts_mut(perm, n);
-                let permInv = std::slice::from_raw_parts_mut(permInv, n);
-                let mut params = <LbltParams as Auto<$T>>::auto();
-                if rook {
-                    params.pivoting = PivotingStrategy::Rook;
+                let factor = a.lblt(Side::Lower);
+                let d = factor.B_diag().column_vector();
+                let s = factor.B_subdiag().column_vector();
+                for i in 0..n {
+                    *diag.add(i) = ($realPart)(d[i]);
+                    *subdiag.add(i) = s[i];
                 }
-                let spec: Spec<LbltParams, $T> = params.into();
-                let mut memory = MemBuffer::new(
-                    lbltFactor::cholesky_in_place_scratch::<usize, $T>(
-                        n, Par::Seq, spec));
-                let spec: Spec<LbltParams, $T> = params.into();
-                lbltFactor::cholesky_in_place(
-                    a, subdiag, perm, permInv, Par::Seq,
-                    MemStack::new(&mut memory), spec);
-                OK
-            })
-        }
-
-        /// rhs = a⁻¹ rhs from the factors `lb` (n × n), the subdiagonal and
-        /// the permutation that `$lbltFactorName` wrote, none of which is
-        /// modified.
-        #[no_mangle]
-        pub unsafe extern "C" fn $lbltSolveName(
-            lb: *const $T, n: usize, lbRowStride: isize, lbColStride: isize,
-            subdiag: *const $T, perm: *const usize, permInv: *const usize,
-            rhs: *mut $T, nrhs: usize, rhsRowStride: isize, rhsColStride: isize,
-        ) -> i32 {
-            guard(|| {
-                let lb = MatRef::<$T>::from_raw_parts(
-                    lb, n, n, lbRowStride, lbColStride);
-                let subdiag =
-                    ColRef::<$T>::from_raw_parts(subdiag, n, 1).as_diagonal();
-                let perm = PermRef::<usize>::new_checked(
-                    std::slice::from_raw_parts(perm, n),
-                    std::slice::from_raw_parts(permInv, n), n);
-                let rhs = MatMut::<$T>::from_raw_parts_mut(
-                    rhs, n, nrhs, rhsRowStride, rhsColStride);
-                let mut memory = MemBuffer::new(
-                    lbltSolve::solve_in_place_scratch::<usize, $T>(
-                        n, nrhs, Par::Seq));
-                // The unit triangular solves read L strictly below the
-                // diagonal; B's diagonal is lb's.
-                lbltSolve::solve_in_place_with_conj(
-                    lb, lb.diagonal(), subdiag, Conj::No, perm, rhs, Par::Seq,
-                    MemStack::new(&mut memory));
                 OK
             })
         }
@@ -273,23 +220,19 @@ macro_rules! bridge {
 bridge!(f32, f32, |a: f32| a, |x: f32| x,
         faerMatmulF32, faerLuFactorF32, faerLuFactoredSolveF32,
         faerCholeskySolveF32, faerHermitianEigenF32,
-        faerHermitianEigenvaluesF32, faerLbltFactorF32,
-        faerLbltSolveF32);
+        faerHermitianEigenvaluesF32, faerLbltF32);
 bridge!(f64, f64, |a: f64| a, |x: f64| x,
         faerMatmulF64, faerLuFactorF64, faerLuFactoredSolveF64,
         faerCholeskySolveF64, faerHermitianEigenF64,
-        faerHermitianEigenvaluesF64, faerLbltFactorF64,
-        faerLbltSolveF64);
+        faerHermitianEigenvaluesF64, faerLbltF64);
 bridge!(c32, f32, |a: f32| c32::new(a, 0.0), |x: c32| x.re,
         faerMatmulC32, faerLuFactorC32, faerLuFactoredSolveC32,
         faerCholeskySolveC32, faerHermitianEigenC32,
-        faerHermitianEigenvaluesC32, faerLbltFactorC32,
-        faerLbltSolveC32);
+        faerHermitianEigenvaluesC32, faerLbltC32);
 bridge!(c64, f64, |a: f64| c64::new(a, 0.0), |x: c64| x.re,
         faerMatmulC64, faerLuFactorC64, faerLuFactoredSolveC64,
         faerCholeskySolveC64, faerHermitianEigenC64,
-        faerHermitianEigenvaluesC64, faerLbltFactorC64,
-        faerLbltSolveC64);
+        faerHermitianEigenvaluesC64, faerLbltC64);
 
 /// Approximate minimum degree ordering for the pattern of A + Aᵀ, where A is
 /// n × n in compressed sparse column form: 0-based column pointers (n + 1) and

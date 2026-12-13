@@ -234,32 +234,20 @@ end
 
 # Bunch–Kaufman with partial pivoting (Bunch and Kaufman 1977), eliminating
 # in place on a full copy of the Hermitian matrix that the lower triangle of
-# A describes. At step k, with γ = maxᵢ₍ᵢ>ₖ₎ |aᵢₖ| attained at row r, γᵣ the
-# largest |aᵣⱼ| off the diagonal of row r in the active part, and
-# α = (1 + √17)/8, the pivot is
+# A describes and keeping only B, which is all the inertia needs. At step k,
+# with γ = maxᵢ₍ᵢ>ₖ₎ |aᵢₖ| attained at row r, γᵣ the largest |aᵣⱼ| off the
+# diagonal of row r in the active part, and α = (1 + √17)/8, the pivot is
 #   - aₖₖ (1 × 1) if |aₖₖ| ≥ αγ, or if |aₖₖ|γᵣ ≥ αγ²;
 #   - aᵣᵣ (1 × 1, k and r swapped) if |aᵣᵣ| ≥ αγᵣ;
 #   - [aₖₖ aₖᵣ; aᵣₖ aᵣᵣ] (2 × 2, k + 1 and r swapped) otherwise,
 # which bounds the growth of the entries per step; a 2 × 2 pivot has
-# determinant below −(1 − α²)γ², so one eigenvalue of each sign. A swap
-# exchanges whole rows and columns, the multipliers already formed included,
-# so the factors are those of PAPᵀ = LBLᴴ for the product P of the swaps in
-# their order: B's diagonal on the diagonal and its subdiagonal apart, L's
-# multipliers below the diagonal (a 1 × 1 pivot's divided by it after the
-# update they take part in, which the elimination's arithmetic, and so the
-# inertia, does not see), and for each row j the row it was swapped with
-# when it was the pivot's (`exchanges[j]`, j itself for none).
-function _factorLBLt(::JuliaBackend, A::AbstractMatrix;
-                     rook::Bool = false)::_LBLtFactorization
-    rook && throw(ArgumentError(
-        "the reference pipeline's LBLᴴ pivots by Bunch–Kaufman's partial " *
-        "pivoting only"))
+# determinant below −(1 − α²)γ², so one eigenvalue of each sign.
+function hermitianInertia(::JuliaBackend, A::AbstractMatrix)::NTuple{3, Int}
     n = _checkSquare(A)
     H = _hermitianFromLower(A)
     T, RealT = eltype(H), real(eltype(H))
     α = _bunchKaufmanα(RealT)
     d, s = zeros(RealT, n), zeros(T, n)      # the diagonal and subdiagonal of B
-    exchanges = collect(1:n)
     k = 1
     while k <= n
         γ, r = zero(RealT), k
@@ -270,14 +258,9 @@ function _factorLBLt(::JuliaBackend, A::AbstractMatrix;
         if abs(real(H[k, k])) < α * γ
             γᵣ = maximum(j -> j == r ? zero(RealT) : abs(H[r, j]), k:n)
             if abs(real(H[k, k])) * γᵣ < α * γ^2
-                if abs(real(H[r, r])) >= α * γᵣ
-                    _swapRowsColumns!(H, k, r)
-                    exchanges[k] = r
-                else
-                    _swapRowsColumns!(H, k + 1, r)
-                    exchanges[k+1] = r
-                    step = 2
-                end
+                abs(real(H[r, r])) >= α * γᵣ ? _swapRowsColumns!(H, k, r) :
+                                                (_swapRowsColumns!(H, k + 1, r);
+                                                 step = 2)
             end
         end
         if step == 1           # a 1 × 1 pivot p: Hᵢⱼ −= Hᵢₖ conj(Hⱼₖ)/p
@@ -285,9 +268,6 @@ function _factorLBLt(::JuliaBackend, A::AbstractMatrix;
             if !iszero(p)      # (a zero pivot has a zero column)
                 for j in k+1:n, i in k+1:n
                     H[i, j] -= H[i, k] * conj(H[j, k]) / p
-                end
-                for i in k+1:n
-                    H[i, k] /= p
                 end
             end
         else                   # a 2 × 2 pivot P = [a conj(b); b c]
@@ -308,71 +288,12 @@ function _factorLBLt(::JuliaBackend, A::AbstractMatrix;
         end
         k += step
     end
-    inertia, info = _blockInertia(d, s)
-    return _LBLtFactorization(JuliaBackend(), H, (d, s, exchanges), inertia,
-                              info)
-end
-
-# X ← PᵀL⁻ᴴB⁻¹L⁻¹PX with the factors of `_factorLBLt`: the swaps in the
-# elimination's order, the multipliers block column by block column, each
-# block of B by its inverse (a 2 × 2 block [a conj(b); b c] by
-# [c −conj(b); −b a]/(ac − |b|²)), Lᴴ's back substitution, and the swaps
-# undone in reverse.
-function _substituteLBLt!(::JuliaBackend, F::_LBLtFactorization,
-                          X::AbstractVecOrMat)::AbstractVecOrMat
-    M = F.factors
-    d, s, exchanges = F.pivots
-    n, m = size(M, 1), size(X, 2)
-    # The blocks of B: (first row, order).
-    blocks = Tuple{Int, Int}[]
-    k = 1
-    while k <= n
-        order = k < n && !iszero(s[k]) ? 2 : 1
-        push!(blocks, (k, order))
-        k += order
-    end
-    for j in 1:n
-        exchanges[j] == j || _swapRows!(X, j, exchanges[j])
-    end
-    for (k, order) in blocks, c in 1:m, i in k+order:n          # L⁻¹
-        for t in k:k+order-1
-            X[i, c] -= M[i, t] * X[t, c]
-        end
-    end
-    for (k, order) in blocks, c in 1:m                          # B⁻¹
-        if order == 1
-            X[k, c] /= d[k]
-        else
-            a, b, e = d[k], s[k], d[k+1]
-            det = a * e - abs2(b)
-            x₁, x₂ = X[k, c], X[k+1, c]
-            X[k, c], X[k+1, c] = (e * x₁ - conj(b) * x₂) / det,
-                                 (a * x₂ - b * x₁) / det
-        end
-    end
-    for (k, order) in Iterators.reverse(blocks), c in 1:m       # L⁻ᴴ
-        for t in k:k+order-1, i in k+order:n
-            X[t, c] -= conj(M[i, t]) * X[i, c]
-        end
-    end
-    for j in n:-1:1
-        exchanges[j] == j || _swapRows!(X, j, exchanges[j])
-    end
-    return X
+    return _blockInertia(d, s)
 end
 
 # =============================================================================
 # Helpers
 # =============================================================================
-
-# Swap rows i and j of a vector or matrix.
-function _swapRows!(X::AbstractVecOrMat, i::Integer,
-                    j::Integer)::AbstractVecOrMat
-    for c in axes(X, 2)
-        X[i, c], X[j, c] = X[j, c], X[i, c]
-    end
-    return X
-end
 
 # Swap rows and columns i and j of a matrix in full storage.
 function _swapRowsColumns!(H, i, j)::AbstractMatrix

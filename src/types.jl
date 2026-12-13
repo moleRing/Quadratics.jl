@@ -119,22 +119,6 @@ struct LUFactorization{T, B<:LinearAlgebraBackend, P}
     info::Int
 end
 
-# Internal: the factorization PAPᵀ = LBLᴴ of a Hermitian matrix with
-# symmetric pivoting, B block diagonal with 1 × 1 and 2 × 2 blocks, kept by
-# `_factorLBLt` for the inertia and the solves of one small system
-# (src/linalg/backends.jl; developer notes §6 and §8): the backend that made
-# it, the factors in that backend's form (L's multipliers below the diagonal,
-# B's diagonal on it), B's subdiagonal and the interchanges in that form, the
-# inertia (i₊, i₋, i₀) of B, which Sylvester's law makes A's, and `info`,
-# zero or the first row of a block of B with an exactly zero eigenvalue.
-struct _LBLtFactorization{T, B<:LinearAlgebraBackend, P}
-    backend::B
-    factors::Matrix{T}
-    pivots::P
-    inertia::NTuple{3, Int}
-    info::Int
-end
-
 # =============================================================================
 # 2. Workspaces (src/workspace.jl)
 # =============================================================================

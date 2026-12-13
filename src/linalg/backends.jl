@@ -250,74 +250,6 @@ stable, so the inertia is exact for a matrix within a small multiple of
 hermitianInertia(A::AbstractMatrix)::NTuple{3, Int} =
     hermitianInertia(linearAlgebraBackend(A), A)
 
-# The inertia from the factorization that `_factorLBLt` keeps, on the host.
-hermitianInertia(backend::Union{FaerBackend, LapackBackend, JuliaBackend},
-                 A::AbstractMatrix)::NTuple{3, Int} =
-    _factorLBLt(backend, A).inertia
-
-# -----------------------------------------------------------------------------
-# The LBLᴴ factorization kept for counts and solves (internal)
-# -----------------------------------------------------------------------------
-
-# _factorLBLt(A; rook = false), _factorLBLt(backend, A; rook = false): the
-# factorization PAPᵀ = LBLᴴ of the Hermitian matrix A (lower triangle read)
-# that `hermitianInertia` counts from, kept for its inertia (`F.inertia`)
-# and for the solves of several right-hand sides (`_solveLBLt(F, B)`), so
-# that one factorization serves a small system's count and every solve with
-# it (developer notes §6). The pivoting is `hermitianInertia`'s, or rook
-# pivoting where `rook` (faer's `Rook`, LAPACK's `hetrf_rook`; the reference
-# pipeline has only partial pivoting). A is not modified, a matrix on a
-# device is factored on the host, and a singular A does not throw here: the
-# solves do.
-_factorLBLt(A::AbstractMatrix; rook::Bool = false)::_LBLtFactorization =
-    _factorLBLt(linearAlgebraBackend(A), A; rook)
-
-# A⁻¹B with an LBLᴴ factorization F of A, in a new array (on B's device for
-# a B on a device, solved on the host). B's entries must convert to F's
-# element type without loss, or be complex for a real F, whose real and
-# imaginary parts are then solved as one block of columns. Throws
-# SingularException when B (the block diagonal) has an exactly zero
-# eigenvalue, whatever the right-hand side, or the solution is not finite,
-# as `solveLU` does.
-function _solveLBLt(F::_LBLtFactorization{T},
-                    B::AbstractVecOrMat)::AbstractVecOrMat where {T}
-    _checkRightHandSide(F.factors, B)
-    S = promote_type(T, eltype(B))
-    split = T <: Real && S === complex(T)
-    S === T || split || throw(ArgumentError(
-        "a right-hand side of element type $(eltype(B)) does not convert " *
-        "to the factorization's, $T; factor the matrix in the wider type"))
-    linearAlgebraBackend(B) isa DeviceBackend &&
-        return _onDeviceOf(B, _solveLBLt(F, Array(B)))
-    F.info == 0 || throw(SingularException(F.info))
-    if split                   # [real(B) imag(B)], solved by the real factors
-        X = _substituteLBLt!(F.backend, F,
-                             hcat(real.(_asColumns(B)), imag.(_asColumns(B))))
-        k = size(X, 2) ÷ 2
-        solution = complex.(view(X, :, 1:k), view(X, :, k+1:2k))
-        B isa AbstractVector && (solution = vec(solution))
-    else
-        solution = _substituteLBLt!(F.backend, F, _solutionLike(F.factors, B))
-    end
-    all(isfinite, solution) || throw(SingularException(0))
-    return solution
-end
-
-# B as a matrix of columns (a vector as one column), on the host.
-_asColumns(B::AbstractVector)::AbstractMatrix = reshape(B, :, 1)
-_asColumns(B::AbstractMatrix)::AbstractMatrix = B
-
-# The lower triangle of A, zero above it, in a new matrix: the input of an
-# LBLᴴ factorization in place.
-function _lowerTriangle(A::AbstractMatrix)::Matrix
-    n = _checkSquare(A)
-    L = zeros(eltype(A), n, n)
-    for j in 1:n, i in j:n
-        L[i, j] = A[i, j]
-    end
-    return L
-end
-
 # =============================================================================
 # Helpers
 # =============================================================================
@@ -386,15 +318,12 @@ _solutionLike(A, B)::AbstractVecOrMat =
     copyto!(similar(B, eltype(A), size(B)), B)
 
 # The inertia of a block diagonal Hermitian B with real diagonal `d` and
-# subdiagonal `s`, a nonzero s[i] marking the 2 × 2 block at (i, i + 1), and
-# the first row of a block with an exactly zero eigenvalue (0 for none).
+# subdiagonal `s`, a nonzero s[i] marking the 2 × 2 block at (i, i + 1).
 function _blockInertia(d::AbstractVector{<:Real},
-                       s::AbstractVector)::Tuple{NTuple{3, Int}, Int}
+                       s::AbstractVector)::NTuple{3, Int}
     positive = negative = 0
-    singular = 0
     i = 1
     while i <= length(d)
-        first = i
         if i < length(d) && !iszero(s[i])
             μ₁, μ₂ = _eigen2(d[i], d[i+1], conj(s[i]))
             values, i = (μ₁, μ₂), i + 2
@@ -403,9 +332,8 @@ function _blockInertia(d::AbstractVector{<:Real},
         end
         positive += count(>(0), values)
         negative += count(<(0), values)
-        singular == 0 && any(iszero, values) && (singular = first)
     end
-    return (positive, negative, length(d) - positive - negative), singular
+    return positive, negative, length(d) - positive - negative
 end
 
 # The phase of x with unit modulus even for subnormal x: computed as
