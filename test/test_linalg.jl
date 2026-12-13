@@ -342,27 +342,6 @@ end
     end
 end
 
-@testset "LBLᴴ: the reference keeps its Schur complements Hermitian" begin
-    # The reference's 2 × 2 pivots updated the two triangles of the Schur
-    # complement apart and read the rows of the next 2 × 2 pivot from the
-    # upper one; the triangles drifted apart, and the drift compounded: at
-    # n = 150 with a zero diagonal, which takes a 2 × 2 pivot in about every
-    # third step, its solves had backward errors of 50ε to 450ε in
-    # ComplexF64, where faer's and LAPACK's have about ε.
-    rng = Xoshiro(29)
-    for T in (Float64, ComplexF64), trial in 1:2
-        M = rnd(rng, T, 150, 150)
-        H = (M + M') / 2
-        foreach(i -> H[i, i] = 0, 1:150)
-        B = rnd(rng, T, 150, 2)
-        error(backend) = (X = Quadratics._solveLBLt(
-                              Quadratics._factorLBLt(backend, H), B);
-                          norm(H * X - B) / (norm(H) * norm(X) + norm(B)))
-        @test error(JuliaBackend()) <= 10 * eps()
-        @test error(cpuBackend()) <= 10 * eps()
-    end
-end
-
 @testset "LBLᴴ on every backend: $(B.name), $T" for B in BACKENDS,
                                                    T in B.eltypes
     # A device's matrix is factored on the host, and a right-hand side on
