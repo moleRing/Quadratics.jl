@@ -74,8 +74,11 @@ means a residual at most `marginResolution`·μ₂ through
 most the tolerance: an eigenvector below θ then lies 1/`marginResolution`
 residuals from the pair, each expansion multiplies its weight in the basis
 by about that factor squared, and a random start holds 1/n_x of it
-(developer notes §11). `details` then has `verificationSteps` and
-`ruleMargin` = μ₂: the rule side holds nothing within about that much of λ.
+(developer notes §11). `details` then has `verificationSteps`,
+`ruleMargin` = μ₂ (the rule side holds nothing within about that much of λ)
+and `ruleVector`, the pair's vector (unit): beside the eigenvector, a start
+for the check of a nearby quadratic (`warmStart = [w ruleVector]`, in a dual
+loop), whose verification it shortens.
 
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
 ‖Aw − λw‖/‖A‖), `maxIterations = 200` (outer iterations), `blockSize = 2`
@@ -153,10 +156,10 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     # lower bound and its bottom eigenpair), for the certificate.
     packageError = Ref(0.0)
     # The verification of the rule side, when the Ritz vector is the
-    # package's own: its steps, and the lowest eigenvalue it found of the
-    # rule side's problem at θ.
+    # package's own: its steps, and the lowest eigenpair it found of the
+    # rule side's problem at θ (its eigenvalue and the full vector).
     verificationSteps = 0
-    ruleMargin = nothing
+    ruleMargin = ruleVector = nothing
     # The verification steps in a row whose pair was resolved to
     # marginResolution of its margin, and how many of them end it (one more
     # than the expansions between them): an expansion multiplies the weight
@@ -238,8 +241,8 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                     iterations -= 1          # the same step again, deflated
                     continue
                 end
-                ruleMargin, rx = _verificationPair(q, side, V, AV, H, CV,
-                                                   CVr, Zr, θ, deflation)
+                ruleMargin, rx, ruleVector = _verificationPair(
+                    q, side, V, AV, H, CV, CVr, Zr, θ, deflation)
                 verificationSteps += 1
                 resolvedSteps = norm(rx) <= method.marginResolution *
                                             ruleMargin ? resolvedSteps + 1 : 0
@@ -287,7 +290,7 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     status === :stagnated && residual <= method.tolerance &&
         (status = :converged)
     details = verificationSteps == 0 ? NamedTuple() :
-              (; verificationSteps, ruleMargin)
+              (; verificationSteps, ruleMargin, ruleVector = vec(ruleVector))
     return EigenResult(λ, vec(best), residual, status, iterations,
                        products + 1, nothing,
                        _davidsonError(systems, Qsystems, deflation,
@@ -714,8 +717,9 @@ _ruleWeight(u::AbstractVecOrMat, side)::Real =
 #
 # from the stored products and one product without the rule terms, are the
 # whole residual (the rows along Q₁ vanish, Q₁ being in the projected
-# problem). Returns (μ₂, r₂): the rule side is verified once ‖r₂‖ meets the
-# tolerance, and r₂ gives the directions until then.
+# problem). Returns (μ₂, r₂, the pair's completed vector, unit): the rule
+# side is verified once ‖r₂‖ meets the tolerance, and r₂ gives the
+# directions until then.
 function _verificationPair(q::Quadratic, side, V, AV, H::Matrix,
                            CV::AbstractMatrix, PCV::AbstractMatrix,
                            Z::AbstractMatrix, θ::Real, deflation)::Tuple
@@ -730,7 +734,7 @@ function _verificationPair(q::Quadratic, side, V, AV, H::Matrix,
          multiply(Z, _onDeviceOf(Z, reshape(c₂, :, 1)))
     ũ, Aũ = _completedVector(q, side, V, AV, c₂, y₂; unit = false)
     r₂ = _denseRows(Aũ, side.rules) .- (θ + μ₂) .* _denseRows(ũ, side.rules)
-    return μ₂, r₂
+    return μ₂, r₂, ũ ./ norm(ũ)
 end
 
 # The verification pair's index among the eigenvectors of the bordered

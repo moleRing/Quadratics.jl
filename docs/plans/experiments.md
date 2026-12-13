@@ -71,13 +71,19 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    hidden eigenvector into the basis (§11); on real Green functions,
    measure it against the verification carried to the tolerance
    (`marginResolution = 0`), in misses and in products.
-9. **Carrying the verification pair across points.** In a dual loop the
-   start is the last point's eigenvector; when that is the package's own,
-   the verification starts cold at every point. Returning the verification
-   vector (in `details`, or as a second column of the slot's wall direction)
-   and starting from it should cut the verification as the warm start cuts
-   the main iteration (0.55 to 0.82 of the cold solves, §11). *Measure*: the
-   photonic toy with a decoupled auxiliary block.
+9. **Carrying the verification pair across points: the slot's start.**
+   `TwoPathDavidson` returns the verification's vector
+   (`details.ruleVector`, 2026-12-13, §11), and on the photonic toy with a
+   decoupled auxiliary block at its bottom a start [w ruleVector] from the
+   last point took 0.39 of the solves of the start from w alone (the
+   verification 6.1 steps for 18.9). A Lagrangian's slot starts the
+   Davidson methods from its last wall direction alone
+   (`definiteCheck!(L, k)`'s `warmStart = :auto`, `_automaticStart`), and
+   drops the check that holds the vector when the multipliers move
+   (`_invalidate!`): keeping `ruleVector` with the slot and starting from
+   both changes that default, the group's call. *Measure*: a dual loop's
+   checks with and without it, where the slot's eigenvector is the
+   package's own.
 10. **A confirming pair for every convergence.** Lanczos confirms every
     fixed point (§7); `TwoPathDavidson` verifies only a package's own
     vector. In the audit's 240 random and 2160 designed instances no run

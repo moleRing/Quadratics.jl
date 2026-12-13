@@ -786,6 +786,43 @@ end
     @test_throws ArgumentError TwoPathDavidson(; marginResolution = -0.1)
 end
 
+@testset "two-path Davidson: the verification's vector starts the next \
+          check: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # At a nearby quadratic (the rule block's diagonal moved by 10⁻² of
+    # itself), the last eigenvector is the package's own again, and alone
+    # it starts the verification cold; beside it, the last verification's
+    # vector (details.ruleVector) starts it near the rule side's bottom.
+    rng = Xoshiro(537)
+    machine = real(T) <: Union{Float32, Float64}
+    tolerance = machine ? 1e-10 : 1e-14
+    method = TwoPathDavidson(T; tolerance)
+    steps = zeros(Int, 2)
+    for m in (8, 40), κ in (0.0, 1e-3)
+        qc = ownVectorCase(rng, T; m, κ, δ = -0.6)
+        last = definiteCheck(onBackend(B, qc); method)
+        v = Array(last.details.ruleVector)
+        @test length(v) == qc.n && norm(v) ≈ 1
+        @test sum(abs2, v[1:m]) > 0.5                   # on the rule side
+        qc.D.diag[1:m] .*= 1 .+ 1e-2 .* randn(rng, m)
+        A = denseRuleA(qc)
+        λmin = machine ? eigmin(Hermitian(A)) :
+               hermitianEigen(JuliaBackend(), A)[1][1]
+        q = onBackend(B, qc)
+        cold = definiteCheck(q; method, warmStart = last.w)
+        start = similar(last.w, qc.n, 2)
+        view(start, :, 1) .= last.w
+        view(start, :, 2) .= last.details.ruleVector
+        carried = definiteCheck(q; method, warmStart = start)
+        for check in (cold, carried)
+            @test check.status === :converged
+            @test abs(check.λ - λmin) <= 1e2 * tolerance * opnorm(A)
+        end
+        steps .+= (cold.details.verificationSteps,
+                   carried.details.verificationSteps)
+    end
+    @test steps[2] < steps[1]
+end
+
 @testset "the Davidson methods' expansions stay orthonormal: $(B.name)" for
         B in REAL_BACKENDS
     # Two nearly parallel directions (the two paths' on a weak coupling):

@@ -1423,7 +1423,8 @@ certificates:
   `factorizations`, `counts`, `innerIterations`, `borderIterations`,
   `ruleProducts` and `portProducts`. `TwoPathDavidson`, where it verified
   the rule side under a vector of the other blocks alone:
-  `verificationSteps` and `ruleMargin`.
+  `verificationSteps`, `ruleMargin` and `ruleVector`, the verification's
+  vector (a start for the next point's check beside the eigenvector).
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
