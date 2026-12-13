@@ -534,8 +534,9 @@ Quad.embed(objective, [2, 3], [2]).layout.sizes        # [2, 3]
 ### 4.5 Block plans: `blockPlan`, `BlockPlan`
 
 The direct methods split a quadratic's blocks into chunks, the connected components of the blocks that its factor groups and couplings join, and solve and check each chunk as a quadratic of its own (developer notes §6, "Block plans").
-`blockPlan(q; path)` works this out once from the structure alone, as a `BlockPlan`, and `solve`, `solve!`, `definiteCheck` and `definiteCheck!` take it as `plan`; a call without one makes one.
-`path` is `:auto` (the default: chunks where there are several and no rule parts), `:blocks` (refused with rule parts) or `:whole` (the whole quadratic as one chunk).
+Factor groups over many blocks (an objective over every item, a knapsack's capacity) and the groups on a block that many share can be set aside first as a border, whose own small system composes the chunks' results (developer notes §6, "The border"), and many small components can share chunks ("Many small chunks" there).
+`blockPlan(q; path, border)` works this out once from the structure alone, as a `BlockPlan`, and `solve`, `solve!`, `definiteCheck` and `definiteCheck!` take it as `plan`; a call without one makes one.
+`path` is `:auto` (the default: the split a cost model of the structure finds cheapest, the whole quadratic for small ones and with rule parts; developer notes §6, "Who decides the path"), `:blocks` (each component a chunk, with the border where that is cheaper; refused with rule parts), `:grouped` (as `:blocks`, the small components merged into chunks) or `:whole` (the whole quadratic as one chunk); `border` is `:auto` (the groups the structure offers) or the indices of the groups to set aside.
 The chunks run in concurrent tasks, each with the whole quadratic's scales, and every certificate (the residual, the eigenpair's residual) is the whole quadratic's.
 
 ```julia
@@ -543,8 +544,9 @@ qs = Quad.Quadratic(5; b = ones(5), D = [2.0, 2, 2, 1, 1],
                     blockSizes = [3, 2],
                     lowRank = [Quad.LowRank(ones(3), 0.0; support = [1]),
                                Quad.LowRank([1.0, 1.0], 0.0; support = [2])])
-split = Quad.blockPlan(qs)                    # two chunks, blocks 1 and 2
+split = Quad.blockPlan(qs; path = :blocks)   # two chunks, blocks 1 and 2
 whole = Quad.blockPlan(qs; path = :whole)
+length(Quad.blockPlan(qs).chunks)             # 1: :auto keeps it whole
 Quad.solve(qs; plan = split).x ≈ Quad.solve(qs; plan = whole).x    # true
 Quad.definiteCheck(qs; plan = split).λ ≈
     Quad.definiteCheck(qs; plan = whole).λ                          # true
@@ -665,7 +667,7 @@ duplicates.representative.couplings[1].ξ             # [-1.0, -1.0, -1.0]
 
 `Lagrangian(objective, families; multipliers, instances = 1, stores = 1, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod = DirectSolve(T; statusCounts = false), eigenMethod = DirectEigen(T), blockPath = :auto, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
 The element type and device are the objective's: the families are converted and moved to them.
-The direct methods of every slot follow one block plan (§4.5), made here from the slots' structure with the path `blockPath` and valid at every multiplier point: with `:auto`, the chunks (the components of the blocks that the factor groups and couplings join, the families' terms included) are solved, differentiated and checked as quadratics of their own, in concurrent tasks; `:whole` keeps the whole quadratic.
+The direct methods of every slot follow one block plan (§4.5), made here from the slots' structure with the path `blockPath` and valid at every multiplier point: on the block path (`:blocks`, `:grouped`, or `:auto` where its cost model finds the split cheaper) the chunks (the components of the blocks that the factor groups and couplings join, the families' terms included) are solved, differentiated and checked as quadratics of their own, in concurrent tasks, and a border's groups compose with them; `:whole` keeps the whole quadratic.
 
 `instances` and `stores` give each family's numbers of representatives and compressed constraints, $m_{f}$ and $s_{f}$: one number for every family that is not a scalar constraint, or one per family (a scalar constraint has one of each, and its store is never active).
 The first instance is the family's own representative, with `multipliers`' $\lambda_{f}$; the others start as copies of it at multiplier zero, inactive until `updateRepresentative!(L, f, r; instance = i)` writes them, and each store is inactive until its first fold (§6.5).
