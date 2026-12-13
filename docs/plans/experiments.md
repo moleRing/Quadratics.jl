@@ -69,17 +69,6 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    J-orthogonal Jacobi on G = Û|Λ̃|^½ with J = sign(Λ̃) (Veselić, Slapničar)
    gives every eigenvalue to its own relative accuracy. Worth it only if
    quadratics without a diagonal matter near their wall.
-7. **Rescaling q before the direct methods.** The direct methods hold
-   scales of about 10^±150 in Float64 (squares of D, U and Λ must stay in
-   range), and throw beyond since the audit (§6). One power of two for D, U
-   and Λ each, chosen in the compression and undone in the results, is exact
-   and would extend that to nearly the whole exponent range.
-   Until then the two backends differ beyond a type's range: in Float32,
-   with weights of 30 bits, the compression's squares overflow, and
-   conjugate gradients return a status on faer (`:unresolvedCurvature`,
-   from an eigendecomposition of NaNs) where LAPACK's refuses the matrix
-   with an `ArgumentError`. One answer for both, a refusal as for the
-   bordered system (§6) or `:singular`, belongs with the rescaling.
 
 ## The Davidson methods
 

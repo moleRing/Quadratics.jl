@@ -319,8 +319,14 @@ function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
     warmStart = _matchDevice(_deviceArray(q), warmStart, "definiteCheck",
                              "warmStart")
     # The direct methods follow the plan: by chunks, or through the shifted
-    # systems of the whole quadratic.
+    # systems of the whole quadratic; beyond their range, on the quadratic
+    # rescaled by powers of two, the eigenvalues scaled back
+    # (`_rangeExponents`).
     if systems === nothing && method isa Union{DirectEigen, InertiaCount}
+        a, k = _rangeExponents(q)
+        (iszero(a) && all(iszero, k)) || return _unscaled(
+            _checkedDefiniteCheck(_rescaled(q, a, k), method, warmStart, rng,
+                                  workspace, nothing; plan), a)
         plan = _planOf(q, plan)
         _isChunked(plan) &&
             return _chunkedCheck(method, q, plan, rng, workspace)

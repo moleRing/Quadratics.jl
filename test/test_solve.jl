@@ -703,6 +703,58 @@ end
     end
 end
 
+@testset "the direct methods beyond their range, rescaled by powers of \
+          two: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    real(T) <: Union{Float32, Float64} || continue
+    # An indefinite quadratic with a core of one component (factored by
+    # pivots, whose Schur updates multiply two of its entries): A·2ˢ beyond
+    # the range, where squares of A's scale overflow (or underflow), and the
+    # columns U·2ᵏ beside the core C·2⁻²ᵏ (A unchanged), where the Gram
+    # matrix's squares overflow. Before, A·2ˢ gave a λ_min wrong by a factor
+    # of two or three (above zero in ComplexF64) and solutions wrong by 3% to
+    # 55%, every one :converged, and U·2ᵏ threw. Rescaled by powers of two
+    # the results are those at the scale of one, to rounding (bit for bit in
+    # Float64 for A·2ˢ; developer notes §6, "The range by powers of two").
+    rng = Xoshiro(33)
+    n, r = 12, 3
+    RealT = real(T)
+    emax = exponent(floatmax(RealT))
+    M = rnd(rng, T, r, r)
+    C = (M + M') / 2
+    D = RealT(0.5) .+ rand(rng, RealT, n)
+    U, b, W = rnd(rng, T, n, r), rnd(rng, T, n), rnd(rng, T, n, 2)
+    build(s, k) = B.to(Quadratic{T}(
+        n; b = b .* exp2(RealT(s)), D = Diagonal(D .* exp2(RealT(s))),
+        lowRank = LowRank(U .* exp2(RealT(k)), zeros(T, r),
+                          C .* exp2(RealT(s - 2k)))))
+    x₀, fields₀ = solve(build(0, 0)), solve(build(0, 0), B.to(W))
+    check₀ = definiteCheck(build(0, 0))
+    @test check₀.λ < 0 && x₀.status === :notConcave
+    a = 2 * ((3 * Quadratics._rangeLimit(RealT)) ÷ 8)
+    close(x, y) = norm(x - y) <= 100 * eps(RealT) * norm(y)
+    for (s, k) in ((a, 0), (-a, 0), (0, (emax - 3) ÷ 2))
+        q = build(s, k)
+        # The rescaling centres A's scales: 2⁻ᵃ takes A·2ˢ back to about one.
+        iszero(k) && @test abs(first(Quadratics._rangeExponents(q)) - s) <= 2
+        x, fields, check = solve(q), solve(q, B.to(W)), definiteCheck(q)
+        @test x.status === x₀.status && close(Array(x.x), Array(x₀.x))
+        @test close(Array(fields.x) .* exp2(RealT(s)), Array(fields₀.x))
+        @test close(ldexp(check.λ, -s), check₀.λ) &&
+              check.bracket[1] <= check.λ <= check.bracket[2]
+        @test check.negativeCount == check₀.negativeCount
+        @test definiteCheck(q; method = InertiaCount(T)).status === :notConcave
+    end
+    # A Lagrangian's slots keep their setup unscaled: beyond the range they
+    # refuse to solve.
+    L = Quadratics.Lagrangian(build(a, 0),
+                              Quadratics.DiagonalFamily(ones(n), zeros(n),
+                                                        ones(n);
+                                                        label = :equality);
+                              multipliers = [1.0])
+    Quadratics.assemble!(L, 1)
+    @test_throws ArgumentError Quadratics.solve!(L, 1)
+end
+
 @testset "the scale without a diagonal is the factored part's own: \
           $(B.name), $T" for B in BACKENDS, T in B.eltypes
     # A large core value on a short column: A = diag(±1, 10¹², 100), whose
@@ -2290,18 +2342,18 @@ end
     # Finite parts whose scales overflow in the bordered system (u₁²/d₁ here):
     # the factorization's pivots are then not numbers, each backend's its own
     # way, and a count of the negative ones was returned as if it were one.
+    # A bordered system that is not finite is refused; the direct methods
+    # rescale such a quadratic by powers of two since 2026-12-12 (developer
+    # notes §6, "The range by powers of two") and count it right: A is
+    # diag(10⁻⁶ + 10⁴, 1) but for 10⁻¹⁴⁸ off the diagonal.
     q = Quadratic(2; D = [1e-6, 1.0],
                   lowRank = LowRank([1e152, 1.0], 0.0, 1e-300))
     @test isfinite(normBound(q))
-    for method in (InertiaCount(), DirectEigen())
-        err = try
-            definiteCheck(q; method)
-        catch caught
-            caught
-        end
-        @test err isa ArgumentError && occursin("bordered system", err.msg)
-    end
-    @test_throws ArgumentError solve(q)
+    @test_throws ArgumentError Quadratics._negativeInertia([1.0 Inf; Inf 1.0])
+    @test definiteCheck(q; method = InertiaCount()).status === :definite
+    check = definiteCheck(q)
+    @test check.bracket[1] <= 1 <= check.bracket[2] && abs(check.λ - 1) <= 1e-15
+    @test solve(q).status === :converged
     # Conjugate gradients never entered a column whose right-hand side is not
     # finite, and returned zero as its converged solution.
     definite = Quadratic(3; D = [1.0, 1.0, 2.0], b = [1.0, NaN, 1.0])

@@ -11,9 +11,15 @@
 # One right-hand side (x⊛ for W = nothing, or the fields of W) into X, the
 # solution in the shape the caller asked for; or both, from one setup.
 # (A deflation space is a hint for the iterative methods: ignored here.)
+# A quadratic beyond the direct methods' range is solved rescaled by powers
+# of two (`_rangeExponents`), with W, which leaves the solutions as they are.
 function _solve!(method::DirectSolve, q::Quadratic, X, W,
                  workspace::Workspace; deflation = nothing,
                  plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+    a, k = _rangeExponents(q)
+    if !iszero(a) || any(!iszero, k)
+        q, W = _rescaled(q, a, k), _rescaledRightHandSide(W, a)
+    end
     return _directSolve!(X, _directSetup(method, q, workspace, plan), method,
                          q, W, workspace)
 end
@@ -22,6 +28,10 @@ function _solveBoth!(method::DirectSolve, q::Quadratic, x, Y, W,
                      workspace::Workspace; deflation = nothing,
                      plan::Union{Nothing, BlockPlan} = nothing
                      )::Tuple{SolveResult, SolveResult}
+    a, k = _rangeExponents(q)
+    if !iszero(a) || any(!iszero, k)
+        q, W = _rescaled(q, a, k), _rescaledRightHandSide(W, a)
+    end
     setup = _directSetup(method, q, workspace, plan)
     return _directSolve!(x, setup, method, q, nothing, workspace),
            _directSolve!(Y, setup, method, q, W, workspace)
@@ -39,6 +49,14 @@ function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
     _checkSolution(q, x, nothing, "x")
     Y === nothing || _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, (Y === nothing ? (x,) : (x, Y))...)
+    # The setup is kept as it is, unscaled, so a quadratic beyond the
+    # direct methods' range is refused, not solved rescaled (developer notes
+    # §6, "The range by powers of two").
+    a, k = _rangeExponents(q)
+    (iszero(a) && all(iszero, k)) || throw(ArgumentError(
+        "the quadratic's scales lie beyond what the direct methods hold " *
+        "unscaled in $(real(eltype(q))): rescale the objective and the " *
+        "constraints"))
     # The slot's Hessian and checks read the whole quadratic's setup.
     setup = _directSetup(method, q, setupWorkspace,
                          blockPlan(q; path = :whole))
@@ -795,3 +813,100 @@ end
 # values that are not finite.
 (_powerOfTwo(x::RealT)::RealT) where {RealT<:Real} =
     x > 0 && isfinite(x) ? ldexp(one(RealT), exponent(x)) : one(RealT)
+
+# =============================================================================
+# The range: rescaling by powers of two
+# =============================================================================
+
+# The powers of two that bring q into the direct methods' range (developer
+# notes §6, "The range by powers of two"): (a, k), the quadratic solved being
+# A·2⁻ᵃ, with D·2⁻ᵃ, each factor group's U_g·2^(−k_g), β_g·2^(−k_g) and
+# C_g·2^(2k_g − a), the linear part b·2⁻ᵃ and the couplings' ξ·2⁻ᵃ, which
+# leaves x⊛ and the eigenvectors as they are and divides the eigenvalues by
+# 2ᵃ, exactly. The methods form squares of the parts (the Gram matrix, the
+# products of a core's pivots, the certificates' squared norms) and the
+# bordered system's |u|²/d, with d down to √ε (the default smallDiagonal)
+# times the largest; where all of these, by the exponents of the parts'
+# largest entries, stay within 2^±(the type's limit), q is within the range
+# and (0, zeros) returns, its results then those of before, bit for bit;
+# always so with rule parts. Otherwise every group's columns are
+# brought to one (k_g the exponent of U_g), and a, even, centres the scales
+# of the pointwise part and of the factored ones (C_g's plus twice U_g's):
+# then each of those quantities lies within half their spread.
+function _rangeExponents(q::Quadratic{T})::Tuple{Int, Vector{Int}} where {T}
+    groups = something(q.lowRank, ())
+    k = zeros(Int, length(groups))
+    q.rules === nothing || return 0, k
+    limit = _rangeLimit(real(T))
+    small = precision(real(T)) ÷ 2               # the exponent of 1/√ε
+    largest(x)::Union{Nothing, Int} =
+        (m = _maxAbs(x); m > 0 && isfinite(m) ? exponent(m) : nothing)
+    pointwise = Int[]
+    add!(x)::Nothing = (e = largest(x); e === nothing || push!(pointwise, e);
+                        nothing)
+    q.D === nothing || add!(q.D.diag)
+    foreach(x -> add!(x.ξ), something(q.couplings, ()))
+    eP = isempty(pointwise) ? nothing : maximum(pointwise)
+    scales = eP === nothing ? Int[] : [eP]
+    within = eP === nothing || 2 * abs(eP) <= limit
+    for (g, group) in enumerate(groups)
+        eU, eC = largest(group.U), largest(group.C)
+        eU === nothing && continue
+        k[g] = eU
+        within &= 2 * abs(eU) <= limit &&
+                  (eP === nothing || abs(2eU - eP) + small <= limit)
+        eC === nothing && continue
+        push!(scales, eC + 2eU)
+        within &= 2 * abs(eC + 2eU) <= limit
+    end
+    within && return 0, zero(k)
+    isempty(scales) && return 0, k
+    lo, hi = extrema(scales)
+    return 2 * fld(lo + hi, 4), k
+end
+
+# The exponent beyond which the quantities the direct methods form leave a
+# type's range, less room for the dimensions' sums: 960 in Float64 and
+# Double64 (they failed from products of 2^±520), 120 in Float32; BigFloat's
+# range is beyond any data.
+function _rangeLimit(::Type{RealT})::Int where {RealT<:Real}
+    e = exponent(floatmax(RealT))
+    return e > 2^20 ? typemax(Int) ÷ 4 : e - e ÷ 16
+end
+
+# q rescaled by the powers of two of `_rangeExponents`: a copy, exact (for
+# entries that stay normal), with q's structures. (Each entry x·2⁻ᵉ by
+# `_atScale`, as a product with 2⁻ᵉ would overflow where the scales of U and
+# C lie far apart.)
+function _rescaled(q::Quadratic{T}, a::Integer,
+                   k::AbstractVector{<:Integer})::Quadratic{T} where {T}
+    groups = q.lowRank === nothing ? nothing :
+             [LowRank{T}(_atScale.(group.U, kg), _atScale.(group.β, kg),
+                         _atScale.(group.C, a - 2kg); support = group.support)
+              for (group, kg) in zip(q.lowRank, k)]
+    couplings = q.couplings === nothing ? nothing :
+                [_coupling(x.k, x.l, x.rows, x.cols, _atScale.(x.ξ, a),
+                           x.globalRows, x.globalCols, x.ports)
+                 for x in q.couplings]
+    offsets = q.offsets === nothing ? nothing :
+              [OffsetDiagonal(_atScale.(part.d, a), copy(part.o),
+                              part.support) for part in q.offsets]
+    return Quadratic{T}(q, _atScale(q.c, a),
+                        q.b === nothing ? nothing : _atScale.(q.b, a),
+                        q.D === nothing ? nothing :
+                                          Diagonal(_atScale.(q.D.diag, a)),
+                        groups, couplings, offsets, nothing)
+end
+
+# An eigenvalue result of the quadratic rescaled by 2⁻ᵃ, in q's scale.
+_unscaled(r::EigenResult, a::Integer)::EigenResult =
+    EigenResult(r.λ === nothing ? nothing : ldexp(r.λ, a), r.w, r.residual,
+                r.status, r.iterations, r.products, r.negativeCount,
+                r.factorizationError, r.coreRank, ldexp.(r.bracket, a),
+                r.details)
+
+# Right-hand sides for the quadratic rescaled by 2⁻ᵃ: W·2⁻ᵃ, a copy (nothing
+# for none, and W itself for a = 0).
+_rescaledRightHandSide(W::AbstractVecOrMat, a::Integer)::AbstractVecOrMat =
+    iszero(a) ? W : _atScale.(W, a)
+_rescaledRightHandSide(::Nothing, a::Integer)::Nothing = nothing
