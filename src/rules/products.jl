@@ -88,22 +88,18 @@ function _rulesBounded(q::Quadratic)::Bool
                _portCouplingGroups(q))
 end
 
-# Whether `ruleNormBound(rule, ϑ)` is a bound, by the method that applies:
-# the generic one estimates; the built-in kinds' bound where the rule gives
-# ‖R₀‖ (or its weight is zero) or every port's norm, at a parameter of their
-# kind; a rule's own is a bound by the interface's contract.
-function _ruleBounded(rule::RulePart, ϑ)::Bool
-    method = which(ruleNormBound, Tuple{typeof(rule), typeof(ϑ)})
-    method === which(ruleNormBound, Tuple{RulePart, Any}) && return false
-    method === which(ruleNormBound, Tuple{OperatorRule, Any}) &&
-        return ϑ isa DiagonalParameter &&
-               (iszero(ϑ.weight) || operatorNormBound(rule) !== nothing)
-    method === which(ruleNormBound, Tuple{PortRule, Any}) &&
-        return ϑ isa PortParameter &&
-               all(j -> portNormBound(rule, j) !== nothing,
-                   2:portCount(rule))
-    return true
-end
+# Whether `ruleNormBound(rule, ϑ)` is a bound: a rule's own is, by the
+# interface's contract; the package's (`_packageNormBound`) is for the
+# built-in kinds at a parameter of their kind where the rule gives ‖R₀‖ (or
+# its weight is zero) or every port's norm, and the power estimate is not.
+_ruleBounded(rule::RulePart, ϑ)::Bool =
+    !_genericNormBound(rule, ϑ) || _packageBounded(rule, ϑ)
+
+_packageBounded(rule::RulePart, ϑ)::Bool = false
+_packageBounded(rule::OperatorRule, ϑ::DiagonalParameter)::Bool =
+    iszero(ϑ.weight) || operatorNormBound(rule) !== nothing
+_packageBounded(rule::PortRule, ϑ::PortParameter)::Bool =
+    all(j -> portNormBound(rule, j) !== nothing, 2:portCount(rule))
 
 # Q[2:end, 2:end] −= R_q, densely (homogeneousMatrix: tests and small
 # examples): each term by products with the identity of its block, each port
