@@ -304,8 +304,10 @@ end
 
 # definiteCheck and definiteCheck!, with their checks, for a direct method on
 # `systems` from an earlier direct call at the same quadratic when given
-# (`_ShiftedSystems(systems, method, workspace)`; built here when nothing,
-# with what a caller keeps, `norms` and `keptGram`, when given).
+# (`_ShiftedSystems(systems, method, workspace)`, or the chunked setup of a
+# block plan, whose chunks' systems the chunks' checks start from); built
+# here when nothing, with what a caller keeps, `norms` and `keptGram`, when
+# given.
 function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
                                rng::AbstractRNG, workspace::Workspace,
                                systems;
@@ -320,6 +322,8 @@ function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
             "n = $(q.n)"))
     warmStart = _matchDevice(_deviceArray(q), warmStart, "definiteCheck",
                              "warmStart")
+    systems isa _ChunkedSetup &&
+        return _chunkedCheck(method, q, systems.plan, rng, workspace, systems)
     # The direct methods follow the plan: by chunks, or through the shifted
     # systems of the whole quadratic; beyond their range, on the quadratic
     # rescaled by powers of two, the eigenvalues scaled back

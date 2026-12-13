@@ -240,6 +240,23 @@ _setupSolve!(X::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
     _shiftedSolve!(X, setup.factor, setup.compressed, setup.system, q, rhs,
                    offsets, workspace)
 
+# What a Lagrangian's evaluation slot reads of the setup its solve kept
+# (src/qcqp/evalSlots.jl): the method it was made with; the backward error
+# of its factorization of the pointwise part at σ = 0, which its solves use
+# (zero without couplings); and what a direct definite check of the same
+# quadratic with `method` starts from, the systems of a later call
+# (`_ShiftedSystems(systems, method, workspace)`) where the compression is
+# shared, else nothing. Its Hessian reads it through `_energySums` and
+# `_splitSolve!`. A block plan's chunked setup has its own
+# (src/blockPlan.jl).
+_setupMethod(setup::_DirectSetup)::DirectSolve = setup.systems.method
+_setupZeroShiftError(setup::_DirectSetup)::Float64 =
+    setup.factor === nothing ? 0.0 : setup.factor.backwardError
+_setupCheckStart(setup::_DirectSetup, method,
+                 workspace::Workspace)::Union{Nothing, _ShiftedSystems} =
+    _sharesCompression(setup.systems, method) ?
+    _ShiftedSystems(setup.systems, method, workspace) : nothing
+
 # =============================================================================
 # The direct eigenvalue method
 # =============================================================================

@@ -154,8 +154,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 # representatives (its instances) and one or more compressed constraints (its
 # stores).
 #   the families and the built-in structures              src/qcqp/families.jl
-#   the type, its accessors, the operations on its shared state, and embedding
-#   it into a larger layout (embed, above)                src/qcqp/lagrangian.jl
+#   the type, its accessors (blockPlan(L) among them, public above), the
+#   operations on its shared state, and embedding it into a larger layout
+#   (embed, above)                                        src/qcqp/lagrangian.jl
 #   the operations on an evaluation slot: those below, and the methods of
 #   solve! and definiteCheck! (public above) for a slot, with
 #   solve!(Z, L, k, G) for a caller's right-hand sides    src/qcqp/evalSlots.jl

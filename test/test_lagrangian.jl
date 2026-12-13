@@ -2188,28 +2188,123 @@ end
     end
 end
 
-@testset "a slot's definite check takes the path of its solve" begin
-    # A slot quadratic of three chunks, a group on each block and a binary
-    # family's diagonal in each, joining none. Without a kept setup the
-    # check takes the whole quadratic, as the slot's solve does
-    # (`_slotSetup`), so that it gives what the check from the kept setup
-    # gives, bit for bit; it took the block path before.
-    rng = Xoshiro(2213)
-    groups = [LowRank(randn(rng, 3, 1), randn(rng, 1), -ones(1, 1);
-                      support = [k]) for k in 1:3]
-    objective = Quadratic{Float64}(9; lowRank = groups,
-                                   blockSizes = [3, 3, 3])
-    binary = Tuple(binaryFamily(Float64, 3; into = [k]) for k in 1:3)
-    L = Lagrangian(objective, binary; multipliers = fill(20.0, 3))
-    for method in (DirectEigen(Float64), InertiaCount(Float64))
+# A Lagrangian of three chunks: block 1 with a factor group of its own,
+# blocks 2 and 3 coupled entrywise with a group on block 2, and block 4 with
+# nothing but a binary family (a chunk without a factored part), a binary
+# family on every block; definite at the default multipliers. `path` is the
+# path of its block plan.
+function chunkedLagrangian(rng, T, to; path, multipliers = fill(20.0, 4))
+    RealT = real(T)
+    groups = [LowRank(rnd(rng, T, 4, 2), rnd(rng, T, 2),
+                      -RealT[1.0 0.2; 0.2 0.5]; support = [1]),
+              LowRank(rnd(rng, T, 4, 1), rnd(rng, T, 1),
+                      -ones(RealT, 1, 1); support = [2])]
+    objective = Quadratic{T}(15; lowRank = groups,
+                             D = Diagonal(RealT.(-0.1 .* rand(rng, 15))),
+                             b = rnd(rng, T, 15),
+                             couplings = [PointwiseCoupling(
+                                 2, 3, rnd(rng, T, 4) ./ 4)],
+                             blockSizes = [4, 4, 4, 3])
+    families = Tuple(binaryFamily(T, size; into = [k])
+                     for (k, size) in enumerate((4, 4, 4, 3)))
+    return Lagrangian(to(objective), families; multipliers, wallCapacity = 3,
+                      blockPath = path)
+end
+
+@testset "the block path: a Lagrangian of several chunks against the whole, \
+          its checks from the kept chunks bit for bit ($(B.name), $T)" for
+          B in BACKENDS, T in B.eltypes
+    # The slots share the plan made at construction, and their solves, the
+    # Hessian, its products, the solves of a caller's columns and the checks
+    # go chunk by chunk; the whole path is the reference, to rounding (on
+    # this instance the two agree bit for bit on the host). A check from a
+    # fresh start, before the solve, gives what the check from the chunks
+    # the solve kept gives, bit for bit, as on the whole path.
+    RealT = real(T)
+    rng = Xoshiro(2214)
+    byChunks = chunkedLagrangian(Xoshiro(2213), T, B.to; path = :auto)
+    whole = chunkedLagrangian(Xoshiro(2213), T, B.to; path = :whole)
+    @test length(blockPlan(byChunks).chunks) == 3
+    @test length(blockPlan(whole).chunks) == 1
+    @test all(s -> s.blockPlan === blockPlan(byChunks), byChunks.evalSlots)
+    @test_throws ArgumentError chunkedLagrangian(Xoshiro(1), T, B.to;
+                                                 path = :nowhere)
+    W = rnd(rng, T, 15, 2)
+    for L in (byChunks, whole)
+        foreach(k -> addWallSource!(L, B.to(W[:, k]); μ = 0.2), 1:2)
         assemble!(L, 1)
-        @test length(blockPlan(quadratic(L, 1)).chunks) == 3
-        fresh = definiteCheck!(L, 1; method)
-        solve!(L, 1)
-        kept = definiteCheck!(L, 1; method)
-        @test isequal((fresh.λ, fresh.bracket, fresh.status),
-                      (kept.λ, kept.bracket, kept.status))
     end
+    # (InertiaCount leaves no wall direction: read DirectEigen's first.)
+    freshEigen = definiteCheck!(byChunks, 1; method = DirectEigen(T))
+    freshWall = Array(wallDirection(byChunks, 1))
+    freshCount = definiteCheck!(byChunks, 1; method = InertiaCount(T))
+    results = solve!(byChunks, 1), solve!(whole, 1)
+    @test byChunks.evalSlots[1].setup isa Quadratics._ChunkedSetup
+    (x, Y), (xWhole, YWhole) = moments(byChunks, 1), moments(whole, 1)
+    @test B.name == "CPU" || x isa B.array
+    @test relativeError(Array(x), Array(xWhole)) <= 100 * ε(T)
+    @test relativeError(Array(Y), Array(YWhole)) <= 100 * ε(T)
+    for (chunked, reference) in zip(results...)
+        @test chunked.status === reference.status === :converged
+        @test chunked.negativeCount == reference.negativeCount == 0
+        @test chunked.coreRank == reference.coreRank
+        @test chunked.residual <= 100 * ε(T)
+    end
+
+    # The Hessian, its products, and the solves of a caller's columns.
+    H, HWhole = (hessian!(zeros(RealT, 8, 8), L, 1) for L in (byChunks, whole))
+    @test norm(H - HWhole) <= 100 * ε(T) * norm(HWhole)
+    @test hessianReport(byChunks, 1).status === :converged
+    @test within(hessianReport(byChunks, 1).cancellation,
+                 hessianReport(whole, 1).cancellation; rtol = 1e-6)
+    v = rnd(rng, RealT, 8)
+    Hv, HvWhole = (hessianTimes!(zeros(RealT, 8), L, 1, v)
+                   for L in (byChunks, whole))
+    @test norm(Hv - HvWhole) <= 100 * ε(T) * norm(HWhole) * norm(v)
+    G = B.to(rnd(rng, T, 15, 3))
+    G₀ = Array(G)
+    Z, ZWhole = similar(G), similar(G)
+    solved = solve!(Z, byChunks, 1, G)
+    solve!(ZWhole, whole, 1, G)
+    @test solved.status === :converged && solved.residual <= 100 * ε(T)
+    @test solved.factorizationError <= 100 * ε(T)
+    @test relativeError(Array(Z), Array(ZWhole)) <= 100 * ε(T)
+    @test Array(G) == G₀
+
+    # The checks: from the kept chunks, bit for bit those from a fresh
+    # start, and against the whole.
+    normA = normBound(quadratic(whole, 1))
+    for (method, before) in ((DirectEigen(T), freshEigen),
+                             (InertiaCount(T), freshCount))
+        kept = definiteCheck!(byChunks, 1; method)
+        @test all(isequal(getfield(kept, name), getfield(before, name))
+                  for name in fieldnames(EigenResult) if name !== :w)
+        before.w === nothing ||
+            @test isequal(Array(wallDirection(byChunks, 1)), freshWall)
+        reference = definiteCheck!(whole, 1; method)
+        @test kept.status === reference.status
+        @test definiteness(byChunks, 1) === definiteness(whole, 1) ===
+              :verified
+        kept.λ === nothing ||
+            @test within(kept.λ, reference.λ; atol = 1e3 * ε(T) * normA)
+    end
+    @test within(certificates(byChunks, 1).dual, certificates(whole, 1).dual;
+                 rtol = 100 * ε(T))
+
+    # Small multipliers: not concave, by the same counts.
+    for L in (byChunks, whole)
+        setMultipliers!(L, 1, [fill(0.01, 4); zeros(4)])
+        assemble!(L, 1)
+    end
+    counts = [first(solve!(L, 1)).negativeCount for L in (byChunks, whole)]
+    @test counts[1] == counts[2] > 0
+    @test definiteness(byChunks, 1) === definiteness(whole, 1) === :violated
+
+    # Embedding keeps the path asked for, with a plan of the new structure:
+    # the new block joins none, and so falls in with block 4.
+    @test length(blockPlan(embed(byChunks, [4, 4, 4, 3, 2],
+                                 1:4)).chunks) == 3
+    @test length(blockPlan(embed(whole, [4, 4, 4, 3, 2], 1:4)).chunks) == 1
 end
 
 @testset "evaluation slots and stages: stale use throws, \

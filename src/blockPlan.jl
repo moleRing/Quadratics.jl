@@ -106,15 +106,15 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
              negativeCount > 0 ?
              (any(==(:notConcave), statuses) ? :notConcave : :singular) :
              (any(==(:singular), statuses) ? :singular : :converged)
-    return _ChunkedSetup{RealT}(plan, quadratics, setups, workspaces,
-                                scales.normA, negativeCount, status)
+    return _ChunkedSetup{RealT}(plan, quadratics, setups, workspaces, scales,
+                                negativeCount, status)
 end
 
 # What _directSolve! reads of a chunked setup (src/solve/direct.jl,
 # `_setupNormA` and the others): the whole quadratic's ‖A‖, and from the
 # chunks the largest backward error, the summed rank and the promoted element
 # type; and the solve, chunk by chunk on the chunk's rows, in tasks.
-_setupNormA(setup::_ChunkedSetup)::Real = setup.normA
+_setupNormA(setup::_ChunkedSetup)::Real = setup.scales.normA
 _setupFactorizationError(setup::_ChunkedSetup)::Float64 =
     maximum(_setupFactorizationError, setup.setups; init = 0.0)
 _setupCoreRank(setup::_ChunkedSetup)::Int =
@@ -124,6 +124,21 @@ _setupEltype(setup::_ChunkedSetup, E::AbstractArray)::Type =
     mapreduce(chunk -> _setupEltype(chunk, E), promote_type, setup.setups;
               init = eltype(E))
 
+# What a Lagrangian's evaluation slot reads of a chunked setup (as of a
+# setup, src/solve/direct.jl): the chunks' method, the largest of their
+# backward errors at σ = 0, and for a direct check the setup itself, from
+# whose chunks' systems the chunks' checks start (`_chunkedCheck`), where
+# every chunk's compression is shared; its Hessian goes through
+# `_energySums` and `_splitSolve!` (below).
+_setupMethod(setup::_ChunkedSetup)::DirectSolve =
+    _setupMethod(first(setup.setups))
+_setupZeroShiftError(setup::_ChunkedSetup)::Float64 =
+    maximum(_setupZeroShiftError, setup.setups; init = 0.0)
+_setupCheckStart(setup::_ChunkedSetup, method,
+                 workspace::Workspace)::Union{Nothing, _ChunkedSetup} =
+    all(chunk -> _sharesCompression(chunk.systems, method), setup.setups) ?
+    setup : nothing
+
 function _setupSolve!(X::AbstractMatrix, setup::_ChunkedSetup, q::Quadratic,
                       rhs::AbstractMatrix, offsets::Bool,
                       workspace::Workspace)::AbstractMatrix
@@ -131,9 +146,7 @@ function _setupSolve!(X::AbstractMatrix, setup::_ChunkedSetup, q::Quadratic,
     _inRuns(plan) do c
         rows, chunkSetup, chunkWorkspace = plan.chunks[c].rows, setups[c],
                                            workspaces[c]
-        chunkRhs = _scratch(chunkWorkspace, :chunkRhs, rhs, eltype(rhs),
-                            length(rows), size(rhs, 2))
-        chunkRhs .= view(rhs, rows, :)
+        chunkRhs = _chunkRows(chunkWorkspace, :chunkRhs, rhs, rows)
         chunkX = _scratch(chunkWorkspace, :chunkSolution, chunkRhs,
                           _setupEltype(chunkSetup, chunkRhs), size(chunkRhs)...)
         _setupSolve!(chunkX, chunkSetup, quadratics[c], chunkRhs, offsets,
@@ -153,18 +166,20 @@ end
 # below +window has none below −window either (counts grow with the shift),
 # so each chunk counts below −window only where it counts some below
 # +window, in one pass: a chunk's systems are built and used in its run,
-# whose workspace the run's chunks share.
+# whose workspace the run's chunks share. `kept`, a chunked setup of q's
+# (a Lagrangian's evaluation slot's, `_keptSystems`), gives the chunks'
+# quadratics, the scales and the systems to start from (`_chunkSystems`).
 function _chunkedCheck(method::InertiaCount, q::Quadratic{T}, plan::BlockPlan,
-                       rng::AbstractRNG,
-                       workspace::Workspace)::EigenResult where {T}
+                       rng::AbstractRNG, workspace::Workspace,
+                       kept::Union{Nothing, _ChunkedSetup} = nothing
+                       )::EigenResult where {T}
     RealT = real(T)
-    quadratics, scales = _chunkQuadratics(q, plan)
+    quadratics, scales = _chunkParts(q, plan, kept)
     window = RealT(method.singularTolerance) * scales.dMax
     runWorkspace = _runWorkspaces(plan, workspace)
     chunks = _inRuns(plan) do c
-        systems = _ShiftedSystems(quadratics[c], method, runWorkspace[c],
-                                  blockPlan(quadratics[c]; path = :whole);
-                                  scales)
+        systems = _chunkSystems(method, quadratics, scales, runWorkspace[c], c,
+                                kept)
         # A = 0 counts nothing (below); a window of zero, asked with
         # singularTolerance = 0, still counts.
         above = iszero(scales.dMax) ? 0 : _countBelow(systems, window)
@@ -204,17 +219,17 @@ end
 # of the upper ends, the residual is the whole quadratic's, and the counts
 # and products add. A chunk's systems are built in its run for each pass
 # (the brackets, then the checks), so that the run's chunks share its
-# workspace.
+# workspace; from a kept setup's as for InertiaCount.
 function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
-                       rng::AbstractRNG,
-                       workspace::Workspace)::EigenResult where {T}
+                       rng::AbstractRNG, workspace::Workspace,
+                       kept::Union{Nothing, _ChunkedSetup} = nothing
+                       )::EigenResult where {T}
     RealT = real(T)
-    quadratics, scales = _chunkQuadratics(q, plan)
+    quadratics, scales = _chunkParts(q, plan, kept)
     seeds = rand(rng, UInt64, length(quadratics))
     runWorkspace = _runWorkspaces(plan, workspace)
-    systemsOf(c) = _ShiftedSystems(quadratics[c], method, runWorkspace[c],
-                                   blockPlan(quadratics[c]; path = :whole);
-                                   scales)
+    systemsOf(c) = _chunkSystems(method, quadratics, scales, runWorkspace[c],
+                                 c, kept)
     first₀ = _inRuns(plan) do c
         systems = systemsOf(c)
         (; bracket = _initialBracket(systems),
@@ -260,6 +275,72 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
                        factorizationError, coreRank, (RealT(lo), RealT(hi)))
 end
 
+# =============================================================================
+# The block path: a Lagrangian's evaluation slots
+# =============================================================================
+
+# What a Lagrangian's evaluation slot solves with its chunked setup
+# (src/qcqp/evalSlots.jl), chunk by chunk on the chunk's rows, in tasks: A⁻¹C
+# by the energy split's bordered system (`_splitSolve!`), and the sums of the
+# Hessian's energies (`_energySums`). A is block diagonal over the chunks,
+# so the solve of a column is its chunks' side by side, and GᴴA⁻¹G the sum of
+# the chunks' G_cᴴA_c⁻¹G_c, added in chunk order so that the results do not
+# depend on the tasks. Each chunk's rows of C or G are copied into its run's
+# workspace (`_runWorkspaces`), and C and G are not changed.
+function _splitSolve!(Z::AbstractMatrix, setup::_ChunkedSetup, q::Quadratic,
+                      C::AbstractMatrix, workspace::Workspace;
+                      overwrite::Bool = false)::AbstractMatrix
+    (; plan, quadratics, setups) = setup
+    runWorkspace = _runWorkspaces(plan, workspace)
+    _inRuns(plan) do c
+        rows, chunkWorkspace = plan.chunks[c].rows, runWorkspace[c]
+        chunkC = _chunkRows(chunkWorkspace, :splitRows, C, rows)
+        chunkZ = _scratch(chunkWorkspace, :splitSolution, chunkC, eltype(Z),
+                          size(chunkC)...)
+        _splitSolve!(chunkZ, setups[c], quadratics[c], chunkC, chunkWorkspace;
+                     overwrite = true)
+        view(Z, rows, :) .= chunkZ
+        nothing
+    end
+    return Z
+end
+
+function _energySums(setup::_ChunkedSetup, q::Quadratic, G::AbstractMatrix,
+                     m::Integer, K::Integer,
+                     workspace::Workspace)::NamedTuple
+    (; plan, quadratics, setups) = setup
+    runWorkspace = _runWorkspaces(plan, workspace)
+    parts = _inRuns(plan) do c
+        chunkG = _chunkRows(runWorkspace[c], :hessianRows, G,
+                            plan.chunks[c].rows)
+        _energySums(setups[c], quadratics[c], chunkG, m, K, runWorkspace[c])
+    end
+    total(name) = foldl((a, b) -> a .+ b, (part[name] for part in parts))
+    return (; Hm = total(:Hm), signed = total(:signed),
+            magnitude = total(:magnitude))
+end
+
+# The chunks' quadratics and the whole quadratic's scales: made at this call
+# (`_chunkQuadratics`), or those of a chunked setup of q's kept since (by a
+# Lagrangian's evaluation slot, while q stays as it was).
+_chunkParts(q::Quadratic, plan::BlockPlan, ::Nothing)::Tuple =
+    _chunkQuadratics(q, plan)
+_chunkParts(q::Quadratic, plan::BlockPlan, kept::_ChunkedSetup)::Tuple =
+    (kept.quadratics, kept.scales)
+
+# Chunk c's shifted systems for `method` in `workspace`: new, with the whole
+# quadratic's scales, or from the kept setup's chunk, sharing what the
+# systems of a later call share with an earlier one's
+# (`_ShiftedSystems(systems, method, workspace)`), with the same results bit
+# for bit.
+_chunkSystems(method, quadratics, scales, workspace::Workspace, c::Integer,
+              ::Nothing)::_ShiftedSystems =
+    _ShiftedSystems(quadratics[c], method, workspace,
+                    blockPlan(quadratics[c]; path = :whole); scales)
+_chunkSystems(method, quadratics, scales, workspace::Workspace, c::Integer,
+              kept::_ChunkedSetup)::_ShiftedSystems =
+    _ShiftedSystems(kept.setups[c].systems, method, workspace)
+
 # The workspace of each chunk's run, made here (a workspace's table is not
 # for concurrent tasks to add to): each run's chunks share one, one after
 # another, where what a chunk keeps there is not needed after it.
@@ -291,6 +372,15 @@ end
 # Whether a plan splits its quadratic into chunks.
 _isChunked(plan::BlockPlan)::Bool =
     length(plan.chunks) > 1 || first(plan.chunks).path === :blocks
+
+# The rows `rows` of A (a chunk's, as a device index set) in workspace
+# storage under `role`.
+function _chunkRows(workspace::Workspace, role, A::AbstractMatrix,
+                    rows)::AbstractMatrix
+    out = _scratch(workspace, role, A, eltype(A), length(rows), size(A, 2))
+    out .= view(A, rows, :)
+    return out
+end
 
 # A support as a sorted list of blocks (`nothing`: every block).
 _supportBlocks(layout::BlockLayout, support)::Vector{Int} =

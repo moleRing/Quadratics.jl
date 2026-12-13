@@ -1629,14 +1629,15 @@ end
 # What every right-hand side of a direct solve by a block plan's chunks
 # shares (src/blockPlan.jl): the plan, each chunk's quadratic, setup and
 # workspace (a workspace per chunk, since a setup keeps storage in its
-# workspace), the whole quadratic's ‖A‖, and the count of negative
+# workspace), the whole quadratic's scales that every chunk took (‖A‖, the
+# scale of D + Ξ and d_max, `_chunkScales`), and the count of negative
 # eigenvalues and the status, composed from the chunks'.
 struct _ChunkedSetup{RealT}
     plan::BlockPlan
     quadratics::Vector{Quadratic}
     setups::Vector{_DirectSetup}
     workspaces::Vector{Workspace}
-    normA::RealT
+    scales::NamedTuple{(:normA, :scale, :dMax), NTuple{3, RealT}}
     negativeCount::Union{Nothing, Int}
     status::Symbol
 end
@@ -2030,14 +2031,15 @@ end
 
 # One evaluation slot of a Lagrangian: its multipliers (λ, ν), its copies T_f
 # of the families' structures (nothing for scalar constraints, which enter by
-# their representative), the assembled quadratic and the plan of its sum, the
+# their representative), the assembled quadratic, the plan of its sum and the
+# block plan of its direct methods (the Lagrangian's slots share one), the
 # moment factor [x Ŷ] with Ŷ allocated for K_max sources (replaced when the
 # capacity grows, `growWalls!`), the wall direction, the results of its last
 # solve and definite check, its definiteness label and its stage; the setup
-# of its last direct solve, valid while it is solved, in storage of its own,
-# the report of its last Hessian, and the Gram matrix of its factor groups
-# kept across solves (`_KeptGram`). Built and documented in
-# src/qcqp/lagrangian.jl.
+# of its last direct solve, valid while it is solved, in storage of its own
+# (by the block plan's chunks where it has several), the report of its last
+# Hessian, and the Gram matrix of its factor groups kept across solves
+# (`_KeptGram`). Built and documented in src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
     # λ family by family, instance by instance (M entries), then ν family by
@@ -2046,6 +2048,7 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     const copies::Vector{Union{Nothing, Quadratic}}
     const quadratic::Q
     const plan::SumPlan
+    const blockPlan::BlockPlan
     const x::V
     Ŷ::M
     const wall::V
@@ -2060,7 +2063,7 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     definiteness::Symbol    # :unverified, :violated, :verified or :singular
     stage::Symbol           # :multipliers, :assembled or :solved
     const setupWorkspace::Workspace      # the kept setup's arrays
-    setup::Union{Nothing, _DirectSetup}
+    setup::Union{Nothing, _DirectSetup, _ChunkedSetup}
     hessian::Union{Nothing, HessianReport}
     solves::Int                          # solves so far: which fields it holds
     # The Lagrangian's wallChanges when a reset of its quadratic (a
@@ -2123,6 +2126,7 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const μ::Vector{RealT}               # magnitudes of the K active sources
     const solveMethod::SM
     const eigenMethod::EM
+    const blockPath::Symbol              # the path asked of its block plan
     # Counts the changes of the sources' directions (added, removed,
     # recombined), so that its barrier model sees changes made without it.
     wallChanges::Int

@@ -94,12 +94,14 @@ direction, a candidate wall source. A solve never sets `:verified`.
 directions the iteration deflates, such as the slot's fields at an earlier
 point; the direct solve ignores it.
 
-The direct solve keeps its setup with the evaluation slot while it is solved
-(the compression, the factorization of the pointwise part, the partition and
-the bordered system), in storage the slot owns, so that [`hessian!`](@ref),
-[`hessianTimes!`](@ref), the solve for a caller's right-hand sides
-(`solve!(Z, L, evalSlot, G)`) and the direct definite checks build none of
-it again; their results are those of a fresh setup.
+The direct solve follows the Lagrangian's block plan ([`blockPlan`](@ref)`(L)`)
+and keeps its setup with the evaluation slot while it is solved (the
+compression, the factorization of the pointwise part, the partition and the
+bordered system, each chunk's on the block path), in storage the slot owns,
+so that [`hessian!`](@ref), [`hessianTimes!`](@ref), the solve for a
+caller's right-hand sides (`solve!(Z, L, evalSlot, G)`) and the direct
+definite checks build none of it again; their results are those of a fresh
+setup.
 """
 function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
                 method::SolveMethod = L.solveMethod,
@@ -114,11 +116,10 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
     if method isa DirectSolve
         Ŷ, Ŵ = K == 0 ? (nothing, nothing) :
                          (view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
-        plan = blockPlan(q; path = :whole)
         stationary, fields, setup =
             _solveKeepingSetup!(s.x, Ŷ, q, Ŵ, method, ws, s.setupWorkspace;
-                                plan, norms = _keptNorms(L, q),
-                                keptGram = _slotGram(s, plan))
+                                plan = s.blockPlan, norms = _keptNorms(L, q),
+                                keptGram = _slotGram(s))
         s.setup = setup
     elseif K == 0
         stationary = solve!(s.x, q; method, workspace = ws, deflation)
@@ -244,12 +245,12 @@ developer notes §11) bounds λ_min only above: a negative λ labels the slot
 (or there are no rule parts), when a closing count bounds λ_min below and the
 slot is labelled as by `DirectEigen`'s bracket.
 
-On a solved evaluation slot the direct methods start from the setup its
-direct solve kept (the compression, the pairs' eigendecompositions, and
-where they hold at every shift the factorization of the pointwise part),
-when they compress with the same `coreTolerance`; their results are those of
-a fresh start, bit for bit, which takes the whole quadratic as the slot's
-solve does.
+The direct methods follow the Lagrangian's block plan, as the slot's solve
+does. On a solved evaluation slot they start from the setup its direct solve
+kept (the compression, the pairs' eigendecompositions, and where they hold
+at every shift the factorization of the pointwise part, each chunk's on the
+block path), when they compress with the same `coreTolerance`; their results
+are those of a fresh start, bit for bit.
 """
 function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                         workspace::Integer = 1,
@@ -264,16 +265,15 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
     # written into the wall direction, which it may be.
     warmStart === :auto && (warmStart = _automaticStart(
         L, s, method, ws, rng, startPerturbation))
-    # Without a kept setup the direct methods take the path of the slot's
-    # solve, the whole quadratic (`_slotSetup`), so that a fresh start gives
-    # what the kept setup gives, from the Gram matrix the slot keeps.
+    # Without a kept setup the direct methods take the slot's block plan, as
+    # its solve does, so that a fresh start gives what the kept setup gives,
+    # from the Gram matrix the slot keeps.
     systems = _keptSystems(s, method, ws)
-    plan = blockPlan(s.quadratic; path = :whole)
     keptGram = systems === nothing &&
                method isa Union{DirectEigen, InertiaCount} ?
-               _slotGram(s, plan) : nothing
+               _slotGram(s) : nothing
     result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart, rng,
-                                 ws, systems; plan,
+                                 ws, systems; plan = s.blockPlan,
                                  norms = _keptNorms(L, s.quadratic), keptGram)
     s.hasWall = result.w !== nothing
     s.hasLastWall |= s.hasWall
@@ -1288,11 +1288,18 @@ _keptNormBound(L::Lagrangian, q::Quadratic)::Real =
 # normBound of an evaluation slot's quadratic likewise, its factored term
 # from the Gram matrix the slot keeps where it keeps one (`_slotGram`): the
 # same value bit for bit, since without couplings, which `_slotGram`
-# requires, the whole plan's pairs are normBound's.
+# requires, the plan's pairs are normBound's. On the block path, the ‖A‖
+# that the slot's direct methods take (`_chunkScales`, the largest of the
+# chunks' factored terms in place of the whole's, equal up to rounding):
+# its kept setup's, or formed from the chunks.
 function _slotNormBound(L::Lagrangian, s::_EvalSlot)::Real
     q = s.quadratic
+    if _isChunked(s.blockPlan)
+        s.setup isa _ChunkedSetup && return _setupNormA(s.setup)
+        return last(_chunkQuadratics(q, s.blockPlan)).normA
+    end
     _keepsGram(q) || return _keptNormBound(L, q)
-    kept = _slotGram(s, blockPlan(q; path = :whole))
+    kept = _slotGram(s)
     kept === nothing && return _keptNormBound(L, q)
     RealT = real(eltype(q))
     return RealT(_pointwiseNorm(q) + RealT(kept.factored))
@@ -1331,7 +1338,8 @@ function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
     q = s.quadratic
     (method isa DirectSolve && q.rules === nothing &&
      _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
-        return solve!(Z, q, G; method, workspace = ws, deflation)
+        return solve!(Z, q, G; method, workspace = ws, deflation,
+                      plan = s.blockPlan)
     setup = _slotSetup(s, method, ws)
     try
         _splitSolve!(Z, setup, q, G, ws)
@@ -1342,28 +1350,27 @@ function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
     E = _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
                                      promote_type(T, eltype(Z)), size(Z)...),
                       q, Z, G)
-    residuals = _residuals(E, Z, setup.systems.normA, _columnNorms(G))
+    residuals = _residuals(E, Z, _setupNormA(setup), _columnNorms(G))
     finite = all(isfinite, residuals)
     return SolveResult(Z, finite ? :converged : :singular,
                        finite ? Float64(maximum(residuals; init = 0.0)) : Inf,
                        0, size(G, 2), nothing, nothing,
-                       setup.factor === nothing ? 0.0 :
-                                                  setup.factor.backwardError,
-                       nothing)
+                       _setupZeroShiftError(setup), nothing)
 end
 
 # The setup of a direct solve with `method` of the solved evaluation slot's
-# quadratic: the one its solve kept, when the options it factors and
-# partitions with are the same (the status counts aside), and otherwise a new
-# one in the workspace, without the counts of the status.
-function _slotSetup(s::_EvalSlot, method::DirectSolve,
-                    workspace::Workspace)::_DirectSetup
+# quadratic, by the slot's block plan: the one its solve kept, when the
+# options it factors and partitions with are the same (the status counts
+# aside), and otherwise a new one in the workspace, without the counts of
+# the status.
+function _slotSetup(s::_EvalSlot, method::DirectSolve, workspace::Workspace
+                    )::Union{_DirectSetup, _ChunkedSetup}
     kept = s.setup
-    kept !== nothing && _sameSetup(kept.systems.method, method) && return kept
-    plan = blockPlan(s.quadratic; path = :whole)
+    kept !== nothing && _sameSetup(_setupMethod(kept), method) && return kept
     return _directSetup(_withoutStatusCounts(method), s.quadratic, workspace,
-                        plan; keptGram = _slotGram(s, plan))
+                        s.blockPlan; keptGram = _slotGram(s))
 end
+
 
 # The columns from which an evaluation slot keeps its factor groups' Gram
 # matrix across its direct setups (`_slotGram`). Comparing the groups with
@@ -1374,9 +1381,9 @@ end
 # for nothing.
 const _KEPT_GRAM_COLUMNS = 64
 
-# The stacked Gram matrix of the slot's factor groups over `plan.pairs` and
-# its factored term (`_KeptGram`), for a direct setup of the slot's quadratic
-# over `plan` (`_compress`'s `keptGram`): the ones the slot keeps, while the
+# The stacked Gram matrix of the slot's factor groups over its block plan's
+# pairs and its factored term (`_KeptGram`), for a direct setup of the slot's
+# quadratic (`_compress`'s `keptGram`): the ones the slot keeps, while the
 # groups' columns and cores are bit for bit those they were formed from; the
 # factored term formed again from the kept Gram matrix where only cores moved
 # (a family's factor, which its multiplier scales); both formed anew
@@ -1386,11 +1393,12 @@ const _KEPT_GRAM_COLUMNS = 64
 # groups (an assembly, a representative's update, a fold, a write into the
 # Lagrangian's objective) needs to drop them. Nothing where a setup forms no
 # such Gram matrix (rule parts take the coupled systems, pointwise couplings
-# the factor basis) and below `_KEPT_GRAM_COLUMNS` columns.
-function _slotGram(s::_EvalSlot, plan::BlockPlan)::Union{Nothing, _KeptGram}
-    q = s.quadratic
+# the factor basis, and the block path the chunks') and below
+# `_KEPT_GRAM_COLUMNS` columns.
+function _slotGram(s::_EvalSlot)::Union{Nothing, _KeptGram}
+    q, plan = s.quadratic, s.blockPlan
     groups = q.lowRank
-    _keepsGram(q) || return nothing
+    (_keepsGram(q) && !_isChunked(plan)) || return nothing
     kept = s.keptGram
     if kept !== nothing && kept.pairs == plan.pairs &&
        all(isequal(group.U, U) for (group, U) in zip(groups, kept.U))
@@ -1444,36 +1452,50 @@ _sameSetup(a::DirectSolve, b::DirectSolve)::Bool =
     a.ruleTolerance == b.ruleTolerance &&
     a.ruleIterations == b.ruleIterations
 
-# The shifted systems of the solved evaluation slot's kept setup, for a direct
-# definite check in the workspace (`_ShiftedSystems(systems, method,
-# workspace)`); nothing when there is none to start from.
+# What a direct definite check of the solved evaluation slot starts from:
+# its kept setup's (`_setupCheckStart`), or nothing.
 function _keptSystems(s::_EvalSlot, method::EigenMethod,
-                      workspace::Workspace)::Union{Nothing, _ShiftedSystems}
+                      workspace::Workspace)::Any
     (s.stage === :solved && s.setup !== nothing) || return nothing
     method isa Union{DirectEigen, InertiaCount} || return nothing
-    systems = s.setup.systems
-    _sharesCompression(systems, method) || return nothing
-    return _ShiftedSystems(systems, method, workspace)
+    return _setupCheckStart(s.setup, method, workspace)
 end
 
 # The Hessian's m × m block Σₖ 2 Re GₖᴴA⁻¹Gₖ by the energy split, and its
 # report: the largest cancellation factor over the terms, each term's
 # Σ|energies| over |Σ energies| in its diagonal entry, summed over the blocks
 # (with W = D_S̄⁻¹ of one sign, |W| is W and its sums are those of the Gram
-# matrices).
-function _energyHessian(setup::_DirectSetup, q::Quadratic{T},
-                        G::AbstractMatrix, m::Integer, K::Integer,
-                        workspace::Workspace
+# matrices) and on the block path over the chunks (`_energySums`).
+function _energyHessian(setup::Union{_DirectSetup, _ChunkedSetup},
+                        q::Quadratic{T}, G::AbstractMatrix, m::Integer,
+                        K::Integer, workspace::Workspace
                         )::Tuple{Matrix, HessianReport} where {T}
     RealT = real(T)
-    split = try
-        _energySplit!(setup, q, G, workspace, :hessian; overwrite = true)
+    (; Hm, signed, magnitude) = try
+        _energySums(setup, q, G, m, K, workspace)
     catch err
         err isa SingularException || rethrow()
         return fill(RealT(NaN), m, m),
                HessianReport(:energy, :singular, NaN, NaN, NaN, Float64[],
                              NaN, 0)
     end
+    factors = [iszero(total) ? one(RealT) : total / abs(entry)
+               for (total, entry) in zip(magnitude, signed)]
+    status = all(isfinite, Hm) ? :converged : :singular
+    return Hm, HessianReport(:energy, status,
+                             Float64(maximum(factors; init = one(RealT))), NaN,
+                             NaN, Float64[], NaN, 0)
+end
+
+# The sums of the energy Hessian: Hm = Σₖ 2 Re GₖᴴA⁻¹Gₖ, and for each diagonal
+# entry its energies' sum (signed) and the sum of their magnitudes
+# (magnitude), from the energy split of G, which it overwrites. Throws
+# SingularException where the bordered system is singular.
+function _energySums(setup::_DirectSetup, q::Quadratic{T}, G::AbstractMatrix,
+                     m::Integer, K::Integer,
+                     workspace::Workspace)::NamedTuple where {T}
+    RealT = real(T)
+    split = _energySplit!(setup, q, G, workspace, :hessian; overwrite = true)
     (; P, xS, η) = split
     dS, Λ = setup.partition.dS, setup.compressed.Λhost
     absolute = setup.system.negativeRest == 0 ? nothing :
@@ -1491,12 +1513,7 @@ function _energyHessian(setup::_DirectSetup, q::Quadratic{T},
                       vec(sum(abs.(dS) .* abs2.(xS[:, block]); dims = 1)) .+
                       vec(sum(abs2.(η[:, block]) ./ abs.(Λ); dims = 1))
     end
-    factors = [iszero(total) ? one(RealT) : total / abs(entry)
-               for (total, entry) in zip(magnitude, signed)]
-    status = all(isfinite, Hm) ? :converged : :singular
-    return Hm, HessianReport(:energy, status,
-                             Float64(maximum(factors; init = one(RealT))), NaN,
-                             NaN, Float64[], NaN, 0)
+    return (; Hm, signed, magnitude)
 end
 
 # The Hessian's m × m block by conjugate gradients with quadrature bounds
