@@ -74,12 +74,36 @@ function hermitianEigenvalues(::LapackBackend, A::AbstractMatrix)::Vector
     return eigvals(Hermitian(A, :L))            # syevr / heevr, no vectors
 end
 
-function hermitianInertia(::LapackBackend, A::AbstractMatrix)::NTuple{3, Int}
+# sytrf / hetrf (sytrf_rook / hetrf_rook where `rook`) on a copy of A's lower
+# triangle, as `bunchkaufman` calls them: the factors as LAPACK leaves them,
+# with its interchanges (`ipiv`), and B, block diagonal, from them.
+function _factorLBLt(::LapackBackend, A::AbstractMatrix;
+                     rook::Bool = false)::_LBLtFactorization
     n = _checkSquare(A)
-    n == 0 && return (0, 0, 0)
-    # sytrf / hetrf; D is block diagonal.
-    D = bunchkaufman(Hermitian(A, :L); check = false).D
-    return _blockInertia(real.(diag(D)), D.dl)
+    n == 0 && return _LBLtFactorization(LapackBackend(),
+                                        Matrix{eltype(A)}(undef, 0, 0),
+                                        (LinearAlgebra.BlasInt[], rook),
+                                        (0, 0, 0), 0)
+    F = bunchkaufman(Hermitian(A, :L), rook; check = false)
+    D = F.D
+    inertia, info = _blockInertia(real.(diag(D)), D.dl)
+    return _LBLtFactorization(LapackBackend(), F.LD, (F.ipiv, rook), inertia,
+                              info)
+end
+
+# sytrs / hetrs (or their rook forms) with the factors and interchanges.
+function _substituteLBLt!(::LapackBackend, F::_LBLtFactorization{T},
+                          X::AbstractVecOrMat)::AbstractVecOrMat where {T}
+    isempty(X) && return X
+    ipiv, rook = F.pivots
+    if T <: Real
+        rook ? LAPACK.sytrs_rook!('L', F.factors, ipiv, X) :
+               LAPACK.sytrs!('L', F.factors, ipiv, X)
+    else
+        rook ? LAPACK.hetrs_rook!('L', F.factors, ipiv, X) :
+               LAPACK.hetrs!('L', F.factors, ipiv, X)
+    end
+    return X
 end
 
 # Approximate minimum degree (SuiteSparse's AMD, of which faer's is a port:

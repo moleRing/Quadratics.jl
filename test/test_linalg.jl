@@ -264,6 +264,99 @@ end
     @test hermitianInertia(B.to(zeros(T, 0, 0))) == (0, 0, 0)
 end
 
+@testset "LBLᴴ kept for the inertia and the solves: \
+          $(nameof(typeof(backend))), $T" for (backend, T) in
+         hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat,
+                    Complex{BigFloat}))
+    # One factorization gives a small system's count and its solves (the
+    # bordered systems', developer notes §6): the inertia is
+    # hermitianInertia's, and the solves are backward stable.
+    rng = Xoshiro(28)
+    tol = tolerance(T)
+    for n in (1, 2, 7, 30), zeroDiagonal in (false, true)
+        M = rnd(rng, T, n, n)
+        H = (M + M') / 2
+        zeroDiagonal && foreach(i -> H[i, i] = 0, 1:n)  # 2 × 2 pivots
+        n == 1 && zeroDiagonal && continue              # singular
+        F = Quadratics._factorLBLt(backend, H)
+        @test F.inertia == hermitianInertia(backend, H) && F.info == 0
+        @test sum(F.inertia) == n
+        B = rnd(rng, T, n, 3)
+        X = Quadratics._solveLBLt(F, B)
+        @test X isa Matrix{T} && size(X) == size(B)
+        @test norm(H * X - B) <= tol * (norm(H) * norm(X) + norm(B))
+        # A vector, solved again with the same factors, as the matrix's
+        # first column.
+        x = Quadratics._solveLBLt(F, B[:, 1])
+        @test x isa Vector{T} && x == Quadratics._solveLBLt(F, B[:, 1:1])[:, 1]
+        @test size(Quadratics._solveLBLt(F, zeros(T, n, 0))) == (n, 0)
+        # Only the lower triangle is read.
+        garbage = copy(H)
+        n > 1 && (garbage[1, end] = T(NaN))
+        @test Quadratics._solveLBLt(Quadratics._factorLBLt(backend, garbage),
+                                    B) == X
+        # A complex right-hand side of a real matrix: its real and imaginary
+        # parts by the real factors.
+        if T <: Real
+            C = complex.(B, rnd(rng, T, n, 3))
+            Y = Quadratics._solveLBLt(F, C)
+            @test Y isa Matrix{complex(T)}
+            @test Y ≈ complex.(X, Quadratics._solveLBLt(F, imag.(C))) rtol = tol
+            @test Quadratics._solveLBLt(F, C[:, 1]) ≈ Y[:, 1] rtol = tol
+        end
+        # One of a wider type does not convert: factor in that type.
+        real(T) === BigFloat ||
+            @test_throws ArgumentError Quadratics._solveLBLt(F, big.(B))
+        @test_throws DimensionMismatch Quadratics._solveLBLt(
+            F, rnd(rng, T, n + 1))
+    end
+    # Exactly singular: the solves throw, whatever the right-hand side, and
+    # `info` is the first row of a block of B with a zero eigenvalue.
+    for (A, info) in ((T[1 0; 0 0], 2), (zeros(T, 3, 3), 1),
+                      (T[0 1 0; 1 0 0; 0 0 0], 3))
+        F = Quadratics._factorLBLt(backend, A)
+        @test F.info == info && F.inertia[3] >= 1
+        m = size(A, 1)
+        @test_throws SingularException Quadratics._solveLBLt(F, ones(T, m))
+        @test_throws SingularException Quadratics._solveLBLt(F,
+                                                             zeros(T, m, 0))
+    end
+    # So is a solution that overflows (BigFloat's range holds this one).
+    tiny = Quadratics._factorLBLt(backend, T[1e-300 0; 0 1])
+    real(T) === BigFloat ||
+        @test_throws SingularException Quadratics._solveLBLt(tiny, T[1e300, 1])
+    @test Quadratics._factorLBLt(backend, zeros(T, 0, 0)).inertia == (0, 0, 0)
+    # Rook pivoting, where the backend has it: the same inertia and solves to
+    # rounding; the reference pivots by partial pivoting only.
+    M = rnd(rng, T, 20, 20)
+    H = (M + M') / 2
+    if backend isa JuliaBackend
+        @test_throws ArgumentError Quadratics._factorLBLt(backend, H;
+                                                          rook = true)
+    else
+        F = Quadratics._factorLBLt(backend, H; rook = true)
+        @test F.inertia == hermitianInertia(backend, H)
+        B = rnd(rng, T, 20, 2)
+        X = Quadratics._solveLBLt(F, B)
+        @test norm(H * X - B) <= tol * (norm(H) * norm(X) + norm(B))
+    end
+end
+
+@testset "LBLᴴ on every backend: $(B.name), $T" for B in BACKENDS,
+                                                   T in B.eltypes
+    # A device's matrix is factored on the host, and a right-hand side on
+    # the device is solved there and comes back.
+    rng = Xoshiro(30)
+    M = rnd(rng, T, 6, 6)
+    H = (M + M') / 2
+    F = Quadratics._factorLBLt(B.to(H))
+    @test F.inertia == hermitianInertia(H)
+    b = rnd(rng, T, 6, 2)
+    X = Quadratics._solveLBLt(F, B.to(b))
+    @test B.name == "CPU" || X isa B.array
+    @test norm(H * Array(X) - b) <= tolerance(T) * norm(H) * norm(Array(X))
+end
+
 @testset "faer, LAPACK and Julia agree" begin
     rng = Xoshiro(23)
     for T in MACHINE_TYPES, backend in (FaerBackend(), LapackBackend())
@@ -277,6 +370,11 @@ end
         @test choleskySolve(backend, H, B) ≈
               choleskySolve(JuliaBackend(), H, B) rtol = tol
         @test solveLU(backend, H, B) ≈ solveLU(JuliaBackend(), H, B) rtol = tol
+        M = rnd(rng, T, 8, 8)
+        S = (M + M') / 2
+        @test Quadratics._solveLBLt(Quadratics._factorLBLt(backend, S), B) ≈
+              Quadratics._solveLBLt(Quadratics._factorLBLt(JuliaBackend(), S),
+                                    B) rtol = tol * cond(Matrix{ComplexF64}(S))
     end
 end
 
