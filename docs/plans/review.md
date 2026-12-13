@@ -17,12 +17,6 @@ moves (§9).
 
 Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 
-- **`adapt` rebuilds the structures**: moving a quadratic builds its
-  pointwise and rule structures again from the patterns, through the
-  constructor (208 ms against `copy`'s 1.5 ms on L1random with 10⁵
-  coordinates). `Adapt.adapt_structure` methods for `PointwiseStructure` and
-  the rule structure, moving their index arrays, and an internal constructor
-  that takes them; a pure refactor.
 - **`weightedSum` copies its parts two or three times**: 313 MiB allocated
   for a result of 107 MiB, 160 to 190 ms against 26 ms for `weightedSum!`
   with a plan. Build the destination's arrays once and sum into them.

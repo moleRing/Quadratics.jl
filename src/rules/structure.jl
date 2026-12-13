@@ -215,6 +215,24 @@ function _packagePointwise(layout::BlockLayout, couplings, groups,
                                couplings[first(structure.packageCouplings)].ξ)
 end
 
+# The structure on the device of the array type `to`, for a quadratic moved
+# there (its `adapt`, src/quadratic.jl): the index sets and per-rule maps
+# move, ranges staying ranges, and what lives on the host is shared. The same
+# structure as one built there from the patterns.
+function Adapt.adapt_structure(to, structure::_RuleStructure
+                               )::_RuleStructure
+    TI = typeof(adapt(to, Int[]))
+    TM = typeof(adapt(to, zeros(Int, 0, 0)))
+    indices = Tuple{_Indices{TI}, _Indices{TI}}[
+        (adapt(to, packageSide), adapt(to, pixels))
+        for (packageSide, pixels) in structure.indices]
+    return _RuleStructure{TI, TM}(
+        structure.ruleOf, structure.packageCouplings, structure.ruleCouplings,
+        indices, TI[adapt(to, pixels) for pixels in structure.pixelOf],
+        TM[adapt(to, touching) for touching in structure.touching],
+        structure.portPairs, structure.problem)
+end
+
 # The block of a coordinate of the flat x.
 _blockOf(layout::BlockLayout, i::Integer)::Int =
     searchsortedlast(layout.offsets, i - 1)

@@ -140,6 +140,35 @@ function _pointwiseStructure(layout::BlockLayout, couplings, groups,
                                   pairs, sparse, closures)
 end
 
+# The structure on the device of the array type `to`, for a quadratic moved
+# there (its `adapt`, src/quadratic.jl): the index sets move, ranges staying
+# ranges, and what lives on the host is shared, as it holds no numbers. The
+# same structure as one built there from the coupling patterns.
+function Adapt.adapt_structure(to, structure::PointwiseStructure
+                               )::PointwiseStructure
+    TI = typeof(adapt(to, Int[]))
+    (; pairs, sparse) = structure
+    pairs = _Pairs{TI}(adapt(to, pairs.first), adapt(to, pairs.second),
+                       Tuple{TI, TI}[(adapt(to, entries), adapt(to, joined))
+                                     for (entries, joined) in pairs.entries])
+    sparse = sparse === nothing ? nothing :
+             _SparseStructure{TI}(sparse.coordinates,
+                                  adapt(to, sparse.deviceCoordinates),
+                                  sparse.component, sparse.components,
+                                  sparse.fronts, sparse.chunks,
+                                  sparse.chunkSizes, sparse.entries)
+    closures = _GroupClosure{TI}[
+        _GroupClosure{TI}(closure.support, closure.copies,
+                          adapt(to, closure.pairColumns),
+                          adapt(to, closure.pairFirstRows),
+                          adapt(to, closure.pairSecondRows),
+                          closure.sparseVariables,
+                          adapt(to, closure.sparseRows), closure.trivial)
+        for closure in structure.closures]
+    return PointwiseStructure{TI}(structure.largest, structure.coupled,
+                                  pairs, sparse, closures)
+end
+
 # -----------------------------------------------------------------------------
 # The factorization of P − σ
 # -----------------------------------------------------------------------------

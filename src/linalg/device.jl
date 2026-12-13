@@ -144,8 +144,7 @@ _adaptorOf(like::AbstractArray)::Type =
 
 # A quadratic or a constraint family on the device of `like`, as `_movedTo`
 # moves an array: itself when it is there already or holds no arrays, and
-# otherwise moved by adapt, which rebuilds it there, its pointwise structure
-# included.
+# otherwise moved by adapt, its structures' index sets with it.
 function _movedTo(like, x::Union{Quadratic, ConstraintFamily}
                   )::Union{Quadratic, ConstraintFamily}
     array = _deviceArray(x isa Quadratic ? x : x.representative)

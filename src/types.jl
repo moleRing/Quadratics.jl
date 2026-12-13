@@ -643,16 +643,18 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     end
     # Internal: a quadratic with the layout, labels and the structures of
     # `like` and new values for its parts, which have its structure (`copy`).
-    # The structures hold no numbers, so they are shared rather than rebuilt.
+    # The structures hold no numbers, so they are shared rather than rebuilt;
+    # `adapt` passes them moved to the values' device.
     function Quadratic{T}(like::Quadratic, c::Real, b, D, lowRank, couplings,
-                          offsets, rules)::Quadratic{T} where {T<:Number}
+                          offsets, rules; pointwise = like.pointwise,
+                          ruleStructure = like.ruleStructure
+                          )::Quadratic{T} where {T<:Number}
         RealT = real(T)
         return new{T, RealT, typeof(b), typeof(D), typeof(lowRank),
-                   typeof(couplings), typeof(like.pointwise),
-                   typeof(offsets), typeof(rules),
-                   typeof(like.ruleStructure)}(
+                   typeof(couplings), typeof(pointwise), typeof(offsets),
+                   typeof(rules), typeof(ruleStructure)}(
             like.n, RealT(c), b, D, lowRank, like.layout, couplings,
-            like.labels, like.pointwise, offsets, rules, like.ruleStructure,
+            like.labels, pointwise, offsets, rules, ruleStructure,
             like.undefinedRule)
     end
 end

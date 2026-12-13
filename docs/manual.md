@@ -303,7 +303,7 @@ Quad.evaluate(qd, JLArray(x))                 # -18.0, computed by GPU kernels
 
 - **!** All arrays of a quadratic live on one device: an argument on another device is copied to the quadratic's on every call, and the parts of something new meet on the GPU, each with a warning the first time it happens in a session (developer notes §9). Keep a dual loop's arrays on the quadratic's device.
 - **!** Most work stays on the device, but the small factorizations (cores, bordered systems, Rayleigh–Ritz) and the sparse factorization of coupled components larger than pairs run on the host (developer notes §5, §8).
-- **!** `adapt` builds the quadratic again on the new device, its pointwise and rule structures included, where `copy` shares them: with many coupled components it costs far more than a copy (208 ms against 1.5 ms for $10^{5}$ coordinates of random maps). Move a quadratic once, not at every call.
+- **!** `adapt` copies every array of the quadratic to the new device, the index sets of its pointwise and rule structures included (it moves them; it does not build them again), and the result owns its arrays: `adapt(Array, q)` of a quadratic on the host is a copy. A move crosses the bus with all of it, so move a quadratic once, not at every call.
 
 ## 3. Solves and definiteness checks
 

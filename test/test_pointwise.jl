@@ -350,3 +350,115 @@ end
         end
     end
 end
+
+# Whether a and b are the same: of one type and equal field by field, arrays
+# entry for entry on the host (isequal, so that signed zeros count).
+function sameStructure(a, b)::Bool
+    typeof(a) == typeof(b) || return false
+    a isa AbstractArray{<:Number} &&
+        return size(a) == size(b) && isequal(Array(a), Array(b))
+    a isa AbstractArray &&
+        return size(a) == size(b) &&
+               all(sameStructure(x, y) for (x, y) in zip(a, b))
+    (a isa Number || !isstructtype(typeof(a)) || nfields(a) == 0) &&
+        return isequal(a, b)
+    return all(i -> sameStructure(getfield(a, i), getfield(b, i)),
+               1:nfields(a))
+end
+
+# The arrays of a quadratic's values (its parameters' too).
+function valueArrays(q)::Vector{AbstractArray}
+    arrays = AbstractArray[]
+    q.b === nothing || push!(arrays, q.b)
+    q.D === nothing || push!(arrays, q.D.diag)
+    foreach(part -> push!(arrays, part.d, part.o), something(q.offsets, ()))
+    foreach(g -> push!(arrays, g.U, g.β, g.C), something(q.lowRank, ()))
+    foreach(x -> push!(arrays, x.ξ), something(q.couplings, ()))
+    foreach(term -> push!(arrays, term.ϑ.d), something(q.rules, ()))
+    return arrays
+end
+
+# An adaptor that also converts precision, as CUDA's `cu` does: double
+# precision to single, where the arrays are.
+struct SinglePrecision end
+Adapt.adapt_storage(::SinglePrecision, X::AbstractArray{Float64}) =
+    Float32.(X)
+Adapt.adapt_storage(::SinglePrecision, X::AbstractArray{ComplexF64}) =
+    ComplexF32.(X)
+
+@testset "pointwise: adapt moves the structures as they would be built \
+           there, and owns its arrays: $(B.name), $T" for B in BACKENDS,
+                                                          T in B.eltypes
+    # Until 2026-12-12 adapt gave the moved parts to the constructor, which
+    # built the structures again (developer notes §9, "The review's loose
+    # ends in the core"); `built` is that quadratic.
+    built(to, q, S) = Quadratic{S}(
+        q.n; c = q.c, b = adapt(to, q.b),
+        D = q.offsets === nothing ? adapt(to, q.D) :
+            [adapt(to, part) for part in q.offsets],
+        lowRank = q.lowRank === nothing ? nothing :
+                  [adapt(to, group) for group in q.lowRank],
+        blockSizes = q.layout.sizes,
+        couplings = q.couplings === nothing ? nothing :
+                    [adapt(to, x) for x in q.couplings],
+        labels = q.labels,
+        rules = q.rules === nothing ? nothing :
+                [adapt(to, term) for term in q.rules],
+        completeSquares = false)
+    rng = Xoshiro(36)
+    RealT = real(T)
+    m = 6
+    # Pairs (ranges) and larger components (device index sets), factor
+    # groups on some blocks and on all, and the diagonal in two parts with
+    # offsets.
+    M = rnd(rng, T, 2, 2)
+    coupled = Quadratic{T}(
+        3m; c = randn(rng), b = rnd(rng, T, 3m),
+        D = [OffsetDiagonal(RealT.(1 .+ rand(rng, 3m)), rnd(rng, T, 3m)),
+             OffsetDiagonal(RealT.(rand(rng, 3m)), rnd(rng, T, 3m);
+                            support = [2])],
+        lowRank = [LowRank(rnd(rng, T, 2m, 2), rnd(rng, T, 2), M + M';
+                           support = [1, 3]),
+                   LowRank(rnd(rng, T, 3m, 1), rnd(rng, T, 1),
+                           ones(T, 1, 1))],
+        blockSizes = [m, m, m],
+        couplings = [PointwiseCoupling(1, 2, rnd(rng, T, m)),
+                     PointwiseCoupling(2, 3, [1, 4, 5], [2, 3, 6],
+                                       rnd(rng, T, 3)),
+                     PointwiseCoupling(1, 3, [2, 6], [1, 5],
+                                       rnd(rng, T, 2))])
+    # A rule on block 1, coupled to the package at scattered pixels.
+    H = rnd(rng, T, m, m)
+    ruled = Quadratic{T}(
+        m + 8; D = RealT.(randn(rng, m + 8)), blockSizes = [m, 4, 4],
+        lowRank = LowRank(rnd(rng, T, m + 8, 1), rnd(rng, T, 1),
+                          ones(T, 1, 1)),
+        couplings = [PointwiseCoupling(2, 3, rnd(rng, T, 4)),
+                     PointwiseCoupling(1, 2, [1, 3, 5, 6], [1, 2, 3, 4],
+                                       rnd(rng, T, 4))],
+        rules = Quadratics.RuleTerm(
+            1, Quadratics.DenseRule((H + H') / 2),
+            Quadratics.DiagonalParameter(RealT(1.5), RealT.(randn(rng, m)))))
+    # Index sets of both kinds: ranges, and vectors on the device.
+    @test coupled.pointwise.sparse !== nothing &&
+          !isempty(coupled.pointwise.pairs.first)
+    @test ruled.ruleStructure.indices[1][1] isa UnitRange &&
+          !(ruled.ruleStructure.indices[1][2] isa UnitRange)
+    for q in (coupled, ruled,
+              (pointwiseCase(rng, T, kind)
+               for kind in (:pairs, :chains, :star, :random))...)
+        moves = B.name == "CPU" ?
+                [(Array, q), (SinglePrecision(), q)] :
+                [(B.array, q), (Array, B.to(q))]
+        for (to, source) in moves
+            moved = adapt(to, source)
+            S = (to isa SinglePrecision && T in (Float64, ComplexF64)) ?
+                (T <: Complex ? ComplexF32 : Float32) : T
+            @test eltype(moved) == S
+            @test sameStructure(moved, built(to, source, S))
+            # Its own arrays: on the host too, where adapt moves nothing.
+            @test !any(Base.mightalias(x, y) for x in valueArrays(moved),
+                       y in valueArrays(source))
+        end
+    end
+end

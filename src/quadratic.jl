@@ -376,25 +376,67 @@ function Base.copy(q::Quadratic{T})::Quadratic{T} where {T}
 end
 
 # Moving to another device keeps the element type of the adapted arrays, so
-# adaptors that also convert precision (such as CUDA's `cu`) are respected.
-# The layout and the labels stay on the host.
+# adaptors that also convert precision (such as CUDA's `cu`) are respected:
+# the quadratic's type is promoted from theirs, and the parts meet on one
+# device, as the constructor's would. Each array is adapted once, and copied
+# again only where it is not yet the quadratic's own: of another element
+# type or device, or the array adapt was given (a quadratic owns its arrays,
+# so `adapt(Array, q)` on the host is a copy). The layout, labels and
+# coupling patterns are shared, as `copy` shares them, and the pointwise and
+# rule structures move their index sets to the values' device instead of
+# being built again (developer notes §9, "Devices").
 function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
     b = adapt(to, q.b)
     D = q.offsets === nothing ? adapt(to, q.D) :
         [adapt(to, part) for part in q.offsets]
-    lowRank = q.lowRank === nothing ? nothing :
-              [adapt(to, group) for group in q.lowRank]
-    couplings = q.couplings === nothing ? nothing :
-                [adapt(to, x) for x in q.couplings]
+    groups = q.lowRank === nothing ? nothing :
+             [(adapt(to, group.U), adapt(to, group.β), adapt(to, group.C))
+              for group in q.lowRank]
+    ξs = q.couplings === nothing ? nothing :
+         [adapt(to, x.ξ) for x in q.couplings]
     rules = q.rules === nothing ? nothing :
             [adapt(to, term) for term in q.rules]
-    T = promote_type(_eltype(b), _eltype(D), _eltype(lowRank),
-                     _eltype(couplings), _eltype(rules))
+    T = promote_type(_eltype(b), _eltype(D),
+                     mapreduce(group -> float(promote_type(eltype.(group)...)),
+                               promote_type, something(groups, ());
+                               init = Bool),
+                     mapreduce(eltype, promote_type, something(ξs, ());
+                               init = Bool),
+                     _eltype(rules))
     T = T === Bool ? eltype(q) : float(T)                 # nothing adapted
     T = eltype(q) <: Complex ? complex(T) : T
-    return Quadratic{T}(q.n; c = q.c, b, D, lowRank,
-                        blockSizes = q.layout.sizes, couplings,
-                        labels = q.labels, rules, completeSquares = false)
+    RealT = real(T)
+    like = _meetingArray("Quadratic", b, D, groups, ξs, rules)
+    own(S, X, given)::AbstractArray =
+        (eltype(X) === S && _sameDevice(like, X) &&
+         !Base.mightalias(X, given)) ? X : _copyAs(S, X, like)
+    b = b === nothing ? nothing : own(T, b, q.b)
+    offsets = nothing
+    if q.offsets !== nothing      # checked, copied and merged as constructed
+        D, offsets = _diagonalParts(T, q.layout, D, like)
+    elseif D !== nothing
+        D = Diagonal(own(RealT, D.diag, q.D.diag))
+    end
+    lowRank = groups === nothing ? nothing :
+              [LowRank{T}(_GivenParts(), own(T, U, group.U),
+                          own(T, β, group.β), own(T, C, group.C),
+                          group.support)
+               for ((U, β, C), group) in zip(groups, q.lowRank)]
+    couplings = ξs === nothing ? nothing :
+                [(ξ = own(T, ξ, x.ξ); indices = _adaptorOf(ξ);
+                  _coupling(x.k, x.l, x.rows, x.cols, ξ,
+                            adapt(indices, x.globalRows),
+                            adapt(indices, x.globalCols), x.ports))
+                 for (ξ, x) in zip(ξs, q.couplings)]
+    rules = rules === nothing ? nothing :
+            [RuleTerm(term.block, term.rule, _parameterAs(T, term.ϑ, like))
+             for term in rules]
+    pointwise = q.pointwise === nothing ? nothing :
+                adapt(_adaptorOf(first(couplings).ξ), q.pointwise)
+    ruleStructure = (q.ruleStructure === nothing || like === nothing) ?
+                    q.ruleStructure : adapt(_adaptorOf(like), q.ruleStructure)
+    return Quadratic{T}(q, q.c, b, D, lowRank, couplings, offsets, rules;
+                        pointwise, ruleStructure)
 end
 
 function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
