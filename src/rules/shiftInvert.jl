@@ -25,6 +25,9 @@
                         gapFraction, resolution, reshift, minimumMargin,
                         smallDiagonal, coreTolerance, pointwise, startMethod)
 
+Experimental: kept until its use case, the factored regime on a real
+problem, decides (developer notes §11, "The group's call").
+
 The minimum eigenvalue of A and its eigenvector by shift-and-invert
 Davidson (developer notes §11, "Shift-and-invert Davidson"): Davidson on
 full vectors, with Rayleigh–Ritz on A, whose new direction at each step

@@ -1084,6 +1084,10 @@ end
     @test Quadratics._definitenessLabel(negative, ShiftInvertDavidson()) ===
           :violated
     @test occursin("details", sprint(show, counted))
+    # Kept, and tagged experimental until its use case, the factored regime
+    # on a real problem, decides (developer notes §11, "The group's call").
+    @test occursin("Experimental: kept until its use case",
+                   string(@doc ShiftInvertDavidson))
 end
 
 @testset "a complex operator rule known by products: $(B.name), $T" for
