@@ -65,7 +65,7 @@ end
             report = filteredCertificate(q; lower = 1.0, upper = 1.1 * normA)
             @test report.quotient < 0
             w = Array(report.vector)
-            @test real(dot(w, A * w)) ≈ report.quotient rtol = 1e-8
+            @test within(real(dot(w, A * w)), report.quotient) rtol = 1e-8
         end
     end
 end

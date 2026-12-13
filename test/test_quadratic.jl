@@ -95,7 +95,7 @@ end
     expected = sum(α[k] * real(conj(affine(pairs[k][1])) * affine(pairs[k][2]))
                    for k in eachindex(pairs))
     q = Quadratic{T}(n; lowRank)
-    @test evaluate(q, B.to(xc)) ≈ -expected rtol = tolerance(T)
+    @test within(evaluate(q, B.to(xc)), -expected) rtol = tolerance(T)
 
     # The element type can be given, and the weights may live on the device.
     @test LowRank{T}(pairs; weights = α) isa LowRank{T}
@@ -608,12 +608,12 @@ end
         scale = abs(target) +
                 2 * norm(bIn) * norm(Array(x)) +
                 sum(g -> opnorm(Array(g.C)), groups) * norm(Array(x))^2 * 1e2
-        @test isapprox(evaluate(rewritten, x), evaluate(given, x);
-                       atol = tolerance(T) * scale)
-        @test isapprox(pair(rewritten, x, Y), pair(given, x, Y);
-                       atol = tolerance(T) * scale)
-        @test isapprox(constantTerm(rewritten), constantTerm(given);
-                       atol = tolerance(T) * abs(target))
+        @test within(evaluate(rewritten, x), evaluate(given, x);
+                     atol = tolerance(T) * scale)
+        @test within(pair(rewritten, x, Y), pair(given, x, Y);
+                     atol = tolerance(T) * scale)
+        @test within(constantTerm(rewritten), constantTerm(given);
+                     atol = tolerance(T) * abs(target))
         @test isapprox(Array(linearTerm(rewritten)), Array(linearTerm(given));
                        atol = tolerance(T) * norm(bIn))
     end
@@ -711,7 +711,7 @@ end
     F̂ = B.to(Lifted(rnd(rng, T, 3), rnd(rng, T, n, 3)))
     magnitude = 1e2 * (1 + norm(b) + norm(d1 .* o1) + norm(d2 .* o2))^2
     host(v) = v isa Number ? v : Array(v)
-    agree(a, e) = isapprox(host(a), host(e); atol = tolerance(T) * magnitude)
+    agree(a, e) = within(host(a), host(e); atol = tolerance(T) * magnitude)
     @test agree(evaluate(q, x), evaluate(expanded, x)) &&
           agree(pair(q, x, Y), pair(expanded, x, Y))
     @test agree(hPair(q, F̂), hPair(expanded, F̂))

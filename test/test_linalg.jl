@@ -112,9 +112,10 @@ end
                     1, 3) == fill(T(3), 2, 2)
     @test_throws DimensionMismatch multiply(backend, A, B)
 
-    @test innerProduct(backend, x, x) ≈ dot(x, x) rtol = tol
-    @test innerProduct(backend, A, A) ≈ dot(A, A) rtol = tol
-    @test innerProduct(backend, V, V) ≈ dot(Matrix(V), Matrix(V)) rtol = tol
+    @test within(innerProduct(backend, x, x), dot(x, x)) rtol = tol
+    @test within(innerProduct(backend, A, A), dot(A, A)) rtol = tol
+    @test within(innerProduct(backend, V, V),
+                 dot(Matrix(V), Matrix(V))) rtol = tol
     @test_throws DimensionMismatch innerProduct(backend, A, B)
 end
 
@@ -192,7 +193,8 @@ end
     valuesᴴ, Vᴴ = hermitianEigen(backend, H')        # H' == H
     @test norm(H * Vᴴ - Vᴴ * Diagonal(valuesᴴ)) <= tol * norm(H)
     # The minimum eigenpair, as at the PSD wall.
-    @test real(dot(V[:, 1], H * V[:, 1])) ≈ values[1] atol = tol * norm(H)
+    @test within(real(dot(V[:, 1], H * V[:, 1])),
+                 values[1]) atol = tol * norm(H)
     # Only the lower triangle is read.
     garbage = copy(H)
     garbage[1, end] = T(NaN)

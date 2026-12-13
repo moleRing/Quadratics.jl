@@ -369,18 +369,20 @@ end
     expected = sum(α[k] * real(conj(form(pairs[k][1])) * form(pairs[k][2]))
                    for k in eachindex(pairs))
     q = Quadratic{T}(n; lowRank, blockSizes = sizes)
-    @test evaluate(q, B.to(xc)) ≈ -expected rtol = tolerance(T)
+    @test within(evaluate(q, B.to(xc)), -expected) rtol = tolerance(T)
     expectedTwo = real(conj(form(pairs[1][1])) * form(pairs[1][2]))
-    @test evaluate(Quadratic{T}(n; lowRank = onlyTwo, blockSizes = sizes),
-                   B.to(xc)) ≈ -expectedTwo rtol = tolerance(T)
+    @test within(evaluate(Quadratic{T}(n; lowRank = onlyTwo,
+                                       blockSizes = sizes), B.to(xc)),
+                 -expectedTwo) rtol = tolerance(T)
 
     # Full vectors mixed with block sides need the layout; the support is every
     # block.
     mixed = LowRank([(full, 2 => v2)]; blockSizes = sizes)
     @test mixed.support == [1, 2, 3]
     qm = Quadratic{T}(n; lowRank = mixed, blockSizes = sizes)
-    @test evaluate(qm, B.to(xc)) ≈
-          -real(conj(dot(Array(full), xc)) * form(2 => v2)) rtol = tolerance(T)
+    @test within(evaluate(qm, B.to(xc)),
+                 -real(conj(dot(Array(full), xc)) * form(2 => v2))) rtol =
+        tolerance(T)
     @test_throws ArgumentError LowRank([(full, 2 => v2)])
     # two sizes for block 1
     @test_throws DimensionMismatch LowRank([(1 => u1, 1 => u3)])

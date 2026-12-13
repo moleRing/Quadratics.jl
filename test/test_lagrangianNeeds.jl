@@ -282,7 +282,8 @@ end
     Qm, Qp = homogeneousMatrix(merged), homogeneousMatrix(plain)
     @test norm(Array(Qm) - Array(Qp)) <= 10 * eps(real(T)) * norm(Array(Qp))
     xv, Yv = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
-    @test pair(merged, xv, Yv) ≈ pair(plain, xv, Yv) rtol = 1e3 * eps(real(T))
+    @test within(pair(merged, xv, Yv),
+                 pair(plain, xv, Yv)) rtol = 1e3 * eps(real(T))
     # In place, at other weights, through the plan.
     weightedSum!(merged, 2 .* α, plan)
     @test isequal(hostParts(merged), hostParts(weightedSum(2 .* α, plan)))
@@ -450,8 +451,12 @@ end
     a, c, ξ = 1 + RealT(2)^-40, 1 - RealT(2)^-40, one(T)
     @test Quadratics._determinant2(a, c, ξ) == -RealT(2)^-80
     μ₁, μ₂ = Quadratics._accurateEigen2(a, c, ξ)
-    @test μ₁ ≈ 2 rtol = 4 * eps(RealT)
-    @test μ₂ ≈ -RealT(2)^-81 rtol = 4 * eps(RealT)
+    # Each to a few ε of itself (the larger from the rotation, the other as
+    # det/μ₁), against 1 ± √(1 + 2⁻⁸⁰): 2 and −2⁻⁸¹ to 2⁻⁸², which is below
+    # Float64's ε but not Double64's.
+    exact₁ = 1 + sqrt(1 + big(2)^-80)
+    @test within(μ₁, exact₁) rtol = 4 * eps(RealT)
+    @test within(μ₂, -big(2)^-80 / exact₁) rtol = 4 * eps(RealT)
     # A star: the fixed side joined to three written sides, rank two. The
     # factorization keeps two values, and the matrix they represent has the
     # star's small eigenvalue to a few ε of itself and its null space to

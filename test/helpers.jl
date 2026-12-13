@@ -105,6 +105,21 @@ tolerance(T) = 1e3 * eps(real(T))
 # them on the scale of the terms: |Tr(Q̂X̂)| ≤ ‖Q̂‖_F ‖X̂‖_F.
 agree(a, b, scale, T) = abs(a - b) <= tolerance(T) * scale
 
+# Whether two scalars agree to a tolerance as `isapprox` defines it for
+# numbers: equal, or finite with |x − y| ≤ max(atol, rtol·max(|x|, |y|)).
+# DoubleFloats' method for two Double64s, which its methods for a Double64
+# and another real call, passes whenever the high parts are equal, whatever
+# rtol asks, and never asks less than 1e-32: a scalar held to a few of
+# Double64's ε by `≈` was held to Float64's. A scalar that is or may be a
+# Double64 is compared with this (developer notes §9).
+within(x::Number, y::Number; rtol::Real = 0, atol::Real = 0)::Bool =
+    x == y || (isfinite(x) && isfinite(y) &&
+               abs(x - y) <= max(atol, rtol * max(abs(x), abs(y))))
+# Arrays compare norms, as `isapprox` does whatever the element type, so
+# that a check of a scalar or an array reads the same.
+within(x::AbstractArray, y::AbstractArray; rtol::Real = 0,
+       atol::Real = 0)::Bool = isapprox(x, y; rtol, atol)
+
 # Dense CPU copy of a lifted array, homogeneous row first.
 dense(F̂::Lifted) = vcat(transpose(Array(F̂.top)), Array(F̂.body))
 

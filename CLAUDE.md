@@ -149,10 +149,10 @@ before changing any solver, and keep both documents in step with the code.
   operation once in Double64 and BigFloat, and the batteries whose claims
   are about precision keep Double64 on the CPU (`precisionTypes`).
 - The extended tier, `QUADRATICS_EXTENDED=true`, runs every battery in every
-  element type on the CPU, and in Float64 and ComplexF64 on JLArrays, with the full precision grids and the
-  conformance kit's checks of itself. CI runs it nightly; before merging a
-  change to how the code dispatches on element types or devices, run the
-  files it touches in this tier.
+  element type on the CPU, and in Float64 and ComplexF64 on JLArrays, with
+  the full precision grids and the conformance kit's checks of itself. CI
+  runs it nightly; before merging a change to how the code dispatches on
+  element types or devices, run the files it touches in this tier.
 - `QUADRATICS_CUDA=true` adds CuArray to the backends, on a machine with an
   NVIDIA GPU. CUDA.jl is not a test dependency, so those runs go through an
   environment that has it (the README says how), not `Pkg.test()`. Each
@@ -176,6 +176,11 @@ before changing any solver, and keep both documents in step with the code.
   the magnitudes of each entry's terms; `exactSystem`, `denseRuleA` and
   `denseLinear` are views of it. No battery's reference goes through
   `homogeneousMatrix`, `linearTerm` or another operation under test.
+- A scalar that is or may be a Double64 (a battery's `T`) is compared with
+  `within(x, y; rtol, atol)` (`test/helpers.jl`), never with `≈`:
+  DoubleFloats' `isapprox` passes two Double64s whose high words agree,
+  whatever `rtol` asks (developer notes §9). Arrays compare norms and may
+  use `≈`.
 - `test/test_stress.jl` runs randomized campaigns (random quadratics with the
   hard features at once, subset-sum Lagrangians tuned to the wall, quadratics
   with rule parts) against the dense homogeneous matrix built from the stored

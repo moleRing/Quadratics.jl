@@ -296,12 +296,13 @@ end
                         weights = [-1]))
             xh, Yh = Array(x), Array(Y)
             tol = 1e3 * eps(RealT)
-            @test Ehost[i, 1] ≈ evaluate(qᵢ, xh) rtol = tol atol = tol
-            @test Ehost[i, 1] + Ehost[i, 2] + Ehost[i, 3] ≈
-                  pair(qᵢ, xh, Yh) rtol = tol atol = tol
+            @test within(Ehost[i, 1], evaluate(qᵢ, xh)) rtol = tol atol = tol
+            @test within(Ehost[i, 1] + Ehost[i, 2] + Ehost[i, 3],
+                         pair(qᵢ, xh, Yh)) rtol = tol atol = tol
         end
-        @test pair(R, x, Y) ≈
-              dot(Array(r₁), vec(sum(Ehost; dims = 2))) rtol = 1e3 * eps(RealT)
+        @test within(pair(R, x, Y),
+                     dot(Array(r₁), vec(sum(Ehost; dims = 2)))) rtol =
+            1e3 * eps(RealT)
     end
     # The scalar constraint pairs q with each column.
     q = B.to(randomQuadratic(rng, T, n))
@@ -309,8 +310,8 @@ end
     x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
     E = B.to(zeros(RealT, 1, 3))
     scalar.errors!(E, x, Y)
-    @test sum(Array(E)) ≈ pair(q, x, Y) rtol = 1e3 * eps(RealT)
-    @test Array(E)[1] ≈ evaluate(q, x) rtol = 1e3 * eps(RealT)
+    @test within(sum(Array(E)), pair(q, x, Y)) rtol = 1e3 * eps(RealT)
+    @test within(Array(E)[1], evaluate(q, x)) rtol = 1e3 * eps(RealT)
     @test scalar.update!(q, nothing) === q
 end
 
@@ -478,8 +479,8 @@ end
     c = solved!(L, 1)
     scale = abs(c.rawDual) + abs(c.shor) + abs(c.gap) + abs(c.energy)
     @test c.defect <= 1e3 * eps(real(T)) * scale
-    @test c.penalizedDual - c.shor - c.gap -
-          2c.energy ≈ 0 atol = 1e3 * eps(real(T)) * scale
+    @test within(c.penalizedDual - c.shor - c.gap - 2c.energy,
+                 0) atol = 1e3 * eps(real(T)) * scale
     @test c.energy > 0 && c.penalizedDual == c.rawDual + c.energy
     # g_f = rᵀe_f and g_{F+f} = r_Qᵀe_f for the built-in structures.
     g = gradient!(zeros(real(T), 12), L, 1)
@@ -489,16 +490,16 @@ end
         E = B.to(zeros(real(T), n, 3))
         errors!(E, L, 1, f)
         e = vec(sum(Array(E); dims = 2))
-        @test g[f] ≈ dot(r[f], e) rtol = 1e3 * eps(real(T))
+        @test within(g[f], dot(r[f], e)) rtol = 1e3 * eps(real(T))
         haskey(rQ, f) &&
-            @test g[6 + f] ≈ dot(rQ[f], e) rtol = 1e3 * eps(real(T))
+            @test within(g[6 + f], dot(rQ[f], e)) rtol = 1e3 * eps(real(T))
         haskey(rQ, f) || @test g[6 + f] == 0
     end
     E = B.to(zeros(real(T), 1, 3))
     errors!(E, L, 1, 6)
-    @test g[6] ≈ sum(Array(E)) rtol = 1e3 * eps(real(T))
+    @test within(g[6], sum(Array(E))) rtol = 1e3 * eps(real(T))
     # The gap term is λᵀg, and the point errors the largest |eᵢ|.
-    @test c.gap ≈ dot(m, g) rtol = 1e3 * eps(real(T))
+    @test within(c.gap, dot(m, g)) rtol = 1e3 * eps(real(T))
     @test c.pointErrors ≈ maximum(
         f -> maximum(
             abs,
@@ -868,9 +869,10 @@ end
         Ehost = Array(E)
         tol = 1e3 * eps(RealT)
         for i in 1:M
-            @test Ehost[i, 1] ≈ evaluate(reference[i], x) rtol = tol atol = tol
-            @test sum(Ehost[i, :]) ≈
-                  pair(reference[i], x, Y) rtol = tol atol = tol
+            @test within(Ehost[i, 1],
+                         evaluate(reference[i], x)) rtol = tol atol = tol
+            @test within(sum(Ehost[i, :]),
+                         pair(reference[i], x, Y)) rtol = tol atol = tol
         end
         # The closed-form cross pairings against the polarization of the point
         # errors.
@@ -2309,7 +2311,7 @@ end
     after = certificates(L, 1)
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors)
-        @test getfield(after, name) ≈ getfield(fresh, name) rtol =
+        @test within(getfield(after, name), getfield(fresh, name)) rtol =
             1e3 * eps(real(T)) atol = 1e3 * eps(real(T))
     end
     @test after.defect <=
@@ -2323,8 +2325,8 @@ end
           wallSources(L)[2] == [0.05, 0.2]
     @test Array(wallSources(L)[1]) == Ŵ[:, [1, 3]]
     remaining = solved!(build([0.05, 0.2], sources[[1, 3]]), 1)
-    @test certificates(L, 1).penalizedDual ≈
-          remaining.penalizedDual rtol = 1e3 * eps(real(T))
+    @test within(certificates(L, 1).penalizedDual,
+                 remaining.penalizedDual) rtol = 1e3 * eps(real(T))
     # Checks: the capacity, a zero direction, magnitudes.
     addWallSource!(L, B.to(rnd(rng, T, n)))                # the third of three
     @test_throws ArgumentError addWallSource!(L, B.to(rnd(rng, T, n)))
@@ -2398,10 +2400,10 @@ end
         embedded, original = solved!(E, j), solved!(L, k)
         for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                      :pointErrors)
-            @test isapprox(getfield(embedded, name), getfield(original, name);
-                           rtol = tolerance(T),
-                           atol = tolerance(T) *
-                                  (abs(original.rawDual) + abs(original.shor)))
+            @test within(getfield(embedded, name), getfield(original, name);
+                         rtol = tolerance(T),
+                         atol = tolerance(T) *
+                                (abs(original.rawDual) + abs(original.shor)))
         end
     end
 
@@ -2552,7 +2554,7 @@ denseForm(q) = denseHomogeneous(q)[1]
     scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors, :dualScale)
-        @test getfield(c, name) ≈ getfield(reference, name) rtol =
+        @test within(getfield(c, name), getfield(reference, name)) rtol =
             1e2 * tol atol = 1e2 * tol * scale
     end
     @test c.inCone && reference.inCone
@@ -2640,7 +2642,8 @@ end
           tol * norm(denseForm(quadratic(S, 1)))
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors)
-        @test getfield(c, name) ≈ getfield(cs, name) rtol = 1e2 * tol atol =
+        @test within(getfield(c, name),
+                     getfield(cs, name)) rtol = 1e2 * tol atol =
             1e2 * tol * cs.dualScale
     end
     g = gradient!(zeros(RealT, M + F), L, 1)
@@ -2730,7 +2733,7 @@ end
     end
     inactive = setdiff(1:M+F, active)
     @test all(iszero, g[inactive]) && all(iszero, H[inactive, :])
-    @test c.gap ≈ sum(point .* g) rtol = 1e-25
+    @test within(c.gap, sum(point .* g)) rtol = 1e-25
 end
 
 @testset "instances: inactive until written, embedding, and checks" begin
@@ -2861,7 +2864,7 @@ end
     scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors, :dualScale)
-        @test getfield(c, name) ≈ getfield(reference, name) rtol =
+        @test within(getfield(c, name), getfield(reference, name)) rtol =
             1e2 * tol atol = 1e2 * tol * scale
     end
     g = gradient!(zeros(RealT, 2M), L, 1)
@@ -2961,7 +2964,8 @@ end
     H = hessian!(zeros(RealT, M + N, M + N), L, 1)
     active = activeMultipliers(L)
     @test all(iszero, g[.!active]) && all(iszero, H[.!active, :]) && H == H'
-    @test c.gap ≈ sum(point .* g) rtol = 1e2 * tol atol = 1e2 * tol * scale
+    @test within(c.gap, sum(point .* g)) rtol = 1e2 * tol atol =
+        1e2 * tol * scale
     v = rnd(rng, RealT, M + N)
     @test hessianTimes!(zeros(RealT, M + N), L, 1, v) ≈
           H * ifelse.(active, v, zero(RealT)) rtol = 1e4 * tol atol =
@@ -3019,7 +3023,7 @@ end
     end
     inactive = setdiff(1:M+N, active)
     @test all(iszero, g[inactive]) && all(iszero, H[inactive, :])
-    @test c.gap ≈ sum(point .* g) rtol = 1e-25
+    @test within(c.gap, sum(point .* g)) rtol = 1e-25
 end
 
 @testset "stores: inactive until folded into, embedding, and checks" begin

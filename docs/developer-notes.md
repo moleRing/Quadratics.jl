@@ -1567,6 +1567,14 @@ The review before the split left items on the tests (`docs/plans/review.md`); wh
 - **The paths no test ran**, now on every backend: Jacobi's preconditioner from an operator rule's `operatorDiagonal` (the default `rulePreconditioner`), `hermitianInertia` on a device array, `liftedFactor` itself, a rule's witnesses and the witness branches of both Davidson starts (from a witness each method reaches the bottom in fewer products than from a random vector), and `filteredCertificate` on a plain quadratic in every element type, where it ran in Float64 on the CPU only.
   The witnesses' test found that `ruleNormBound` of an operator rule whose R₀ is complex and that gives no `operatorNormBound` probes R₀ with real vectors (`_operatorNorm`): `applyOperator!` must then write a complex product into a real array, which throws an InexactError on the CPU and on JLArrays leaves a kernel that never returns.
   The test's rule gives its bound; the estimate is open (reported 2026-12-12).
+- **Double64's `≈` on scalars** (found 2026-12-03).
+  DoubleFloats defines `isapprox` for two Double64s as `HI(x) === HI(y) || abs(x - y) <= max(1e-32, atol, rtol * max(abs(x), abs(y)))`, and its methods for a Double64 and another real call it: two numbers whose high words agree pass whatever `rtol` asks, so a scalar claim to a few of Double64's ε checked Float64 agreement only (arrays compare norms, and are not affected).
+  The tests compare such a scalar with `within` (`test/helpers.jl`), which compares |x − y| with the tolerance itself as `isapprox` does for other numbers: at 78 comparisons in eight files, those of a scalar that is a Double64 in either tier, found by recording every call of DoubleFloats' method by its test line in the default tier and in the extended tier's Double64 batteries.
+  The comparisons without a tolerance stay: DoubleFloats' default, Float64's √ε, decides as `isapprox` would there.
+  `rayleigh` (`test_solve.jl`) stays in BigFloat, since a Rayleigh quotient rounded to Float64 cannot be checked at Double64's resolution.
+  One claim failed and was too strong: `_accurateEigen2` on Kahan's example (`test_lagrangianNeeds.jl`) was held to 4ε of 2 and −2⁻⁸¹, which are its eigenvalues 1 ± √(1 + 2⁻⁸⁰) only to 2⁻⁸² relative, below Float64's ε but not Double64's.
+  Against the exact values it is within 1e-18 ε in Double64, as its bound says (each value to a few ε of itself: the larger from the rotation, the other as det/λ with Kahan's determinant), and the test holds it to 4ε of them.
+  Every other comparison held as written, in both tiers.
 
 ### Levers measured and not taken, and what is open
 

@@ -12,9 +12,9 @@
 
 
 # The negative-curvature direction (or any vector) as a Rayleigh quotient of the
-# exact A.
+# exact A, in BigFloat: rounded to Float64 it could not check Double64's.
 rayleigh(q, p) = (A = exactSystem(q)[1]; pc = big.(Array(p));
-                  Float64(real(dot(pc, A * pc)) / real(dot(pc, pc))))
+                  real(dot(pc, A * pc)) / real(dot(pc, pc)))
 
 # =============================================================================
 # The operator
@@ -295,7 +295,7 @@ end
         @test result.λ isa real(T)
         @test B.name == "CPU" || result.w isa B.array
         @test abs(result.λ - values[1]) <= 1e3 * ε(T) * normBound(q)
-        @test norm(Array(result.w)) ≈ 1 rtol = 10 * ε(T)
+        @test within(norm(Array(result.w)), 1) rtol = 10 * ε(T)
         @test result.residual <= 1e3 * ε(T)
         if minimum(abs, values) > 1e6 * ε(T) * normBound(q)
             @test result.negativeCount == count(<(0), values)
@@ -523,7 +523,7 @@ end
                                              Hermitian(-M * M' - I))))
     result = solve(qi; method = ConjugateGradient(T; preconditioner = :none))
     @test result.status === :negativeCurvature
-    @test norm(Array(result.direction)) ≈ 1 rtol = 10 * ε(T)
+    @test within(norm(Array(result.direction)), 1) rtol = 10 * ε(T)
     @test B.name == "CPU" || result.direction isa B.array
     @test rayleigh(qi, result.direction) <= 100 * ε(T) * normBound(qi)
     # the direct method agrees
@@ -675,7 +675,7 @@ end
         @test result.status === :negativeCurvature
         @test result.iterations == 0
         @test rayleigh(q, result.direction) ≈ -1e-3 rtol = 1e-6
-        @test norm(result.direction) ≈ 1 rtol = 10 * ε(T)
+        @test within(norm(result.direction), 1) rtol = 10 * ε(T)
     end
     # Curvature that products cannot resolve proves nothing: such directions
     # are dropped, and the solve is the plain one, bit for bit.
@@ -828,7 +828,7 @@ const ITERATIVE_METHODS = [
           result.λ - direct.λ <=
           10 * method.tolerance * normBound(q)
     @test result.residual <= 10 * method.tolerance
-    @test norm(Array(result.w)) ≈ 1 rtol = 100 * ε(T)
+    @test within(norm(Array(result.w)), 1) rtol = 100 * ε(T)
     @test result.products > result.iterations
 end
 
@@ -898,10 +898,10 @@ end
             # start and random draws as this one).
             @test lower >= definiteCheck(q; method = method.lanczos,
                                          warmStart).bracket[1]
-            @test norm(result.w) ≈ 1 rtol = 100 * ε(T)
+            @test within(norm(result.w), 1) rtol = 100 * ε(T)
             # The upper end is a Rayleigh quotient from products, rounded
             # at ε‖A‖ as Lanczos's is.
-            @test rayleigh(q, result.w) ≈ upper atol = 100 * ε(T) * normA
+            @test within(rayleigh(q, result.w), upper) atol = 100 * ε(T) * normA
             split = result.details.split
             @test split.γ <= values[2] && split.γ > 0.5 * values[2]
             @test length(split.θ) == size(split.Q, 2) >= 1
@@ -920,7 +920,7 @@ end
     result = definiteCheck(B.to(q); method)
     @test result.bracket[1] <= result.bracket[2] < 0
     @test result.details.split.γ == -Inf
-    @test result.λ ≈ values[1] rtol = 1e-6
+    @test within(result.λ, values[1]) rtol = 1e-6
     # Products cannot resolve λ_min below the allowance: nothing certified.
     q, (values, vectors) = wallQuadratic(rng, T, n, r, 0.0)
     @test definiteCheck(B.to(q); method).bracket[1] < 0
@@ -1101,7 +1101,7 @@ end
     @test same.products == k₀ < first.products
     @test same.bracket[1] <= values₀[1]
     @test values₀[1] - same.bracket[1] <= resolution + 1e-3 * θ
-    @test same.bracket[2] ≈ first.bracket[2] atol = resolution
+    @test within(same.bracket[2], first.bracket[2]) atol = resolution
     @test same.negativeCount === nothing && same.coreRank === nothing
     # The details are a split's, from which the next check carries.
     again = definiteCheck(B.to(q₀); method = CarriedSplit(fresh, same, 0))
@@ -1129,8 +1129,8 @@ end
         @test lower >= 0.5 * λmin - resolution
         @test λmin - lower <= resolution + 2e-2 * λmin
         @test upper >= λmin - resolution && result.λ == upper
-        @test rayleigh(q, result.w) ≈ upper atol = resolution
-        @test norm(result.w) ≈ 1 rtol = 100 * ε(T)
+        @test within(rayleigh(q, result.w), upper) atol = resolution
+        @test within(norm(result.w), 1) rtol = 100 * ε(T)
         # The carried bound of the complement: the old one less the move,
         # and a bound of the new operator on the cluster's complement.
         @test split.γ <= first.details.split.γ - moved
@@ -1166,7 +1166,7 @@ end
     @test lower <= λmin <= upper + resolution
     @test upper < 0 && outside.λ == upper
     @test upper - lower <= 0.5 * abs(upper) + resolution
-    @test rayleigh(q, outside.w) ≈ upper atol = resolution
+    @test within(rayleigh(q, outside.w), upper) atol = resolution
     @test 0 < outside.details.split.γ <=
           exactComplementBottom(q, outside.details.split.Q)
     back = definiteCheck(
@@ -1835,7 +1835,7 @@ end
         lower, upper = plain.bracket
         @test lower <= λmin <= upper + rounding
         @test plain.λ == upper
-        @test rayleigh(q, plain.w) ≈ upper atol = rounding
+        @test within(rayleigh(q, plain.w), upper) atol = rounding
         for method in (SplitLanczos(T; lanczos), SplitLanczos(T))
             result = definiteCheck(q; method)
             lower, upper = result.bracket
@@ -1850,7 +1850,7 @@ end
     @test DirectSolve(BigFloat).smallDiagonal <
           DirectSolve(Double64).smallDiagonal <
           DirectSolve().smallDiagonal
-    @test DirectEigen(Double64).tolerance ≈ 4 * eps(Double64)
+    @test DirectEigen(Double64).tolerance == 4 * eps(Double64)
     @test ConjugateGradient().tolerance ≈ eps()^(2 / 3)
     @test DirectSolve(; smallDiagonal = 0.5).smallDiagonal == 0.5
     @test_throws ArgumentError DirectSolve(; smallDiagonal = -1)
