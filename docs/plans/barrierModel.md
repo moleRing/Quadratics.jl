@@ -7,24 +7,16 @@ This file keeps the rest of the plan until each item is built or decided; its de
 
 The plan's measurements, on the instances of `instances.jl` and the photonic toy, each reporting solves, products, crashes, $K$ along the run, the final certified dual, $\mathbf{R}$ at the stop, and time:
 
-1. `barrierWeights.jl`: energy-proportional weights against the central ones, on the separable model, on L0's negative branch and on level one: outer iterations, crashes, solves.
-   The package's tests check the central weights' algebra (equal shares, the majorizer's tangency and slack); the separable toy's alternation under energy-proportional reweighting (gain $-\tfrac{1}{2}$) was checked in NumPy during the discussion and is not in the package's tests.
-2. `barrierRank.jl`: $K$ along the run against the cluster dimension $d$, the face count and Pataki's $p$, with and without truncation and packing; solves per outer iteration.
-   The tests' Max-Cut run (developer notes §10) is a first instance: the indicators counted the optimal face exactly, and $K$ stayed at 4 where 3 suffice.
-3. The photonic toy (developer notes §11) with a barrier model: what packing saves in solves, what `crossPairings!` costs with port rules (they take the polarization of `errors!` until a rule family gives a closed form), $d$ along the run.
-5. Memory precision: a ComplexF32 memory for a ComplexF64 problem along a whole run (the tests check the invariant $\hat{\mathbf{W}} = \mathbf{E}\mathbf{C}$ to $10^{-6}$ at one point).
-6. The costs on a GPU: the model's operations under `gpuCounts.jl` (launches and transfers on JLArrays), and the claim that nothing of size $n$ crosses per step; with CUDA, a pinned host memory for the panels of `consolidateMemory!`.
-
-## Not built
-
-- **The rotation across a representative update.** `observeStep!` needs both slots solved, and a representative update resets every slot, so the test resets there; the plan wanted the rotation across the update reported, since it is informative. It needs the previous fields (or their Ritz vectors) kept on the device across the update: $n\times K$ more storage.
-- **Re-centring inside a pack.** A pack's internal weights are frozen at packing. Its constituents' energies are readable as inner products of the constituent sources with the packed field where the objective's cross pairings are small; is it worth it?
+6. The costs on a GPU, with CUDA (the JLArrays counts are in the developer notes, §10, "Host and device": nothing of size $n$ crosses at a step or a settle).
+   A pinned host memory for the panels of `consolidateMemory!` and `refreshWalls!`, which move $n\times$ `panelColumns` each way per panel: at $n = 10^{6}$ and $10^{7}$, time a consolidation's and a refresh's panels with the memory pinned (`CUDA.pin`) and pageable, against the products they carry ($n_{E} - K$ and $n_{E} + K$), and the transfers' share of the operation; pinning pays where that share is large.
 
 ## Open questions (the plan's)
 
 - **Packing's drift** on coupled problems: how often to re-test, and when dissolving (at $p - 1$ field columns) pays.
-- **Which pack to freeze** when the constituents fill the memory: the largest (built, the most room at once) or the one whose constituents' complement has the highest Ritz values (the blind spots least likely to matter).
+  Measured on 2026-12-12 (developer notes §10, "$K$ along a run"): with packing at every settle no pack formed on any coupled instance, the budgets refusing every pair, so there was no drift to measure; on the separable model the constituents' energies stayed within 3.5 times of one another.
+- **Which pack to freeze** when the constituents fill the memory: the largest (built, the most room at once) or the one whose constituents' complement has the highest Ritz values (the blind spots least likely to matter). No run of 2026-12-12 filled the memory with constituents.
 - **Matching for the indicators**: sorted Ritz values (built) or overlaps; and problems without strict complementarity, where the rates differ.
+  Measured on 2026-12-12: the count by sorted values equalled the dense optimum's face in 18 of 28 runs and never exceeded it; it fell short where $K$ did, and in four runs where $K$ reached the face (by one or two), which overlaps might count: not measured.
 - **The cluster test's resolution**: $\alpha_{\star}$ fixed (built) or normalized by the step's coupling $\eta$.
-- **Ranking the memory** by products (Ritz values, built) or by energies (solves); the memory's precision.
-- **Off-face sources at a fixed tolerance.** On the Max-Cut test the off-face field shrinks as $\sqrt{\omega}$ per reduction and was not yet droppable at $\varepsilon_{\text{feas}} = 10^{-7}$ when the budget stopped: truncation removes it only once its point-error column falls below it. Whether a program should also drop on the indicators ($\varsigma_{k}\to 1$) is a policy question.
+  Measured on 2026-12-12 at $\alpha_{\star} = 15^{\circ}$: $d\geq 2$ at about half of the first accepted steps of a stage and at most a tenth of the others, and $d \gt K$ at 0 to 13% of the steps; $\eta$ was not formed.
+- **Ranking the memory** by products (Ritz values, built) or by energies (solves). (The memory's precision: a ComplexF32 memory left whole runs of the photonic toy as ComplexF64 did, developer notes §10, "Host and device".)

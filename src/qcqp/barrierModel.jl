@@ -17,6 +17,12 @@
 # events, a crash or a consolidation; per-step diagnostics are K × K Grams of
 # the fields on the device. The types are in src/types.jl.
 
+# The rows of the memory transformed at a time (`_transformMemory!`), the
+# product of a view into one buffer of this many rows: speed and the
+# buffer's size only, the results being the same bits for any block
+# (developer notes §10, "Host and device").
+const _MEMORY_ROW_BLOCK = 1024
+
 """
     BarrierOptions(; budget, memoryCapacity = 16, reserve = 2,
                    growthLimit = 0, feasTolerance = √ε, gapTolerance = √ε,
@@ -833,12 +839,19 @@ is at most `rigidAngle`, or r + 1 > K when none is (r Ritz vectors): the
 levels whose coupling by the step is comparable to their splitting. The test
 depends on the steps by design: near an inner optimum every span is rigid
 and it reads 1, so rank decisions belong at barrier reductions,
-representative updates and crashes. A slot that is not solved resets the
-test (0). With the model's `proactive = true`, a dimension above K adds the
-memory's bottom Ritz direction outside the sources as a source, with
-magnitude zero until `recentreWalls!(…; only = :new)`, and the other shares
-shrink by P/(P + 1); the solved slots then return to `:assembled`, as at a
-crash. Returns the dimension.
+representative updates and crashes.
+
+Across a representative update or a fold, `previous` may be the slot the
+update found solved, which holds its fields at the quadratic before until it
+is assembled again ([`updateRepresentative!`](@ref)), and `current` the new
+quadratic solved in another slot: the test then measures the rotation that
+the update made, at no cost in storage or solves. A slot that holds no
+fields of the current sources, or a `current` slot that is not solved,
+resets the test (0). With the model's `proactive = true`, a dimension above
+K adds the memory's bottom Ritz direction outside the sources as a source,
+with magnitude zero until `recentreWalls!(…; only = :new)`, and the other
+shares shrink by P/(P + 1); the solved slots then return to `:assembled`, as
+at a crash. Returns the dimension.
 """
 function observeStep!(L::Lagrangian{T, RealT}, previous::Integer,
                       current::Integer;
@@ -848,7 +861,7 @@ function observeStep!(L::Lagrangian{T, RealT}, previous::Integer,
     ws = _workspace(L, workspace)
     _sync!(bm, L)
     K = length(L.μ)
-    if K == 0 || sp.stage !== :solved || sc.stage !== :solved
+    if K == 0 || !_holdsFields(L, sp) || sc.stage !== :solved
         bm.dimension, bm.angles = 0, Float64[]
         return 0
     end
@@ -1692,18 +1705,23 @@ function _spanAngle(gram₁::AbstractMatrix, gram₂::AbstractMatrix,
 end
 
 # The memory transformed in place, E[:, 1:n_E′] ← E[:, 1:n_E] X (X with
-# orthonormal columns), row block by row block, and every coordinate with
-# it, C ← XᴴC.
+# orthonormal columns), row block by row block (`_MEMORY_ROW_BLOCK` rows,
+# each multiplied in place of a copy into one buffer that every block
+# reuses), and every coordinate with it, C ← XᴴC.
 function _transformMemory!(bm::BarrierModel{MT},
-                           X::AbstractMatrix)::Nothing where {MT}
+                           X::AbstractMatrix{MT})::Nothing where {MT}
     nE, nE′ = bm.columns, size(X, 2)
     capacity, n = bm.options.memoryCapacity, size(bm.memory, 1)
-    block = 4096
+    block = _MEMORY_ROW_BLOCK
+    buffer = Matrix{MT}(undef, min(block, n), nE′)
     for first in 1:block:n
         rows = first:min(first + block - 1, n)
-        nE′ > 0 && (bm.memory[rows, 1:nE′] .= multiply(bm.memory[rows, 1:nE],
-                                                       X))
-        bm.memory[rows, nE′+1:end] .= 0
+        if nE′ > 0
+            product = view(buffer, 1:length(rows), :)
+            multiply!(product, view(bm.memory, rows, 1:nE), X)
+            view(bm.memory, rows, 1:nE′) .= product
+        end
+        view(bm.memory, rows, nE′+1:capacity) .= 0
     end
     transform(C) = vcat(nE′ == 0 || size(C, 2) == 0 ?
                         zeros(MT, nE′, size(C, 2)) :

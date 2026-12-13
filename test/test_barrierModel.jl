@@ -474,6 +474,60 @@ end
     @test embed(L, [n, 2], [1]).families[1].crossPairings! === own
 end
 
+@testset "the weighted cross Grams from the terms' sum, with instances and \
+          stores ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(523)
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    n = 7
+    # Level one with two instances and two stores per family, every store
+    # folded into: 21 active terms at nonzero multipliers.
+    L, _, _ = instancePair(rng, T, B.to, 2; n, stores = 2, evalSlots = 1,
+                           wallCapacity = 3)
+    function atMultipliers!(stores::Bool)
+        m = zeros(RealT, length(multipliers(L, 1)))
+        for f in 1:6
+            idx = multiplierIndices(L, f)
+            m[idx.λ] .= f == 1 ? [3.0, 2.0] :
+                        f == 6 ? 0.001 : 0.005 .+ 0.01 .* rand(rng, 2)
+            stores && f < 6 && (m[idx.ν] .= 0.5 .+ rand(rng, 2))
+        end
+        setMultipliers!(L, 1, m)
+        return m
+    end
+    atMultipliers!(false)
+    compress!(L)                     # instance i into store i
+    m = atMultipliers!(true)
+    foreach(_ -> addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.3), 1:3)
+    solved!(L, 1)
+    terms = Quadratics._activeTerms(L)
+    @test length(terms) == 21 && all(t -> !iszero(m[t[3]]), terms)
+    s, ws = L.evalSlots[1], L.workspaces[1]
+    Y = Quadratics._scaledFields(L, s, ws)
+    Hλ, H₀ = Quadratics._termCrossGrams(L, s, Y, ws)
+    # The reference: Σⱼ mⱼ YᴴA_jY from each term's dense matrix.
+    Yh = Array(Y)
+    termA(q) = -denseForm(q)[2:end, 2:end]
+    reference = sum(m[j] .* (Yh' * termA(q) * Yh) for (_, q, j) in terms)
+    scale = sum(abs(m[j]) * opnorm(termA(q)) for (_, q, j) in terms) *
+            opnorm(Yh)^2
+    @test Hλ ≈ (reference + reference') / 2 atol = 1e2 * tol * scale
+    A₀ = termA(L.objective)
+    @test H₀ ≈ Yh' * A₀ * Yh atol = 1e2 * tol * opnorm(A₀) * opnorm(Yh)^2
+    # Without the objective: the same Hλ, bit for bit.
+    @test Quadratics._termCrossGrams(L, s, Y, ws; objective = false)[1] == Hλ
+    # The sum is assembled in hessianTimes!'s storage, which assembles it
+    # again at every call: its products are the same bits around a report.
+    v = rand(rng, length(m))
+    before = hessianTimes!(zeros(RealT, length(m)), L, 1, v)
+    attach!(L; budget = 1e-2, memoryCapacity = 6)
+    report = deflationReport(L, 1)
+    @test hessianTimes!(zeros(RealT, length(m)), L, 1, v) == before
+    # The report's gap moves are Hλ's along its candidates.
+    V = report.coefficients
+    @test report.gap ≈ [real(dot(V[:, j], Hλ * V[:, j])) for j in axes(V, 2)]
+end
+
 # =============================================================================
 # The barrier model
 # =============================================================================
@@ -1879,6 +1933,89 @@ end
     bm.lastStep = planted(L.evalSlots[2].solves - 1, L.wallChanges)
     observeStep!(L, 2, 1)
     @test bm.angles ≈ fresh
+end
+
+@testset "the cluster test across a representative update: the fields held \
+          from the quadratic before ($(B.name), $T)" for B in BACKENDS,
+                                                         T in B.eltypes
+    RealT = real(T)
+    tol = 1e3 * eps(RealT)
+    n = 8
+    e(k) = T.(1:n .== k)
+    # A = D + C + λ diag(r) at λ = 1: two bottom levels 10⁻³ apart coupled
+    # by C = 10⁻³(e₁e₂ᴴ + e₂e₁ᴴ), the avoided crossing of the test above;
+    # the update lowers the second level by 2·10⁻³, past the first, which
+    # turns the bottom vector and leaves the pair's span where it was.
+    levels = [1.0, 1.001, 10, 11, 12, 13, 14, 15] .- 1
+    objective = Quadratic{T}(n; D = levels, lowRank = LowRank(
+        Matrix{T}(I, n, 2), T[0 1e-3; 1e-3 0]))
+    family = DiagonalFamily{T}(zeros(n), fill(1 // 2, n), ones(n);
+                               label = :equality, weights = ones(n))
+    rNew = ones(n)
+    rNew[2] -= 2e-3
+    function updated()
+        L = Lagrangian(B.to(objective), family; multipliers = [1.0],
+                       evalSlots = 2, wallCapacity = 3)
+        foreach(w -> addWallSource!(L, B.to(w)),
+                [e(1) + e(3) / 10, e(2) + e(4) / 10])
+        bm = attach!(L; budget = 1.0, memoryCapacity = 5)
+        solved!(L, 1)
+        Ŷ₀ = Array(moments(L, 1)[2])
+        A₀ = denseA(L, 1)
+        updateRepresentative!(L, 1, B.to(rNew))
+        return L, bm, Ŷ₀, A₀
+    end
+    L, bm, Ŷ₀, A₀ = updated()
+    @test Quadratics._holdsFields(L, L.evalSlots[1]) &&
+          !Quadratics._holdsFields(L, L.evalSlots[2])
+    @test_throws StaleEvalSlotError wallGrams(L, 1)
+    solved!(L, 2)                    # the new quadratic, in the other slot
+    A₁ = denseA(L, 2)
+    Ŵ = Array(wallSources(L)[1])
+    Ŷ₁ = Array(moments(L, 2)[2])
+    @test Ŷ₁ ≈ A₁ \ Ŵ rtol = 1e2 * tol
+    @test Ŷ₀ ≈ A₀ \ Ŵ rtol = 1e2 * tol
+    # The held fields are those of the quadratic before, and the overlaps
+    # theirs with the new.
+    @test slotCrossGram(L, 1, 2) ≈ Ŷ₀' * Ŷ₁ rtol = 1e2 * tol
+    d = observeStep!(L, 1, 2)
+    # The reference: dense Rayleigh–Ritz on each quadratic's fields.
+    function ritzVectors(A, Y)
+        Q = Matrix(qr(Y).Q)[:, 1:size(Y, 2)]
+        return Q * eigen(Hermitian(Q' * A * Q)).vectors
+    end
+    Q₀, Q₁ = ritzVectors(A₀, Ŷ₀), ritzVectors(A₁, Ŷ₁)
+    angles = [acosd(clamp(minimum(svdvals(Q₀[:, 1:j]' * Q₁[:, 1:j])), 0, 1))
+              for j in 1:2]
+    @test bm.angles ≈ angles atol = 1e-6
+    @test d == 2 && bm.angles[1] > 15 && bm.angles[2] < 1
+    @test barrierReport(L).dimension == 2
+    # The hold lasts through further updates and new multipliers, and through
+    # growth; it ends when the slot is assembled again.
+    L, bm, Ŷ₀, A₀ = updated()
+    updateRepresentative!(L, 1, B.to(rNew))
+    setMultipliers!(L, 1, [1.0, 0.0])
+    growWalls!(L, 4)
+    solved!(L, 2)
+    @test observeStep!(L, 1, 2) == 2
+    @test bm.angles ≈ angles atol = 1e-6
+    assemble!(L, 1)
+    @test !Quadratics._holdsFields(L, L.evalSlots[1])
+    @test_throws StaleEvalSlotError slotCrossGram(L, 1, 2)
+    @test observeStep!(L, 1, 2) == 0 && isempty(bm.angles)
+    # A change of the sources ends it: the recombination transforms the
+    # solved slot's fields, not the held ones.
+    L, bm, _, _ = updated()
+    solved!(L, 2)
+    recombineWallSources!(L, [1.0 0.5; 0.0 1.0])
+    @test !Quadratics._holdsFields(L, L.evalSlots[1])
+    @test observeStep!(L, 1, 2) == 0
+    # The current slot must be solved: two held slots measure nothing.
+    L, bm, _, _ = updated()
+    solved!(L, 2)
+    updateRepresentative!(L, 1, B.to(ones(n)))
+    @test all(s -> Quadratics._holdsFields(L, s), L.evalSlots)
+    @test observeStep!(L, 1, 2) == 0
 end
 
 @testset "reports and checks" begin

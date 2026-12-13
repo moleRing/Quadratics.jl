@@ -410,8 +410,12 @@ Write the vector `r` into the representative R_{f,i} of family f's instance
 device first); its multiplier λ_{f,i} is active from then on. The current
 evaluation slot's multipliers are copied into the other evaluation slots,
 and every evaluation slot goes back to stage `:multipliers` with the label
-`:unverified`. λ_{f,i} is left to the caller. Serial: no operation on an
-evaluation slot may run meanwhile.
+`:unverified`. A slot that was solved holds its fields, those of the
+quadratic before, until it is assembled again or the sources change: the
+barrier model's cluster test reads them across the update
+([`observeStep!`](@ref)) when the new quadratic is solved in another slot.
+λ_{f,i} is left to the caller. Serial: no operation on an evaluation slot
+may run meanwhile.
 """
 function updateRepresentative!(L::Lagrangian, f::Integer, r::AbstractVector;
                                instance::Integer = 1)::Lagrangian
@@ -854,17 +858,32 @@ end
 
 # Every evaluation slot to the current evaluation slot's multipliers, back to
 # :multipliers and :unverified, with no wall direction (it was found at other
-# multipliers).
+# multipliers). A slot found solved holds its fields, those of the current
+# sources at the quadratic before (`_holdsFields`).
 function _resetEvalSlots!(L::Lagrangian)::Nothing
     m = L.evalSlots[L.current].multipliers
     for s in L.evalSlots
         s.multipliers === m || copyto!(s.multipliers, m)
+        solved = s.stage === :solved
         _invalidate!(s)
+        solved && (s.held = L.wallChanges)
     end
     return nothing
 end
 
+# Whether slot s holds fields of the current sources: solved, or found solved
+# by a reset of the quadratic (`_resetEvalSlots!`) and neither assembled
+# since (assembling is the step before a solve, which overwrites the fields)
+# nor left behind by a change of the sources (the recombinations transform
+# only solved slots' fields). Its fields are then A⁻¹Ŵ for the quadratic of
+# its last solve.
+_holdsFields(L::Lagrangian, s::_EvalSlot)::Bool =
+    s.stage === :solved ||
+    (s.stage === :multipliers && s.held == L.wallChanges)
+
 function _invalidate!(s::_EvalSlot)::_EvalSlot
+    # A held slot stays held at :multipliers; assembled, it holds nothing.
+    s.stage === :multipliers || (s.held = -1)
     s.stage = :multipliers
     s.definiteness = :unverified
     # The wall direction, the last check, the Hessian's report and the setup
@@ -889,7 +908,7 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      _zerosLike(like, T, q₀.n, wallCapacity),
                      _zerosLike(like, T, q₀.n), false, false, nothing,
                      nothing, nothing, :unverified, :multipliers,
-                     Workspace(), nothing, nothing, 0)
+                     Workspace(), nothing, nothing, 0, -1)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'

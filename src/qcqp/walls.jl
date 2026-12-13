@@ -147,15 +147,18 @@ end
 
 ŶᴴŶ′ between the fields Ŷ of `evalSlot₁` and Ŷ′ of `evalSlot₂`, K × K on
 the host: the overlaps from which the barrier model follows the bottom Ritz
-subspaces from one accepted point to the next. Both slots must be solved,
-which makes their fields those of the same sources (every change of the
-sources either leaves a slot unsolved or transforms its fields).
+subspaces from one accepted point to the next. Both slots must hold fields
+of the current sources: solved, which makes their fields those of the same
+sources (every change of the sources either leaves a slot unsolved or
+transforms its fields), or found solved by a representative update or a
+fold and not assembled since, its fields those of the quadratic before
+([`updateRepresentative!`](@ref)).
 """
 function slotCrossGram(L::Lagrangian{T}, evalSlot₁::Integer,
                        evalSlot₂::Integer)::Matrix{T} where {T}
     s₁, s₂ = _evalSlot(L, evalSlot₁), _evalSlot(L, evalSlot₂)
-    _needStage(L, evalSlot₁, :solved, "slotCrossGram")
-    _needStage(L, evalSlot₂, :solved, "slotCrossGram")
+    _needFields(L, evalSlot₁, "slotCrossGram")
+    _needFields(L, evalSlot₂, "slotCrossGram")
     K = length(L.μ)
     K == 0 && return zeros(T, 0, 0)
     return Array(multiply(view(s₁.Ŷ, :, 1:K)', view(s₂.Ŷ, :, 1:K)))
@@ -454,6 +457,17 @@ function _padRows(C::AbstractMatrix{T}, sources::AbstractVector{<:Integer},
     return padded
 end
 
+# That slot `evalSlot` holds fields of the current sources (`_holdsFields`:
+# solved, or held across a reset of the quadratic), or the error that says it
+# must be solved.
+function _needFields(L::Lagrangian, evalSlot::Integer,
+                     operation::String)::Nothing
+    s = L.evalSlots[evalSlot]
+    _holdsFields(L, s) ||
+        throw(StaleEvalSlotError(evalSlot, s.stage, :solved, operation))
+    return nothing
+end
+
 function _checkSources(L::Lagrangian,
                        sources::AbstractVector{<:Integer})::Nothing
     K = length(L.μ)
@@ -465,28 +479,25 @@ function _checkSources(L::Lagrangian,
 end
 
 # The weighted cross Grams of fields Y (n × K′) at a solved slot:
-# Hλ = Σⱼ mⱼ YᴴA_jY over the active terms (each on its family's rows) and the
-# objective's H₀ = YᴴA₀Y, Hermitian, on the host. Σⱼ mⱼA_j = A_λ − A₀, so
-# real(vᴴHλv) is what dropping the field Yv moves the gap term λᵀe by, and
-# −2Re(Hλ[k, l]) what packing fields k and l moves it by; each term is
-# formed apart, so a stiff objective does not cancel against the constraints
-# (developer notes §10). One product per field with each active term and,
-# unless `objective = false` (H₀ is then empty), with the objective.
+# Hλ = Σⱼ mⱼ YᴴA_jY over the active terms and the objective's H₀ = YᴴA₀Y,
+# Hermitian, on the host. Σⱼ mⱼA_j = A_λ − A₀, so real(vᴴHλv) is what
+# dropping the field Yv moves the gap term λᵀe by, and −2Re(Hλ[k, l]) what
+# packing fields k and l moves it by. Hλ is YᴴA_{Q(m)}Y for the terms' sum
+# Q(m) = Σⱼ mⱼqⱼ at the slot's multipliers, assembled without the objective
+# as hessianTimes! assembles it (`_termSum!`, in that operation's storage),
+# so that a stiff objective does not cancel against the constraints
+# (developer notes §10): one product per field, and unless
+# `objective = false` (H₀ is then empty) one with the objective.
 function _termCrossGrams(L::Lagrangian{T}, s::_EvalSlot, Y::AbstractMatrix,
                          workspace::Workspace;
                          objective::Bool = true)::Tuple where {T}
     K′ = size(Y, 2)
-    Hλ = zeros(T, K′, K′)
-    K′ == 0 && return Hλ, zeros(T, 0, 0)
-    for (f, term, j) in _activeTerms(L)
-        m = s.multipliers[j]
-        iszero(m) && continue
-        Yf = _familyRows(L, f, Y, workspace, :familyY)
-        AY = workspaceArray(workspace, (:walls, :termProduct, f), Yf, T,
-                            size(Yf)...)
-        applyA!(AY, term, Yf)
-        Hλ .+= m .* Array(multiply(Yf', AY))
-    end
+    K′ == 0 && return zeros(T, 0, 0), zeros(T, 0, 0)
+    Q = _termSum!(_termStructure!(L.scratch, L, _workspaceIndex(L, workspace)),
+                  L, s.multipliers)
+    AY = workspaceArray(workspace, (:walls, :termProduct), Y, T, size(Y)...)
+    applyA!(AY, Q, Y)
+    Hλ = Array(multiply(Y', AY))
     objective || return (Hλ .+ Hλ') ./ 2, zeros(T, 0, 0)
     AY = workspaceArray(workspace, (:walls, :objectiveProduct), Y, T,
                         size(Y)...)

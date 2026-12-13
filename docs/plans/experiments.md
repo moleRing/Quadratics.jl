@@ -97,39 +97,16 @@ a change keeps the certificates. Related lists: `review.md` (the review of
     column) or a frozen factorization with a few Richardson steps may
     replace factorizations by solves.
 
-## The barrier model
-
-15. **What a refresh should span.** `refreshWalls!` takes the memory and the
-    fields (§10). Variants to compare on the dual policy tests: a candidate
-    block larger than K, the surplus kept in the memory; the memory's
-    products reused from the last `consolidateMemory!` when nothing changed
-    since (the refresh then costs K products); and repeated refreshes
-    against solves (three refreshes brought the bottom Ritz value from 0.59
-    to 0.50000003 for λ_min = 0.5 on the tests' Max-Cut instance, each
-    n_E + K products and no solve).
-16. **The back-off.** After `setBarrierBudget!` raises the budget: equal
-    shares again by `recentreWalls!`, a `refreshWalls!`, or the old shares
-    scaled. Which recovers in the fewest solves is the harness's question.
-
-18. **The cross Grams by one product.** `_termCrossGrams` forms
-    Hλ = Σⱼ mⱼ YᴴA_jY with one product per active term and field (the
-    deflation and packing reports, `slotCrossGram`), and the terms multiply
-    with instances and stores, m_f + s_f per family. Their sum Q(m) without
-    the objective is assembled cheaply since 2026-12-08 (`_termSum!`, as
-    for `hessianTimes!`), and YᴴA_{Q(m)}Y is one product per field; the
-    objective stays apart, which is what forming the terms apart is for
-    (§10). It moves Hλ by rounding: measure the reports' entries, and the
-    time at level one with two instances and two stores (21 active terms).
-
 ## Constants that are not yet options
 
 Budgets and thresholds written into the code, each to become a documented
 option or a named precision constant once an experiment shows it matters:
-`_transformMemory!`'s row block of 4096; `_RELAXED_COLUMNS` and
-`_CHUNK_VARIABLES`; and the fixed seed 0 (`_sparseBackwardError`). The
-solve's constants (Lanczos's start block's five attempts, `_reduceGroup`'s
-candidate filter, `_preconditionedBound`'s fractions and counts,
-`_congruenceNorm`'s twenty steps) were measured on 2026-12-12 and stay
-(developer notes §9), and so do the rules' (`_powerEstimate`'s thirty
-iterations and factor 1.1, the Davidson methods' five attempts,
-`_orthonormalAgainst`'s two further passes, the seeds 17, 23 and 29; §11).
+`_RELAXED_COLUMNS` and `_CHUNK_VARIABLES`; and the fixed seed 0
+(`_sparseBackwardError`). The solve's constants (Lanczos's start block's
+five attempts, `_reduceGroup`'s candidate filter, `_preconditionedBound`'s
+fractions and counts, `_congruenceNorm`'s twenty steps) were measured on
+2026-12-12 and stay (developer notes §9), and so do the rules'
+(`_powerEstimate`'s thirty iterations and factor 1.1, the Davidson
+methods' five attempts, `_orthonormalAgainst`'s two further passes, the
+seeds 17, 23 and 29; §11); `_transformMemory!`'s row block is a named
+constant since the same day (`_MEMORY_ROW_BLOCK`, §10).
