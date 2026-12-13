@@ -93,8 +93,10 @@ end
 # groups of a quadratic on `layout`; `like` is a device array for the index
 # arrays. Every coupled entry joins coordinates r < c (block k precedes block
 # l); a component is named by its smallest coordinate, its root.
-function _pointwiseStructure(layout::BlockLayout, couplings, groups,
-                             like)::PointwiseStructure
+function _pointwiseStructure(layout::BlockLayout, couplings, groups, like;
+                             chunkVariables::Integer = _CHUNK_VARIABLES,
+                             relaxedColumns::Integer = _RELAXED_COLUMNS
+                             )::PointwiseStructure
     n = _dimension(layout)
     TI = typeof(_onDeviceOf(like, Int[]))
     entryRows = [layout.offsets[x.k] .+ x.rows for x in couplings]
@@ -125,7 +127,8 @@ function _pointwiseStructure(layout::BlockLayout, couplings, groups,
 
     larger = [i for i in 1:n if root[i] > 0 && sizes[root[i]] >= 3]
     sparse = isempty(larger) ? nothing :
-             _sparseStructure(layout, couplings, larger, root, like)
+             _sparseStructure(layout, couplings, larger, root, like;
+                              chunkVariables, relaxedColumns)
 
     blockOf = Vector{Int}(undef, n)         # the block of each coordinate
     foreach(k -> (blockOf[blockRange(layout, k)] .= k), _allBlocks(layout))
@@ -414,7 +417,8 @@ end
 # elimination order, the elimination tree and the fronts.
 function _sparseStructure(layout::BlockLayout, couplings, coordinates, root,
                           like;
-                          chunkVariables::Integer = _CHUNK_VARIABLES
+                          chunkVariables::Integer = _CHUNK_VARIABLES,
+                          relaxedColumns::Integer = _RELAXED_COLUMNS
                           )::_SparseStructure
     n = _dimension(layout)
     globalPairs(x)::Base.Iterators.Zip =
@@ -462,7 +466,7 @@ function _sparseStructure(layout::BlockLayout, couplings, coordinates, root,
         root[i] == i && (componentOfRoot[i] = (components += 1))
     end
 
-    fronts = _fronts(structures, treeParent)
+    fronts = _fronts(structures, treeParent; relaxedColumns)
     _attachEntries!(fronts,
                     [(newOf[u], newOf[v], x, index)
                      for (u, v, x, index) in entries], ns)
@@ -551,9 +555,10 @@ function _postorder(parent)::Vector{Int}
 end
 
 # Fronts from the column structures and the (postordered) elimination tree:
-# fundamental supernodes, merged into their parents up to _RELAXED_COLUMNS
+# fundamental supernodes, merged into their parents up to `relaxedColumns`
 # columns, listed children first.
-function _fronts(structures, parent)::Vector{_Front}
+function _fronts(structures, parent;
+                 relaxedColumns::Integer = _RELAXED_COLUMNS)::Vector{_Front}
     n = length(parent)
     childCount = zeros(Int, n)
     for j in 1:n
@@ -584,7 +589,7 @@ function _fronts(structures, parent)::Vector{_Front}
         p = superParent[s]
         p == 0 && continue
         p = representative(p)
-        length(columns[s]) + length(columns[p]) <= _RELAXED_COLUMNS ||
+        length(columns[s]) + length(columns[p]) <= relaxedColumns ||
             continue
         append!(columns[p], columns[s])
         append!(rows[p], rows[s])
@@ -1119,10 +1124,10 @@ end
 # relative to ‖P − σ‖‖v‖ for one random v, ‖P − σ‖ bounded by row sums.
 function _sparseBackwardError(structure::_SparseStructure,
                               factor::_SparseFactor, d, ξ, σ, ::Type{T},
-                              workspace::Workspace = Workspace()
-                              )::Float64 where {T}
+                              workspace::Workspace = Workspace();
+                              rng::AbstractRNG = Xoshiro(0))::Float64 where {T}
     ns = length(structure.coordinates)
-    v = randn!(Xoshiro(0), _scratch(workspace, :probe, d, real(T), ns, 1))
+    v = randn!(rng, _scratch(workspace, :probe, d, real(T), ns, 1))
     Pv = (_scratch(workspace, :probeP, d, T, ns, 1) .= T.((d .- σ) .* v))
     rowSums = (_scratch(workspace, :probeRowSums, d, real(T), ns) .=
                    abs.(d .- σ))
