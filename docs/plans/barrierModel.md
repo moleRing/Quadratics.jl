@@ -13,7 +13,7 @@ The plan's measurements, on the instances of `instances.jl` and the photonic toy
 ## Open questions (the plan's)
 
 - **Packing's drift** on coupled problems: how often to re-test, and when dissolving (at $p - 1$ field columns) pays.
-  Measured on 2026-12-12 (developer notes §10, "$K$ along a run"): with packing at every settle no pack formed on any coupled instance, the budgets refusing every pair, so there was no drift to measure; on the separable model the constituents' energies stayed within 3.5 times of one another.
+  Measured on 2026-12-12 (developer notes §10, "The number of sources $K$ along a run"): with packing at every settle no pack formed on any coupled instance, the budgets refusing every pair, so there was no drift to measure; on the separable model the constituents' energies stayed within 3.5 times of one another.
 - **Which pack to freeze** when the constituents fill the memory: the largest (built, the most room at once) or the one whose constituents' complement has the highest Ritz values (the blind spots least likely to matter). No run of 2026-12-12 filled the memory with constituents.
 - **Matching for the indicators**: sorted Ritz values (built) or overlaps; and problems without strict complementarity, where the rates differ.
   Measured on 2026-12-12: the count by sorted values equalled the dense optimum's face in 18 of 28 runs and never exceeded it; it fell short where $K$ did, and in four runs where $K$ reached the face (by one or two), which overlaps might count: not measured.
