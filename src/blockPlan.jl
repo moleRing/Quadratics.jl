@@ -1352,8 +1352,10 @@ _planCost(q::Quadratic, pairs::Vector{Tuple{Int, Int}},
 # dense algebra of the core); and their pairs of groups (of the plan's
 # `pairs`). With a border, the chunks it reaches (whose systems are formed
 # for solving at every shift) and their solves of the border's r_b,c columns
-# that reach them, r_b,c (n_c + Σ n_g r_g). Each border group's blocks are
-# walked once, so that the cost is the size of the supports.
+# that reach them, r_b,c (n_c + Σ n_g r_g). And whether the plan splits at
+# all: the chunks' quadratics, scales, workspaces and tasks. Each border
+# group's blocks are walked once, so that the cost is the size of the
+# supports.
 function _planFeatures(q::Quadratic, pairs::Vector{Tuple{Int, Int}},
                        chunks::Vector{_PlanChunk},
                        border::Vector{Int} = Int[],
@@ -1386,7 +1388,8 @@ function _planFeatures(q::Quadratic, pairs::Vector{Tuple{Int, Int}},
         seen[c] = g
         reach[c] += ranks[g]
     end
-    features = zeros(8)
+    features = zeros(9)
+    features[9] = length(chunks) > 1 || !isempty(border)
     function call!(n, groupEntries, p, callPairs)::Nothing
         features[1:6] .+= (1, n, groupEntries, Float64(p)^2, Float64(p)^3,
                            callPairs)
@@ -1409,10 +1412,13 @@ end
 
 # The cost of each feature of `_planFeatures`, in nanoseconds of one thread:
 # fitted by least squares on the relative error of solve and InertiaCount on
-# one thread, over 118 plans of 99 quadratics (§9's record, "The border").
-# Every plan of a quadratic passes over each coordinate once, so that their
-# cost, fitted as zero, cannot tell its plans apart.
-const _PLAN_COSTS = [2.7e4, 0.0, 15.0, 83.0, 0.016, 2.4e3, 3.5e4, 11.0]
+# one thread, over 118 plans of 99 quadratics (§9's record, "The border"),
+# but the split's own, which the fit puts at 15 µs and the choices near the
+# crossover at 25 to 150 µs. Every plan of a quadratic passes over each
+# coordinate once, so that their cost, fitted as zero, cannot tell its
+# plans apart.
+const _PLAN_COSTS = [2.7e4, 0.0, 15.0, 83.0, 0.016, 2.4e3, 3.5e4, 11.0,
+                     5.0e4]
 
 # The order p of a call's core at which its fixed cost and its dense algebra,
 # a + bp² + cp³ of `_PLAN_COSTS`, cost least per column: the most columns
