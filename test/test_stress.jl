@@ -249,11 +249,11 @@ function exactSpectrum(q, T)
     return (; A, rhs, λ, normA, τ, negatives, ambiguous, counted)
 end
 
-# The solvers and definite checks of a quadratic against its exact system.
-function solverProbe!(findings, seed, q, T)
+# The solvers and definite checks of a quadratic against its exact system
+# (`exactSpectrum`, which a caller that reads it too passes in).
+function solverProbe!(findings, seed, q, T; exact = exactSpectrum(q, T))
     report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
-    (; A, rhs, λ, normA, τ, negatives, ambiguous, counted) =
-        exactSpectrum(q, T)
+    (; A, rhs, λ, normA, τ, negatives, ambiguous, counted) = exact
     λmin = λ[1]
     ε = eps(real(T))
     bound = big(normBound(q))
@@ -383,7 +383,8 @@ end
 # (`exactSpectrum`), which makes them equal where no eigenvalue lies within
 # rounding of zero. (Equal counts wherever λ_min was resolved failed on the
 # zero eigenvalues of the spread groups' singular instances, which either
-# path counts either way: 20 such findings in 300 seeds of each type.)
+# path counts either way: 10 such findings in 300 seeds in Float64, 8 in
+# ComplexF64.)
 function blockStressProbe(seed, T)
     rng = Xoshiro(seed)
     K = rand(rng, 3:8)
@@ -391,7 +392,8 @@ function blockStressProbe(seed, T)
     q = stressQuadratic(rng, T, sizes; spread = true)
     findings = StressFinding[]
     report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
-    solverProbe!(findings, seed, q, T)
+    exact = exactSpectrum(q, T)
+    solverProbe!(findings, seed, q, T; exact)
     plan, whole = blockPlan(q), blockPlan(q; path = :whole)
     ε = eps(real(T))
     normA = normBound(q)
@@ -400,7 +402,6 @@ function blockStressProbe(seed, T)
         "the block path's λ_min", detail("%.17g for %.17g, ‖A‖ %.3e",
                                           eigen.λ, reference.λ, normA))
     resolved = abs(reference.λ) > 1e6 * ε * normA
-    exact = exactSpectrum(q, T)
     (exact.counted(eigen.negativeCount) &&
      exact.counted(reference.negativeCount)) || report(
         "the block path's negativeCount",
