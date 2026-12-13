@@ -690,7 +690,7 @@ An operation on a slot that has not reached the stage it needs throws `StaleEval
 `definiteCheck!(L, k; method, warmStart)` is the only operation that labels a slot `:verified` or `:singular`.
 Its `warmStart` starts the iterative methods (the direct ones take none).
 By default (`:auto`) the Davidson methods of §7 start from the slot's last wall direction, found at its earlier multipliers and kept by `setMultipliers!` for this: in a dual loop the bottom of the spectrum moves little from one point to the next (developer notes §11, "A start from the previous point").
-When the method starts from that one vector (`blockSize = 1`), the start gains `startPerturbation` (0.05) of its norm along a random direction, so that it reaches every eigenvector.
+When the method starts from that one vector (`blockSize = 1`), the start gains `startPerturbation` (0.05) of its norm along a random direction, so that it reaches every eigenvector; `rng` (`Xoshiro(0)`) draws it and the random vectors that fill a start, as in `definiteCheck` (§3.3).
 `PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot, and `SplitLanczos` and `CarriedSplit` from that and the slot's last wall direction.
 `solve!(L, k; deflation)` and `solve!(Z, L, k, G; deflation)` pass directions to deflate to the iterative solves (§3.1), the fields at the last point, say.
 `warmStart = nothing` starts any method from its own start, and a vector or a block with $n$ rows on the quadratic's device starts it there, as in `definiteCheck` (§3.3).

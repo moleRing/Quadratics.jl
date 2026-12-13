@@ -189,7 +189,8 @@ end
 
 """
     definiteCheck!(L, evalSlot; workspace = 1, method = L.eigenMethod,
-                   warmStart = :auto, startPerturbation = 0.05)
+                   warmStart = :auto, startPerturbation = 0.05,
+                   rng = Xoshiro(0))
 
 The definite check of the evaluation slot's assembled quadratic, the only
 operation that sets the labels `:verified` and `:singular`. Returns the
@@ -207,13 +208,15 @@ the bottom of the spectrum moves little from one point to the next. Where
 the method's starting block is that one vector (`blockSize = 1`, or a
 `ShiftInvertDavidson` started by such a method) the start gains
 `startPerturbation` times its norm along a random unit vector, so that it has
-a component along every eigenvector, the new bottom one included. A slot
-that has found no wall direction yet gives no start, and Lanczos starts from
-[x Ŷ] when the evaluation slot is solved, and the split certificate from
-[x Ŷ] and the slot's last wall direction. `warmStart = nothing` starts every
-method from its own start; a vector or a block of vectors with n rows on the
-quadratic's device (one elsewhere is copied there, with a warning) starts it
-there, as in [`definiteCheck`](@ref).
+a component along every eigenvector, the new bottom one included; `rng`
+draws that direction and the random vectors that fill a method's start, as
+in [`definiteCheck`](@ref). A slot that has found no wall direction yet
+gives no start, and Lanczos starts from [x Ŷ] when the evaluation slot is
+solved, and the split certificate from [x Ŷ] and the slot's last wall
+direction. `warmStart = nothing` starts every method from its own start; a
+vector or a block of vectors with n rows on the quadratic's device (one
+elsewhere is copied there, with a warning) starts it there, as in
+[`definiteCheck`](@ref).
 
 The label follows from the result:
 
@@ -249,11 +252,11 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
                         workspace::Integer = 1,
                         method::EigenMethod = L.eigenMethod,
                         warmStart = :auto,
-                        startPerturbation::Real = 0.05)::EigenResult
+                        startPerturbation::Real = 0.05,
+                        rng::AbstractRNG = Xoshiro(0))::EigenResult
     s = _evalSlot(L, evalSlot)
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :assembled, "definiteCheck!")
-    rng = Xoshiro(0)
     # The caller's start is checked and read before the eigenvector is
     # written into the wall direction, which it may be.
     warmStart === :auto && (warmStart = _automaticStart(
