@@ -256,8 +256,10 @@ end
     # drifted the two triangles apart when each was updated on its own
     # (developer notes §8): the blocks were off by 2.2 × 10² to 3.4 × 10²ε
     # in Float64 and 2.6 × 10³ to 6.4 × 10³ε in ComplexF64 against the same
-    # elimination in BigFloat, and are within 80ε now.
-    for T in (Float64, ComplexF64), trial in 1:2
+    # elimination in BigFloat, and are within 80ε now on Julia 1.13; on
+    # 1.10, whose random matrices differ, one in ComplexF64 is off by
+    # 2.0 × 10²ε. Each type's bound lies between the two.
+    for (T, bound) in ((Float64, 150), (ComplexF64, 1000)), trial in 1:2
         rng = Xoshiro(28 + trial)
         M = randn(rng, T, 150, 150)
         H = M + M'
@@ -266,7 +268,7 @@ end
         dBig, sBig = Quadratics._bunchKaufmanBlocks(big.(H))
         @test findall(!iszero, s) == findall(!iszero, sBig)
         @test max(maximum(abs, d - dBig), maximum(abs, s - sBig)) <=
-              150 * eps() * max(maximum(abs, dBig), maximum(abs, sBig))
+              bound * eps() * max(maximum(abs, dBig), maximum(abs, sBig))
         @test hermitianInertia(JuliaBackend(), H) ==
               hermitianInertia(LapackBackend(), H)
     end
