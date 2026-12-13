@@ -300,7 +300,10 @@ end
 # sets on the device), their sizes, and each rule block's rows within the
 # rule side.
 function _ruleSide(q::Quadratic, base::_RuleBase)::NamedTuple
-    ruleRows = reduce(vcat, (collect(rows) for rows in base.rows))
+    # One gather: reduce(vcat, ·) over a vector of ranges allocates once,
+    # where over a generator it concatenates pairwise, quadratic in the
+    # number of pieces.
+    ruleRows = reduce(vcat, base.rows)
     packageRows = setdiff(1:q.n, ruleRows)
     like = _prototype(q)
     positions = UnitRange{Int}[]
@@ -333,8 +336,8 @@ function _packageQuadratic(q::Quadratic{T})::Quadratic where {T}
         kept = filter(k -> structure.ruleOf[k] == 0, group.support)
         isempty(kept) && continue
         start, _ = _stackingStarts(q.layout.sizes, group.support)
-        local₀ = reduce(vcat, (collect(start[k]+1:start[k]+q.layout.sizes[k])
-                               for k in kept))
+        local₀ = reduce(vcat, [start[k]+1:start[k]+q.layout.sizes[k]
+                               for k in kept])
         U = group.U[_indexSet(group.U, local₀), :]
         push!(groups, LowRank{T}(U, group.β, group.C;
                                  support = newIndex[kept]))
