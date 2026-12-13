@@ -93,9 +93,12 @@ end
 # A random quadratic on blocks of the given sizes, every part multiplied by
 # `scale` where it enters A linearly. With `spread`, many groups on one or
 # two blocks each and few couplings, so that the blocks fall into several
-# chunks of a block plan (developer notes §6, "Block plans").
+# chunks of a block plan (developer notes §6, "Block plans"); with `border`,
+# drawn after the rest, one or two groups over three blocks or more and, on
+# four blocks or more, three groups that share a block with one other block
+# each, the border of a plan (§6, "The border").
 function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true,
-                         spread = false)
+                         spread = false, border = false)
     n, K = sum(sizes), length(sizes)
     mode = rand(rng, 1:7)
     d = mode == 1 ? randn(rng, n) :
@@ -110,8 +113,7 @@ function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true,
                      OffsetDiagonal(scale .* abs.(randn(rng, n)),
                                     rnd(rng, T, n))] : scale .* d
     groups = LowRank[]
-    for _ in 1:rand(rng, spread ? (2:2K) : (0:3))
-        support = sort(unique(rand(rng, 1:K, rand(rng, 1:(spread ? 2 : K)))))
+    function addGroup(support)
         rows = sum(sizes[support])
         r = rand(rng, 1:3)
         U = rnd(rng, T, rows, r)
@@ -139,6 +141,9 @@ function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true,
                                  support = length(support) == K ? nothing :
                                            support))
     end
+    for _ in 1:rand(rng, spread ? (2:2K) : (0:3))
+        addGroup(sort(unique(rand(rng, 1:K, rand(rng, 1:(spread ? 2 : K))))))
+    end
     couplings = PointwiseCoupling[]
     if couple && K >= 2
         for k in 1:K, l in k+1:K
@@ -148,6 +153,17 @@ function stressQuadratic(rng, T, sizes; scale = 1.0, couple = true,
             cols = randperm(rng, sizes[l])[1:m]
             push!(couplings, PointwiseCoupling(k, l, rows, cols,
                                                scale .* rnd(rng, T, m)))
+        end
+    end
+    if border && K >= 3
+        for _ in 1:rand(rng, 1:2)
+            addGroup(sort(randperm(rng, K)[1:rand(rng, 3:K)]))
+        end
+        if K >= 4
+            shared, others = rand(rng, 1:K), randperm(rng, K)
+            for l in filter(!=(shared), others)[1:3]
+                addGroup(sort([shared, l]))
+            end
         end
     end
     return Quadratic{T}(n; c = randn(rng), b = rnd(rng, T, n), D,
@@ -250,8 +266,10 @@ function exactSpectrum(q, T)
 end
 
 # The solvers and definite checks of a quadratic against its exact system
-# (`exactSpectrum`, which a caller that reads it too passes in).
-function solverProbe!(findings, seed, q, T; exact = exactSpectrum(q, T))
+# (`exactSpectrum`, which a caller that reads it too passes in), the direct
+# ones on the block plan `plan` (the default's where none is given).
+function solverProbe!(findings, seed, q, T; exact = exactSpectrum(q, T),
+                      plan = nothing)
     report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
     (; A, rhs, λ, normA, τ, negatives, ambiguous, counted) = exact
     λmin = λ[1]
@@ -266,7 +284,7 @@ function solverProbe!(findings, seed, q, T; exact = exactSpectrum(q, T))
         report("$name threw", first(sprint(showerror, err), 200))
     end
     attempt("DirectEigen", () -> begin
-        r = definiteCheck(q; method = DirectEigen(T))
+        r = definiteCheck(q; method = DirectEigen(T), plan)
         lo, hi = big.(r.bracket)
         (lo <= λmin + τ && hi >= λmin - τ) || report(
             "DirectEigen's bracket misses λ_min",
@@ -284,7 +302,7 @@ function solverProbe!(findings, seed, q, T; exact = exactSpectrum(q, T))
             detail("%.3e reported, %.3e", r.residual, residual))
     end)
     attempt("InertiaCount", () -> begin
-        r = definiteCheck(q; method = InertiaCount(T))
+        r = definiteCheck(q; method = InertiaCount(T), plan)
         r.status === :definite && λmin < -τ && report(
             "InertiaCount :definite with λ_min < 0", detail("%.3e", λmin))
         r.status === :notConcave && λmin > τ && report(
@@ -296,7 +314,7 @@ function solverProbe!(findings, seed, q, T; exact = exactSpectrum(q, T))
     condition = iszero(normA) ? big(Inf) :
                 normA / max(minimum(abs, λ), tiny)
     attempt("DirectSolve", () -> begin
-        r = solve(q; method = DirectSolve(T))
+        r = solve(q; method = DirectSolve(T), plan)
         (r.negativeCount === nothing || counted(r.negativeCount)) || report(
             "DirectSolve's negativeCount",
             "$(r.negativeCount) for $negatives (+$ambiguous unresolved)")
@@ -375,8 +393,10 @@ end
     @test isempty(findings)
 end
 
-# Many groups on many blocks: the block path, which the default plan takes
-# where the blocks fall into several chunks, against the dense reference
+# Many groups on many blocks: the block path, with a border on the odd
+# seeds (groups over many blocks, groups sharing a block; the plan's own
+# choice of border, by its cost model), its components merged on the seeds
+# 2 and 3 modulo 4 (`:grouped`), against the dense reference
 # (`solverProbe!`) and against the whole quadratic as one chunk: λ_min and
 # the stationary point within rounding, the statuses the same where λ_min is
 # resolved, and both paths' counts right to the exact spectrum's resolution
@@ -389,12 +409,13 @@ function blockStressProbe(seed, T)
     rng = Xoshiro(seed)
     K = rand(rng, 3:8)
     sizes = rand(rng, 1:4, K)
-    q = stressQuadratic(rng, T, sizes; spread = true)
+    q = stressQuadratic(rng, T, sizes; spread = true, border = isodd(seed))
     findings = StressFinding[]
     report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
     exact = exactSpectrum(q, T)
-    solverProbe!(findings, seed, q, T; exact)
-    plan, whole = blockPlan(q), blockPlan(q; path = :whole)
+    plan = blockPlan(q; path = seed % 4 in (2, 3) ? :grouped : :blocks)
+    whole = blockPlan(q; path = :whole)
+    solverProbe!(findings, seed, q, T; exact, plan)
     ε = eps(real(T))
     normA = normBound(q)
     eigen, reference = definiteCheck(q; plan), definiteCheck(q; plan = whole)
