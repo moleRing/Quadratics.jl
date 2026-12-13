@@ -136,6 +136,50 @@ end
     end
 end
 
+@testset "rules: the undefined rule is found at construction, and copies \
+          keep it" begin
+    n = 5
+    for ruleBlock in ((1, 2), (2, 2), nothing)
+        labels = fill(:matrix, 2, 2)
+        ruleBlock === nothing ||
+            (labels[ruleBlock...] = labels[reverse(ruleBlock)...] = :rule)
+        q = Quadratic(n; b = ones(n), D = ones(n), blockSizes = [2, 3],
+                      labels)
+        @test q.undefinedRule == ruleBlock
+        for copied in (copy(q), adapt(JLArray, q))
+            @test copied.undefinedRule == ruleBlock
+            @test (ruleBlock === nothing) ==
+                  (try
+                       evaluate(copied, adapt(typeof(copied.b).name.wrapper,
+                                              ones(n)))
+                       true
+                   catch err
+                       err isa RuleUndefinedError || rethrow()
+                       false
+                   end)
+        end
+    end
+end
+
+@testset "blocks: the rows of supports" begin
+    # The runs against a range of blocks (every block, at each product of a
+    # group) are those of the walk of both supports, and the global rows of
+    # a support are its blocks' ranges one after another.
+    rng = Xoshiro(17)
+    for _ in 1:200
+        K = rand(rng, 1:9)
+        layout = BlockLayout(rand(rng, 1:4, K))
+        a = sort(randperm(rng, K)[1:rand(rng, 0:K)])
+        lo = rand(rng, 1:K)
+        for b in (1:K, lo:rand(rng, lo:K), 1:0)
+            @test Quadratics._sharedRuns(layout, a, b) ==
+                  Quadratics._sharedRuns(layout, a, collect(b))
+        end
+        @test Quadratics._globalRows(layout, a) ==
+              Int[i for k in a for i in blockRange(layout, k)]
+    end
+end
+
 @testset "show with blocks" begin
     q = Quadratic(5; b = ones(5), blockSizes = [2, 3])
     @test sprint(show, q) ==
@@ -938,4 +982,33 @@ end
     @test_throws RuleUndefinedError weightedSum([1], [place(ruled, [2, 1])];
                                                 blockSizes = [2, 3])
     @test_throws RuleUndefinedError embed(ruled, [2, 3], [2, 1])
+end
+
+@testset "placement: a term's rows go in runs of the blocks that stay \
+          adjacent" begin
+    # `_placedRuns`, which a sum's diagonal and offsets are summed by: the
+    # term's rows and the container's in pairs of ranges, one per run of
+    # blocks that stay adjacent and in order.
+    source = BlockLayout([2, 3, 1, 2])
+    target = BlockLayout([1, 2, 3, 1, 2, 4])
+    runs(map, blocks) = Quadratics._placedRuns(source, target, map, blocks)
+    @test runs([2, 3, 4, 5], 1:4) == [(1:8, 2:9)]
+    @test runs([2, 3, 1, 5], 1:4) == [(1:5, 2:6), (6:6, 1:1), (7:8, 8:9)]
+    @test runs([5, 3, 4, 2], 1:4) == [(1:2, 8:9), (3:6, 4:7), (7:8, 2:3)]
+    @test runs([2, 3, 4, 5], [1, 3]) == [(1:2, 2:3), (6:6, 7:7)]
+    @test isempty(runs([2, 3, 4, 5], Int[]))
+    # A term on the container is one run.
+    @test Quadratics._placedRuns(target, target, 1:6, 1:6) == [(1:13, 1:13)]
+    # Whatever the map, the runs cover the blocks' rows in order, as a copy
+    # per block would.
+    rows(layout, ks) = reduce(vcat, (collect(blockRange(layout, k))
+                                     for k in ks); init = Int[])
+    for map in ([2, 3, 4, 5], [5, 3, 1, 2], [2, 3, 1, 5]),
+        blocks in ([1, 2, 3, 4], [2, 4], [3], [4, 1])
+        found = runs(map, blocks)
+        @test reduce(vcat, collect.(first.(found)); init = Int[]) ==
+              rows(source, blocks)
+        @test reduce(vcat, collect.(last.(found)); init = Int[]) ==
+              rows(target, map[blocks])
+    end
 end

@@ -17,35 +17,12 @@ moves (§9).
 
 Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 
-- **`adapt` rebuilds the structures**: moving a quadratic builds its
-  pointwise and rule structures again from the patterns, through the
-  constructor (208 ms against `copy`'s 1.5 ms on L1random with 10⁵
-  coordinates). `Adapt.adapt_structure` methods for `PointwiseStructure` and
-  the rule structure, moving their index arrays, and an internal constructor
-  that takes them; a pure refactor.
-- **`weightedSum` copies its parts two or three times**: 313 MiB allocated
-  for a result of 107 MiB, 160 to 190 ms against 26 ms for `weightedSum!`
-  with a plan. Build the destination's arrays once and sum into them.
-- **Level two's shape** (K = 301 blocks, L2mock): every operation scans the
-  K² labels for rule terms (`_checkRules`, with `_firstRule` and
-  `_firstUndefinedRule` near duplicates: 26 of `applyA!`'s 26.5 µs), where
-  the answer is fixed at construction; the block indices are built by a
-  quadratic fold (`reduce(vcat, generator; init)` in `blockOf` and
-  `_globalRows`: 8.7 ms and 105 MiB against 0.09 ms). Both pure refactors.
-- **The pointwise factorization on a device** moves every coupling's values
-  and D's sparse rows to the host at every shift (`_factorPointwise`), where
-  once per call would do; `_groupInFactorBasis` zero-fills an nₛ × r host
-  block and sweeps the whole sparse factor per group per shift; `_fillGroup!`
-  merges with one launch per merged column and a transfer per member core at
-  every `weightedSum!`; `_accumulate!` and `_sumOffsetPart!` copy per block.
 - **faer or BLAS by product shape**: faer is 1.0 to 2.3 times faster for UᴴV
   and BLAS 1.0 to 2.2 times faster for out += UW (§9); choosing per shape
   splits the CPU pipeline, a decision for the group.
 - **Smaller ones**: the Krylov buffers double to 64 columns for a
-  `krylovDimension` of 40 and regrow four times per call; `_hMul!` with
-  offsets allocates 2nm temporaries; `traceInner` allocates `d₁ .* d₂`, as
-  `_explicitConstant` does; the quadrature's `_columnAbsDots(Z, G)` forms an
-  n × m(1 + K) array.
+  `krylovDimension` of 40 and regrow four times per call; the quadrature's
+  `_columnAbsDots(Z, G)` forms an n × m(1 + K) array.
 
 ## Structure (pure refactors unless said)
 
@@ -53,17 +30,9 @@ Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 - **One `_explicitLinear!`** for `homogeneousMatrix` and
   `_stationaryRightHandSide!`, which repeat `_explicitConstant` and
   `_explicitLinear` (moves the rounding of Q̂[1, 1]).
-- **One element-type helper** for `_lowRankEltype`, `_couplingEltype`,
-  `_rulesEltype` and `_eltype`.
 - **The direct setups**: three paths into one (`_directSolves!`), and a
   struct for conjugate gradients' setup in place of a NamedTuple whose
   `rules = []` is a `Vector{Any}`.
-- **Placement**: the lead rule term found three times, the combine call and
-  the constant's sum twice, the `SumPlan` rebuilt positionally twice, and
-  `_weightedSum!`'s 40 lines of checks (one `_checkDestination`).
-- **Devices**: two vocabularies for the same copies (`_onDeviceOf` and
-  `_readableOn` against `_copyToDeviceOf` and `_movedTo`;
-  `_familyOnDeviceOf` repeats `_movedTo`).
 
 ## Tests
 

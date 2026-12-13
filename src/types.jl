@@ -521,9 +521,11 @@ end
 # =============================================================================
 
 # Internal: marks the inner constructors that take their parts as given: of
-# Quadratic, the keyword constructor's arguments by position, and of LowRank,
-# parts that are already checked and of type T, shared rather than copied
-# (a block plan's chunks, src/blockPlan.jl).
+# Quadratic, the keyword constructor's arguments by position, and parts that
+# are already checked, of its types and its own, with their labels and
+# structures (a weighted sum's, src/placement.jl); and of LowRank, parts that
+# are already checked and of type T, shared rather than copied (a block
+# plan's chunks, src/blockPlan.jl; a sum's groups).
 struct _GivenParts end
 
 # A factored part, −(Uᴴx + β)ᴴ C (Uᴴx + β): the directions U (the rows of the
@@ -594,10 +596,11 @@ end
 # is zero, so that D is the whole diagonal part; otherwise OffsetDiagonals with
 # distinct offsets whose entries sum to D); the block layout, the pointwise
 # couplings Ξ between blocks and the rule labels; the structure of the
-# pointwise part D + Ξ of the blocks without rules; and the rule parts, each
+# pointwise part D + Ξ of the blocks without rules; the rule parts, each
 # −x_bᴴR(ϑ)x_b on its block, with the structure of how they meet the other
-# parts (`nothing` without rules). Constructors and documentation:
-# src/quadratic.jl.
+# parts (`nothing` without rules); and the first block labelled :rule without
+# a rule term, which every operation refuses (`nothing` when there is none).
+# Constructors and documentation: src/quadratic.jl.
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
@@ -619,6 +622,9 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     const offsets::TO     # nothing, or the diagonal's parts (their d sum to D)
     const rules::TR       # nothing, or the rule terms (one per rule block)
     const ruleStructure::TS   # nothing, or their _RuleStructure
+    # Fixed with the labels and the rule terms, so found at construction
+    # (`_checkRules`, developer notes §2).
+    const undefinedRule::Union{Nothing, Tuple{Int, Int}}
     function Quadratic{T}(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, blockSizes = nothing,
                           couplings = nothing, labels = nothing,
@@ -648,24 +654,37 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
         if completeSquares && b !== nothing && lowRank !== nothing
             c, b, lowRank = _completeSquares(c, b, lowRank, layout)
         end
+        return Quadratic{T}(_GivenParts(), layout, labels, c, b, D, offsets,
+                            lowRank, couplings, pointwise, rules,
+                            ruleStructure)
+    end
+    function Quadratic{T}(::_GivenParts, layout::BlockLayout,
+                          labels::Matrix{Symbol}, c::Real, b, D, offsets,
+                          lowRank, couplings, pointwise, rules, ruleStructure
+                          )::Quadratic{T} where {T<:Number}
+        RealT = real(T)
         return new{T, RealT, typeof(b), typeof(D), typeof(lowRank),
                    typeof(couplings), typeof(pointwise), typeof(offsets),
                    typeof(rules), typeof(ruleStructure)}(
-            n, c, b, D, lowRank, layout, couplings, labels, pointwise,
-            offsets, rules, ruleStructure)
+            _dimension(layout), RealT(c), b, D, lowRank, layout, couplings,
+            labels, pointwise, offsets, rules, ruleStructure,
+            _firstUndefinedRule(labels, rules))
     end
     # Internal: a quadratic with the layout, labels and the structures of
     # `like` and new values for its parts, which have its structure (`copy`).
-    # The structures hold no numbers, so they are shared rather than rebuilt.
+    # The structures hold no numbers, so they are shared rather than rebuilt;
+    # `adapt` passes them moved to the values' device.
     function Quadratic{T}(like::Quadratic, c::Real, b, D, lowRank, couplings,
-                          offsets, rules)::Quadratic{T} where {T<:Number}
+                          offsets, rules; pointwise = like.pointwise,
+                          ruleStructure = like.ruleStructure
+                          )::Quadratic{T} where {T<:Number}
         RealT = real(T)
         return new{T, RealT, typeof(b), typeof(D), typeof(lowRank),
-                   typeof(couplings), typeof(like.pointwise),
-                   typeof(offsets), typeof(rules),
-                   typeof(like.ruleStructure)}(
+                   typeof(couplings), typeof(pointwise), typeof(offsets),
+                   typeof(rules), typeof(ruleStructure)}(
             like.n, RealT(c), b, D, lowRank, like.layout, couplings,
-            like.labels, like.pointwise, offsets, rules, like.ruleStructure)
+            like.labels, pointwise, offsets, rules, ruleStructure,
+            like.undefinedRule)
     end
 end
 
@@ -701,7 +720,8 @@ end
 
 # Pairs of row ranges, rows of one stacking against rows of another: the runs
 # of blocks that two supports share (`_sharedRuns`, src/blocks.jl), and the
-# row copies that re-sort a placed group's row blocks (src/placement.jl).
+# row copies that re-sort a placed group's row blocks or place a term's
+# blocks in a sum (`_placedRows`, `_placedRuns`, src/placement.jl).
 const _RangePairs = Vector{Tuple{UnitRange{Int}, UnitRange{Int}}}
 
 # A member of a sum plan's factor group, (term, group, row copies), and a
@@ -870,6 +890,17 @@ struct _PairEigen{TR, TV}
     sn::TR
     φ::TV
     backwardError::Float64
+end
+
+# What the factorization of P − σ computes once per call, for every shift it
+# is needed at (`_pairEigen`, src/pointwise.jl): the pairs'
+# eigendecompositions (nothing without pairs), and the sparse part's inputs
+# on the host (nothing without a sparse part): D on its coordinates, and the
+# couplings' values, those that do not reach it left empty on a device.
+struct _PointwiseOnce{TP, TD, TX}
+    pairs::TP
+    sparseD::TD
+    sparseξ::TX
 end
 
 # The factorization of the sparse part, T = L·blockdiag(Q) over the local
@@ -1472,7 +1503,9 @@ struct _ShiftedSystems{Q, M, P, G, F, RealT, RS}
     q::Q
     method::M
     workspace::Workspace
-    pairs::P             # the pairs' eigendecompositions, or nothing
+    pairs::P             # P − σ's inputs for every shift (`_pairEigen`:
+                         # the pairs' eigendecompositions and the sparse
+                         # part's host values), or nothing
     onPairs::G           # each group's rows rotated on the pairs, or nothing
     fixed::F             # (factor, compressed) for every shift, or nothing
     normA::RealT         # normBound(q)

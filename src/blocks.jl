@@ -184,15 +184,6 @@ function _checkLabels(labels, K::Integer)::Matrix{Symbol}
     return Matrix{Symbol}(labels)
 end
 
-# The first block (k, l), k ≤ l, labelled :rule, or nothing.
-function _firstRule(labels::AbstractMatrix{Symbol}
-                    )::Union{Nothing, Tuple{Int, Int}}
-    for k in axes(labels, 1), l in k:size(labels, 2)
-        labels[k, l] === :rule && return (k, l)
-    end
-    return nothing
-end
-
 # -----------------------------------------------------------------------------
 # Rows of supports
 # -----------------------------------------------------------------------------
@@ -259,6 +250,34 @@ function _sharedRuns(layout::BlockLayout, a, b)::_RangePairs
     return runs
 end
 
+# The same against a range of blocks (every block, for the flat x, at every
+# product of a group): the blocks of `a` in the range, which is not walked,
+# so that the runs of a group on a few of K blocks cost as few steps.
+function _sharedRuns(layout::BlockLayout, a,
+                     b::AbstractUnitRange{<:Integer})::_RangePairs
+    runs = Tuple{UnitRange{Int}, UnitRange{Int}}[]
+    isempty(b) && return runs
+    base = layout.offsets[first(b)]        # the rows before b's first block
+    rowA = 0                               # the rows of a before block k
+    previous = 0                           # the last shared block
+    for k in a
+        size = layout.sizes[k]
+        if k in b
+            rowB = layout.offsets[k] - base
+            if !isempty(runs) && k == previous + 1
+                rowsA, rowsB = runs[end]
+                runs[end] = (first(rowsA):last(rowsA)+size,
+                             first(rowsB):last(rowsB)+size)
+            else
+                push!(runs, (rowA+1:rowA+size, rowB+1:rowB+size))
+            end
+            previous = k
+        end
+        rowA += size
+    end
+    return runs
+end
+
 # Whether `runs` is the single pair covering all rows of both stackings, in
 # which case an operation is the plain one on the whole arrays (the code path,
 # and the rounding, of a quadratic with one block).
@@ -280,10 +299,17 @@ _denseRows(X::AbstractVecOrMat, rows::AbstractUnitRange)::AbstractVecOrMat =
     _rowView(X, rows)
 _denseRows(X::AbstractVecOrMat, rows)::AbstractVecOrMat = _gather(X, rows)
 
-# The global indices of a support's stacking, on the host.
-_globalRows(layout::BlockLayout, support)::Vector{Int} =
-    reduce(vcat, (collect(blockRange(layout, k)) for k in support);
-           init = Int[])
+# The global indices of a support's stacking, on the host, in one pass.
+function _globalRows(layout::BlockLayout, support)::Vector{Int}
+    rows = Vector{Int}(undef, _supportSize(layout, support))
+    start = 0
+    for k in support
+        size = layout.sizes[k]
+        view(rows, start+1:start+size) .= blockRange(layout, k)
+        start += size
+    end
+    return rows
+end
 
 # The rows of X (over the flat x) that a support stacks: X itself for every
 # block, a view for one run, and a gather otherwise.
@@ -365,11 +391,19 @@ function _placeCoupling(::Type{T}, layout::BlockLayout,
         "a real quadratic needs real coupling values; use a complex " *
         "quadratic"))
     ξ = _copyAs(T, T <: Real ? real.(x.ξ) : x.ξ)
-    rows, cols = layout.offsets[x.k] .+ x.rows, layout.offsets[x.l] .+ x.cols
+    return _coupling(x.k, x.l, copy(x.rows), copy(x.cols), ξ,
+                     _globalIndices(layout, x.k, x.l, x.rows, x.cols, ξ)...,
+                     x.ports)
+end
+
+# The global indices of a coupling's gathers on `layout`, on the device of ξ:
+# ranges where they are contiguous, and device vectors otherwise (both when
+# only one side is contiguous, so that the two have one type).
+function _globalIndices(layout::BlockLayout, k::Integer, l::Integer,
+                        rows::AbstractVector{Int}, cols::AbstractVector{Int},
+                        ξ::AbstractVector)::Tuple
+    rows, cols = layout.offsets[k] .+ rows, layout.offsets[l] .+ cols
     globalRows, globalCols = _indexSet(ξ, rows), _indexSet(ξ, cols)
-    if typeof(globalRows) != typeof(globalCols)  # one contiguous: both devices
-        globalRows, globalCols = _onDeviceOf(ξ, rows), _onDeviceOf(ξ, cols)
-    end
-    return _coupling(x.k, x.l, copy(x.rows), copy(x.cols), ξ, globalRows,
-                     globalCols, x.ports)
+    typeof(globalRows) == typeof(globalCols) && return globalRows, globalCols
+    return _onDeviceOf(ξ, rows), _onDeviceOf(ξ, cols)
 end

@@ -295,7 +295,7 @@ function _intoCallerArrays(solveInto, q::Quadratic, operation::String,
                 outputs)
     results = solveInto(inner...)
     for (X, Xinner) in zip(outputs, inner)
-        X === Xinner || copyto!(X, _copyToDeviceOf(X, Xinner))
+        X === Xinner || copyto!(X, _onDeviceOf(X, Xinner))
     end
     return results isa SolveResult ? _withSolution(results, only(outputs)) :
            Tuple(_withSolution(result, X)
@@ -356,7 +356,7 @@ function _definiteCheckInto!(w::AbstractVector, q::Quadratic,
         "w is on $(_deviceName(w)) but the quadratic is on " *
         "$(_deviceName(like)), so the eigenvector is copied into w")
     copyto!(w, _sameDevice(w, result.w) ? result.w :
-                                          _copyToDeviceOf(w, result.w))
+                                          _onDeviceOf(w, result.w))
     return _withEigenvector(result, w)
 end
 

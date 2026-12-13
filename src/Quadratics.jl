@@ -188,8 +188,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                consolidateMemory!, barrierReport
 
 # Moving a quadratic, or any array, between host and device: Adapt.adapt,
-# reachable as Quadratics.adapt (the methods for this module's types are in
-# src/quadratic.jl, src/blocks.jl and src/qcqp/families.jl).
+# reachable as Quadratics.adapt (the methods for this module's types are
+# with their code: src/quadratic.jl, src/blocks.jl, src/pointwise.jl,
+# src/rules/ and src/qcqp/families.jl).
 @compat public adapt
 
 # The double-double precision tier, DoubleFloats.jl's Double64.

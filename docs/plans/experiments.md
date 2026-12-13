@@ -96,17 +96,3 @@ a change keeps the certificates. Related lists: `review.md` (the review of
     last two Z = (Q − σ)⁻¹CV (dZ/dσ = (Q − σ)⁻¹Z costs one more solve per
     column) or a frozen factorization with a few Richardson steps may
     replace factorizations by solves.
-
-## Constants that are not yet options
-
-Budgets and thresholds written into the code, each to become a documented
-option or a named precision constant once an experiment shows it matters:
-`_RELAXED_COLUMNS` and `_CHUNK_VARIABLES`; and the fixed seed 0
-(`_sparseBackwardError`). The solve's constants (Lanczos's start block's
-five attempts, `_reduceGroup`'s candidate filter, `_preconditionedBound`'s
-fractions and counts, `_congruenceNorm`'s twenty steps) were measured on
-2026-12-12 and stay (developer notes §9), and so do the rules'
-(`_powerEstimate`'s thirty iterations and factor 1.1, the Davidson
-methods' five attempts, `_orthonormalAgainst`'s two further passes, the
-seeds 17, 23 and 29; §11); `_transformMemory!`'s row block is a named
-constant since the same day (`_MEMORY_ROW_BLOCK`, §10).

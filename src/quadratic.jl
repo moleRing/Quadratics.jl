@@ -273,8 +273,9 @@ function Quadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
                    lowRank = nothing, couplings = nothing, rules = nothing,
                    kwargs...)::Quadratic
     T = float(promote_type(typeof(c), _eltype(b), _eltype(D),
-                           _lowRankEltype(lowRank),
-                           _couplingEltype(couplings), _rulesEltype(rules)))
+                           _eltype(lowRank, LowRank, "lowRank"),
+                           _eltype(couplings, PointwiseCoupling, "couplings"),
+                           _eltype(rules, RuleTerm, "rules")))
     return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
 end
 
@@ -344,10 +345,11 @@ is complex even when they are all real.
 function ComplexQuadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, couplings = nothing,
                           rules = nothing, kwargs...)::ComplexQuadratic
-    T = complex(float(promote_type(typeof(c), _eltype(b), _eltype(D),
-                                   _lowRankEltype(lowRank),
-                                   _couplingEltype(couplings),
-                                   _rulesEltype(rules))))
+    T = complex(float(promote_type(
+        typeof(c), _eltype(b), _eltype(D),
+        _eltype(lowRank, LowRank, "lowRank"),
+        _eltype(couplings, PointwiseCoupling, "couplings"),
+        _eltype(rules, RuleTerm, "rules"))))
     return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
 end
 
@@ -374,25 +376,67 @@ function Base.copy(q::Quadratic{T})::Quadratic{T} where {T}
 end
 
 # Moving to another device keeps the element type of the adapted arrays, so
-# adaptors that also convert precision (such as CUDA's `cu`) are respected.
-# The layout and the labels stay on the host.
+# adaptors that also convert precision (such as CUDA's `cu`) are respected:
+# the quadratic's type is promoted from theirs, and the parts meet on one
+# device, as the constructor's would. Each array is adapted once, and copied
+# again only where it is not yet the quadratic's own: of another element
+# type or device, or the array adapt was given (a quadratic owns its arrays,
+# so `adapt(Array, q)` on the host is a copy). The layout, labels and
+# coupling patterns are shared, as `copy` shares them, and the pointwise and
+# rule structures move their index sets to the values' device instead of
+# being built again (developer notes §9, "Devices").
 function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
     b = adapt(to, q.b)
     D = q.offsets === nothing ? adapt(to, q.D) :
         [adapt(to, part) for part in q.offsets]
-    lowRank = q.lowRank === nothing ? nothing :
-              [adapt(to, group) for group in q.lowRank]
-    couplings = q.couplings === nothing ? nothing :
-                [adapt(to, x) for x in q.couplings]
+    groups = q.lowRank === nothing ? nothing :
+             [(adapt(to, group.U), adapt(to, group.β), adapt(to, group.C))
+              for group in q.lowRank]
+    ξs = q.couplings === nothing ? nothing :
+         [adapt(to, x.ξ) for x in q.couplings]
     rules = q.rules === nothing ? nothing :
             [adapt(to, term) for term in q.rules]
-    T = promote_type(_eltype(b), _eltype(D), _eltype(lowRank),
-                     _couplingEltype(couplings), _rulesEltype(rules))
+    T = promote_type(_eltype(b), _eltype(D),
+                     mapreduce(group -> float(promote_type(eltype.(group)...)),
+                               promote_type, something(groups, ());
+                               init = Bool),
+                     mapreduce(eltype, promote_type, something(ξs, ());
+                               init = Bool),
+                     _eltype(rules))
     T = T === Bool ? eltype(q) : float(T)                 # nothing adapted
     T = eltype(q) <: Complex ? complex(T) : T
-    return Quadratic{T}(q.n; c = q.c, b, D, lowRank,
-                        blockSizes = q.layout.sizes, couplings,
-                        labels = q.labels, rules, completeSquares = false)
+    RealT = real(T)
+    like = _meetingArray("Quadratic", b, D, groups, ξs, rules)
+    own(S, X, given)::AbstractArray =
+        (eltype(X) === S && _sameDevice(like, X) &&
+         !Base.mightalias(X, given)) ? X : _copyAs(S, X, like)
+    b = b === nothing ? nothing : own(T, b, q.b)
+    offsets = nothing
+    if q.offsets !== nothing      # checked, copied and merged as constructed
+        D, offsets = _diagonalParts(T, q.layout, D, like)
+    elseif D !== nothing
+        D = Diagonal(own(RealT, D.diag, q.D.diag))
+    end
+    lowRank = groups === nothing ? nothing :
+              [LowRank{T}(_GivenParts(), own(T, U, group.U),
+                          own(T, β, group.β), own(T, C, group.C),
+                          group.support)
+               for ((U, β, C), group) in zip(groups, q.lowRank)]
+    couplings = ξs === nothing ? nothing :
+                [(ξ = own(T, ξ, x.ξ); indices = _adaptorOf(ξ);
+                  _coupling(x.k, x.l, x.rows, x.cols, ξ,
+                            adapt(indices, x.globalRows),
+                            adapt(indices, x.globalCols), x.ports))
+                 for (ξ, x) in zip(ξs, q.couplings)]
+    rules = rules === nothing ? nothing :
+            [RuleTerm(term.block, term.rule, _parameterAs(T, term.ϑ, like))
+             for term in rules]
+    pointwise = q.pointwise === nothing ? nothing :
+                adapt(_adaptorOf(first(couplings).ξ), q.pointwise)
+    ruleStructure = (q.ruleStructure === nothing || like === nothing) ?
+                    q.ruleStructure : adapt(_adaptorOf(like), q.ruleStructure)
+    return Quadratic{T}(q, q.c, b, D, lowRank, couplings, offsets, rules;
+                        pointwise, ruleStructure)
 end
 
 function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
@@ -420,7 +464,7 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
     blockCount(q) > 1 &&
         print(io, " in ", blockCount(q), " blocks of sizes ", q.layout.sizes)
     print(io, ": ", join(parts, " + "))
-    rule = _firstUndefinedRule(q)
+    rule = q.undefinedRule
     rule === nothing || print(io, "; :rule label without a rule term at ", rule)
     print(io, ")")
 end
@@ -595,8 +639,8 @@ function hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted)::Lifted
             "copied into Ĝ")
         product = hMul!(Lifted(_similarOnDeviceOf(like, Ĝ.top),
                                _similarOnDeviceOf(like, Ĝ.body)), q, F̂)
-        Ĝ.top .= _copyToDeviceOf(Ĝ.top, product.top)
-        Ĝ.body .= _copyToDeviceOf(Ĝ.body, product.body)
+        Ĝ.top .= _onDeviceOf(Ĝ.top, product.top)
+        Ĝ.body .= _onDeviceOf(Ĝ.body, product.body)
         return Ĝ
     end
     return _hMul!(Ĝ, q, F̂, true)
@@ -641,8 +685,8 @@ function applyA!(out::AbstractVecOrMat, q::Quadratic,
             "out is on $(_deviceName(out)) but the quadratic is on " *
             "$(_deviceName(like)), so the product is formed there and " *
             "copied into out")
-        out .= _copyToDeviceOf(out,
-                               applyA!(_similarOnDeviceOf(like, out), q, V))
+        out .= _onDeviceOf(out,
+                           applyA!(_similarOnDeviceOf(like, out), q, V))
         return out
     end
     _applyStored!(out, q, V)
@@ -1061,36 +1105,41 @@ function _quadraticParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes,
     lowRank = _resolveGroups(T, layout, lowRank, like)
     couplings = _resolveCouplings(T, layout, couplings, like)
     rules = _resolveRules(T, layout, rules, like)
-    _checkPorts(layout, couplings, rules)
-    if rules === nothing
-        ruleStructure = nothing
-        pointwise = couplings === nothing ? nothing :
-                    _pointwiseStructure(layout, couplings, lowRank,
-                                        first(couplings).ξ)
-    else
-        # A rule's block is labelled :rule; the package's pointwise
-        # structure leaves the couplings that touch rule blocks out.
-        foreach(term -> (labels[term.block, term.block] = :rule), rules)
-        ruleStructure = _ruleStructure(layout, couplings, rules,
-                                       like === nothing ? Int[] : like)
-        pointwise = _packagePointwise(layout, couplings, lowRank,
-                                      ruleStructure)
-    end
+    (; pointwise, ruleStructure) =
+        _quadraticStructures(layout, labels, lowRank, couplings, rules, like)
     return (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
             rules, ruleStructure)
 end
 
+# The structures of a new quadratic's parts (checked, of its types, on the
+# device of `like`): the ports checked, the block of each rule labelled
+# :rule in `labels` (which this writes), and the pointwise and rule
+# structures; the package's pointwise structure leaves the couplings that
+# touch rule blocks out.
+function _quadraticStructures(layout::BlockLayout, labels::Matrix{Symbol},
+                              lowRank, couplings, rules, like)::NamedTuple
+    _checkPorts(layout, couplings, rules)
+    if rules === nothing
+        pointwise = couplings === nothing ? nothing :
+                    _pointwiseStructure(layout, couplings, lowRank,
+                                        first(couplings).ξ)
+        return (; pointwise, ruleStructure = nothing)
+    end
+    foreach(term -> (labels[term.block, term.block] = :rule), rules)
+    ruleStructure = _ruleStructure(layout, couplings, rules,
+                                   like === nothing ? Int[] : like)
+    return (; pointwise = _packagePointwise(layout, couplings, lowRank,
+                                            ruleStructure),
+            ruleStructure)
+end
+
 # The diagonal given as parts with offsets: each part checked and copied as T
 # (its entries real) on the device of `like`, zero outside its support, then
-# merged into the parts before it where their offsets agree on the blocks both
-# cover (`_mergeOffsets!`), and D, the sum of the parts' entries in their
-# order. The parts are dropped when every offset is zero: D is then the whole
-# diagonal part, stored as without offsets.
+# merged as `_mergedDiagonal` merges them.
 function _diagonalParts(::Type{T}, layout::BlockLayout, given::AbstractVector,
                         like)::Tuple where {T}
     RealT, n = real(T), _dimension(layout)
-    merged = OffsetDiagonal[]
-    for part in given
+    parts = map(given) do part
         (length(part.d) == n && length(part.o) == n) ||
             throw(DimensionMismatch(
                 "an OffsetDiagonal has entries and offsets of lengths " *
@@ -1109,8 +1158,20 @@ function _diagonalParts(::Type{T}, layout::BlockLayout, given::AbstractVector,
             foreach(k -> (fill!(view(d, blockRange(layout, k)), 0);
                           fill!(view(o, blockRange(layout, k)), 0)), outside)
         end
-        _mergeOffsets!(merged, OffsetDiagonal(d, o, support), layout)
+        OffsetDiagonal(d, o, support)
     end
+    return _mergedDiagonal(layout, parts)
+end
+
+# The diagonal of parts with offsets that are checked, of the quadratic's
+# types, zero outside their supports and its own (the constructor's copies,
+# a sum's): each merged into the parts before it where their offsets agree
+# on the blocks both cover (`_mergeOffsets!`), and D, the sum of the parts'
+# entries in their order. The parts are dropped when every offset is zero:
+# D is then the whole diagonal part, stored as without offsets.
+function _mergedDiagonal(layout::BlockLayout, parts)::Tuple
+    merged = OffsetDiagonal[]
+    foreach(part -> _mergeOffsets!(merged, part, layout), parts)
     D = Diagonal(_sumEntries(merged))
     (length(merged) == 1 && all(iszero, only(merged).o)) && return D, nothing
     # A concrete element type when the parts share one.
@@ -1227,34 +1288,27 @@ _rank(::Nothing)::Int = 0
 _rank(lowRank::LowRank)::Int = size(lowRank.U, 2)
 _rank(groups::AbstractVector)::Int = sum(_rank, groups; init = 0)
 
-_eltype(::Nothing)::Type = Bool          # neutral under promotion
+# The element type that a part brings to the promotion of a quadratic's: Bool,
+# which is neutral, for nothing; an array's or a part's own (a diagonal part's
+# with its offsets, a rule term's with its parameter); and for a vector of
+# parts the promotion of theirs.
+_eltype(::Nothing)::Type = Bool
 _eltype(x)::Type = eltype(x)
-_eltype(groups::AbstractVector{<:LowRank})::Type =
-    mapreduce(eltype, promote_type, groups; init = Bool)
 _eltype(part::OffsetDiagonal)::Type =
     promote_type(eltype(part.d), eltype(part.o))
-_eltype(parts::AbstractVector{<:OffsetDiagonal})::Type =
+_eltype(term::RuleTerm)::Type = _ruleEltype(term)
+_eltype(parts::AbstractVector{<:Union{LowRank, OffsetDiagonal,
+                                      PointwiseCoupling, RuleTerm}})::Type =
     mapreduce(_eltype, promote_type, parts; init = Bool)
 
-# The element type of a lowRank argument, checked to be nothing, a LowRank or
-# a vector of them before anything is promoted.
-_lowRankEltype(::Nothing)::Type = Bool
-_lowRankEltype(group::LowRank)::Type = eltype(group)
-function _lowRankEltype(groups)::Type
-    (groups isa AbstractVector && all(group -> group isa LowRank, groups)) ||
+# The same for the constructor's argument `name`, checked to be nothing, one
+# part of kind P or a vector of them before anything is promoted.
+function _eltype(argument, ::Type{P}, name::String)::Type where {P}
+    (argument === nothing || argument isa P) && return _eltype(argument)
+    (argument isa AbstractVector && all(part -> part isa P, argument)) ||
         throw(ArgumentError(
-            "lowRank must be a LowRank, a vector of them, or nothing"))
-    return mapreduce(eltype, promote_type, groups; init = Bool)
-end
-
-# The element type of a couplings argument, checked like lowRank's.
-_couplingEltype(::Nothing)::Type = Bool
-_couplingEltype(x::PointwiseCoupling)::Type = eltype(x)
-function _couplingEltype(couplings)::Type
-    (couplings isa AbstractVector &&
-     all(x -> x isa PointwiseCoupling, couplings)) || throw(ArgumentError(
-        "couplings must be a PointwiseCoupling, a vector of them, or nothing"))
-    return mapreduce(eltype, promote_type, couplings; init = Bool)
+            "$name must be a $(nameof(P)), a vector of them, or nothing"))
+    return mapreduce(_eltype, promote_type, argument; init = Bool)
 end
 
 # The couplings placed on the layout (checked, ξ copied as T on the device of
@@ -1265,8 +1319,8 @@ function _resolveCouplings(::Type{T}, layout::BlockLayout, couplings,
                            )::Union{Nothing,
                                     Vector{<:PointwiseCoupling{T}}} where {T}
     couplings === nothing && return nothing
+    _eltype(couplings, PointwiseCoupling, "couplings")  # checks the argument
     terms = couplings isa PointwiseCoupling ? [couplings] : couplings
-    _couplingEltype(terms)                         # checks the argument
     isempty(terms) && return nothing
     placed = [_placeCoupling(T, layout, _couplingOnDeviceOf(like, x))
               for x in terms]
@@ -1290,10 +1344,8 @@ function _resolveGroups(::Type{T}, layout::BlockLayout, lowRank,
                         like = nothing
                         )::Union{Nothing, Vector{<:LowRank{T}}} where {T}
     lowRank === nothing && return nothing
+    _eltype(lowRank, LowRank, "lowRank")           # checks the argument
     terms = lowRank isa LowRank ? [lowRank] : lowRank
-    terms isa AbstractVector && all(g -> g isa LowRank, terms) ||
-        throw(ArgumentError(
-            "lowRank must be a LowRank, a vector of them, or nothing"))
     K = blockCount(layout)
     groups = map(terms) do group
         support = group.support === nothing ? collect(1:K) : group.support
@@ -1485,20 +1537,21 @@ end
 # Every operation starts here: a quadratic with a block labelled :rule but no
 # rule term for it (an undefined rule, or a label between two blocks, where no
 # rule can live) cannot be evaluated. Constructors, accessors, `copy`, `adapt`
-# and `show` do not call it.
+# and `show` do not call it. The block is found at construction: the labels
+# and the rule terms are fixed then, and the K² labels are not read again.
 function _checkRules(q::Quadratic, operation::String)::Nothing
-    rule = _firstUndefinedRule(q)
+    rule = q.undefinedRule
     rule === nothing || throw(RuleUndefinedError(rule[1], rule[2], operation))
     return nothing
 end
 
-# The first block (k, l), k ≤ l, labelled :rule without a rule term, or
-# nothing.
-function _firstUndefinedRule(q::Quadratic)::Union{Nothing, Tuple{Int, Int}}
-    q.rules === nothing && return _firstRule(q.labels)
-    defined = Set(term.block for term in q.rules)
-    for k in axes(q.labels, 1), l in k:size(q.labels, 2)
-        q.labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
+# The first block (k, l), k ≤ l, labelled :rule without a rule term (the
+# terms `rules`, or nothing), or nothing.
+function _firstUndefinedRule(labels::AbstractMatrix{Symbol},
+                             rules)::Union{Nothing, Tuple{Int, Int}}
+    defined = Set{Int}(term.block for term in something(rules, ()))
+    for k in axes(labels, 1), l in k:size(labels, 2)
+        labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
     end
     return nothing
 end
@@ -1875,13 +1928,17 @@ function _hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted, includeLowRank::Bool,
     if q.offsets !== nothing       # [oᴴD(f − oτ); −D(f − oτ)] for f̂ = (τ, f)
         # Outside the support f vanishes, and what is left of the top row
         # there is the constant −oᴴDo τ of those blocks.
+        # One n × m array per part, f − oτ, weighted in place (the same
+        # expression, entry by entry) for the top row's sums once the body
+        # has read it.
         outside = setdiff(_allBlocks(q.layout), support)
         for part in q.offsets
             d = _supportRows(part.d, q.layout, support)
             o = _supportRows(part.o, q.layout, support)
             centred = B .- o .* transpose(t)
-            Ĝ.top .+= vec(sum(conj.(o) .* d .* centred; dims = 1))
             Ĝ.body .-= d .* centred
+            centred .= conj.(o) .* d .* centred
+            Ĝ.top .+= vec(sum(centred; dims = 1))
             isempty(outside) && continue
             d = _supportRows(part.d, q.layout, outside)
             o = _supportRows(part.o, q.layout, outside)
