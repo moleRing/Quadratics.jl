@@ -38,13 +38,18 @@
 # The number of variables a chunk collects before it closes, at the end of a
 # component: enough work per task for threads to pay off, and enough chunks
 # for several threads at level one (10² chunks at 4 × 10⁵ coordinates). Speed
-# only: the results depend neither on it nor on the number of threads.
+# only: the results depend neither on it nor on the number of threads. From
+# 1024 to 16384 the factorization takes the same time within the drift on
+# one thread and on eight (developer notes §9, "The review's loose ends in
+# the core").
 const _CHUNK_VARIABLES = 4096
 
 # Supernodes merge into their parents while the merged front has at most this
 # many columns: small components become one dense front each (full freedom to
 # pivot), and large ones get fewer, larger fronts, at the cost of some
-# explicit zeros.
+# explicit zeros. Between 8 and 16 on the measured components; more grows
+# the fronts of long chains, fewer the count of fronts, and either moves the
+# results within rounding (developer notes §9, as above).
 const _RELAXED_COLUMNS = 16
 
 # -----------------------------------------------------------------------------

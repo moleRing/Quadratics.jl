@@ -180,5 +180,5 @@ option or a named precision constant once an experiment shows it matters:
 fill a start block with random vectors; `_orthonormalAgainst`'s two further
 passes; `_reduceGroup`'s candidate filter max(1 − 5nε, ½);
 `_preconditionedBound`'s fractions (7/8, 3/4, ¼) and five counts;
-`_transformMemory!`'s row block of 4096; `_RELAXED_COLUMNS` and
-`_CHUNK_VARIABLES`; and the fixed seeds (0, 17, 23, 29).
+`_transformMemory!`'s row block of 4096; and the fixed seeds (0 in
+`_congruenceNorm`, 17, 23, 29).
