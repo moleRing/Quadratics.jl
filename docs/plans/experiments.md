@@ -57,20 +57,6 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    on Max-Cut's form at n = 800 and 2000.
 ## The Davidson methods
 
-8. **The verification from bounds.** A package's own vector is accepted once
-   the rule side is verified by iteration (§11): a few expansions where the
-   margin above θ is plain, a Davidson run on the rule blocks where it is
-   not (8 to 50 products on the audit's instances, built to be hard, where
-   there had been 4). A rule that bounds its own spectrum below (a new
-   optional `ruleLowerBound(rule, ϑ)`, as `ruleNormBound` bounds the norm)
-   answers it without a product for a vector the couplings annihilate,
-   whenever λ_min(R(ϑ)) + min dᵢ − θ exceeds ‖C P⊥(Q̃ − θ)⁻¹P⊥ Cᴴ‖, the
-   last norm from the package's own solves.
-   The rule that ends the verification, `marginResolution` with its count
-   of expansions, rests on an argument about how fast an expansion brings a
-   hidden eigenvector into the basis (§11); on real Green functions,
-   measure it against the verification carried to the tolerance
-   (`marginResolution = 0`), in misses and in products.
 9. **Carrying the verification pair across points: the slot's start.**
    `TwoPathDavidson` returns the verification's vector
    (`details.ruleVector`, 2026-12-13, §11), and on the photonic toy with a
@@ -84,16 +70,3 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    both changes that default, the group's call. *Measure*: a dual loop's
    checks with and without it, where the slot's eigenvector is the
    package's own.
-10. **A confirming pair for every convergence.** Lanczos confirms every
-    fixed point (§7); `TwoPathDavidson` verifies only a package's own
-    vector. In the audit's 240 random and 2160 designed instances no run
-    converged above λ_min with weight on the rule rows, so the general
-    confirmation would have bought nothing there; clustered and graded rule
-    spectra (a Green function's) are the place to look before paying for it
-    (about one more pair's convergence per call).
-12. **The Newton steps of the root.** Each step refactors the package at a
-    new σ and solves k right-hand sides. Count the steps per outer iteration
-    on the photonic toy first; if they are many, a secant between the
-    last two Z = (Q − σ)⁻¹CV (dZ/dσ = (Q − σ)⁻¹Z costs one more solve per
-    column) or a frozen factorization with a few Richardson steps may
-    replace factorizations by solves.
