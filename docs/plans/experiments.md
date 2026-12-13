@@ -53,29 +53,21 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    compression forms anyway. Every relative residual is measured against
    `normBound`, so this moves every certificate's scale (they tighten):
    a decision for the group, with `moves` on the whole harness.
-5. **The norm bound of a wide factored part.** `normBound`'s factored
-   term is ‖C‖‖U‖² from two eigendecompositions, of the core and of the
-   Gram matrix UᴴU, at every setup of a direct method (`_compress`). With
-   as many columns as coordinates they are the setup: on Max-Cut's form
-   (an n × n factor for the objective, a diagonal core; developer notes
-   §9, the record of 2026-12-08) 115 of the 162 ms of a direct solve at
-   n = 800, where the bordered matrix, its count, its factorization and
-   the solves share the rest.
-   *The core's norm* is exact and free when the core is diagonal, the
-   largest |Cᵢᵢ|; faer's eigenvalues of a diagonal matrix carry their own
-   rounding (the largest differs from the largest entry by up to an ulp
-   in one case in eight of 920 tried, LAPACK's in one in 920, the
-   reference's in none), so ‖A‖'s bound and every certificate scaled by
-   it would move by that ulp: the harness's record changes.
-   *The Gram matrix and its largest eigenvalue* depend on U alone, which
-   a Lagrangian's slot keeps between solves while only multipliers
-   change: kept with the slot (and dropped with whatever rewrites its
-   columns), neither would be formed again, bit for bit. Eigenvalues
-   without eigenvectors (faer's `self_adjoint_eigenvalues`) are the same
-   bits below order 128 and no faster on these matrices, whose
-   tridiagonalization is the work.
-   *Measure*: the slot's solve on Max-Cut's form at n = 800 and 2000
-   (245 ms and 3.35 s now), and `moves` for the first.
+5. **The Gram matrix of a wide factored part, kept with the slot.**
+   `normBound`'s factored term is ‖C‖‖U‖², ‖U‖² the largest eigenvalue of
+   the Gram matrix UᴴU, which every setup of a direct method forms
+   (`_compress`; the core's norm is read off a diagonal core since
+   2026-12-12, developer notes §9). With as many columns as coordinates the
+   Gram matrix and its eigenvalues are most of the setup: on Max-Cut's form
+   (an n × n factor for the objective, a diagonal core) the slot's solve
+   takes 98 ms at n = 800 and 1.35 s at n = 2000, of which forming UᴴU and
+   its eigenvalues are about two thirds. Both depend on U alone, which a
+   Lagrangian's slot keeps between solves while only multipliers change:
+   kept with the slot (and dropped with whatever rewrites its columns,
+   `updateRepresentative!`, `compress!`), neither would be formed again, bit
+   for bit. Eigenvalues without eigenvectors are the same bits below order
+   128 and no faster on these matrices, whose tridiagonalization is the
+   work. *Measure*: the slot's solve on Max-Cut's form at n = 800 and 2000.
 6. **A hyperbolic Jacobi method for A = UΛUᴴ.** The factored eigenproblem
    goes through the Gram matrix of the balanced columns, which squares
    their condition number: nearly parallel columns with graded cores lose

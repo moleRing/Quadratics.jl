@@ -109,6 +109,35 @@ end
     @test normBound(Quadratic(3; c = 1)) == 0
 end
 
+@testset "normBound of a diagonal core: its largest entry, exactly: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # An objective stored by its eigendecomposition has an n × n diagonal
+    # core. With orthonormal columns (here the unit vectors) ‖A‖ is the
+    # largest |cᵢ|, which the bound now reads off the core: faer's
+    # eigenvalues of the core missed it by an ulp in 2 to 5 of these 30.
+    rng = Xoshiro(32)
+    n = 40
+    exact = map(1:30) do _
+        c = ldexp.(real.(rnd(rng, T, n)), rand(rng, -20:20, n))
+        q = B.to(Quadratic{T}(n; lowRank = LowRank(Matrix{T}(I, n, n),
+                                                     zeros(T, n),
+                                                     Matrix{T}(Diagonal(c)))))
+        normBound(q) == maximum(abs, c)
+    end
+    @test all(exact)
+    # A core that is not finite has an infinite norm, which the direct
+    # methods refuse alike on every backend (faer's eigensolver threw an
+    # ErrorException where LAPACK's threw an ArgumentError of its own).
+    for C in (T[Inf 0; 0 1], T[1 0.5; 0.5 Inf])
+        q = B.to(Quadratic{T}(3; D = Diagonal(real(T)[1, 2, 3]),
+                              lowRank = LowRank(T[1 0; 0 1; 1 1], zeros(T, 2),
+                                                C)))
+        @test normBound(q) == Inf
+        @test_throws ArgumentError solve(q)
+        @test_throws ArgumentError definiteCheck(q)
+    end
+end
+
 @testset "core compression is exact: $(B.name), $T" for B in BACKENDS,
                                                         T in precisionTypes(B)
     # weightedSum keeps the columns of zero-weight terms, so the core is

@@ -1911,15 +1911,21 @@ function _factorNorms(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
            RealT(_gramNorm²(_stackedGram(q.layout, q.lowRank)))
 end
 
-# ‖C‖₂ = max_g ‖C_g‖₂ of factor groups (anything with a field C), from the
-# eigenvalues of each C_g on the host; zero for no columns. normBound(q) and
-# the direct methods' compression share it, so their ‖A‖ agree bit for bit.
+# ‖C‖₂ = max_g ‖C_g‖₂ of factor groups (anything with a field C), on the
+# host: max |C_ii| for a diagonal core, exactly (an objective stored by its
+# eigendecomposition has an n × n one), and otherwise from the eigenvalues of
+# C_g alone; zero for no columns, and infinite for a core that is not finite
+# (which the direct methods then refuse, on every backend, where the
+# backends' eigensolvers fail each its own way). normBound(q) and the direct
+# methods' compression share it, so their ‖A‖ agree bit for bit.
 function _coreNorm(groups, ::Type{RealT})::RealT where {RealT}
     normC = zero(RealT)
     for group in groups
         isempty(group.C) && continue
-        normC = max(normC, RealT(maximum(abs,
-                                         hermitianEigen(Array(group.C))[1])))
+        C = Array(group.C)
+        all(isfinite, C) || return RealT(Inf)
+        normC = max(normC, RealT(isdiag(C) ? maximum(abs ∘ real, diag(C)) :
+                                 maximum(abs, hermitianEigenvalues(C))))
     end
     return normC
 end

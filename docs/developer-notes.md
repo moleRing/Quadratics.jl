@@ -647,6 +647,7 @@ Without $S$ the scaling is the one before, bit for bit, since a row's largest en
 **A bordered system that is not finite is refused** (2026-12-07; `_negativeInertia`).
 Finite data can overflow in $\mathbf{B}$ ($\lVert\mathbf{u}\rVert^{2}/d$, or $1/\Lambda$ of a subnormal core value), and `hermitianInertia` of a matrix with a NaN returns pivots that are not numbers, each backend its own: (2, 0, 0) from faer, (0, 0, 2) from LAPACK and (1, 0, 1) from the reference on the same $2\times 2$ matrix, which the counts took as they came.
 Every count now checks $\mathbf{B}$ first and throws an `ArgumentError` that says to rescale the quadratic; the data's own check (`_checkFinite`, below) cannot see this, since `normBound(q)` stays finite.
+A core that is not finite is refused the same way on every backend (since 2026-12-12 its norm is infinite, where faer's eigensolver threw an `ErrorException` and LAPACK's an `ArgumentError` of its own).
 The range the direct methods hold in Float64 is about $10^{\pm 150}$ for the scales of $\mathbf{D}$, $\mathbf{U}$ and $\boldsymbol{\Lambda}$ (their squares and products must stay in range); the stress runs passed at $10^{\pm 150}$ and failed in many ways at $10^{\pm 290}$, which the manual gives as a pitfall rather than a promise.
 
 **The scale is the diagonal, not $\lVert\mathbf{A}\rVert$.**
