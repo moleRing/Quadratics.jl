@@ -3,13 +3,6 @@
 The plan "Wall sources as a barrier model" (the group's design discussion of 2026-11-30) is built: its theory is in the developer notes, §1 ("The barrier model: what the sources are"), its design, its decisions, what building it changed and the tests in §10 ("The barrier model"), and its interface in the manual's §6.6.
 This file keeps the rest of the plan until each item is built or decided; its decisions then move into the notes and the item leaves this file.
 
-## Experiments (subSetSum-playground's `experiments/`)
-
-The plan's measurements, on the instances of `instances.jl` and the photonic toy, each reporting solves, products, crashes, $K$ along the run, the final certified dual, $\mathbf{R}$ at the stop, and time:
-
-6. The costs on a GPU, with CUDA (the JLArrays counts are in the developer notes, §10, "Host and device": nothing of size $n$ crosses at a step or a settle).
-   A pinned host memory for the panels of `consolidateMemory!` and `refreshWalls!`, which move $n\times$ `panelColumns` each way per panel: at $n = 10^{6}$ and $10^{7}$, time a consolidation's and a refresh's panels with the memory pinned (`CUDA.pin`) and pageable, against the products they carry ($n_{E} - K$ and $n_{E} + K$), and the transfers' share of the operation; pinning pays where that share is large.
-
 ## Open questions (the plan's)
 
 - **Packing's drift** on coupled problems: how often to re-test, and when dissolving (at $p - 1$ field columns) pays.
