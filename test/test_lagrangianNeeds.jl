@@ -3,9 +3,9 @@
 # definiteCheck!, sum plans with the exact merging of fixed columns, core
 # compression per connected component, the numerical rank, the direct solve
 # without its status counts, and the definite check by inertia counts alone.
-# Helpers (rnd, BACKENDS, bigCopy, exactSystem, exactEigen, definiteQuadratic,
-# coupledQuadratic, sparseCoupledQuadratic, subsetSumLagrangian) come from the
-# files included before this one.
+# Helpers (rnd, BACKENDS, exactSystem, exactEigen, definiteQuadratic,
+# coupledQuadratic, sparseCoupledQuadratic, subsetSumLagrangian) come from
+# helpers.jl.
 
 
 # Every field of two results, arrays compared on the host, exactly.
@@ -282,7 +282,8 @@ end
     Qm, Qp = homogeneousMatrix(merged), homogeneousMatrix(plain)
     @test norm(Array(Qm) - Array(Qp)) <= 10 * eps(real(T)) * norm(Array(Qp))
     xv, Yv = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
-    @test pair(merged, xv, Yv) ≈ pair(plain, xv, Yv) rtol = 1e3 * eps(real(T))
+    @test within(pair(merged, xv, Yv),
+                 pair(plain, xv, Yv)) rtol = 1e3 * eps(real(T))
     # In place, at other weights, through the plan.
     weightedSum!(merged, 2 .* α, plan)
     @test isequal(hostParts(merged), hostParts(weightedSum(2 .* α, plan)))
@@ -514,8 +515,12 @@ end
     a, c, ξ = 1 + RealT(2)^-40, 1 - RealT(2)^-40, one(T)
     @test Quadratics._determinant2(a, c, ξ) == -RealT(2)^-80
     μ₁, μ₂ = Quadratics._accurateEigen2(a, c, ξ)
-    @test μ₁ ≈ 2 rtol = 4 * eps(RealT)
-    @test μ₂ ≈ -RealT(2)^-81 rtol = 4 * eps(RealT)
+    # Each to a few ε of itself (the larger from the rotation, the other as
+    # det/μ₁), against 1 ± √(1 + 2⁻⁸⁰): 2 and −2⁻⁸¹ to 2⁻⁸², which is below
+    # Float64's ε but not Double64's.
+    exact₁ = 1 + sqrt(1 + big(2)^-80)
+    @test within(μ₁, exact₁) rtol = 4 * eps(RealT)
+    @test within(μ₂, -big(2)^-80 / exact₁) rtol = 4 * eps(RealT)
     # A star: the fixed side joined to three written sides, rank two. The
     # factorization keeps two values, and the matrix they represent has the
     # star's small eigenvalue to a few ε of itself and its null space to
@@ -581,12 +586,7 @@ function mixedCoreQuadratic(rng, T; coupled = false)
                                D = Diagonal(real(T).(20 .+ rand(rng, n))))
     terms, α = [objective, product, rankOne, constraints], [1.0, 0.5, -1.0, 1.0]
     coupled || return weightedSum(α, terms)
-    auxiliary = Quadratic{T}(2n;
-                             D = Diagonal(real(T).(vcat(zeros(n),
-                                                        20 .+ rand(rng, n)))),
-                             couplings = PointwiseCoupling(1, 2,
-                                                           rnd(rng, T, n)),
-                             blockSizes = [n, n])
+    auxiliary = auxiliaryBlock(T, 20 .+ rand(rng, n), rnd(rng, T, n))
     return weightedSum(vcat(α, 1.0),
                        vcat([place(t, [1]) for t in terms], auxiliary))
 end
@@ -875,10 +875,8 @@ end
         if auxiliary
             μ = scale .* (0.5 .+ rand(rng, 40))
             ξ = 0.9 .* sqrt.(λ .* μ) .* sign.(randn(rng, 40))
-            coupling = Quadratic(80; D = Diagonal(vcat(zeros(40), μ)),
-                                 couplings = PointwiseCoupling(1, 2, ξ),
-                                 blockSizes = [40, 40])
-            q = weightedSum([1.0, 1.0], [place(q, [1]), coupling])
+            q = weightedSum([1.0, 1.0],
+                            [place(q, [1]), auxiliaryBlock(Float64, μ, ξ)])
         end
         push!(cases,
               ("graded κ=$κ scale=$scale$(auxiliary ? " auxiliary" : "")", q))

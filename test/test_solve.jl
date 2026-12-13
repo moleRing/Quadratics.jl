@@ -11,67 +11,10 @@
 # and on JLArrays with scalar indexing disabled (runtests.jl).
 
 
-ε(T) = eps(real(T))
-
-# Run f, the computation of a reference, at a precision far above T's: as it
-# is for every type but BigFloat, and at four times BigFloat's precision for
-# it, whose default 256 bits are its own working precision. A BigFloat
-# operation rounds to the precision in force when it runs, whatever its
-# operands', so the stored data, converted exactly, give the reference at
-# that precision; ε(T) is taken outside.
-exactly(f, T::Type) = real(T) <: BigFloat ?
-                      setprecision(f, BigFloat, 4 * precision(BigFloat)) : f()
-
-# The quadratic with its components converted to BigFloat, on the CPU.
-function bigCopy(q)
-    qc = adapt(Array, q)
-    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
-    lowRank = qc.lowRank === nothing ? nothing :
-              [LowRank{T}(group.U, group.β, group.C; support = group.support)
-               for group in qc.lowRank]
-    couplings = qc.couplings === nothing ? nothing :
-                [PointwiseCoupling(x.k, x.l, x.rows, x.cols, T.(x.ξ))
-                 for x in qc.couplings]
-    return Quadratic{T}(qc.n; c = qc.c, b = qc.b, D = qc.D, lowRank,
-                        blockSizes = qc.layout.sizes, couplings)
-end
-
-# The exact A and b − UCβ, from the homogeneous matrix of the BigFloat copy.
-function exactSystem(q)
-    Q = homogeneousMatrix(bigCopy(q))
-    return -Q[2:end, 2:end], Q[2:end, 1]
-end
-
-exactEigen(q) = hermitianEigen(JuliaBackend(), exactSystem(q)[1])
-
-# The relative error, or the absolute one when the reference is zero.
-function relativeError(x, reference)
-    difference = norm(big.(Array(x)) - reference)
-    return Float64(iszero(norm(reference)) ? difference :
-                   difference / norm(reference))
-end
-
 # The negative-curvature direction (or any vector) as a Rayleigh quotient of the
-# exact A.
+# exact A, in BigFloat: rounded to Float64 it could not check Double64's.
 rayleigh(q, p) = (A = exactSystem(q)[1]; pc = big.(Array(p));
-                  Float64(real(dot(pc, A * pc)) / real(dot(pc, pc))))
-
-# The Lagrangian of subset sum at λ: −(sᵀx − v)² + Σₖ λₖ(xₖ − xₖ²).
-subsetSumLagrangian(s, v, λ) = weightedSum([1, 1],
-                                           [Quadratic(length(s);
-                                                      lowRank = LowRank(s, -v)),
-                                            Quadratic(length(s); b = λ ./ 2,
-                                                      D = Diagonal(λ))])
-
-# A positive definite quadratic: positive diagonal and positive semidefinite
-# core.
-function definiteQuadratic(rng, T, n; rank = 2, shift = 1.0)
-    M = rnd(rng, T, rank, rank)
-    return Quadratic{T}(n; c = rnd(rng, real(T)), b = rnd(rng, T, n),
-                        D = Diagonal(real(T).(shift .+ rand(rng, n))),
-                        lowRank = LowRank(rnd(rng, T, n, rank),
-                                          rnd(rng, T, rank), Hermitian(M * M')))
-end
+                  real(dot(pc, A * pc)) / real(dot(pc, pc)))
 
 # =============================================================================
 # The operator
@@ -81,10 +24,11 @@ end
                                                     T in precisionTypes(B)
     rng = Xoshiro(30)
     n = 6
-    for s in STRUCTURES
+    # A alone: a linear part would add a structure to compile, nothing to test.
+    for s in filter(s -> !s.linear, STRUCTURES)
         qc = randomQuadratic(rng, T, n; s...)
         q = B.to(qc)
-        A = -homogeneousMatrix(qc)[2:end, 2:end]
+        A = -denseHomogeneous(qc)[1][2:end, 2:end]
         Vc = rnd(rng, T, n, 3)
         V = B.to(Vc)
         AV = applyA(q, V)
@@ -101,7 +45,7 @@ end
         values = Float64.(exactEigen(q)[1])
         @test normBound(q) >= maximum(abs, values) * (1 - 1e-12)
     end
-    q = B.to(randomQuadratic(rng, T, n))
+    q = B.to(randomQuadratic(rng, T, n; linear = false))
     V = B.to(rnd(rng, T, n, 2))
     @test_throws ArgumentError applyA!(V, q, V)
     @test_throws DimensionMismatch applyA(q, B.to(rnd(rng, T, n + 1, 2)))
@@ -370,7 +314,8 @@ end
           $(B.name), $T" for B in BACKENDS, T in precisionTypes(B)
     rng = Xoshiro(40)
     n = 8
-    for s in STRUCTURES, trial in 1:2
+    # A alone, as for applyA!: as many instances, on half the structures.
+    for s in filter(s -> !s.linear, STRUCTURES), trial in 1:4
         (s.diagonal || s.rank > 0) || continue
         q = B.to(randomQuadratic(rng, T, n; s...))
         values, vectors = exactEigen(q)
@@ -379,7 +324,7 @@ end
         @test result.λ isa real(T)
         @test B.name == "CPU" || result.w isa B.array
         @test abs(result.λ - values[1]) <= 1e3 * ε(T) * normBound(q)
-        @test norm(Array(result.w)) ≈ 1 rtol = 10 * ε(T)
+        @test within(norm(Array(result.w)), 1) rtol = 10 * ε(T)
         @test result.residual <= 1e3 * ε(T)
         if minimum(abs, values) > 1e6 * ε(T) * normBound(q)
             @test result.negativeCount == count(<(0), values)
@@ -610,7 +555,7 @@ end
                                              Hermitian(-M * M' - I))))
     result = solve(qi; method = ConjugateGradient(T; preconditioner = :none))
     @test result.status === :negativeCurvature
-    @test norm(Array(result.direction)) ≈ 1 rtol = 10 * ε(T)
+    @test within(norm(Array(result.direction)), 1) rtol = 10 * ε(T)
     @test B.name == "CPU" || result.direction isa B.array
     @test rayleigh(qi, result.direction) <= 100 * ε(T) * normBound(qi)
     # the direct method agrees
@@ -681,7 +626,7 @@ end
 end
 
 @testset "conjugate gradients at 30 bits in $T: one answer on both CPU \
-          backends" for T in (EXTENDED ? (Float32, ComplexF32) : (Float32,))
+          backends" for T in singleTypes(BACKENDS[1])
     # The stiff column's coarse matrix, about |Λ|‖s‖⁴, overflows Float32
     # when formed from the column as given: faer's eigenvalues of it were
     # NaN, and the solve went on without deflating (a residual NaN), where
@@ -859,7 +804,7 @@ end
         @test result.status === :negativeCurvature
         @test result.iterations == 0
         @test rayleigh(q, result.direction) ≈ -1e-3 rtol = 1e-6
-        @test norm(result.direction) ≈ 1 rtol = 10 * ε(T)
+        @test within(norm(result.direction), 1) rtol = 10 * ε(T)
     end
     # Curvature that products cannot resolve proves nothing: such directions
     # are dropped, and the solve is the plain one, bit for bit.
@@ -1012,7 +957,7 @@ const ITERATIVE_METHODS = [
           result.λ - direct.λ <=
           10 * method.tolerance * normBound(q)
     @test result.residual <= 10 * method.tolerance
-    @test norm(Array(result.w)) ≈ 1 rtol = 100 * ε(T)
+    @test within(norm(Array(result.w)), 1) rtol = 100 * ε(T)
     @test result.products > result.iterations
 end
 
@@ -1082,10 +1027,10 @@ end
             # start and random draws as this one).
             @test lower >= definiteCheck(q; method = method.lanczos,
                                          warmStart).bracket[1]
-            @test norm(result.w) ≈ 1 rtol = 100 * ε(T)
+            @test within(norm(result.w), 1) rtol = 100 * ε(T)
             # The upper end is a Rayleigh quotient from products, rounded
             # at ε‖A‖ as Lanczos's is.
-            @test rayleigh(q, result.w) ≈ upper atol = 100 * ε(T) * normA
+            @test within(rayleigh(q, result.w), upper) atol = 100 * ε(T) * normA
             split = result.details.split
             @test split.γ <= values[2] && split.γ > 0.5 * values[2]
             @test length(split.θ) == size(split.Q, 2) >= 1
@@ -1104,7 +1049,7 @@ end
     result = definiteCheck(B.to(q); method)
     @test result.bracket[1] <= result.bracket[2] < 0
     @test result.details.split.γ == -Inf
-    @test result.λ ≈ values[1] rtol = 1e-6
+    @test within(result.λ, values[1]) rtol = 1e-6
     # Products cannot resolve λ_min below the allowance: nothing certified.
     q, (values, vectors) = wallQuadratic(rng, T, n, r, 0.0)
     @test definiteCheck(B.to(q); method).bracket[1] < 0
@@ -1285,7 +1230,7 @@ end
     @test same.products == k₀ < first.products
     @test same.bracket[1] <= values₀[1]
     @test values₀[1] - same.bracket[1] <= resolution + 1e-3 * θ
-    @test same.bracket[2] ≈ first.bracket[2] atol = resolution
+    @test within(same.bracket[2], first.bracket[2]) atol = resolution
     @test same.negativeCount === nothing && same.coreRank === nothing
     # The details are a split's, from which the next check carries.
     again = definiteCheck(B.to(q₀); method = CarriedSplit(fresh, same, 0))
@@ -1313,8 +1258,8 @@ end
         @test lower >= 0.5 * λmin - resolution
         @test λmin - lower <= resolution + 2e-2 * λmin
         @test upper >= λmin - resolution && result.λ == upper
-        @test rayleigh(q, result.w) ≈ upper atol = resolution
-        @test norm(result.w) ≈ 1 rtol = 100 * ε(T)
+        @test within(rayleigh(q, result.w), upper) atol = resolution
+        @test within(norm(result.w), 1) rtol = 100 * ε(T)
         # The carried bound of the complement: the old one less the move,
         # and a bound of the new operator on the cluster's complement.
         @test split.γ <= first.details.split.γ - moved
@@ -1350,7 +1295,7 @@ end
     @test lower <= λmin <= upper + resolution
     @test upper < 0 && outside.λ == upper
     @test upper - lower <= 0.5 * abs(upper) + resolution
-    @test rayleigh(q, outside.w) ≈ upper atol = resolution
+    @test within(rayleigh(q, outside.w), upper) atol = resolution
     @test 0 < outside.details.split.γ <=
           exactComplementBottom(q, outside.details.split.Q)
     back = definiteCheck(
@@ -2019,7 +1964,7 @@ end
         lower, upper = plain.bracket
         @test lower <= λmin <= upper + rounding
         @test plain.λ == upper
-        @test rayleigh(q, plain.w) ≈ upper atol = rounding
+        @test within(rayleigh(q, plain.w), upper) atol = rounding
         for method in (SplitLanczos(T; lanczos), SplitLanczos(T))
             result = definiteCheck(q; method)
             lower, upper = result.bracket
@@ -2034,7 +1979,7 @@ end
     @test DirectSolve(BigFloat).smallDiagonal <
           DirectSolve(Double64).smallDiagonal <
           DirectSolve().smallDiagonal
-    @test DirectEigen(Double64).tolerance ≈ 4 * eps(Double64)
+    @test DirectEigen(Double64).tolerance == 4 * eps(Double64)
     @test ConjugateGradient().tolerance ≈ eps()^(2 / 3)
     @test DirectSolve(; smallDiagonal = 0.5).smallDiagonal == 0.5
     @test_throws ArgumentError DirectSolve(; smallDiagonal = -1)
@@ -2097,7 +2042,8 @@ end
     rng = Xoshiro(90)
     n = 6
     q = randomQuadratic(rng, T, n)
-    Q = homogeneousMatrix(q)
+    Q, _ = denseHomogeneous(q)
+    @test homogeneousMatrix(q) ≈ Q rtol = tolerance(T)
     x, Y = rnd(rng, T, n), rnd(rng, T, n, 2)
     x̂, F = dense(lift(x)), dense(lift(x, Y))
     @test agree(evaluate(q, x), real(dot(x̂, Q * x̂)), norm(Q) * norm(x̂)^2, T)
@@ -2105,10 +2051,10 @@ end
     @test dense(hMul(q, lift(x, Y))) ≈ Q * F rtol = tolerance(T)
     @test applyA(q, Y) ≈ -Q[2:end, 2:end] * Y rtol = tolerance(T)
     p = randomQuadratic(rng, T, n)
-    @test agree(traceInner(q, p), real(tr(Q * homogeneousMatrix(p))),
-                norm(Q) * norm(homogeneousMatrix(p)), T)
+    P, _ = denseHomogeneous(p)
+    @test agree(traceInner(q, p), real(tr(Q * P)), norm(Q) * norm(P), T)
     @test homogeneousMatrix(weightedSum([0.5, -2], [q, p])) ≈
-          0.5 * Q - 2 * homogeneousMatrix(p) rtol = tolerance(T)
+          0.5 * Q - 2 * P rtol = tolerance(T)
     definite = definiteQuadratic(rng, T, n)
     A, rhs = exactSystem(definite)
     @test relativeError(solve(definite).x, A \ rhs) <= 1e5 * ε(T)

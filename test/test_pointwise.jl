@@ -11,7 +11,7 @@ densePointwise(q) =
             q.n;
             D = adapt(Array, q).D,
             couplings = adapt(Array, q).couplings,
-            blockSizes = q.layout.sizes))[
+            blockSizes = q.layout.sizes))[1][
         2:end, 2:end]
 
 # The dense T of a factorization, from applying it to the identity.
@@ -349,21 +349,6 @@ end
                 tolerance = 100 * eps(real(T)))
         end
     end
-end
-
-# Whether a and b are the same: of one type and equal field by field, arrays
-# entry for entry on the host (isequal, so that signed zeros count).
-function sameStructure(a, b)::Bool
-    typeof(a) == typeof(b) || return false
-    a isa AbstractArray{<:Number} &&
-        return size(a) == size(b) && isequal(Array(a), Array(b))
-    a isa AbstractArray &&
-        return size(a) == size(b) &&
-               all(sameStructure(x, y) for (x, y) in zip(a, b))
-    (a isa Number || !isstructtype(typeof(a)) || nfields(a) == 0) &&
-        return isequal(a, b)
-    return all(i -> sameStructure(getfield(a, i), getfield(b, i)),
-               1:nfields(a))
 end
 
 # The arrays of a quadratic's values (its parameters' too).

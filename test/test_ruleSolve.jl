@@ -3,46 +3,7 @@
 # spectrum against dense eigenvalues, solves against dense solves, the
 # minimum eigenvalue, the definite checks, the structured errors, and the
 # routes a rule's traits allow. The helpers (ruleQuadratic, denseRuleA, …)
-# are in test_rules.jl.
-
-# A user-defined rule from the minimal interface: an OperatorRule that only
-# multiplies by a dense R₀ (no preconditioner, no factorization, no bounds).
-struct ProductsOnlyRule{TM} <: OperatorRule
-    R₀::TM
-end
-Quadratics.applyOperator!(Y, rule::ProductsOnlyRule, X) =
-    multiply!(Y, rule.R₀, X)
-Adapt.adapt_structure(to, rule::ProductsOnlyRule) =
-    ProductsOnlyRule(adapt(to, rule.R₀))
-
-# A rule whose factorization reports a perturbed pivot (as PARDISO's or
-# cuDSS's would): its solves hold, its counts certify nothing.
-struct PerturbingRule{TR} <: OperatorRule
-    inner::TR
-end
-Quadratics.applyOperator!(Y, rule::PerturbingRule, X) =
-    Quadratics.applyOperator!(Y, rule.inner, X)
-Quadratics.hasRuleFactorization(::PerturbingRule) = true
-struct PerturbedFactorization{F}
-    inner::F
-end
-Quadratics.ruleFactorization(rule::PerturbingRule, ϑ, σ) =
-    PerturbedFactorization(Quadratics.ruleFactorization(rule.inner, ϑ, σ))
-LinearAlgebra.ldiv!(Y, F::PerturbedFactorization, X) = ldiv!(Y, F.inner, X)
-Quadratics.ruleInertia(F::PerturbedFactorization) =
-    Quadratics.ruleInertia(F.inner)
-Quadratics.perturbedPivots(::PerturbedFactorization) = 1
-
-# The shapes the coupled methods meet (see ruleQuadratic in test_rules.jl).
-const RULE_SHAPES = [
-    (kind = :operator, n₄ = 0, pairs = false, groups = true),
-    (kind = :operator, n₄ = 0, pairs = true, groups = true),
-    (kind = :operator, n₄ = 2, pairs = true, groups = true),
-    (kind = :ports, n₄ = 0, pairs = true, groups = true),
-    (kind = :ports, n₄ = 2, pairs = true, groups = true),
-    (kind = :ports, n₄ = 0, pairs = true, groups = false),
-    (kind = :operator, n₄ = 0, pairs = true, groups = true,
-     ruleCouplings = false)]
+# are in helpers.jl.
 
 # Shifts across the spectrum: between the eigenvalues, near them (10⁻⁶ of
 # the spread away), at the package's diagonal entries (which puts them in the
@@ -60,7 +21,7 @@ end
     rng = Xoshiro(500)
     for shape in RULE_SHAPES
         qc = ruleQuadratic(rng, T; shape...)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         values = sort(Float64.(real.(eigvals(Hermitian(ComplexF64.(
             denseRuleA(qc)))))))
         ruleRows = Quadratics.blockRange(qc.layout, 1)
@@ -82,7 +43,7 @@ end
     rng = Xoshiro(501)
     for shape in RULE_SHAPES, shift in (0.0, 6.0)
         qc = ruleQuadratic(rng, T; shape..., shift)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         b = denseLinear(qc)
         values = eigvals(Hermitian(ComplexF64.(A)))
@@ -112,7 +73,7 @@ end
     rng = Xoshiro(502)
     for shape in RULE_SHAPES, shift in (0.0, 8.0)
         qc = ruleQuadratic(rng, T; shape..., shift)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         # The reference eigenvalues in T (the pure-Julia Jacobi method for
         # the high-precision tiers).
@@ -335,7 +296,7 @@ end
         preconditioner in (:spectral, :diagonal, :identity), shift in (0.0, 6.0)
         qc = ruleQuadratic(rng, T; shape..., factorization = false,
                            preconditioner, shift)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         r = solve(q)
         @test Array(r.x) ≈ A \ denseLinear(qc) rtol = 1e5 * eps(real(T))
@@ -348,7 +309,7 @@ end
     # A MINRES that cannot reach its tolerance in its iterations reports it.
     qc = ruleQuadratic(rng, T; kind = :operator, m = 20, factorization = false,
                        preconditioner = :identity)
-    r = solve(onBackend(B, qc);
+    r = solve(B.to(qc);
               method = DirectSolve(T; ruleIterations = 1,
                                    ruleRefinementSteps = 1))
     @test r.status === :maxIterations && r.residual > eps(real(T))
@@ -360,7 +321,7 @@ end
     for shape in RULE_SHAPES[[1, 3, 4]]
         qc = ruleQuadratic(rng, T; shape..., factorization = false,
                            preconditioner = :diagonal, shift = 10.0)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         values = real.(eigvals(Hermitian(ComplexF64.(A))))
         if minimum(values) > 0
@@ -383,7 +344,7 @@ end
         paths in (:both, :reduced, :blockwise)
         qc = ruleQuadratic(rng, T; shape..., m = 10, factorization = false,
                            preconditioner = :diagonal, shift)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         values = real(T) <: Union{Float32, Float64} ?
                  real.(eigvals(Hermitian(A))) :
@@ -526,7 +487,7 @@ end
                  real.(eigvals(Hermitian(A))) :
                  hermitianEigen(JuliaBackend(), A)[1]
         λmin = minimum(values)
-        check = definiteCheck(onBackend(B, qc); method = TwoPathDavidson(
+        check = definiteCheck(B.to(qc); method = TwoPathDavidson(
             T; tolerance, basisSize = 6, restartSize = 2))
         @test check.status === :converged
         @test abs(check.λ - λmin) <= 1e2 * tolerance * opnorm(A)
@@ -536,23 +497,6 @@ end
         @test check.products < 30
     end
 end
-
-# A rule that knows its low modes: R₀ the periodic second difference, whose
-# eigenvectors are plane waves. With a negative weight the bottom of R(ϑ),
-# for a constant d, is the alternating mode (k = π), which it offers as its
-# witness when asked to.
-struct CirculantRule <: OperatorRule
-    m::Int
-    witnesses::Bool
-end
-function Quadratics.applyOperator!(Y, rule::CirculantRule, X)
-    shift = X isa AbstractVector ? 1 : (1, 0)
-    Y .= 2 .* X .- circshift(X, shift) .- circshift(X, .-shift)
-    return Y
-end
-Quadratics.operatorNormBound(::CirculantRule) = 4.0
-Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
-    rule.witnesses ? reshape([(-1.0)^i for i in 1:rule.m], :, 1) : nothing
 
 @testset "two-path Davidson: the rules' witnesses" begin
     rng = Xoshiro(516)
@@ -594,29 +538,63 @@ Quadratics.ruleWitnesses(rule::CirculantRule, ϑ, count) =
     @test violated.λ ≈ eigmin(Symmetric(dense(3.0))) rtol = 1e-10
 end
 
-# A rule block of m pixels (a DenseRule without a factorization, its spectrum
-# of order one) beside two package blocks: block 2 coupled to the rule's
-# first pixels at scale κ (not at all for κ = 0), block 3 coupled to
-# nothing. The package's lowest diagonal entry, on block 3, lies δ above the
-# rule block's own lowest eigenvalue, so that for δ > 0 the bottom
-# eigenvector of A is the rule block's and the package's own bottom
-# eigenvector, e_n, an eigenvector of A above it.
-function ownVectorCase(rng, T; m, κ, δ, preconditioner = :diagonal)
+# A dense operator rule that offers the columns of W, kept on its device, as
+# witnesses for its bottom when `offers` says so. It bounds ‖R₀‖₂ (2 below):
+# the estimate from products probes R₀ with real vectors, which a complex
+# R₀ cannot take (an InexactError on the CPU, a kernel that never returns on
+# JLArrays; reported 2026-12-12).
+struct WitnessRule{TM, TW} <: OperatorRule
+    R₀::TM
+    W::TW
+    offers::Bool
+end
+Quadratics.applyOperator!(Y, rule::WitnessRule, X) = multiply!(Y, rule.R₀, X)
+Quadratics.operatorNormBound(::WitnessRule) = 2.5
+Quadratics.ruleWitnesses(rule::WitnessRule, ϑ, count) =
+    rule.offers ? rule.W[:, 1:min(count, size(rule.W, 2))] : nothing
+Adapt.adapt_structure(to, rule::WitnessRule) =
+    WitnessRule(adapt(to, rule.R₀), adapt(to, rule.W), rule.offers)
+denseRule(rule::WitnessRule, ϑ::DiagonalParameter, W = nothing) =
+    _as(W, ϑ.weight) .* _as(W, Array(rule.R₀)) + Diagonal(_as(W, Array(ϑ.d)))
+
+@testset "the Davidson methods start from the rules' witnesses \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # R₀ = QΛQᴴ with its bottom, −1, on Q's first column, the witness; a
+    # package block above it, coupled to the rule's first pixels. Both
+    # methods, from one vector (blockSize = 1; ShiftInvertDavidson without
+    # its start method), converge to λ_min from the witness in fewer
+    # products than from a random vector, on every device.
+    rng = Xoshiro(517)
+    m, ny = 12, 3
     RealT = real(T)
-    n₂, n₃ = 4, 3
-    R₀ = randomHermitian(rng, T, m) ./ sqrt(m)
-    d₁ = 0.3 .* randn(rng, m)
-    λrule = eigmin(Hermitian(ComplexF64.(R₀) + Diagonal(d₁)))
-    rule = DenseRule(R₀; factorization = false, preconditioner)
-    d₂ = λrule + δ .+ 0.5 .+ rand(rng, n₂)
-    d₃ = λrule + δ .+ vcat(0.25 .+ rand(rng, n₃ - 1), 0.0)
-    couplings = κ == 0 ? nothing :
-                PointwiseCoupling(2, 1, 1:n₂, 1:n₂, κ .* rnd(rng, T, n₂))
-    n = m + n₂ + n₃
-    return Quadratic{T}(n; b = rnd(rng, T, n), D = RealT.(vcat(d₁, d₂, d₃)),
-                        couplings, blockSizes = [m, n₂, n₃],
-                        rules = RuleTerm(1, rule, DiagonalParameter(
-                            RealT(1), zeros(RealT, m))))
+    Q = Matrix(qr(rnd(rng, T, m, m)).Q)
+    R₀ = Q * Diagonal(T.([-1; range(1, 2; length = m - 1)])) * Q'
+    R₀ = (R₀ + R₀') / 2
+    build(offers) = Quadratic{T}(
+        m + ny; b = rnd(Xoshiro(1), T, m + ny),
+        D = vcat(zeros(RealT, m), RealT.(3 .+ rand(Xoshiro(2), ny))),
+        blockSizes = [m, ny],
+        couplings = PointwiseCoupling(2, 1, 1:ny, 1:ny,
+                                      T.(0.1 .* rnd(Xoshiro(3), T, ny))),
+        rules = RuleTerm(1, WitnessRule(R₀, Q[:, 1:1], offers),
+                         DiagonalParameter(RealT(1), zeros(RealT, m))))
+    values = hermitianEigen(JuliaBackend(), denseRuleA(build(false);
+                                                      W = BigFloat))[1]
+    λmin, normA = values[1], maximum(abs, values)
+    # Float64's √ε in every type: at Double64's the search fills all 15
+    # coordinates from either start, in as many products.
+    tolerance = RealT(sqrt(eps()))
+    for method in (TwoPathDavidson(T; tolerance, blockSize = 1),
+                   ShiftInvertDavidson(T; tolerance, blockSize = 1,
+                                       startMethod = nothing))
+        with, without = (definiteCheck(B.to(build(offers)); method)
+                         for offers in (true, false))
+        @test with.status === :converged && without.status === :converged
+        @test abs(with.λ - λmin) <= 1e2 * tolerance * normA
+        @test abs(without.λ - λmin) <= 1e2 * tolerance * normA
+        @test with.products < without.products
+        @test B.name == "CPU" || with.w isa B.array
+    end
 end
 
 @testset "two-path Davidson: the package's own vector is verified on the \
@@ -637,7 +615,7 @@ end
         qc = ownVectorCase(rng, T; m, κ, δ = 0.6, preconditioner)
         A, values = reference(qc)
         normA = maximum(abs, values)
-        check = definiteCheck(onBackend(B, qc);
+        check = definiteCheck(B.to(qc);
                               method = TwoPathDavidson(T; tolerance))
         @test check.status === :converged
         @test abs(check.λ - values[1]) <= 1e2 * tolerance * normA
@@ -646,7 +624,7 @@ end
         # Without the verification the method stops at the package's vector
         # wherever the start's two vectors miss the rule's bottom, after 4
         # products.
-        blind = definiteCheck(onBackend(B, qc); method = TwoPathDavidson(
+        blind = definiteCheck(B.to(qc); method = TwoPathDavidson(
             T; tolerance, ownWeight = -1))
         @test blind.status === :converged && isempty(blind.details)
         if blind.λ > values[1] + 0.1
@@ -660,7 +638,7 @@ end
         qc = ownVectorCase(rng, T; m, κ, δ = -0.6, preconditioner)
         A, values = reference(qc)
         normA = maximum(abs, values)
-        check = definiteCheck(onBackend(B, qc);
+        check = definiteCheck(B.to(qc);
                               method = TwoPathDavidson(T; tolerance))
         @test check.status === :converged
         @test abs(check.λ - values[1]) <= 1e2 * tolerance * normA
@@ -670,7 +648,7 @@ end
                      hermitianEigen(JuliaBackend(), A[1:m, 1:m])[1][1]
         margin = ruleBottom - values[1]
         @test margin * (1 - 1e-6) <= check.details.ruleMargin <= 2 * margin
-        exact = definiteCheck(onBackend(B, qc); method = TwoPathDavidson(
+        exact = definiteCheck(B.to(qc); method = TwoPathDavidson(
             T; tolerance, marginResolution = 0))
         @test exact.status === :converged && exact.λ ≈ check.λ
         @test abs(exact.details.ruleMargin - margin) <=
@@ -678,7 +656,7 @@ end
         @test exact.details.verificationSteps >=
               check.details.verificationSteps
         # Started by it, shift-and-invert Davidson inherits the answer.
-        started = definiteCheck(onBackend(B, qc);
+        started = definiteCheck(B.to(qc);
                                 method = ShiftInvertDavidson(T; tolerance))
         @test abs(started.λ - values[1]) <= 1e2 * tolerance * normA
     end
@@ -729,7 +707,7 @@ end
     qc = ownVectorCase(Xoshiro(533), Float64; m = 8, κ = 1e-3, δ = 0.6,
                        preconditioner = :identity)
     λmin = eigmin(Hermitian(denseRuleA(qc)))
-    check = definiteCheck(onBackend(B, qc); method = TwoPathDavidson())
+    check = definiteCheck(B.to(qc); method = TwoPathDavidson())
     @test check.status === :converged && check.iterations <= 12
     @test check.λ ≈ λmin rtol = 1e-10
 end
@@ -746,7 +724,7 @@ end
         (innerIterations, cold) in ((1, true), (5, true), (2, false))
         qc = ruleQuadratic(rng, T; shape..., m = 10, factorization = false,
                            preconditioner = :diagonal, shift)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         values = real(T) <: Union{Float32, Float64} ?
                  real.(eigvals(Hermitian(A))) :
@@ -786,7 +764,7 @@ end
     tolerance = real(T) <: Union{Float32, Float64} ? 1e-10 : 1e-14
     for shape in RULE_SHAPES, shift in (0.0, 8.0)
         qc = ruleQuadratic(rng, T; shape..., m = 10, shift)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         values = real(T) <: Union{Float32, Float64} ?
                  real.(eigvals(Hermitian(A))) :
@@ -827,7 +805,7 @@ end
         qc = ruleQuadratic(rng, T; shape..., m = 7, shift = 0.0)
         A = denseRuleA(qc)
         λmin = Float64(minimum(real.(eigvals(Hermitian(ComplexF64.(A))))))
-        check = definiteCheck(onBackend(B, qc);
+        check = definiteCheck(B.to(qc);
                               method = ShiftInvertDavidson(T; tolerance = 1e-9))
         slack = 1e3 * eps(Float32) * opnorm(ComplexF64.(A))
         @test check.status in (:stagnated, :maxIterations, :converged)

@@ -6,53 +6,12 @@
 # (subsetSum.tex), which have every kind of family; the subset-sum checks
 # themselves (closed forms, exact answers, weak duality) are the tests of
 # SubsetSumPlayground, in the repository's test/. Helpers (rnd, BACKENDS,
-# exactSystem, exactEigen, …) come from the files included before this one;
-# internal names are reached as Quadratics._name.
-
-using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
-    DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates,
-    assemble!,
-    certificates, gradient!, errors!, hessian!, hessianTimes!, setMultipliers!,
-    hessianColumns!, directionQuadratic!,
-    updateRepresentative!, compress!, addWallSource!, removeWallSource!,
-    setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,
-    multipliers, multiplierIndices, activeMultipliers, labels, definiteness,
-    wallDirection, wallSources, hessianReport, HessianReport, SolveResult,
-    EigenResult
+# exactSystem, exactEigen, …) come from helpers.jl; internal names are
+# reached as Quadratics._name.
 
 # -----------------------------------------------------------------------------
 # Instances
 # -----------------------------------------------------------------------------
-
-# The binary constraints xᵢ(1 − xᵢ) = 0 as a family with vector r.
-binaryFamily(T, n; weights = nothing, into = nothing) =
-    DiagonalFamily(zeros(real(T), n), fill(T(1 // 2), n), ones(real(T), n);
-                   label = :equality, weights, into)
-
-# The subset-sum objective −|sᵀx − v|² (sᴴx for complex T).
-subsetSumObjective(T, s, v; blockSizes = nothing) =
-    Quadratic{T}(length(s); lowRank = LowRank(T.(s), T(-v)), blockSizes)
-
-# Level one of subsetSum.tex: the objective, the binary family, the four
-# interval product families with vectors r₁, …, r₄, and the scalar interval
-# constraint (1ᵀx − l)(u − 1ᵀx) ≥ 0. Returns the objective and the families.
-function levelOne(rng, T, s, v; l, u)
-    n = length(s)
-    allOnes, zero = ones(T, n), zeros(T, n)
-    product(side, t, a, α) = ProductFamily(side, t, a, α; label = :inequality,
-                                           weights = rand(rng, n))
-    families = [binaryFamily(T, n; weights = 0.5 .+ rand(rng, n)),
-                product(allOnes, zero, allOnes, T(-l)),
-                product(allOnes, zero, -allOnes, T(u)),
-                product(-allOnes, allOnes, allOnes, T(-l)),
-                product(-allOnes, allOnes, -allOnes, T(u)),
-                ScalarConstraint(
-                    Quadratic{T}(n; lowRank = LowRank([((allOnes, T(-l)),
-                                                        (-allOnes, T(u)))];
-                                                      weights = [-1]));
-                    label = :inequality)]
-    return subsetSumObjective(T, s, v), families
-end
 
 # Level two of subset sum (subSetSum-playground's design notes §6): the
 # variable V = [x; y¹; …; yⁿ], n + 1 blocks of n, and the families of its
@@ -108,13 +67,6 @@ function levelTwo(rng, T, s, v)
         push!(references, [side(i, aₓ, aᵧ, α, j) for j in 1:n])
     end
     return objective, families, references
-end
-
-# Solve the evaluation slot's quadratic and return the certificates.
-function solved!(L, evalSlot; kwargs...)
-    assemble!(L, evalSlot)
-    solve!(L, evalSlot; kwargs...)
-    return certificates(L, evalSlot)
 end
 
 # =============================================================================
@@ -302,27 +254,23 @@ end
         Rq = copy(R)
         family.update!(R, r₁)
         family.update!(Rq, r₂)
-        @test Array(homogeneousMatrix(R)) ≈
-              Array(homogeneousMatrix(fresh(r₁))) rtol = 10 * eps(RealT)
+        dense(q) = denseHomogeneous(q)[1]
+        @test dense(R) ≈ dense(fresh(r₁)) rtol = 10 * eps(RealT)
         # combine! is λR + νQ within the structure: the weighted sum's quadratic
         # (which appends the columns), at the structure's rank.
         λ, ν = rnd(rng, RealT), rnd(rng, RealT)
         target = copy(R)
         family.combine!(target, λ, R, ν, Rq)
-        summed = weightedSum([λ, ν], [R, Rq])
-        @test norm(Array(homogeneousMatrix(target) -
-                         homogeneousMatrix(summed))) <=
-              100 * eps(RealT) * norm(Array(homogeneousMatrix(summed)))
+        summed = λ .* dense(R) .+ ν .* dense(Rq)
+        @test norm(dense(target) - summed) <= 100 * eps(RealT) * norm(summed)
         target.lowRank === nothing || @test size(only(target.lowRank).U, 2) ==
               2 <
-              size(only(summed.lowRank).U, 2)
-        @test Array(homogeneousMatrix(target)) ≈
-              Array(homogeneousMatrix(fresh(λ .* r₁ .+
-                                            ν .* r₂))) rtol = 100 * eps(RealT)
+              size(only(weightedSum([λ, ν], [R, Rq]).lowRank).U, 2)
+        @test dense(target) ≈
+              dense(fresh(λ .* r₁ .+ ν .* r₂)) rtol = 100 * eps(RealT)
         # Into Q itself (a fold): Q is read before it is written.
         family.combine!(Rq, λ, R, ν, Rq)
-        @test isequal(Array(homogeneousMatrix(Rq)),
-                      Array(homogeneousMatrix(target)))
+        @test isequal(dense(Rq), dense(target))
         # The point errors against the underlying constraints built one by one
         # (LowRank pairs for the products) and paired, and g = rᵀ(E·1).
         x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
@@ -348,12 +296,13 @@ end
                         weights = [-1]))
             xh, Yh = Array(x), Array(Y)
             tol = 1e3 * eps(RealT)
-            @test Ehost[i, 1] ≈ evaluate(qᵢ, xh) rtol = tol atol = tol
-            @test Ehost[i, 1] + Ehost[i, 2] + Ehost[i, 3] ≈
-                  pair(qᵢ, xh, Yh) rtol = tol atol = tol
+            @test within(Ehost[i, 1], evaluate(qᵢ, xh)) rtol = tol atol = tol
+            @test within(Ehost[i, 1] + Ehost[i, 2] + Ehost[i, 3],
+                         pair(qᵢ, xh, Yh)) rtol = tol atol = tol
         end
-        @test pair(R, x, Y) ≈
-              dot(Array(r₁), vec(sum(Ehost; dims = 2))) rtol = 1e3 * eps(RealT)
+        @test within(pair(R, x, Y),
+                     dot(Array(r₁), vec(sum(Ehost; dims = 2)))) rtol =
+            1e3 * eps(RealT)
     end
     # The scalar constraint pairs q with each column.
     q = B.to(randomQuadratic(rng, T, n))
@@ -361,8 +310,8 @@ end
     x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
     E = B.to(zeros(RealT, 1, 3))
     scalar.errors!(E, x, Y)
-    @test sum(Array(E)) ≈ pair(q, x, Y) rtol = 1e3 * eps(RealT)
-    @test Array(E)[1] ≈ evaluate(q, x) rtol = 1e3 * eps(RealT)
+    @test within(sum(Array(E)), pair(q, x, Y)) rtol = 1e3 * eps(RealT)
+    @test within(Array(E)[1], evaluate(q, x)) rtol = 1e3 * eps(RealT)
     @test scalar.update!(q, nothing) === q
 end
 
@@ -402,12 +351,16 @@ end
     @test size(only(plain.lowRank).U, 2) == 19 &&
           size(only(q.lowRank).U, 2) == 7
     x, Y = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
-    scale = norm(Array(homogeneousMatrix(plain))) * (1 + norm(Array(x)))^2
-    @test abs(evaluate(q, x) - evaluate(plain, x)) <= 100 * eps(real(T)) * scale
-    @test abs(pair(q, x, Y) - pair(plain, x, Y)) <=
+    # The same sum, dense, from the terms' parts (one block: placed as they
+    # are).
+    Q̂ = sum(αₖ .* denseHomogeneous(term isa Quadratic ? term : term.q)[1]
+            for (αₖ, term) in zip(α, terms))
+    scale = norm(Q̂) * (1 + norm(Array(x)))^2
+    x̂, F̂ = vcat(1, Array(x)), [1 zeros(1, 2); Array(x) Array(Y)]
+    @test abs(evaluate(q, x) - real(x̂' * Q̂ * x̂)) <= 100 * eps(real(T)) * scale
+    @test abs(pair(q, x, Y) - real(tr(F̂' * Q̂ * F̂))) <=
           100 * eps(real(T)) * scale * (1 + norm(Array(Y)))^2
-    @test norm(Array(homogeneousMatrix(q) - homogeneousMatrix(plain))) <=
-          100 * eps(real(T)) * norm(Array(homogeneousMatrix(plain)))
+    @test norm(Array(homogeneousMatrix(q)) - Q̂) <= 100 * eps(real(T)) * norm(Q̂)
     # The objective's column and offset are copied, never rounded.
     @test Array(only(q.lowRank).U[:, 1]) == T.(s) &&
           Array(only(q.lowRank).β)[1] == T(-(floor(sum(s) / 2) + 1))
@@ -526,8 +479,8 @@ end
     c = solved!(L, 1)
     scale = abs(c.rawDual) + abs(c.shor) + abs(c.gap) + abs(c.energy)
     @test c.defect <= 1e3 * eps(real(T)) * scale
-    @test c.penalizedDual - c.shor - c.gap -
-          2c.energy ≈ 0 atol = 1e3 * eps(real(T)) * scale
+    @test within(c.penalizedDual - c.shor - c.gap - 2c.energy,
+                 0) atol = 1e3 * eps(real(T)) * scale
     @test c.energy > 0 && c.penalizedDual == c.rawDual + c.energy
     # g_f = rᵀe_f and g_{F+f} = r_Qᵀe_f for the built-in structures.
     g = gradient!(zeros(real(T), 12), L, 1)
@@ -537,16 +490,16 @@ end
         E = B.to(zeros(real(T), n, 3))
         errors!(E, L, 1, f)
         e = vec(sum(Array(E); dims = 2))
-        @test g[f] ≈ dot(r[f], e) rtol = 1e3 * eps(real(T))
+        @test within(g[f], dot(r[f], e)) rtol = 1e3 * eps(real(T))
         haskey(rQ, f) &&
-            @test g[6 + f] ≈ dot(rQ[f], e) rtol = 1e3 * eps(real(T))
+            @test within(g[6 + f], dot(rQ[f], e)) rtol = 1e3 * eps(real(T))
         haskey(rQ, f) || @test g[6 + f] == 0
     end
     E = B.to(zeros(real(T), 1, 3))
     errors!(E, L, 1, 6)
-    @test g[6] ≈ sum(Array(E)) rtol = 1e3 * eps(real(T))
+    @test within(g[6], sum(Array(E))) rtol = 1e3 * eps(real(T))
     # The gap term is λᵀg, and the point errors the largest |eᵢ|.
-    @test c.gap ≈ dot(m, g) rtol = 1e3 * eps(real(T))
+    @test within(c.gap, dot(m, g)) rtol = 1e3 * eps(real(T))
     @test c.pointErrors ≈ maximum(
         f -> maximum(
             abs,
@@ -603,8 +556,8 @@ end
         # μ as stored, squared exactly (0.1² is not 0.01 in Float64).
         μ = big(only(wallSources(L)[2]))
         D, xExact, yExact, RExact = exactly(T) do
-            A, rhs = exactSystem(q)
-            constant = real(homogeneousMatrix(bigCopy(q))[1, 1])
+            Q, _ = denseHomogeneous(q)
+            A, rhs, constant = -Q[2:end, 2:end], Q[2:end, 1], real(Q[1, 1])
             xExact = A \ rhs
             ŵunit = big.(ŵ) / norm(big.(ŵ))
             (constant + real(dot(rhs, xExact)), xExact, μ * (A \ ŵunit),
@@ -619,8 +572,9 @@ end
         # The gradient's one entry (the family is not folded), exactly.
         g = gradient!(zeros(RealT, 2), L, 1)
         gExact = exactly(T) do
-            real(pair(bigCopy(L.representatives[1]), xExact,
-                      reshape(yExact, :, 1)))
+            R̂, _ = denseHomogeneous(L.representatives[1])
+            F̂ = hcat(vcat(1, xExact), vcat(0, yExact))       # [x̂ ŷ]
+            real(tr(F̂' * R̂ * F̂))
         end
         @test abs(g[1] - gExact) <=
               c.gradientError + 1e3 * eps(RealT) * (abs(gExact) + 1)
@@ -628,8 +582,9 @@ end
         # the parts: q₀(x̃) + λ R(x̃) in BigFloat at the computed x̃.
         xBig = big.(Array(x))
         exactAtX = exactly(T) do
-            evaluate(bigCopy(objective), xBig) +
-            λ * evaluate(bigCopy(L.representatives[1]), xBig)
+            x̂ = vcat(1, xBig)
+            real(x̂' * denseHomogeneous(objective)[1] * x̂) +
+            λ * real(x̂' * denseHomogeneous(L.representatives[1])[1] * x̂)
         end
         @test abs(c.rawDual - exactAtX) <= c.dualRounding
         # The correction is tight where it matters: when the raw dual is off
@@ -885,22 +840,23 @@ end
         family, reference = families[f], references[f]
         M = family.count
         # The representative for r: Σ rᵢqᵢ over the underlying constraints.
-        rebuilt(r) = weightedSum(Array(r), reference)
+        rebuilt(r) = sum(rᵢ .* denseHomogeneous(qᵢ)[1]
+                         for (rᵢ, qᵢ) in zip(Array(r), reference))
         N = n * (n + 1)
-        dense(q) = Array(homogeneousMatrix(
-            q.n == N ? q : embed(q, fill(n, n + 1), family.into)))
+        dense(q) = denseHomogeneous(
+            q.n == N ? q : embed(q, fill(n, n + 1), family.into))[1]
         family = B.to(family)
         R = family.representative
         r₁, r₂ = B.to(RealT.(rand(rng, M))), B.to(RealT.(rand(rng, M)))
         Rq = copy(R)
         family.update!(R, r₁)
         family.update!(Rq, r₂)
-        @test dense(R) ≈ dense(rebuilt(r₁)) rtol = 10 * eps(RealT)
+        @test dense(R) ≈ rebuilt(r₁) rtol = 10 * eps(RealT)
         λ, ν = rnd(rng, RealT), rnd(rng, RealT)
         target = copy(R)
         family.combine!(target, λ, R, ν, Rq)
         @test dense(target) ≈
-              dense(weightedSum([λ, ν], [R, Rq])) rtol = 100 * eps(RealT)
+              λ .* dense(R) .+ ν .* dense(Rq) rtol = 100 * eps(RealT)
         family.combine!(Rq, λ, R, ν, Rq)
         @test isequal(dense(Rq), dense(target))
         # The point errors against the underlying constraints one by one, on
@@ -913,9 +869,10 @@ end
         Ehost = Array(E)
         tol = 1e3 * eps(RealT)
         for i in 1:M
-            @test Ehost[i, 1] ≈ evaluate(reference[i], x) rtol = tol atol = tol
-            @test sum(Ehost[i, :]) ≈
-                  pair(reference[i], x, Y) rtol = tol atol = tol
+            @test within(Ehost[i, 1],
+                         evaluate(reference[i], x)) rtol = tol atol = tol
+            @test within(sum(Ehost[i, :]),
+                         pair(reference[i], x, Y)) rtol = tol atol = tol
         end
         # The closed-form cross pairings against the polarization of the point
         # errors.
@@ -1006,11 +963,8 @@ function hessianInstances(rng, T, to)
     # Pairs: x and an auxiliary y coupled by ξ, |ξ|² < rᵢμᵢ.
     r, μ = 1 .+ rand(rng, n), 1 .+ rand(rng, n)
     ξ = 0.9 .* sqrt.(r .* μ) .* sign.(randn(rng, n))
-    auxiliary = Quadratic{T}(2n; D = Diagonal(vcat(zeros(n), μ)),
-                             couplings = PointwiseCoupling(1, 2, T.(ξ)),
-                             blockSizes = [n, n])
     paired = weightedSum([1, 1], [place(subsetSumObjective(T, s, v), [1]),
-                                  auxiliary])
+                                  auxiliaryBlock(T, μ, ξ)])
     pairs = Lagrangian(to(paired), [binaryFamily(T, n; weights = r,
                                                  into = [1])];
                        multipliers = [1.0], evalSlots = 2, wallCapacity = 3)
@@ -1072,15 +1026,16 @@ end
 
 # The exact Hessian of those columns, 2 Re Σₖ GₖᴴA⁻¹Gₖ with the slot's A,
 # in BigFloat of 512 bits: the reference for the compression alone, apart
-# from the rounding that the columns inherit from x and the fields.
-function exactHessian(L, evalSlot)
+# from the rounding that the columns inherit from x and the fields. `A` is
+# that matrix's factorization, where the caller has made it.
+function exactHessian(L, evalSlot; A = nothing)
     G, m, K = hessianColumns(L, evalSlot)
     F = length(L.families)
     H = zeros(BigFloat, 2F, 2F)
     setprecision(BigFloat, 512) do
-        A = exactSystem(quadratic(L, evalSlot))[1]
+        system = A === nothing ? exactSystem(quadratic(L, evalSlot))[1] : A
         Gb = big.(G)
-        Z = A \ Gb
+        Z = system \ Gb
         blocks = sum(Gb[:, k*m+1:(k+1)*m]' * Z[:, k*m+1:(k+1)*m]
                      for k in 0:K)
         active = findall(activeMultipliers(L))
@@ -1249,11 +1204,12 @@ end
 # its family's blocks: the reference for directionQuadratic!.
 function directionByTerm(L, d)
     layout, n = L.objective.layout, L.objective.n
-    Q̂ = zeros(eltype(L.objective), n + 1, n + 1)
+    Q̂ = zeros(eltype(L.objective) <: Complex ? Complex{BigFloat} : BigFloat,
+              n + 1, n + 1)
     for (f, term, index) in Quadratics._activeTerms(L)
         rows = [1; 1 .+ reduce(vcat, [collect(blockRange(layout, b))
                                       for b in L.into[f]])]
-        Q̂[rows, rows] .+= d[index] .* homogeneousMatrix(adapt(Array, term))
+        Q̂[rows, rows] .+= d[index] .* denseHomogeneous(term)[1]
     end
     return Q̂
 end
@@ -1690,16 +1646,20 @@ end
     assemble!(L, 1)
     solve!(L, 1)
     q = quadratic(L, 1)
-    A, rhs = exactSystem(q)
-    @test relativeError(solve(q).x, A \ rhs) <= 1e3 * eps()
+    # The exact A factored once, at the Hessian's 512 bits, for every
+    # right-hand side below: `\` on the matrix factored it for each.
+    A, rhs = setprecision(() -> exactSystem(q), BigFloat, 512)
+    factors = setprecision(() -> lu(A), BigFloat, 512)
+    exact(Y) = setprecision(() -> factors \ Y, BigFloat, 512)
+    @test relativeError(solve(q).x, exact(rhs)) <= 1e3 * eps()
     W = B.to(randn(rng, n, 2))
-    @test relativeError(solve(q, W).x, A \ big.(Array(W))) <= 1e3 * eps()
+    @test relativeError(solve(q, W).x, exact(big.(Array(W)))) <= 1e3 * eps()
     F = length(L.families)
     active = findall(activeMultipliers(L))
     H = hessian!(zeros(2F, 2F), L, 1)
     report = hessianReport(L, 1)
     @test report.cancellation <= 2
-    @test scaledHessianError(H, exactHessian(L, 1), active) <=
+    @test scaledHessianError(H, exactHessian(L, 1; A = factors), active) <=
           1e3 * eps() * report.cancellation
 end
 
@@ -2453,7 +2413,7 @@ end
     after = certificates(L, 1)
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors)
-        @test getfield(after, name) ≈ getfield(fresh, name) rtol =
+        @test within(getfield(after, name), getfield(fresh, name)) rtol =
             1e3 * eps(real(T)) atol = 1e3 * eps(real(T))
     end
     @test after.defect <=
@@ -2467,8 +2427,8 @@ end
           wallSources(L)[2] == [0.05, 0.2]
     @test Array(wallSources(L)[1]) == Ŵ[:, [1, 3]]
     remaining = solved!(build([0.05, 0.2], sources[[1, 3]]), 1)
-    @test certificates(L, 1).penalizedDual ≈
-          remaining.penalizedDual rtol = 1e3 * eps(real(T))
+    @test within(certificates(L, 1).penalizedDual,
+                 remaining.penalizedDual) rtol = 1e3 * eps(real(T))
     # Checks: the capacity, a zero direction, magnitudes.
     addWallSource!(L, B.to(rnd(rng, T, n)))                # the third of three
     @test_throws ArgumentError addWallSource!(L, B.to(rnd(rng, T, n)))
@@ -2542,10 +2502,10 @@ end
         embedded, original = solved!(E, j), solved!(L, k)
         for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                      :pointErrors)
-            @test isapprox(getfield(embedded, name), getfield(original, name);
-                           rtol = tolerance(T),
-                           atol = tolerance(T) *
-                                  (abs(original.rawDual) + abs(original.shor)))
+            @test within(getfield(embedded, name), getfield(original, name);
+                         rtol = tolerance(T),
+                         atol = tolerance(T) *
+                                (abs(original.rawDual) + abs(original.shor)))
         end
     end
 
@@ -2610,55 +2570,8 @@ end
 # Instances: several representatives of a family, one compressed constraint
 # =============================================================================
 
-# Level one's five families with the vectors `vectors[f]` as their first
-# representatives, and its scalar interval constraint.
-function levelOneWith(T, n, l, u, vectors)
-    allOnes, zero = ones(T, n), zeros(T, n)
-    product(side, t, a, α, r) = ProductFamily(side, t, a, α;
-                                              label = :inequality, weights = r)
-    return [binaryFamily(T, n; weights = vectors[1]),
-            product(allOnes, zero, allOnes, T(-l), vectors[2]),
-            product(allOnes, zero, -allOnes, T(u), vectors[3]),
-            product(-allOnes, allOnes, allOnes, T(-l), vectors[4]),
-            product(-allOnes, allOnes, -allOnes, T(u), vectors[5]),
-            ScalarConstraint(
-                Quadratic{T}(n; lowRank = LowRank([((allOnes, T(-l)),
-                                                    (-allOnes, T(u)))];
-                                                  weights = [-1]));
-                label = :inequality)]
-end
-
-# Level one with m instances of each of its five families, instance i of
-# family f written with the vector r[f][i], and the reference in which every
-# instance is a family of its own, with a compressed constraint of its own:
-# family (f − 1)m + i of the reference is instance i of family f, so the
-# multipliers λ of the two are laid out alike. `stores` is the first's alone.
-function instancePair(rng, T, to, m; n = 7, l = 2.0, u = 5.0, stores = 1,
-                      options...)
-    s = Float64.(rand(rng, 1:40, n))
-    objective = subsetSumObjective(T, s, floor(sum(s) / 2) + 1)
-    r = [[0.25 .+ rand(rng, n) for _ in 1:m] for _ in 1:5]
-    λ = [1.0, 0.3, 0.2, 0.4, 0.1, 0.6]
-    L = Lagrangian(to(objective), levelOneWith(T, n, l, u, first.(r));
-                   multipliers = λ, instances = m, stores, options...)
-    for f in 1:5, i in 2:m
-        updateRepresentative!(L, f, r[f][i]; instance = i)
-    end
-    separate = ConstraintFamily[]
-    for f in 1:5, i in 1:m
-        push!(separate, levelOneWith(T, n, l, u,
-                                     [r[g][g == f ? i : 1] for g in 1:5])[f])
-    end
-    push!(separate, levelOneWith(T, n, l, u, first.(r))[6])
-    start = zeros(5m + 1)
-    start[1:m:5m] .= λ[1:5]
-    start[end] = λ[6]
-    S = Lagrangian(to(objective), separate; multipliers = start, options...)
-    return L, S, r
-end
-
-# The dense Q̂ of a quadratic, on the host.
-denseForm(q) = Array(homogeneousMatrix(adapt(Array, q)))
+# The dense Q̂ of a quadratic, from its parts (denseHomogeneous).
+denseForm(q) = denseHomogeneous(q)[1]
 
 @testset "instances: the layout, and one term per family in a slot \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
@@ -2696,7 +2609,7 @@ denseForm(q) = Array(homogeneousMatrix(adapt(Array, q)))
     scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors, :dualScale)
-        @test getfield(c, name) ≈ getfield(reference, name) rtol =
+        @test within(getfield(c, name), getfield(reference, name)) rtol =
             1e2 * tol atol = 1e2 * tol * scale
     end
     @test c.inCone && reference.inCone
@@ -2784,7 +2697,8 @@ end
           tol * norm(denseForm(quadratic(S, 1)))
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors)
-        @test getfield(c, name) ≈ getfield(cs, name) rtol = 1e2 * tol atol =
+        @test within(getfield(c, name),
+                     getfield(cs, name)) rtol = 1e2 * tol atol =
             1e2 * tol * cs.dualScale
     end
     g = gradient!(zeros(RealT, M + F), L, 1)
@@ -2874,7 +2788,7 @@ end
     end
     inactive = setdiff(1:M+F, active)
     @test all(iszero, g[inactive]) && all(iszero, H[inactive, :])
-    @test c.gap ≈ sum(point .* g) rtol = 1e-25
+    @test within(c.gap, sum(point .* g)) rtol = 1e-25
 end
 
 @testset "instances: inactive until written, embedding, and checks" begin
@@ -3005,7 +2919,7 @@ end
     scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors, :dualScale)
-        @test getfield(c, name) ≈ getfield(reference, name) rtol =
+        @test within(getfield(c, name), getfield(reference, name)) rtol =
             1e2 * tol atol = 1e2 * tol * scale
     end
     g = gradient!(zeros(RealT, 2M), L, 1)
@@ -3105,7 +3019,8 @@ end
     H = hessian!(zeros(RealT, M + N, M + N), L, 1)
     active = activeMultipliers(L)
     @test all(iszero, g[.!active]) && all(iszero, H[.!active, :]) && H == H'
-    @test c.gap ≈ sum(point .* g) rtol = 1e2 * tol atol = 1e2 * tol * scale
+    @test within(c.gap, sum(point .* g)) rtol = 1e2 * tol atol =
+        1e2 * tol * scale
     v = rnd(rng, RealT, M + N)
     @test hessianTimes!(zeros(RealT, M + N), L, 1, v) ≈
           H * ifelse.(active, v, zero(RealT)) rtol = 1e4 * tol atol =
@@ -3163,7 +3078,7 @@ end
     end
     inactive = setdiff(1:M+N, active)
     @test all(iszero, g[inactive]) && all(iszero, H[inactive, :])
-    @test c.gap ≈ sum(point .* g) rtol = 1e-25
+    @test within(c.gap, sum(point .* g)) rtol = 1e-25
 end
 
 @testset "stores: inactive until folded into, embedding, and checks" begin

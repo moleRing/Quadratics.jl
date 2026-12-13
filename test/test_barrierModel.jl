@@ -4,9 +4,8 @@
 # the recombined sources, the underlying constraints' quadratic parts formed
 # one by one, and a dual program's default loop whose certified bracket must
 # contain an SDP optimum computed independently by a dense log barrier.
-# Helpers (rnd, BACKENDS, levelOne, binaryFamily, solved!, …) come from the
-# files included before this one; internal names are reached as
-# Quadratics._name.
+# Helpers (rnd, BACKENDS, levelOne, binaryFamily, solved!, …) come from
+# helpers.jl; internal names are reached as Quadratics._name.
 
 using Quadratics: BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
     barrierModel, updateBarrier!, recombineWallSources!, wallGrams, wallRitz,
@@ -180,7 +179,8 @@ end
     after = certificates(L, 1)
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors)
-        @test getfield(after, name) ≈ getfield(before, name) rtol = tol atol =
+        @test within(getfield(after, name),
+                     getfield(before, name)) rtol = tol atol =
             tol * (abs(before.rawDual) + abs(before.shor) + before.energy)
     end
     @test gradient!(zeros(RealT, 12), L, 1) ≈ g rtol = 1e2 * tol atol =
@@ -211,7 +211,8 @@ end
     scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors)
-        @test getfield(recombined, name) ≈ getfield(reference, name) rtol =
+        @test within(getfield(recombined, name),
+                     getfield(reference, name)) rtol =
             1e2 * tol atol = 1e2 * tol * scale
     end
     @test Array(moments(L, 1)[2]) ≈ Array(moments(fresh, 1)[2]) rtol = 1e2 * tol
@@ -507,7 +508,7 @@ end
     Hλ, H₀ = Quadratics._termCrossGrams(L, s, Y, ws)
     # The reference: Σⱼ mⱼ YᴴA_jY from each term's dense matrix.
     Yh = Array(Y)
-    termA(q) = -denseForm(q)[2:end, 2:end]
+    termA(q) = -denseHomogeneous(q)[1][2:end, 2:end]
     reference = sum(m[j] .* (Yh' * termA(q) * Yh) for (_, q, j) in terms)
     scale = sum(abs(m[j]) * opnorm(termA(q)) for (_, q, j) in terms) *
             opnorm(Yh)^2
@@ -546,7 +547,7 @@ end
     @test μ .^ 2 .* real.(diag(G)) ≈ fill(RealT(1e-2) / 3, 3) rtol = tol
     @test norm(M - Diagonal(diag(M))) <= 1e2 * tol * norm(M)
     c = certificates(L, 1)
-    @test c.energy ≈ 1e-2 rtol = tol
+    @test within(c.energy, 1e-2) rtol = tol
     @test c.status === :recombined && definiteness(L, 1) === :verified
     # The sources are A_λqᵢ for the Ritz vectors qᵢ: the fields' span is
     # unchanged, and the slack r Σ(θε − 1) on the sources' span (dense).
@@ -555,7 +556,8 @@ end
     basis = Matrix(qr(Ŵ).Q)[:, 1:3]
     θ, U = eigen(Hermitian(basis' * A * basis))
     ε = [real(u' * basis' * (A \ (basis * u))) for u in eachcol(U)]
-    @test bm.slack ≈ 1e-2 / 3 * sum(θ .* ε .- 1) rtol = 1e-6 atol = 1e2 * tol
+    @test within(bm.slack,
+                 1e-2 / 3 * sum(θ .* ε .- 1)) rtol = 1e-6 atol = 1e2 * tol
     @test bm.slack >= -1e2 * tol
     # The memory holds the sources: EC = Ŵ.
     E = bm.memory[:, 1:bm.columns]
@@ -563,7 +565,7 @@ end
     @test E' * E ≈ I atol = 1e2 * tol
     # Shrinking: magnitudes only.
     shrinkWalls!(L, 0.25)
-    @test certificates(L, 1).energy ≈ 0.25e-2 rtol = tol
+    @test within(certificates(L, 1).energy, 0.25e-2) rtol = tol
     @test barrierBudget(L) ≈ 0.25e-2 && bm.shrinkSince == 0.25
     @test L.evalSlots[1].stage === :solved
     # Checks.
@@ -652,13 +654,13 @@ end
     Ŵ = Array(wallSources(L)[1])
     v = Array(wallDirection(L, 2))
     @test size(Ŵ, 2) == 3
-    @test abs(dot(Ŵ[:, 3], v)) ≈ 1 rtol = 1e2 * tol
+    @test within(abs(dot(Ŵ[:, 3], v)), 1) rtol = 1e2 * tol
     @test L.evalSlots[1].stage === :solved && definiteness(L, 1) === :verified
     @test L.evalSlots[2].stage === :assembled
     G, _, _ = wallGrams(L, 1)
     @test wallSources(L)[2] .^ 2 .* real.(diag(G)) ≈
           fill(RealT(1e-2) / 3, 3) rtol = 1e2 * tol
-    @test certificates(L, 1).energy ≈ 1e-2 rtol = 1e2 * tol
+    @test within(certificates(L, 1).energy, 1e-2) rtol = 1e2 * tol
     model = barrierModel(L)
     @test model.memory[:, 1:model.columns] *
           model.coordinates[1:model.columns, :] ≈ Ŵ atol = 1e2 * tol
@@ -701,7 +703,7 @@ end
     @test full.replaced == weakest && full.anchor == 1 && full.grown == 0
     @test L.evalSlots[1].stage === :solved && definiteness(L, 1) === :verified
     @test L.evalSlots[2].stage === :assembled
-    @test certificates(L, 1).energy ≈ 1e-2 rtol = 1e2 * tol
+    @test within(certificates(L, 1).energy, 1e-2) rtol = 1e2 * tol
     # Past the wall everywhere, at capacity: no slot to choose the weakest.
     setMultipliers!(L, 1, trial)
     solved!(L, 1)
@@ -777,7 +779,7 @@ end
     μ = wallSources(L)[2]
     @test report.energy ≈ real.(diag(V' * (μ .* G .* transpose(μ)) * V)) rtol =
         1e2 * tol
-    @test sum(report.energy) ≈ certificates(L, 1).energy rtol = 1e2 * tol
+    @test within(sum(report.energy), certificates(L, 1).energy) rtol = 1e2 * tol
     # The gap term's move when the smallest goes, against two certificates.
     gap = certificates(L, 1).gap
     # Tolerances that drop exactly the smallest: the effects, exactly.
@@ -791,7 +793,7 @@ end
     dropped = truncateWalls!(L, 1)
     @test dropped.tail == 1 && length(wallSources(L)[2]) == 2
     Y1 = scaledFields(L, 1)
-    @test opnorm(Z - Y1 * Y1') ≈ σ²[1] rtol = 1e-6
+    @test within(opnorm(Z - Y1 * Y1'), σ²[1]) rtol = 1e-6
     # The point errors move by the dropped column, each family's.
     for f in eachindex(L.families)
         count_ = L.families[f].count
@@ -802,8 +804,9 @@ end
               sum(errorsBefore[f][:, 2:4]; dims = 2) - Ef[:, 2:2] rtol =
             1e-6 atol = 1e2 * tol * maximum(abs, errorsBefore[f])
     end
-    @test certificates(L, 1).energy ≈ sum(report.energy[2:3]) rtol = 1e2 * tol
-    @test certificates(L, 1).gap - gap ≈ report.gap[1] rtol = 1e-6 atol =
+    @test within(certificates(L, 1).energy,
+                 sum(report.energy[2:3])) rtol = 1e2 * tol
+    @test within(certificates(L, 1).gap - gap, report.gap[1]) rtol = 1e-6 atol =
         1e3 * tol * abs(gap)
     # The memory follows: EC = Ŵ.
     E = bm2.memory[:, 1:bm2.columns]
@@ -858,11 +861,11 @@ end
         @test report.pairings[1, 2] <= 1e2 * tol * norm(y₁) * norm(y₂)
         @test abs(report.gap[1, 2]) <= 1e2 * tol * norm(y₁) * norm(y₂) *
                                        opnorm(AAnchor)
-        @test report.valueOffsets[1, 2] ≈ offset rtol = 1e-8 atol =
+        @test within(report.valueOffsets[1, 2], offset) rtol = 1e-8 atol =
             1e2 * tol * opnorm(A₀) * norm(y₁) * norm(y₂)
         # The penalized dual moves by 2Re(w₁ᴴA⁻¹w₂) = 2Re(y₁ᴴA_λAnchory₂), which
         # is the objective's pairing when the constraints' vanish.
-        @test report.energyOffsets[1, 2] ≈ offset rtol = 1e-8 atol =
+        @test within(report.energyOffsets[1, 2], offset) rtol = 1e-8 atol =
             1e2 * tol * opnorm(AAnchor) * norm(y₁) * norm(y₂)
         @test !report.graph[1, 2] && report.packable == 1 &&
               report.colours[1] == report.colours[2]
@@ -873,7 +876,7 @@ end
               barrierReport(L).packSizes == [2]
         after = certificates(L, 1)
         scale = abs(before.penalizedDual) + before.energy
-        @test after.penalizedDual - before.penalizedDual ≈ offset atol =
+        @test within(after.penalizedDual - before.penalizedDual, offset) atol =
             1e2 * tol * scale
         # At the anchor the gradient is unchanged: the trajectory, to first
         # order.
@@ -891,14 +894,15 @@ end
                 ga = gradient!(zeros(RealT, 4), apart, 1)
                 @test gradient!(zeros(RealT, 4), packed, 1) ≈ ga rtol =
                     1e2 * tol atol = 1e2 * tol * norm(ga)
-                @test certificates(packed, 1).penalizedDual ≈
-                      certificates(apart, 1).penalizedDual rtol = 1e2 * tol
+                @test within(certificates(packed, 1).penalizedDual,
+                             certificates(apart, 1).penalizedDual) rtol =
+                    1e2 * tol
             end
         end
         # Re-centring gives the pack two shares: all of R⋆.
         recentreWalls!(L, 1)
         G, _, _ = wallGrams(L, 1)
-        @test wallSources(L)[2][1]^2 * real(G[1, 1]) ≈ 1e-2 rtol = tol
+        @test within(wallSources(L)[2][1]^2 * real(G[1, 1]), 1e-2) rtol = tol
     end
     # Fields that overlap on a block interact: no pack.
     L = build(decoupled, [vcat(rnd(rng, T, m), zeros(T, m)),
@@ -1244,7 +1248,7 @@ end
     @test Array(moments(L, 1)[2])[:, 1:3] == Y₀
     again!(L)
     @test shares(L) ≈ fill(RealT(1e-2) / 4, 4) rtol = 1e2 * tol
-    @test certificates(L, 1).rawDual ≈ before.rawDual rtol = 1e2 * tol
+    @test within(certificates(L, 1).rawDual, before.rawDual) rtol = 1e2 * tol
     # At the limit the model is full for good, and the alert says so.
     @test (@test_logs crash!(L)).grown == 0
     again!(L)
@@ -1517,7 +1521,7 @@ end
     @test report.sources == K == length(μ) && report.products == 6 + K
     @test barrierBudget(L) == RealT(1e-2)
     @test μ .^ 2 .* real.(diag(G)) ≈ fill(RealT(1e-2) / K, K) rtol = tol
-    @test certificates(L, 1).energy ≈ 1e-2 rtol = tol
+    @test within(certificates(L, 1).energy, 1e-2) rtol = tol
     # The fields hold to the products' rounding, without a solve, and are
     # Ritz vectors: both Grams are diagonal.
     @test all(k -> norm(Ŵ[:, k]) ≈ 1, 1:K)
@@ -1579,7 +1583,7 @@ end
     scale = abs(reference.rawDual) + abs(reference.shor) + reference.energy
     for name in (:rawDual, :energy, :penalizedDual, :shor, :gap,
                  :pointErrors)
-        @test getfield(c, name) ≈ getfield(reference, name) rtol =
+        @test within(getfield(c, name), getfield(reference, name)) rtol =
             1e3 * tol atol = 1e3 * tol * scale
     end
     @test Ŷ ≈ Array(moments(fresh, 1)[2]) rtol = 1e4 * tol
@@ -1594,7 +1598,7 @@ end
     again = Array(wallSources(L)[1])
     @test all(k -> norm(again[:, k] - Ŵ[:, k] * dot(Ŵ[:, k], again[:, k])) <=
                    1e5 * tol, 1:K)
-    @test certificates(L, 1).energy ≈ 1e-2 rtol = tol
+    @test within(certificates(L, 1).energy, 1e-2) rtol = tol
 end
 
 @testset "the refresh reaches a wall direction that only the memory holds; \
@@ -1628,15 +1632,15 @@ end
     @test recentred[1] > λmin[1] * (1 + 1e-6)     # not within the fields' span
     report = refreshWalls!(L, 1)
     @test report.ritzBefore ≈ recentred rtol = 1e2 * reported
-    @test report.ritzAfter[1] ≈ λmin[1] rtol = 1e3 * reported
+    @test within(report.ritzAfter[1], λmin[1]) rtol = 1e3 * reported
     @test report.sources == 2 && barrierBudget(L) == RealT(1e-3)
     Ŷ = Array(moments(L, 1)[2])
-    @test abs(dot(Ŷ[:, 1], v)) / norm(Ŷ[:, 1]) ≈ 1 rtol = 1e3 * tol
+    @test within(abs(dot(Ŷ[:, 1], v)) / norm(Ŷ[:, 1]), 1) rtol = 1e3 * tol
     # The source of an eigenvector is the eigenvector, and its share the log
     # barrier's weight rθ.
     Ŵ, μ = Array(wallSources(L)[1]), wallSources(L)[2]
-    @test abs(dot(Ŵ[:, 1], v)) ≈ 1 rtol = 1e3 * tol
-    @test μ[1]^2 ≈ RealT(1e-3) / 2 * λmin[1] rtol = 1e3 * tol
+    @test within(abs(dot(Ŵ[:, 1], v)), 1) rtol = 1e3 * tol
+    @test within(μ[1]^2, RealT(1e-3) / 2 * λmin[1]) rtol = 1e3 * tol
 
     # Over the memory alone the fields are the memory's bottom Ritz vectors,
     # whatever the fields were. A memory that holds the sources' span and
@@ -1809,7 +1813,7 @@ end
     shrinkWalls!(L, 4)
     @test barrierBudget(L) == RealT(1e-2) * 4
     @test wallSources(L)[2] == 2 .* μ
-    @test certificates(L, 1).energy ≈ 4e-2 rtol = tol
+    @test within(certificates(L, 1).energy, 4e-2) rtol = tol
     @test s.stage === :solved && definiteness(L, 1) === :verified &&
           s.solves == solves && L.wallChanges == changes
     @test Array(wallSources(L)[1]) == Ŵ && bm.memory == E &&
@@ -1820,8 +1824,8 @@ end
     staged = barrierBudget(L)
     shrinkWalls!(L, 1 / ω)
     @test barrierBudget(L) == staged * (1 / ω)
-    @test barrierBudget(L) ≈ RealT(1e-2) * 4 rtol = 8 * eps(RealT)
-    @test certificates(L, 1).energy ≈ 4e-2 rtol = tol
+    @test within(barrierBudget(L), RealT(1e-2) * 4) rtol = 8 * eps(RealT)
+    @test within(certificates(L, 1).energy, 4e-2) rtol = tol
     # The setter restores a stored budget to the last bit, and scales μ by
     # the square root of the ratio.
     before = wallSources(L)[2]
@@ -1829,7 +1833,7 @@ end
     @test setBarrierBudget!(L, 1e-2) === L
     @test barrierBudget(L) == RealT(1e-2)
     @test wallSources(L)[2] ≈ before .* sqrt(RealT(1e-2) / old) rtol = tol
-    @test certificates(L, 1).energy ≈ 1e-2 rtol = tol
+    @test within(certificates(L, 1).energy, 1e-2) rtol = tol
     @test s.stage === :solved && s.solves == solves &&
           L.wallChanges == changes
     # A back-off, then the re-centring the program follows it with: equal

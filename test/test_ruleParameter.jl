@@ -8,7 +8,7 @@
 # JLArrays with scalar indexing disabled, against dense references built from
 # the parts on the host. Helpers (rnd, BACKENDS, tolerance, agree,
 # randomHermitian, _as, denseRuleA, denseLinear, binaryFamily, solved!) come
-# from the files before this one.
+# from helpers.jl.
 
 using Quadratics: RuleParameter, parameterArrays, ruleWitnesses, Lagrangian,
     ConstraintFamily, assemble!, certificates, gradient!, hessian!, moments,
@@ -253,7 +253,7 @@ end
         n = qc.n
         x, Y = rnd(rng, T, n), rnd(rng, T, n, 3)
         @test Array(applyA(q, B.to(Y))) ≈ A * Y rtol = tolerance(T)
-        value = Quadratics.constantTerm(qc) +
+        value = real(denseHomogeneous(qc)[1][1, 1]) +
                 2 * real(dot(denseLinear(qc), x)) - real(dot(x, A * x))
         magnitude = norm(A) * (1 + norm(x))^2
         @test agree(evaluate(q, B.to(x)), value, magnitude, T)

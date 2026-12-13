@@ -9,7 +9,7 @@
 # direct methods solve and whose Hessian is the energy split; central
 # differences in Double64 and BigFloat; dense eigenvalues. Helpers (rnd,
 # solved!, binaryFamily, randomPortBlocks, denseRuleA, …) come from
-# test_lagrangian.jl and test_rules.jl.
+# helpers.jl.
 
 using Quadratics: hessianReport
 

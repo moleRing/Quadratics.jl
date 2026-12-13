@@ -4,9 +4,7 @@
 # check meant to catch it (every such rule compiles the kit anew: three
 # minutes for twelve assertions about the kit itself).
 # The helpers (randomHermitian, randomPortBlocks, ProductsOnlyRule) are in
-# test_rules.jl and test_ruleSolve.jl.
-
-using Quadratics: checkRule, RuleReport
+# helpers.jl.
 
 failed(report) = Set(check.name for check in report.checks if !check.passed)
 

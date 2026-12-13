@@ -149,10 +149,10 @@ before changing any solver, and keep both documents in step with the code.
   operation once in Double64 and BigFloat, and the batteries whose claims
   are about precision keep Double64 on the CPU (`precisionTypes`).
 - The extended tier, `QUADRATICS_EXTENDED=true`, runs every battery in every
-  element type on the CPU, and in Float64 and ComplexF64 on JLArrays, with the full precision grids and the
-  conformance kit's checks of itself. CI runs it nightly; before merging a
-  change to how the code dispatches on element types or devices, run the
-  files it touches in this tier.
+  element type on the CPU, and in Float64 and ComplexF64 on JLArrays, with
+  the full precision grids and the conformance kit's checks of itself. CI
+  runs it nightly; before merging a change to how the code dispatches on
+  element types or devices, run the files it touches in this tier.
 - `QUADRATICS_CUDA=true` adds CuArray to the backends, on a machine with an
   NVIDIA GPU. CUDA.jl is not a test dependency, so those runs go through an
   environment that has it (the README says how), not `Pkg.test()`. Each
@@ -165,11 +165,22 @@ before changing any solver, and keep both documents in step with the code.
 - Test time is compilation, one specialization per element type, device and
   structure: a battery costs by the combinations it runs on, hardly by its
   assertions. A new battery loops over `BACKENDS` and `B.eltypes` (or the
-  other lists of `test/test_quadratic.jl`), so that the tiers decide where
-  it runs: a testset that names element types of its own compiles
+  other lists of `test/helpers.jl`), so that the tiers decide where it
+  runs: a testset that names element types of its own compiles
   combinations nothing else shares.
 - References are independent of the code under test: dense matrices, the
-  pure-Julia pipeline in BigFloat or Double64, and closed forms.
+  pure-Julia pipeline in BigFloat or Double64, and closed forms. The dense
+  reference of a quadratic is `denseHomogeneous(q)` (`test/helpers.jl`):
+  its homogeneous matrix built from the stored parts by loops, in BigFloat,
+  every part included (offsets, couplings on rules' ports, rule terms), with
+  the magnitudes of each entry's terms; `exactSystem`, `denseRuleA` and
+  `denseLinear` are views of it. No battery's reference goes through
+  `homogeneousMatrix`, `linearTerm` or another operation under test.
+- A scalar that is or may be a Double64 (a battery's `T`) is compared with
+  `within(x, y; rtol, atol)` (`test/helpers.jl`), never with `≈`:
+  DoubleFloats' `isapprox` passes two Double64s whose high words agree,
+  whatever `rtol` asks (developer notes §9). Arrays compare norms and may
+  use `≈`.
 - `test/test_stress.jl` runs randomized campaigns (random quadratics with the
   hard features at once, subset-sum Lagrangians tuned to the wall, quadratics
   with rule parts) against the dense homogeneous matrix built from the stored
@@ -178,14 +189,19 @@ before changing any solver, and keep both documents in step with the code.
   takes three times as long to compile them). A finding prints the seed that
   reproduces it (`stressProbe(seed, T; …)`); a new feature of a quadratic
   belongs in its generator (`stressQuadratic`) and its reference
-  (`stressHomogeneous`).
+  (`denseHomogeneous`).
 - `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
   that stops running fails the tests, and checks the inline math of the manual
   and the developer notes with `docs/checkMath.jl`; the values its comments
   quote are checked by hand when the manual changes, with
   `docs/checkManual.jl`, which prints each value beside its comment.
 - The default tier takes just under an hour in CI, on Julia 1.13 and on
-  1.10 alike, mostly compilation (developer notes §9, "Compile time"). The
-  test files share helpers defined by the files before them
-  (`test_quadratic.jl`, `test_linalg.jl`, `test_rules.jl`), so a file run
-  alone needs those, after the imports of `test/runtests.jl`.
+  1.10 alike, mostly compilation (developer notes §9, "Compile time").
+  `test/helpers.jl` holds the helpers the test files share (the tiers and
+  backends, random instances, tolerances, the dense references), and
+  `test/runtests.jl` includes it before them. `runtests.jl` takes the files
+  to run as arguments, each in a testset of its own:
+  `Pkg.test(test_args = ["test_solve.jl"])`, or `julia --project=ENV
+  test/runtests.jl test_solve.jl` from an environment with the test
+  dependencies. A helper that one file uses stays in that file; one that
+  another file needs moves to `helpers.jl`.
