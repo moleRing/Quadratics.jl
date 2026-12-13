@@ -1383,10 +1383,10 @@ const _KEPT_GRAM_COLUMNS = 64
 # otherwise, into the slot's copies. They are formed by the calls the setup
 # makes, so that its results are those of a fresh setup bit for bit, and are
 # checked against the groups at every setup, so that nothing that writes the
-# groups (an assembly, a representative's update, a fold, a caller's write
-# into the objective) needs to drop them. Nothing where a setup forms no such
-# Gram matrix (rule parts take the coupled systems, pointwise couplings the
-# factor basis) and below `_KEPT_GRAM_COLUMNS` columns.
+# groups (an assembly, a representative's update, a fold, a write into the
+# Lagrangian's objective) needs to drop them. Nothing where a setup forms no
+# such Gram matrix (rule parts take the coupled systems, pointwise couplings
+# the factor basis) and below `_KEPT_GRAM_COLUMNS` columns.
 function _slotGram(s::_EvalSlot, plan::BlockPlan)::Union{Nothing, _KeptGram}
     q = s.quadratic
     groups = q.lowRank
