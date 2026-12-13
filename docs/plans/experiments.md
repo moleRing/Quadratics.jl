@@ -15,31 +15,6 @@ moves` for what a change moves, `benchmarks.jl` and `abFrom.sh` for times,
 a change keeps the certificates. Related lists: `review.md` (the review of
 2026-11-28), `rules.md` and `barrierModel.md`.
 
-## The bordered system and its counts
-
-1. **One factorization for the count and the solve.** Wherever a shift is
-   both counted and solved with, the bordered matrix B is factored twice:
-   Bunch–Kaufman for the inertia (`hermitianInertia`) and LU for the solves
-   (`factorLU`, once per system since 2026-12-08; developer notes §6). That
-   is every step of the accelerated bisection, every
-   Newton step of `TwoPathDavidson`'s root (a count and k solves with the
-   package at each σ), `ShiftInvertDavidson`'s shifts, and a `DirectSolve`
-   with its status count. An LBLᴴ that also solves (faer's `Lblt`, LAPACK's
-   `hetrf`/`hetrs`) would halve the factorizations there.
-   *Risk*: Bunch–Kaufman's L is not bounded as partial pivoting's is, so the
-   solves' backward error must be measured (rook pivoting bounds it:
-   `hetrf_rook`). *Measure*: the stress campaigns' solve errors; times on
-   graded L0 at n = 10⁶, where |S| ≈ 1000 and a factorization takes 15.9 ms
-   (developer notes §9, the plumbing review); `moves` for the size of the
-   moves.
-2. **Rook pivoting for the counts.** The counts trust the signs of
-   Bunch–Kaufman's pivots; on the audit's 1500 random and 520 near-wall
-   instances none was wrong beyond 10³ε·d_max once the equilibration scaled
-   the core on its own (§6). Rook pivoting would bound the growth that
-   partial pivoting leaves open. *Measure*: the near-wall campaign at
-   targets below 3 × 10⁻¹⁴ d_max, where counts start to disagree with the
-   exact sign, with both pivotings.
-
 ## The Davidson methods
 
 9. **Carrying the verification pair across points: the slot's start.**
