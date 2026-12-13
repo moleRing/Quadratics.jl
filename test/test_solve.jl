@@ -2198,6 +2198,79 @@ end
                               maximum(abs, scaled[i, 3:5])) < 2, 1:2)
 end
 
+@testset "DirectEigen without a diagonal: nearly parallel columns of \
+          opposite signs, each eigenvalue to its own accuracy: $(B.name), \
+          $T" for B in BACKENDS, T in B.eltypes
+    # u and v at an angle θ = 10⁻⁴ under the cores 10⁶ and −1: λ_min is
+    # about −10⁻⁸ beside about 10⁶, which the Gram matrix of U gave only to
+    # ε·10⁶ (off by 0.7% in Float64, and by a factor of 6100 under 10¹²);
+    # hyperbolic Jacobi on U|Λ|^½ gives it to about ε/θ relative, inside its
+    # bracket (developer notes §6, "Without a diagonal").
+    rng = Xoshiro(41)
+    n = 5
+    RealT = real(T)
+    u = rnd(rng, T, n)
+    u ./= norm(u)
+    w = rnd(rng, T, n)
+    w .-= dot(u, w) .* u
+    w ./= norm(w)
+    θ = RealT(1e-4)
+    v = cos(θ) .* u .+ sin(θ) .* w
+    q = B.to(Quadratic{T}(n; lowRank = LowRank(
+        hcat(u, v), zeros(T, 2), Matrix{T}(Diagonal(RealT[1e6, -1])))))
+    λexact = exactly(T) do
+        exactEigen(q)[1][1]
+    end
+    result = definiteCheck(q)
+    @test result.negativeCount == 1
+    @test result.bracket[1] <= λexact <= result.bracket[2]
+    @test abs(result.λ - λexact) <= 1e3 * ε(T) / θ * abs(λexact)
+    @test B.name == "CPU" || result.w isa B.array
+end
+
+@testset "DirectEigen without a diagonal: dependent and cancelling \
+          columns: $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    # A column that depends on those before it leaves Q a zero column and B
+    # a zero row, and the eigenvalues are those of B̂JB̂ᴴ on the other rows,
+    # inside λ ∓ 300ε‖B‖²_F (developer notes §6, "Without a diagonal"). Five
+    # columns on three coordinates under a dense core gave λ = NaN, and
+    # three on two under a positive core λ = 0 for a positive λ_min, from a
+    # column of rounding; the same direction in two groups on different
+    # supports, under cores that cancel, has λ_min = 0 beside 1, which the
+    # bracket holds to the scale of what cancels. So does the bracket of
+    # independent columns that nearly cancel, 100ε‖B‖₂²: through the Gram
+    # matrix, with 100ε‖A‖, λ_min was off by 2.5 × 10⁻³ relative, in a
+    # bracket of relative width 4 × 10⁻¹⁴.
+    rng = Xoshiro(42)
+    RealT = real(T)
+    M = rnd(rng, T, 5, 5)
+    large = fill(T(1e6), 1, 1)
+    u, v, w = rnd(rng, T, 3), rnd(rng, T, 3), rnd(rng, T, 3)
+    cancelling = Matrix{T}(Diagonal(RealT[1e6, -1e6, 1]))
+    cases = [
+        Quadratic{T}(3; lowRank = LowRank(hcat(u, u .+ RealT(1e-6) .* w, v),
+                                          zeros(T, 3), cancelling)),
+        Quadratic{T}(3; lowRank = LowRank(rnd(rng, T, 3, 5), zeros(T, 5),
+                                          M + M')),
+        Quadratic{T}(2; lowRank = LowRank(rnd(rng, T, 2, 3), zeros(T, 3),
+                                          Matrix{T}(Diagonal(RealT[1, 2, 3])))),
+        Quadratic{T}(2; blockSizes = [1, 1], lowRank = [
+            LowRank(ones(T, 1, 1), zeros(T, 1), large; support = [1]),
+            LowRank(Matrix{T}(I, 2, 2), zeros(T, 2),
+                    Matrix{T}(Diagonal(RealT[-1e6, 1])); support = [1, 2])])]
+    for qc in cases
+        exact = exactly(T) do
+            exactEigen(qc)[1]
+        end
+        result = definiteCheck(B.to(qc))
+        @test result.bracket[1] <= exact[1] <= result.bracket[2]
+        @test result.negativeCount == count(<(0), exact)
+        @test isfinite(result.λ) && Float64(norm(result.w)) ≈ 1
+        @test result.residual <= 100 * ε(T)
+        @test B.name == "CPU" || result.w isa B.array
+    end
+end
+
 @testset "DirectEigen without a diagonal: graded columns, an honest \
           bracket, the count by Sylvester's law" begin
     # A = UΛUᴴ alone. A short column with a large negative core value was
@@ -2211,8 +2284,10 @@ end
     V[:, 3] .*= 1e-7
     push!(cases, LowRank(V, zeros(3), Matrix(Diagonal([1.0, 2.0, -1e20]))))
     # A small negative eigenvalue under a large positive one, nearly
-    # parallel: below the eigenvalues' rounding, which the bracket says,
-    # while the count is exact.
+    # parallel: through the Gram matrix of U it lay below the large one's
+    # rounding, which the bracket said; hyperbolic Jacobi on U|Λ|^½ gives it
+    # to its own relative accuracy (developer notes §6), and the count is
+    # exact.
     u₁ = normalize(randn(Xoshiro(2), n))
     u₂ = normalize(u₁ .+ 1e-3 .* randn(Xoshiro(3), n))
     push!(cases, LowRank(hcat(u₁, u₂), zeros(2), [1e12 0; 0 -1.0]))
@@ -2225,7 +2300,7 @@ end
         @test result.negativeCount == 1 && result.status === :converged
         @test norm(result.w) ≈ 1
     end
-    for lowRank in cases[1:2]            # resolved to the eigenvalue's rounding
+    for lowRank in cases                 # resolved to the eigenvalue's rounding
         q = Quadratic(n; lowRank)
         result = definiteCheck(q)
         @test result.λ ≈ Float64(exactEigen(q)[1][1]) rtol = 1e-12

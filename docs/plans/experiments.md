@@ -55,26 +55,6 @@ a change keeps the certificates. Related lists: `review.md` (the review of
    bit, and the eigenvalue only where a core moved (on Max-Cut's form
    never: its one group is the objective's). *Measure*: the slot's solve
    on Max-Cut's form at n = 800 and 2000.
-6. **A hyperbolic Jacobi method for A = UΛUᴴ.** The factored eigenproblem
-   goes through the Gram matrix of the balanced columns, which squares
-   their condition number: nearly parallel columns with graded cores lose
-   the small eigenvalues (the bracket says so since the audit, §6). One-sided
-   J-orthogonal Jacobi on G = Û|Λ̃|^½ with J = sign(Λ̃) (Veselić, Slapničar)
-   gives every eigenvalue to its own relative accuracy. Worth it only if
-   quadratics without a diagonal matter near their wall.
-   *Measured* (2026-12-12; two unit columns at an angle θ with
-   Λ = diag(ρ, −1), n = 5, against BigFloat): `DirectEigen`'s λ_min is off
-   by 4 × 10⁻⁷ relative at θ = 10⁻², ρ = 10⁶, by 0.83 at ρ = 10¹², by a
-   factor of 6100 at θ = 10⁻⁴, ρ = 10¹², and is 0 at θ = 10⁻⁶ (exactly
-   −10⁻¹²), each inside its bracket (relative widths 4 × 10⁻⁴ to
-   4 × 10¹⁰) with the count exact; a prototype of the one-sided method
-   (cyclic sweeps of trigonometric and hyperbolic rotations on G, 40
-   lines) gets each to 3 × 10⁻¹⁵ to 6 × 10⁻¹¹, about ε/θ, at the Gram
-   path's O(nr²) a sweep. *For the group*: no Lagrangian measured meets
-   its wall without a diagonal (its multipliers put one wherever its
-   constraints have one), so build it when one does, the Shor hierarchy's
-   perhaps.
-
 ## The Davidson methods
 
 8. **The verification from bounds.** A package's own vector is accepted once
