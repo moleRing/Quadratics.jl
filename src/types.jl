@@ -991,6 +991,12 @@ struct BlockPlan
     # as concurrent tasks.
     chunks::Vector{_PlanChunk}
     runs::Vector{UnitRange{Int}}
+    # The border: the factor groups set aside before the chunks were formed
+    # (sorted; none without a border), and the blocks that no chunk holds,
+    # those that neither a group outside the border nor a coupling joins,
+    # which the border's system takes (developer notes §6, "The border").
+    border::Vector{Int}
+    loose::Vector{Int}
 end
 
 # =============================================================================
@@ -1629,12 +1635,44 @@ struct _DirectSetup{SS<:_ShiftedSystems, F, C<:_Compressed, P<:_Partition,
     status::Symbol
 end
 
+# The border of a block plan at one call (src/blockPlan.jl): the border
+# groups compressed (a `_Compressed` over the whole layout, whose diagonal is
+# the quadratic's), and for each chunk the compressed border groups that
+# reach it, their columns in the border's stacked core Λ_b and their rows on
+# the chunk's coordinates (n_c × r_c on the device, nothing where none
+# reaches it); the mask of the loose coordinates on the device.
+struct _Border{C, TM}
+    compressed::C
+    groups::Vector{Vector{Int}}
+    columns::Vector{Vector{Int}}
+    rows::Vector{Any}
+    loose::TM
+end
+
+# The composition of the chunks and the border at a shift σ
+# (src/blockPlan.jl): each chunk's structure at σ, (factor, compressed,
+# system) as `_shifted` and `_solvingSystem` give them, and its rows of the
+# border solved through it, X_c = (A_c − σ)⁻¹Ũ_{b,c} (nothing where no border
+# group reaches it); the border's own bordered system over the loose
+# coordinates of its small set and the border's core, with the chunks' Schur
+# complements Ũ_{b,c}ᴴX_c taken off its core block; and the number of A's
+# eigenvalues below σ, the chunks' counts and the border's added.
+struct _BorderedShift{RealT, B<:_BorderedSystem}
+    σ::RealT
+    chunks::Vector{Any}
+    X::Vector{Any}
+    system::B
+    count::Int
+end
+
 # What every right-hand side of a direct solve by a block plan's chunks
 # shares (src/blockPlan.jl): the plan, each chunk's quadratic, setup and
 # workspace (a workspace per chunk, since a setup keeps storage in its
 # workspace), the whole quadratic's scales that every chunk took (‖A‖, the
 # scale of D + Ξ and d_max, `_chunkScales`), and the count of negative
-# eigenvalues and the status, composed from the chunks'.
+# eigenvalues and the status, composed from the chunks'; with a border, the
+# border (`_Border`) and the composition at σ = 0 that the solves go
+# through (`_BorderedShift`), nothing without.
 struct _ChunkedSetup{RealT}
     plan::BlockPlan
     quadratics::Vector{Quadratic}
@@ -1643,6 +1681,8 @@ struct _ChunkedSetup{RealT}
     scales::NamedTuple{(:normA, :scale, :dMax), NTuple{3, RealT}}
     negativeCount::Union{Nothing, Int}
     status::Symbol
+    border::Union{Nothing, _Border}
+    shift::Union{Nothing, _BorderedShift}
 end
 
 # Internal: conjugate gradients.
