@@ -995,5 +995,5 @@ end
     r = solve(q)
     @test r.status === :converged
     @test Array(r.x) ≈ A \ b rtol = 1e-8
-    @test checkRule(rule, ϑ; T).passed
+    @test Quadratics.checkRule(rule, ϑ; T).passed
 end
