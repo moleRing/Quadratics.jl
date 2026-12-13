@@ -1285,6 +1285,19 @@ end
 _keptNormBound(L::Lagrangian, q::Quadratic)::Real =
     _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q))
 
+# normBound of an evaluation slot's quadratic likewise, its factored term
+# from the Gram matrix the slot keeps where it keeps one (`_slotGram`): the
+# same value bit for bit, since without couplings, which `_slotGram`
+# requires, the whole plan's pairs are normBound's.
+function _slotNormBound(L::Lagrangian, s::_EvalSlot)::Real
+    q = s.quadratic
+    _keepsGram(q) || return _keptNormBound(L, q)
+    kept = _slotGram(s, blockPlan(q; path = :whole))
+    kept === nothing && return _keptNormBound(L, q)
+    RealT = real(eltype(q))
+    return RealT(_pointwiseNorm(q) + RealT(kept.factored))
+end
+
 # The rule parts' bound of `_evaluationScale` likewise (nothing without
 # rule parts, where it reads none).
 function _keptRulesBound(L::Lagrangian, q::Quadratic)::Union{Nothing, Real}
@@ -1377,8 +1390,7 @@ const _KEPT_GRAM_COLUMNS = 64
 function _slotGram(s::_EvalSlot, plan::BlockPlan)::Union{Nothing, _KeptGram}
     q = s.quadratic
     groups = q.lowRank
-    (q.rules === nothing && q.pointwise === nothing &&
-     _rank(groups) >= _KEPT_GRAM_COLUMNS) || return nothing
+    _keepsGram(q) || return nothing
     kept = s.keptGram
     if kept !== nothing && kept.pairs == plan.pairs &&
        all(isequal(group.U, U) for (group, U) in zip(groups, kept.U))
@@ -1411,6 +1423,13 @@ function _slotGram(s::_EvalSlot, plan::BlockPlan)::Union{Nothing, _KeptGram}
                            _factoredScale(groups, gram))
     return s.keptGram
 end
+
+# Whether an evaluation slot keeps the Gram matrix of its quadratic's factor
+# groups (`_slotGram`): from `_KEPT_GRAM_COLUMNS` columns, without rule parts
+# or pointwise couplings.
+_keepsGram(q::Quadratic)::Bool =
+    q.rules === nothing && q.pointwise === nothing &&
+    _rank(q.lowRank) >= _KEPT_GRAM_COLUMNS
 
 # The method with `statusCounts = false` and every other option as it is
 # (field by field, so that an option added to DirectSolve is kept too).

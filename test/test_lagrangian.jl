@@ -1475,7 +1475,9 @@ end
                                           getfield(b, name))
                       for name in fieldnames(SolveResult))
         end
-        @test isequal(slot.setup.systems.normA, normBound(q))
+        # The recombinations' normBound reads the kept Gram matrix too.
+        @test isequal(slot.setup.systems.normA, normBound(q)) &&
+              isequal(Quadratics._slotNormBound(L, slot), normBound(q))
         return slot.keptGram
     end
     λ = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001]
