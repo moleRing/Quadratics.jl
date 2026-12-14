@@ -1,6 +1,6 @@
 # Mixed real and complex quadratics: plan
 
-*From the discussions of 2026-12-13, against PR #25 (head `ba6dc28`, "Merge the LBLᴴ worker's branch"). Status: stage 1 (§13, tasks 1 to 7), the families and Lagrangians of stage 3 (part of task 9) and stage 4 (task 10) built on 2026-12-14 and described in developer notes §3 and manual §4.6 and §6; the rest is plan. This version is built around the real core agreed later that day (real vectors and algorithms, data in their natural fields), with the questions it then closed (interleaving, natural storage, counts by field, the `form` keyword, $`\mathbf J`$ without copies, the complex relaxation dropped) and the pointwise family across fields (R8, §9). The two designs set aside, complex storage and realification at construction, are summarized in §10. The checks quoted are scratch NumPy runs of the session on dense instances, to be repeated by the package's tests. Its §11, added that evening against PR #25's head `2df1443` (which only made `TwoPathDavidson`'s check from given systems a function of its own), lists the four other barriers between the package and the multiplier hierarchy and records the name adopted for it; it is `docs/plans/multiplierHierarchy.md` since 2026-12-14, when §12 below was added: the design as refined before building, and the tasks.*
+*From the discussions of 2026-12-13, against PR #25 (head `ba6dc28`, "Merge the LBLᴴ worker's branch"). Status: stage 1 (§13, tasks 1 to 7), stage 3 (task 9: the families and Lagrangians, and the rules on mixed layouts), stage 4 (task 10) and the phase-normalized pairs of stage 2b (part of task 8) built on 2026-12-14 and described in developer notes §3, §5 and §11 and manual §4.6, §6 and §7.6; the rest is plan. This version is built around the real core agreed later that day (real vectors and algorithms, data in their natural fields), with the questions it then closed (interleaving, natural storage, counts by field, the `form` keyword, $`\mathbf J`$ without copies, the complex relaxation dropped) and the pointwise family across fields (R8, §9). The two designs set aside, complex storage and realification at construction, are summarized in §10. The checks quoted are scratch NumPy runs of the session on dense instances, to be repeated by the package's tests. Its §11, added that evening against PR #25's head `2df1443` (which only made `TwoPathDavidson`'s check from given systems a function of its own), lists the four other barriers between the package and the multiplier hierarchy and records the name adopted for it; it is `docs/plans/multiplierHierarchy.md` since 2026-12-14, when §12 below was added: the design as refined before building, and the tasks.*
 
 Developer notes §3 lists "mixed real and complex blocks" as postponed. This plan covers what it takes. The ground rules are the ones set in the discussion:
 
@@ -331,11 +331,11 @@ Each stage leaves the package releasable, with one-field quadratics bit for bit.
 
 1. **Layout, storage and conversions** (§3.1–3.2): fields, interleaved vectors, natural storage with the `form` keyword, the views, the kernels for parts that span both fields, and both references. A mixed quadratic then evaluates and solves by products.
 2. **Direct methods** (§3.3–3.4): mixed components and mixed chunks realified lazily, proper chunks complex, counts by field. This gives the exact references for everything else on mixed problems.
-3. **Rules and families on complex views** (§3.7–3.8), with the improper part as data and the conformance case. The photonic toy of developer notes §12 then runs with a genuinely real density, by products: MINRES, `TwoPathDavidson`, the split certificate. Built on 2026-12-14 (§13, §14).
+3. **Rules and families on complex views** (§3.7–3.8), with the improper part as data and the conformance case. The photonic toy of developer notes §12 then runs with a genuinely real density, by products: MINRES, `TwoPathDavidson`, the split certificate. Built on 2026-12-14 (§13; developer notes §11, "Rules on mixed layouts").
 4. **The pointwise family across fields** (R8, §9): the density's envelope on the photonic toy, exact for the first time.
-5. **The lens at the rule and $\mathbf J$ without copies** (R6, R7): Haynsworth counts by field, Rayleigh–Ritz from port values. The rule's own factorization at proper parameters, its counts doubled, came with stage 3 (§14).
+5. **The lens at the rule and $\mathbf J$ without copies** (R6, R7): Haynsworth counts by field, Rayleigh–Ritz from port values. The rule's own factorization at proper parameters, its counts doubled, came with stage 3 (developer notes §11, "The routes").
 6. **Exact counts for FDFD rules**: the augmented system on the real form, with MUMPS (§8).
-7. **Measured options**: the real-side route near weakly split pairs, and the preconditioner at improper parameters.
+7. **Measured options**: the real-side route near weakly split pairs (the preconditioner at improper parameters was measured with stage 3: §7).
 
 The hierarchy's barriers (`docs/plans/multiplierHierarchy.md`) form a second track, independent of the stages above except where noted.
 
@@ -513,92 +513,17 @@ In order; each leaves the package releasable, with one-field quadratics bit for 
 - The review of stage 1 found rule parts entering a mixed quadratic through a sum, which the realification then dropped; sums, `embed` and the realification refuse them now (developer notes §3, "Not yet").
 - The review of the Lagrangians on mixed layouts (stage 3a, the pointwise family, H3's merge) checked every operation against dense realified references, on the CPU and JLArrays, and found three edge cases, each fixed with a test: `embed` of a mixed Lagrangian into a layout without fields with its objective given, a pointwise family of one block on device data, and real data of a complex type on real blocks alone.
 
-**Built** later on 2026-12-14: task 9's rules, stage 3b, as §14 has them (developer notes §11, "Rules on mixed layouts"; manual §7.6), with these decisions.
+**Built** later on 2026-12-14: task 9's rules, stage 3b, for the photonic programs in both their forms (in 3D the volume integral's Green function, a complex rule known by its products; in 2D FDFD's, which can factor through its augmented system, at improper parameters too), and the first half of task 8, phase-normalized pairs (developer notes §11, "Rules on mixed layouts", and §5, "Phase-normalized pairs"; manual §7.6), with these decisions. The design they were built from, this plan's §14 until then, is in the developer notes.
 
 - A rule of either field sits on a complex block, its parameter stored in $\mathbb C$ (a real rule there acts on the complex coordinates); a real block takes a real rule.
-- The improper part of a real coordinate's elimination is $`-\bar a^{2}/(2d)`$, with $a$ the coupling as seen from the rule's side: §14.2's $`-\xi^{2}/(2d)`$ holds for one orientation of the coupling only.
+- The improper part of a real coordinate's elimination is $`-\bar a^{2}/(2d)`$, with $a$ the coupling as seen from the rule's side: the design's $`-\xi^{2}/(2d)`$ holds for one orientation of the coupling only.
 - A stored $\mathbf K$ is never dropped: the eliminations' part is accumulated apart, zeroed at proper pixels, then added.
 - A rule says by `hasImproperPreconditioner` (by default `hasImproperFactorization`) whether its preconditioner takes improper parameters, and is preconditioned at the proper part otherwise: §7's question, measured (developer notes §11).
 - `checkRule` runs a complex rule as a mixed quadratic takes it, and the tests run the photonic shape in both forms, the reference's random data with rules (`randomMixedData(…; rules = true)`) and a stress campaign with them.
+- The phases act on the pairs of couplings between blocks without a rule. A complex–complex pair's paired pivots make its eliminations into a rule proper; a call that takes the plain structure (`phases = false`, the comparisons' option, or a diagonal unequal on a pair's complex coordinate) has no proper pixels where such pairs exist.
 
 **Not built**, in the order of §6, each recorded with what it needs:
 
-- **Task 8, stage 2b, the lens** (measured optimizations of the realification; designed in §14.6): phase-normalized pairs, so that a complex pair is two real pairs (closed form) instead of a component of four rows (the sparse path); and proper chunks on the complex direct methods, half the realified dimension. Neither changes a result beyond rounding; each wants a measurement against the plain realification first, on the photonic toy's shape and on level one with a complex field.
-- **Task 11, stages 5 to 7**: the counts by Haynsworth's additivity for a rule that factors proper parameters only, at an improper reduced parameter (§8: today the counting methods refuse there, §14), and $\mathbf J$ without copies (R6, R7); the FDFD rule itself, its augmented system realified and factored with a true inertia, a rule with `hasImproperFactorization` that the package takes as it is (§8, §14); the measured options of stage 7.
+- **The rest of task 8**: the phases in the block plans' chunk templates, plain real quadratics made from the realification's couplings, so that a block-planned solve of a mixed quadratic still sends complex pairs to the sparse path (correct, and slower).
+- **Task 11, stages 5 to 7**: the counts by Haynsworth's additivity for a rule that factors proper parameters only, at an improper reduced parameter (§8: today the counting methods refuse there, developer notes §11), and $\mathbf J$ without copies (R6, R7); the FDFD rule itself, its augmented system realified and factored with a true inertia, a rule with `hasImproperFactorization` that the package takes as it is (§8; developer notes §11, "The routes"): an interface the reference rules already serve, with nothing in the package to change for it; the measured options of stage 7, and with them a workspace for the realified rule's products and preconditioner, which allocate their gathers today (developer notes §9, "Rules on mixed layouts").
 - **The multiplier hierarchy's H1, H2 and H4** (`docs/plans/multiplierHierarchy.md`; H3 is built): the channelled rule after stage 3, shrinking a Lagrangian (the inverse of `embed`), and the consistency families along dense directions.
-
-## 14. Stages 2b and 3b: rules on mixed layouts and the lens (2026-12-14)
-
-Read against the code at `b283e5e`, with the photonic problem in its two forms beside it (discussion of 2026-12-14, and dolphindes at `783d230`):
-
-- **3D, volume integral.** The Green function $\mathbf G$ is dense and applied by products (FFTs): the rule is complex and known by products only, with no factorization at any parameter.
-- **2D, FDFD.** $\mathbf G_{0} = \mathbf P\mathbf M^{-1}\mathbf P^{\intercal}$ with a sparse stencil $\mathbf M$: the rule can factor, through the augmented sparse system (§8), and with a real density also at the improper parameters that eliminating it produces, through the realified augmented system.
-
-Both must run every method their information allows, with certificates. The design below serves both with one mechanism; what differs is only what the rule provides (§14.4).
-
-### 14.1 What a complex rule is in the realification
-
-- A rule term on a complex block of a mixed quadratic is the user's complex rule, its parameter over the block's $m$ coordinates (pixels), stored complex: a `PortParameter` in $\mathbb C$, a `DiagonalParameter` real as always. A real rule may sit on a block of either field (on a complex block it acts on the complex view with real coefficients, a proper operator); a complex rule on a real block is refused.
-- The realification, a plain real quadratic (§12), holds it as a real rule on the block's $2m$ rows: the internal `_RealifiedRule(rule)`. Its products gather the complex coordinates of its rows, apply the rule, and write back real and imaginary parts (gathers, not `reinterpret`, so that devices serve). Its ports are the realified $`\hat{\mathbf L}_{j}`$, its norms the rule's.
-- Its parameter there is an `ImproperParameter(ϑ, K)`: the rule's own parameter $\boldsymbol\vartheta$ (proper: $\boldsymbol\Theta$) and an improper part $\mathbf K$, complex symmetric per pixel, $m\times r\times r$, empty until an elimination writes it. The form is $`\mathbf x^{\dagger}\mathbf R(\boldsymbol\vartheta)\mathbf x + \mathrm{Re}\sum_{jl}(\mathbf L_{j}\mathbf x)^{\intercal}\mathrm{Diag}(\mathbf K_{jl})(\mathbf L_{l}\mathbf x)`$, the operator $`\mathbf R(\boldsymbol\vartheta)\mathbf x + \sum_{jl}\mathbf L_{j}^{\dagger}(\bar{\mathbf K}_{jl}\circ\overline{\mathbf L_{l}\mathbf x})`$, self-adjoint for $\mathrm{Re}\langle\cdot,\cdot\rangle$ (§1.4).
-- Why a realified rule rather than a complex rule inside the real core: every structural method then runs unchanged on a real quadratic, its recurrences, projections and Grams real by type (§1.3), MINRES on the rule block included, while the rule's own complex machinery (products, preconditioner, factorization, witnesses) serves through the wrapper.
-
-### 14.2 The closure with channels
-
-- A realified rule's pixel is a complex coordinate, two rows: channel 1 (real part) and channel 2 (imaginary part). A component that touches both channels of one pixel touches one pixel.
-- `_ruleStructure` takes each rule's channels $c$ (1 for a plain rule, 2 for a realified one): pixel $\lceil\rho/c\rceil$ for row $\rho$, port-channel $J = c(j - 1) + \text{channel}$. The realified couplings to a rule are split by channel (the `:reRe` and `:twist` parts by rows), so that each has one; couplings between package blocks are realified as in stage 1, bit for bit.
-- The eliminations give per-pixel real updates on pairs of port-channels. For a realified rule they are gathered per pair of ports $(j, l)$, the $2\times 2$ block $\mathbf S_{jl} = [s_{rr}\ s_{ri};\ s_{ir}\ s_{ii}]$, and converted:
-  ```math
-    \Delta\boldsymbol\Theta_{jl} = \tfrac12\big(s_{rr} + s_{ii} + i(s_{ir} - s_{ri})\big),\qquad \Delta\mathbf K_{jl} = \tfrac12\big(s_{rr} - s_{ii} - i(s_{ri} + s_{ir})\big),
-  ```
-  $\Delta\boldsymbol\Theta$ into the rule's own parameter by its `absorb!`, $\Delta\mathbf K$ into $\mathbf K$. A real coordinate with coupling $\xi$ gives $`-\lvert\xi\rvert^{2}/(2d)`$ and $`-\xi^{2}/(2d)`$, §1.4's update. The rule block's diagonal enters the same way: equal rows go into $\boldsymbol\Theta$ exactly.
-- The direct methods' loops over ports gather per-pixel values per channel and apply each port's adjoint once for both channels (one Green-function product per port, as for a plain rule).
-
-### 14.3 Properness
-
-- A pixel is **proper** when every component that touches it is complex and its factor basis pairs its pivots: each complex pivot on both rows of a coordinate, bitwise, so that the partition's small set never splits a pair. Singletons (complex coordinates without package couplings) are paired when the diagonal is equal on their rows; with the lens (§14.6), so are complex pairs. Components on the sparse path are not: their pixels are improper.
-- The diagonal's equality on the rows of complex coordinates is checked once per realification; with improper data anywhere, every pixel is improper for that call.
-- At proper pixels $\mathbf K$ is set to zero after the eliminations: they are $\mathbf J$-commuting in exact arithmetic, and the computed $\mathbf K$ is their rounding (the order of a pixel's sums alone breaks it). Elsewhere $\mathbf K$ stays as computed; a real coordinate always leaves $`\lvert\Delta\mathbf K\rvert = \lvert\Delta\boldsymbol\Theta\rvert`$, so the test is structural, never numerical (R6).
-- A reduced parameter is proper when its $\mathbf K$ is zero.
-
-### 14.4 The routes, by what the rule provides
-
-| the rule provides | $\boldsymbol\vartheta_{\text{eff}}$ proper | $\boldsymbol\vartheta_{\text{eff}}$ improper |
-|---|---|---|
-| a factorization of improper parameters too (FDFD's realified augmented system; the reference rules) | its complex factorization, counts doubled | its realified factorization, counts in real dimensions |
-| a factorization of proper parameters only | its complex factorization, counts doubled | MINRES in its place; no counts |
-| products only (the volume-integral rule) | MINRES; no counts | MINRES; no counts |
-
-- `DirectSolve` solves on every row; `DirectEigen` and `InertiaCount` count where the table has counts, and otherwise refuse, naming the routes that work (with an improper elimination and a rule that factors proper parameters only, the refusal says so: the Schur-factor counts of §8 are stage 5).
-- `TwoPathDavidson`: path 1 at $\boldsymbol\vartheta_{\text{eff}}(\theta)$, the rule's preconditioner at it (by default its preconditioner at the proper part, admissible for the real-linear operator); path 2 at the rule's own parameter, proper. `ShiftInvertDavidson` takes the exact route where the rule factors at its reduced parameters, and the MINRES border otherwise. `PreconditionedLanczos`, `SplitLanczos`, the split certificate, conjugate gradients and `filteredCertificate` need products and preconditioners only.
-- MINRES runs on the realification's real vectors, so its coefficients are real by type; its preconditioner is complex-linear and positive definite, so positive definite for $\mathrm{Re}\langle\cdot,\cdot\rangle$.
-
-### 14.5 The interface for rules that factor improper parameters (FDFD)
-
-- `ImproperParameter(ϑ, K)` is public, with its fields `proper` and `K`; a rule meets it only if it asks to.
-- `hasImproperFactorization(rule)`, a trait, `false` by default, says that `ruleFactorization(rule, ϑ::ImproperParameter, σ)` factors the realified operator: `ldiv!` solves the widely-linear system on complex vectors, `ruleInertia` counts in real dimensions (summing to $2m$), `perturbedPivots` and `backwardError` as for any factorization.
-- `rulePreconditioner(rule, ϑ::ImproperParameter, σ)` falls back to the rule's preconditioner at `ϑ.proper`; a rule may give a better one.
-- The reference rules provide both, from the dense realified matrix (eigendecomposition for solves, Bunch–Kaufman for counts): the oracle against which an FDFD rule's augmented factorization is checked, by `checkRule`, which runs the improper cases for complex rules.
-- The FDFD rule itself (the augmented system, realified and factored with its inertia, by the multifrontal engine of developer notes §5 or another) is stage 6 (§6): with this interface it is a rule like any other, and nothing in the package changes for it.
-
-### 14.6 The lens, stage 2b
-
-- **Phase-normalized pairs** (§1.5), in the realification's pointwise factorization:
-  - a complex–complex pair is two real pairs, $`(\mathrm{Re}\,z_{i}, \mathrm{Re}\,z_{j}')`$ and $`(\mathrm{Im}\,z_{i}, \mathrm{Im}\,z_{j}')`$, with $`z_{j}' = e^{i\varphi}z_{j}`$ for $`\xi = \lvert\xi\rvert e^{i\varphi}`$: one closed form for both, so their pivots are paired bitwise;
-  - a real–complex pair is one real pair, the real coordinate with $`\mathrm{Re}\,z'`$, $`z' = e^{\pm i\varphi}z`$, and the free row $`\mathrm{Im}\,z'`$.
-  The phase is a step of $\mathbf T$, $\mathbf T = \boldsymbol\Phi^{\dagger}\mathbf Q$ with $\boldsymbol\Phi$ the phases' $2\times 2$ rotations on the coordinates' rows, applied by broadcasts on the device. It replaces components of four and three rows on the sparse path with the closed form, and needs equal diagonal entries on the rows of those coordinates; with improper data, the call factors the plain realified structure, built when first needed.
-- **Proper chunks on the complex direct methods**: measured first, as the realification's cost against the complex path on the all-complex oracle (`realified(q)` against `q`), on the photonic shape and on level one with a complex field; built if the measurement pays, and recorded otherwise.
-
-### 14.7 Mixed quadratics with rules
-
-- Construction: rule terms on blocks of their field (§14.1); couplings to rule ports from blocks of either field, complex where either block is.
-- Products, pairings and energies of the mixed quadratic act on its stored parts, the rules on the complex coordinates of their blocks, through the rule structure of its coordinates (as for the couplings, §12).
-- `realified(q)` of a pure complex quadratic with rules, sums, `place` and `embed` carry rule terms onto complex blocks, their rules shared and parameters combined as for one field.
-- The Lagrangian: rule terms on complex blocks of a mixed objective or family; a slot realifies at each assembly, as now; the rules' kept norms are those of the rules the realified ones wrap.
-
-### 14.8 Tests
-
-- The dense reference, `denseMixed`, takes rule terms: the dense realified rule from the rule's data, and $\mathbf K$.
-- The all-complex oracle: `realified(q)` of a complex quadratic with rules gives the complex path's results, counts doubled.
-- The photonic shape with a real density, with `DensePortRule` as FDFD's stand-in (it factors improper parameters) and as the volume-integral rule's (factorization withheld): solves, counts, $\lambda_{\min}$ and certificates against the dense realified reference; the refusals where the table of §14.4 has no counts; on JLArrays as well.
-- `checkRule`'s improper cases; the stress campaigns' mixed generator with rule terms; the bit-identity and rule harnesses unchanged for one-field quadratics.

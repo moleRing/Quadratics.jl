@@ -579,6 +579,7 @@ A factor group is complex, on the coordinates of its support, when its data are 
 A coupling joins coordinates, and is complex where either block is.
 Every operation applies: the pairings and products act on the parts as stored, and the solvers and checks run on the realification, the real quadratic of the same form on the rows, so their results are in the mixed quadratic's own vectors (developer notes §3).
 A block plan is the realification's too: its factor groups are one per support, the groups of each support merged, and `border` still names `q`'s.
+Two coordinates that a coupling pairs, one of them or both complex, factor there in closed form as real pairs under a phase, as a pair of one field does, when the diagonal is equal on the two rows of every such complex coordinate (developer notes §5, "Phase-normalized pairs").
 On $\mathcal{V}$ a form can be definite where its complex embedding is not:
 
 ```julia
