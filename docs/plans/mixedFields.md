@@ -331,9 +331,9 @@ Each stage leaves the package releasable, with one-field quadratics bit for bit.
 
 1. **Layout, storage and conversions** (§3.1–3.2): fields, interleaved vectors, natural storage with the `form` keyword, the views, the kernels for parts that span both fields, and both references. A mixed quadratic then evaluates and solves by products.
 2. **Direct methods** (§3.3–3.4): mixed components and mixed chunks realified lazily, proper chunks complex, counts by field. This gives the exact references for everything else on mixed problems.
-3. **Rules and families on complex views** (§3.7–3.8), with the improper part as data and the conformance case. The photonic toy of developer notes §12 then runs with a genuinely real density, by products: MINRES, `TwoPathDavidson`, the split certificate.
+3. **Rules and families on complex views** (§3.7–3.8), with the improper part as data and the conformance case. The photonic toy of developer notes §12 then runs with a genuinely real density, by products: MINRES, `TwoPathDavidson`, the split certificate. Built on 2026-12-14 (§13, §14).
 4. **The pointwise family across fields** (R8, §9): the density's envelope on the photonic toy, exact for the first time.
-5. **The lens at the rule and $\mathbf J$ without copies** (R6, R7): rule factorizations at proper parameters, Haynsworth counts by field, Rayleigh–Ritz from port values.
+5. **The lens at the rule and $\mathbf J$ without copies** (R6, R7): Haynsworth counts by field, Rayleigh–Ritz from port values. The rule's own factorization at proper parameters, its counts doubled, came with stage 3 (§14).
 6. **Exact counts for FDFD rules**: the augmented system on the real form, with MUMPS (§8).
 7. **Measured options**: the real-side route near weakly split pairs, and the preconditioner at improper parameters.
 
@@ -513,11 +513,18 @@ In order; each leaves the package releasable, with one-field quadratics bit for 
 - The review of stage 1 found rule parts entering a mixed quadratic through a sum, which the realification then dropped; sums, `embed` and the realification refuse them now (developer notes §3, "Not yet").
 - The review of the Lagrangians on mixed layouts (stage 3a, the pointwise family, H3's merge) checked every operation against dense realified references, on the CPU and JLArrays, and found three edge cases, each fixed with a test: `embed` of a mixed Lagrangian into a layout without fields with its objective given, a pointwise family of one block on device data, and real data of a complex type on real blocks alone.
 
+**Built** later on 2026-12-14: task 9's rules, stage 3b, as §14 has them (developer notes §11, "Rules on mixed layouts"; manual §7.6), with these decisions.
+
+- A rule of either field sits on a complex block, its parameter stored in $\mathbb C$ (a real rule there acts on the complex coordinates); a real block takes a real rule.
+- The improper part of a real coordinate's elimination is $`-\bar a^{2}/(2d)`$, with $a$ the coupling as seen from the rule's side: §14.2's $`-\xi^{2}/(2d)`$ holds for one orientation of the coupling only.
+- A stored $\mathbf K$ is never dropped: the eliminations' part is accumulated apart, zeroed at proper pixels, then added.
+- `hasImproperFactorization` covers the rule's preconditioner too: a rule without it is preconditioned at the proper part.
+- `checkRule` runs a complex rule as a mixed quadratic takes it, and the tests run the photonic shape in both forms, the reference's random data with rules (`randomMixedData(…; rules = true)`) and a stress campaign with them.
+
 **Not built**, in the order of §6, each recorded with what it needs:
 
 - **Task 8, stage 2b, the lens** (measured optimizations of the realification; designed in §14.6): phase-normalized pairs, so that a complex pair is two real pairs (closed form) instead of a component of four rows (the sparse path); and proper chunks on the complex direct methods, half the realified dimension. Neither changes a result beyond rounding; each wants a measurement against the plain realification first, on the photonic toy's shape and on level one with a complex field.
-- **Task 9's rules, stage 3** (the largest piece left; designed in §14): rule parts on complex blocks of a mixed quadratic, read through complex views; the parameter's improper part $\mathbf K$, written by `absorb!` where real coordinates are eliminated into complex ports (§1.4, §3.7); the direct and Davidson methods with them (Schur factors at the rule's proper parameter, the package side by its realification); `checkRule`'s mixed cases; and the photonic toy with a real density, by products. Until then every entry point refuses rule parts on mixed quadratics.
-- **Task 11, stages 5 to 7**: the lens at the rule and $\mathbf J$ without copies (R6, R7); exact counts for FDFD rules with the augmented real system (§8); the measured options of stage 7.
+- **Task 11, stages 5 to 7**: the counts by Haynsworth's additivity for a rule that factors proper parameters only, at an improper reduced parameter (§8: today the counting methods refuse there, §14), and $\mathbf J$ without copies (R6, R7); the FDFD rule itself, its augmented system realified and factored with a true inertia, a rule with `hasImproperFactorization` that the package takes as it is (§8, §14); the measured options of stage 7.
 - **The multiplier hierarchy's H1, H2 and H4** (`docs/plans/multiplierHierarchy.md`; H3 is built): the channelled rule after stage 3, shrinking a Lagrangian (the inverse of `embed`), and the consistency families along dense directions.
 
 ## 14. Stages 2b and 3b: rules on mixed layouts and the lens (2026-12-14)

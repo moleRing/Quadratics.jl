@@ -192,8 +192,9 @@ before changing any solver, and keep both documents in step with the code.
   whatever `rtol` asks (developer notes §9). Arrays compare norms and may
   use `≈`.
 - `test/test_stress.jl` runs randomized campaigns (random quadratics with the
-  hard features at once, the same on mixed real and complex quadratics,
-  subset-sum Lagrangians tuned to the wall, quadratics with rule parts)
+  hard features at once, the same on mixed real and complex quadratics with
+  and without rules, subset-sum Lagrangians tuned to the wall, quadratics
+  with rule parts)
   against the dense homogeneous matrix built from the stored parts by loops,
   in BigFloat (for a mixed quadratic the realified one built from its data,
   `denseMixed` in `test/mixedReference.jl`): a dozen instances of each in the

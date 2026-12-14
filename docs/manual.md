@@ -598,7 +598,7 @@ A Lagrangian of a mixed objective takes constraint families of every field, comp
 
 - **!** A mixed quadratic's vectors are real: pass `realified(q, z)`, not the coordinates `z`, and read a solution with `coordinates` or `complexView`.
 - **!** `n` counts rows, two per complex coordinate; `blockSizes` and a coupling's indices count coordinates.
-- **!** Rule parts on mixed quadratics are not supported yet.
+- **!** Rule parts go on mixed quadratics too, a complex rule on a complex block with couplings to its ports from real blocks: §7.6.
 
 ## 5. What a dual step needs
 
@@ -1153,6 +1153,7 @@ try Quad.definiteCheck(productsOnly; method = Quad.DirectEigen()) catch err; err
 ### 7.4 Writing a rule: `checkRule`
 
 A new rule is a subtype and its products; `checkRule(rule, ϑ; σ)` then checks it against references built from its own products and returns a `RuleReport`, printed as a table: Hermitian products, linearity in $\boldsymbol{\vartheta}$, the updates `absorb!` makes, the ports' adjoints, the preconditioner (Hermitian, positive definite, a fixed linear map), the norm bound, the factorization's residual and inertia, and the rule in a small coupled quadratic, solved, counted and checked by the methods above against the dense quadratic.
+A complex rule is also checked as a mixed quadratic takes it (§7.6): realified at an improper parameter, against its dense realification, with its improper factorization and preconditioner where it has them, and beside a real block coupled to its ports in a small mixed quadratic.
 Run it on every new rule, on the device it will run on, before the rule enters a quadratic.
 Each optional method then opens more: a preconditioner speeds MINRES and `TwoPathDavidson`, and a factorization (a sparse direct solver's, through `ldiv!`) brings exact solves, counts and `DirectEigen`.
 
@@ -1287,6 +1288,56 @@ warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 
 - **!** A family's three functions see the family's own blocks: `update!(R, r)` writes the representative from the vector `r`, `combine!(T, λ, R, ν, Q)` writes $\lambda R + \nu Q$ into `T` within the structure, and `errors!(E, x, Y)` writes the point errors of the underlying constraints at `x` and the fields `Y` (column $k + 1$ for field $k$), the entrywise version of `pair`.
 
+### 7.6 Rules on mixed layouts: `ImproperParameter`, `hasImproperFactorization`
+
+A mixed quadratic (§4.6) takes rule terms as any other: a complex rule on a complex block, a real rule on a block of either field, and on a complex block the parameter stored in `Complex{T}` (a real rule there takes complex parameters, as the eliminations of complex couplings into its ports make them).
+Couplings attach to a complex rule's ports from blocks of either field, as a real density $\boldsymbol{\rho}$ couples to its field's $`\mathbf{G}_{0}\mathbf{p}`$; products, pairings, sums and placement act on the rule's complex coordinates, and the solvers and checks run on the realification, where the rule acts on its block's interleaved rows (developer notes §11).
+
+Eliminating a real coordinate into a complex rule leaves what no complex-linear operator holds: $`(\mathrm{Re}\,\bar{z}a)^{2} = \tfrac{1}{2}\lvert a\rvert^{2}\lvert z\rvert^{2} + \tfrac{1}{2}\mathrm{Re}(\bar{a}^{2}z^{2})`$.
+The rule block's operator is then real-linear, $`\mathbf{x}\mapsto\mathbf{R}(\boldsymbol{\vartheta})\mathbf{x} + \sum_{jl}\mathbf{L}_{j}^{\dagger}(\overline{\mathbf{K}_{jl}}\circ\overline{\mathbf{L}_{l}\mathbf{x}})`$, the form $`\mathbf{x}^{\dagger}\mathbf{R}(\boldsymbol{\vartheta})\mathbf{x} + \mathrm{Re}\sum_{ijl}(\mathbf{L}_{j}\mathbf{x})_{i}K_{ijl}(\mathbf{L}_{l}\mathbf{x})_{i}`$, with an *improper part* $\mathbf{K}$, $m\times r\times r$ and symmetric at each pixel.
+`ImproperParameter(ϑ, K)` is such a parameter, with the fields `proper` and `K` (`ImproperParameter(ϑ)` has none), and a rule term on a complex block of a mixed quadratic may hold one from the start, for a form of real-valued data: $`\lvert\mathrm{Re}\,p_{i}\rvert^{2}`$ is $`\Theta_{i11} = K_{i11} = \tfrac{1}{2}`$.
+Where the eliminations are proper, complex coordinates whose two rows pivot as a pair, $\mathbf{K}$ stays exactly zero.
+What the direct methods do with the rule block then follows what the rule provides:
+
+- a factorization of the improper form too, `hasImproperFactorization(rule) = true`, its `ruleFactorization(rule, ϑ::ImproperParameter, σ)` solving the realified system for complex vectors and counting in real dimensions (as FDFD's system can, realified; the reference rules do): every method, exact solves and counts included;
+- a factorization of the complex form only: exact solves and counts (doubled) where the reduced parameter is proper, and elsewhere MINRES in its place, where the counting methods refuse with a `RuleUnsupportedError` naming the methods that work;
+- products only, as a volume integral's operator: MINRES with the rule's preconditioner at the proper part, and the checks from products (§7.3).
+
+`rulePreconditioner(rule, ϑ::ImproperParameter, σ)` is the rule's at `ϑ.proper` unless it factors improper parameters, and `checkRule` runs a complex rule through all of this (§7.4).
+
+```julia
+Gc = [0.0 0.2im 0.0; 0.2im 0.0 0.2im; 0.0 0.2im 0.0]   # complex symmetric
+field = Quad.DensePortRule(Gc)                # factors improper parameters
+θ = zeros(ComplexF64, 3, 2, 2)
+θ[:, 1, 1] .= 2.0                             # 2|pᵢ|²
+θ[:, 2, 2] .= 0.5                             # + ½|(Gc p)ᵢ|²
+density = Quad.PointwiseCoupling(1, 2, 1:3, 1:3, fill(0.3 + 0.1im, 3);
+                                 ports = (2, 1))   # (Gc p)ᵢ ↔ ρᵢ
+photonic(rule, ϑ) = Quad.Quadratic(9; b = ones(9), D = [0, 0, 0, 1, 1, 1.0],
+                                   blockSizes = [3, 3],
+                                   fields = [:complex, :real],
+                                   couplings = density,
+                                   rules = Quad.RuleTerm(1, rule, ϑ))
+qf = photonic(field, Quad.PortParameter(θ))
+qf.n, Quad.hasImproperFactorization(field)    # (9, true): 6 rows for p
+Af = Matrix(Quad.applyA(qf, Matrix(1.0I, 9, 9)))   # the realified A
+Quad.solve(qf).x ≈ Af \ ones(9)               # true: factored
+Quad.definiteCheck(qf).λ ≈ eigmin(Symmetric(Af))   # true: counted
+vie = Quad.DensePortRule(Gc; factorization = false)   # products only
+qv = photonic(vie, Quad.PortParameter(θ))
+rv = Quad.solve(qv)
+rv.x ≈ Af \ ones(9), rv.negativeCount         # (true, nothing): MINRES
+Quad.definiteCheck(qv).λ ≈ eigmin(Symmetric(Af))   # true: CertifiedDavidson
+K = zeros(ComplexF64, 3, 2, 2)
+K[:, 1, 1] .= 1.0                             # + Re(pᵢ²): 3Re(pᵢ)² + Im(pᵢ)²
+qk = photonic(field, Quad.ImproperParameter(Quad.PortParameter(θ), K))
+Ak = Matrix(Quad.applyA(qk, Matrix(1.0I, 9, 9)))
+diag(Ak - Af)                                 # [1, -1, 1, -1, 1, -1, 0, 0, 0]
+```
+
+- **!** An improper part belongs to a complex block of a mixed quadratic: a pure complex quadratic's operators are complex-linear, and refuse one.
+- **!** A rule of your own that factors only its complex form leaves `hasImproperFactorization` false: a mixed quadratic then solves its block by MINRES wherever a real coordinate is eliminated into it, and the counting methods refuse; give the improper factorization (FDFD's realified augmented system) for counts there.
+
 ## 8. Errors
 
 | exception | when | what to do |
@@ -1336,3 +1387,4 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
 | `TwoPathDavidson`, `ShiftInvertDavidson`, `CertifiedDavidson`, `FilteredCertificate`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
 | `checkRule`, `RuleReport` | §7.4 |
+| `ImproperParameter`, `hasImproperFactorization` | §7.6 |
