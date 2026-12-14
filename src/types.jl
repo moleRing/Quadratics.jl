@@ -2386,7 +2386,9 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
 - `defect`: |D̆ − P̆ − λᵀe − 2R|, the defect of the identity
   D̆ − P̆ = λᵀe + 2R, zero to the accuracy of the solve: a check for free.
 - `displacement`: ‖r‖/λ_lower ≥ ‖x⊛ − x̃‖, how far the computed point can be
-  from the stationary point (`Inf` as for `dual`).
+  from the stationary point of the slot's quadratic as assembled, not of the
+  exact sum of its terms (developer notes §1, "Rounding"); `Inf` as for
+  `dual`.
 - `fieldDisplacement`: maxₖ μₖ‖rₖ‖/λ_lower ≥ maxₖ ‖yₖ − ỹₖ‖, the same for
   the fields Y = Ŷ diag(μ), with rₖ = ŵₖ − A_λŷₖ (0 without wall sources).
 - `gradientError`: a bound on the error of every entry of the gradient

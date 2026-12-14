@@ -328,7 +328,8 @@ displacement are certified again from the residual in twice the working
 precision (Double64 for Float64) and one more solve with `refineMethod`,
 each the smaller of the two bounds, and the energy takes, source by source,
 the first- or second-order form whose bound from the fields' residuals in
-that precision is the smaller (`refined`): the step to take
+that precision is the smaller (`refined`), the bounds rounded up into the
+working type: the step to take
 before reporting a dual value, since in working precision the residual's own
 rounding sets the floor of the correction (developer notes §1, "Before
 reporting a dual value"). Where that solve's own residual sets the bound
@@ -1179,8 +1180,8 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
         correction, distance, refinement =
             _refinedBounds(s.quadratic, s.x, lower, refineMethod,
                            refineRounds)
-        dualCorrection = min(dualCorrection, RealT(correction))
-        displacement = min(displacement, RealT(distance))
+        dualCorrection = min(dualCorrection, _upperBound(RealT, correction))
+        displacement = min(displacement, _upperBound(RealT, distance))
     end
     # After a split certificate, rᴴA⁻¹r by the split (`_splitCorrection`):
     # the residual's part across the cluster is divided by the complement's
@@ -1307,7 +1308,7 @@ function _refinedEnergy(L::Lagrangian{T, RealT}, s::_EvalSlot,
             bound += μ² * ρ / λ
         end
     end
-    return RealT(energy), RealT(bound)
+    return RealT(energy), _upperBound(RealT, bound)
 end
 
 # Twice the working precision, where the package has it: Float64 for Float16
@@ -1317,6 +1318,18 @@ _extendedType(::Type{Float64})::Type = Double64
 _extendedType(::Type{<:AbstractFloat})::Type = BigFloat
 (_extendedType(::Type{Complex{T}})::Type) where {T} =
     Complex{_extendedType(T)}
+
+# A bound computed in the extended type, in the working type RealT without
+# rounding down: RealT's nearest value, or the next one up where that lies
+# below the bound, compared after converting it back to the extended type
+# (DoubleFloats compares a Double64 with a BigFloat in Double64). A Double64's
+# next value steps its low word, by more than its rounding from BigFloat.
+# Rounded to nearest, a refined bound tight to less than half an ulp would
+# fall below what it bounds (developer notes §1, "Into the working type").
+function _upperBound(::Type{RealT}, x::Real)::RealT where {RealT <: Real}
+    r = RealT(x)
+    return typeof(x)(r) < x ? nextfloat(r) : r
+end
 
 # A bound on |pair(q, x⊛, Y⊛) − pair(q, x̃, Ỹ)| from ‖x̃‖, the columns' norms
 # ‖ỹₖ‖ and the displacements δ ≥ ‖x⊛ − x̃‖ and δₖ ≥ ‖yₖ − ỹₖ‖:

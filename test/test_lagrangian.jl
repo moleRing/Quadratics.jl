@@ -658,6 +658,25 @@ end
     end
 end
 
+@testset "certificates: refined bounds rounded up into the working type" begin
+    # Rounded to nearest, a bound a fraction of an ulp above a value of the
+    # working type comes back as that value, below the bound (developer
+    # notes §1, "Into the working type").
+    up = Quadratics._upperBound
+    above, below = Double64(1) + Double64(2)^-70, Double64(1) - Double64(2)^-70
+    @test Float64(above) == 1 && up(Float64, above) == nextfloat(1.0)
+    @test up(Float64, below) == 1 && up(Float64, Double64(0.1)) == 0.1
+    @test up(Float32, 1 + 2.0^-30) == nextfloat(1.0f0)
+    # A BigFloat that no Double64 holds: its nearest lies below it, and the
+    # next one up (in the low word's ulp) above it, compared in BigFloat.
+    b = big(1) + big(2)^-60 + big(2)^-200
+    r = Double64(1) + Double64(2)^-60
+    @test Double64(b) == r && big(r) < b
+    @test up(Double64, b) == nextfloat(r) && big(up(Double64, b)) >= b
+    @test up(BigFloat, b) == b
+    @test up(Float64, Double64(Inf)) == Inf && isnan(up(Float64, Double64(NaN)))
+end
+
 # =============================================================================
 # Derivatives and weak duality
 # =============================================================================
