@@ -357,10 +357,12 @@ end
             for (αₖ, term) in zip(α, terms))
     scale = norm(Q̂) * (1 + norm(Array(x)))^2
     x̂, F̂ = vcat(1, Array(x)), [1 zeros(1, 2); Array(x) Array(Y)]
-    @test abs(evaluate(q, x) - real(x̂' * Q̂ * x̂)) <= 100 * eps(real(T)) * scale
+    @test abs(evaluate(q, x) - real(x̂' * Q̂ * x̂)) <=
+          100 * eps(real(T)) * scale
     @test abs(pair(q, x, Y) - real(tr(F̂' * Q̂ * F̂))) <=
           100 * eps(real(T)) * scale * (1 + norm(Array(Y)))^2
-    @test norm(Array(homogeneousMatrix(q)) - Q̂) <= 100 * eps(real(T)) * norm(Q̂)
+    @test norm(Array(homogeneousMatrix(q)) - Q̂) <=
+          100 * eps(real(T)) * norm(Q̂)
     # The objective's column and offset are copied, never rounded.
     @test Array(only(q.lowRank).U[:, 1]) == T.(s) &&
           Array(only(q.lowRank).β)[1] == T(-(floor(sum(s) / 2) + 1))
@@ -1409,12 +1411,13 @@ end
     addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.1)
     slot = L.evalSlots[1]
     method = DirectSolve(T; statusCounts = false)
-    # Each solve is the plain solve of the slot's quadratic (as in the kept
-    # setup's testset, LAPACK's residual to an ulp), and its ‖A‖ normBound's;
-    # returns the Gram matrix kept.
+    # Each solve is the plain solve of the slot's quadratic, and its ‖A‖
+    # normBound's; returns the Gram matrix kept. As in the kept setup's
+    # testset, the residual may lie an ulp away: LAPACK's, and on Julia 1.10
+    # any, whose column sums round by where in memory the errors lie (the
+    # slot's in its workspace).
     same(name, u, v) = isequal(u, v) ||
-                       !onFaer() && name === :residual &&
-                       abs(u - v) <= eps(RealT)
+                       name === :residual && abs(u - v) <= eps(RealT)
     function solvedAsPlain(λ)
         m = multipliers(L, 1)
         m[1:6] .= λ
