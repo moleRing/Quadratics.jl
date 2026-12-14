@@ -17,12 +17,13 @@ and the value in a comment is what the line returns (`test/test_manual.jl` runs 
 
 ### 1.1 Installing
 
-The package calls [faer](https://github.com/sarah-quinones/faer-rs) for its CPU linear algebra through a small Rust library, which `Pkg.build("Quadratics")` compiles; it needs Rust's `cargo` (the README says how to install it).
-Without the library, select the LAPACK route, which needs nothing built: set `QUADRATICS_CPU_BACKEND=lapack` before loading the package, or call `Quad.setCPUBackend!(Quad.LapackBackend())` (§3.5).
-Julia 1.10 or later.
+`Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")` installs the package, with or without Rust; Julia 1.10 or later.
+Its CPU linear algebra runs on [faer](https://github.com/sarah-quinones/faer-rs) through a small Rust library, which the package's build (`Pkg.build("Quadratics")`, run by `Pkg.add`) compiles where Rust's `cargo` is installed (the README says how to install it).
+Without `cargo` the build compiles nothing, and the package runs the same routines on LAPACK, through Julia's LinearAlgebra, which needs nothing built (§3.5); `QUADRATICS_BUILD_FAER=false` makes the build skip faer where `cargo` is installed.
+`Quad.cpuBackend()` says which is in use.
 
-- **!** Nothing rebuilds the library after changes to `rust/`: run `Pkg.build()` again, and restart Julia: a session that has called into faer keeps the library it loaded (one that found none picks up a new build at its next call).
-- **!** Without the library, faer's routines stop with "The faer library is not built": for `Float32`, `Float64`, `ComplexF32` and `ComplexF64` on CPU arrays and in GPU arrays' small factorizations, and in every element type for couplings that join three or more coordinates (their ordering). The LAPACK route needs none of it.
+- **!** The backend is chosen when the package loads: after building the library, restart Julia (or select faer, `Quad.setCPUBackend!(Quad.FaerBackend())`). Nothing rebuilds it after changes to `rust/`: run `Pkg.build()` again, and restart Julia, since a session that has called into faer keeps the library it loaded.
+- **!** faer selected without its library (`QUADRATICS_CPU_BACKEND=faer`, `setCPUBackend!` or a `FaerBackend()` argument) stops with "The faer library is not built": for `Float32`, `Float64`, `ComplexF32` and `ComplexF64` on CPU arrays and in GPU arrays' small factorizations, and in every element type for couplings that join three or more coordinates (their ordering). Without the library the default is LAPACK, which needs none of it.
 
 ### 1.2 Conventions
 
@@ -260,7 +261,7 @@ out = zeros(3, 2)
 Quad.applyA!(out, q, [1.0 0.0; 0.0 1.0; 0.0 0.0])   # D's first two columns
 ```
 
-- **!** `normBound` is an upper bound from the structure, not the norm; for a rule that gives no norm bound it rests on a power-iteration estimate, a scale rather than a bound (§7.1). `hasNormBound(q)` says which: true without rule parts and where every rule gives its bounds, false where one is estimated; a certificate that needs a bound (the change a carried certificate allows for, §3.3) should rest on it only where it is true, which nothing checks.
+- **!** `normBound` is an upper bound from the structure, not the norm; for a rule that gives no norm bound it rests on an estimate from products (fifteen Lanczos steps), a scale rather than a bound (§7.1). `hasNormBound(q)` says which: true without rule parts and where every rule gives its bounds, false where one is estimated; a certificate that needs a bound (the change a carried certificate allows for, §3.3) should rest on it only where it is true, which nothing checks.
 - **!** `normBound` adds each group's $`\lvert\mathbf{C}_{g}\rvert`$ on its directions, so where the cores' signs cancel, as in a difference of operators, it can exceed the norm by orders of magnitude; `spectrumBounds` does not, and is the bound to use for a difference of operators. Neither is a bound with a rule whose norm is an estimate.
 - **!** `out` must not share memory with `V` (an `ArgumentError` otherwise).
 
@@ -371,13 +372,13 @@ Quad.solve(Quad.Quadratic(2)).status          # :singular: A = 0
 `definiteCheck(q; method, warmStart, rng, workspace, plan)` is the minimum eigenvalue of $\mathbf{A}$ and its eigenvector: $q$ is concave exactly when $\mathbf{A}\succeq 0$, and the eigenvector at the wall is the wall direction, a candidate wall source. `rng` draws the iterative methods' random starts (`Xoshiro(0)` by default, so that a check repeats exactly).
 It returns an `EigenResult`: `λ`, `w` (a unit eigenvector), `residual` ($\lVert\mathbf{A}\mathbf{w} - \lambda\mathbf{w}\rVert/\lVert\mathbf{A}\rVert$), `status` (`:converged`, `:stagnated` or `:maxIterations`; `InertiaCount`'s below), `iterations`, `products`, `negativeCount`, `factorizationError`, `coreRank` and `bracket`, the bounds on $\lambda_{\min}$ that the method certifies, and `details`, a method's counts of its own work (empty for most).
 
-- `DirectEigen(T; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default.
+- `DirectEigen(T; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default, except where a rule is known only by its products (`CertifiedDavidson`, §7.3).
 - `PreconditionedLanczos(T; blockSize, tolerance, krylovDimension, maxIterations, innerTolerance, preconditioner, smallDiagonal, pointwise, signCounts, singularTolerance)`: products only, with a congruence built from the structure and a confirming run that certifies nothing lies below; `warmStart` (a vector or a block) starts it (developer notes §7). Where its certified bracket meets the window $\pm\mathtt{singularTolerance}\cdot d_{\max}$, which products cannot resolve when $d_{\max}\ll\lVert\mathbf{A}\rVert$ (its upper end, a Rayleigh quotient, to within a product's rounding, $100\varepsilon\lVert\mathbf{A}\rVert$), the direct method's structured counts decide the sign (`signCounts = true`), as `InertiaCount` would, and set `negativeCount` and `coreRank`.
 - `SplitLanczos(T; lanczos, clusterRatio, augmentations, tightness, roundingUnits)`: products only, with a lower end tight relative to $\lambda_{\min}$, where Lanczos's is resolved only relative to $\lVert\mathbf{A}\rVert$: a cluster of directions at the bottom (Lanczos's eigenvector and the soft directions of `warmStart`, such as a dual loop's fields, and the directions they miss) is lifted out of the way, a Lanczos run on the lifted operator bounds the rest of the spectrum below by $\gamma$, and $`\lambda_{\min}\geq\ell\approx\theta_{1} - \lVert\mathbf{b}_{1}\rVert^{2}/(\gamma - \theta_{1})`$ (developer notes §7). At about twice Lanczos's products it certifies $\lambda_{\min}$ to a few hundred $\varepsilon\lVert\mathbf{A}\rVert$; its `details.split` carries the split, which `certificates` uses for the dual's correction (§6.3).
 - `CarriedSplit(fresh, from, moved; share, foldLoss)`: the split's certificate carried from a nearby operator, for a loop that checks one point after another (developer notes §7, "The carried split"). `from` is the result of a check whose split certified an operator $\mathbf{A}'$ (a `SplitLanczos` check's, or a carried one's), and `moved` bounds the largest decrease since, $\mathbf{A} - \mathbf{A}'\succeq -\mathtt{moved}\cdot\mathbf{I}$, rounding included: for a change with a structure, `-spectrumBounds(change)[1]`, a bound where `hasNormBound(change)` (§2.5). The certified cluster's products (one per vector), and where they do not decide the warm start's directions and a few residuals, bracket $\lambda_{\min}$ on either side of zero with no Lanczos run: a check stands where the bracket is within $1 - \mathtt{share}$ (a half) of $\lvert\lambda\rvert$, beyond the wall as inside it. Where the carried bound is spent, one lifted run refreshes it; where that decides nothing either, the check is `fresh`'s, a `SplitLanczos`. `details.split.start` says which (`:carried`, `:refreshed`, or the fresh split's label), and the result's split is the certificate for the next check.
 - `InertiaCount(T; singularTolerance, smallDiagonal, coreTolerance, pointwise)`: one or two counts around zero, the status `:definite`, `:singular` or `:notConcave`, and no eigenpair (`λ` and `w` are `nothing`); much cheaper when no wall direction is needed.
 - `TwoPathDavidson(T; …)`: for quadratics with rule parts, from the rules' products and preconditioners (§7.3).
-- `ShiftInvertDavidson(T; …)`: Davidson on full vectors whose directions solve with $\mathbf{A} - \sigma$ through the direct methods' elimination, inexactly (MINRES on a rule block) or exactly (with a rule's factorization, or without rule parts, when its counts close a certified bracket); for quadratics with rule parts above all (§7.3).
+- `ShiftInvertDavidson(T; …)`, experimental: Davidson on full vectors whose directions solve with $\mathbf{A} - \sigma$ through the direct methods' elimination, inexactly (MINRES on a rule block) or exactly (with a rule's factorization, or without rule parts, when its counts close a certified bracket); for quadratics with rule parts above all (§7.3).
 
 ```julia
 check = Quad.definiteCheck(L0)
@@ -414,8 +415,9 @@ counts.status, counts.λ                       # (:notConcave, nothing)
 | $\lambda_{\min}$ near the wall, products only | `SplitLanczos` | `applyA!` | $\lambda_{\min}\geq\ell$, tight relative to it |
 | $\lambda_{\min}$ at one point after another, products only | `CarriedSplit` | `applyA!`, the last check's split, a bound on the move | $\lambda_{\min}$ in its bracket, on either side of zero, if the move's bound holds |
 | definite or not, cheaply | `InertiaCount` | the structure | the sign, by counts |
-| $\lambda_{\min}$ with rules known by products | `TwoPathDavidson` | rule products | a negative eigenvalue, never definiteness |
-| $\lambda_{\min}$ with rules that factor, in few factorizations | `ShiftInvertDavidson` | rule products and factorizations | $\lambda_{\min}$ in its bracket, by a closing count |
+| $\lambda_{\min}$ with rules known by products | `CertifiedDavidson` (default) | rule products | a negative eigenvalue, or definiteness by its certificate's lower bound |
+| $\lambda_{\min}$ with rules known by products, from above | `TwoPathDavidson` | rule products | a negative eigenvalue, never definiteness |
+| $\lambda_{\min}$ with rules that factor, in few factorizations | `ShiftInvertDavidson` (experimental) | rule products and factorizations | $\lambda_{\min}$ in its bracket, by a closing count |
 | definiteness with rules known by products | `filteredCertificate` | products | definiteness, with a stated failure probability |
 
 The direct methods are the ground truth and work in $O(n)$ per count on diagonal-plus-factored quadratics; the iterative ones are for problems with no structure to factor (developer notes §6, §7).
@@ -425,16 +427,17 @@ The direct methods are the ground truth and work in $O(n)$ per count on diagonal
 The dense work that remains once the structure is used (small factorizations, products with the directions) goes through one interface: `multiply` and `multiply!`, `innerProduct`, `solveLU` and `factorLU`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianEigenvalues` (the eigenvalues alone, where the vectors are not needed) and `hermitianInertia`.
 Each takes an optional first argument, the backend (a `LinearAlgebraBackend`), chosen otherwise by `linearAlgebraBackend(arrays...)` from the arrays and element types:
 
-- `FaerBackend`: CPU arrays of machine floats, through the Rust library (the default);
-- `LapackBackend`: the same through Julia's LinearAlgebra (BLAS and LAPACK);
+- `FaerBackend`: CPU arrays of machine floats, through the Rust library (the default where it is built);
+- `LapackBackend`: the same through Julia's LinearAlgebra (BLAS and LAPACK; the default where the Rust library is not built);
 - `DeviceBackend`: GPU arrays (products on the device, small factorizations on the host);
 - `JuliaBackend`: everything else, in particular `Double64` and `BigFloat`, by plain loops, as an independent reference.
 
 `setCPUBackend!(backend)` chooses between faer and LAPACK for the whole process, and `cpuBackend()` says which is in use.
+When the package loads, `QUADRATICS_CPU_BACKEND` (`faer` or `lapack`) chooses; without it, faer where its library is built and LAPACK where it is not (§1.1).
 
 ```julia
-Quad.cpuBackend()                              # FaerBackend() by default
-Quad.linearAlgebraBackend(rand(3, 3)) isa Quad.FaerBackend          # true
+Quad.cpuBackend()                     # FaerBackend() where its library is built
+Quad.linearAlgebraBackend(rand(3, 3)) === Quad.cpuBackend()       # true
 Quad.linearAlgebraBackend(rand(Quad.Double64, 3, 3))   # JuliaBackend()
 Quad.hermitianInertia([1.0 0 0; 0 -2.0 0; 0 0 0])     # (i₊, i₋, i₀) = (1, 1, 1)
 A = [4.0 1.0; 1.0 3.0]
@@ -532,8 +535,9 @@ Quad.embed(objective, [2, 3], [2]).layout.sizes        # [2, 3]
 ### 4.5 Block plans: `blockPlan`, `BlockPlan`
 
 The direct methods split a quadratic's blocks into chunks, the connected components of the blocks that its factor groups and couplings join, and solve and check each chunk as a quadratic of its own (developer notes §6, "Block plans").
-`blockPlan(q; path)` works this out once from the structure alone, as a `BlockPlan`, and `solve`, `solve!`, `definiteCheck` and `definiteCheck!` take it as `plan`; a call without one makes one.
-`path` is `:auto` (the default: chunks where there are several and no rule parts), `:blocks` (refused with rule parts) or `:whole` (the whole quadratic as one chunk).
+Factor groups over many blocks (an objective over every item, a knapsack's capacity) and the groups on a block that many share can be set aside first as a border, whose own small system composes the chunks' results (developer notes §6, "The border"), and many small components can share chunks ("Many small chunks" there).
+`blockPlan(q; path, border)` works this out once from the structure alone, as a `BlockPlan`, and `solve`, `solve!`, `definiteCheck` and `definiteCheck!` take it as `plan`; a call without one makes one.
+`path` is `:auto` (the default: the split a cost model of the structure finds cheapest, the whole quadratic for small ones and with rule parts; developer notes §6, "Who decides the path"), `:blocks` (each component a chunk, with the border where that is cheaper; refused with rule parts), `:grouped` (as `:blocks`, the small components merged into chunks) or `:whole` (the whole quadratic as one chunk); `border` is `:auto` (the groups the structure offers) or the indices of the groups to set aside.
 The chunks run in concurrent tasks, each with the whole quadratic's scales, and every certificate (the residual, the eigenpair's residual) is the whole quadratic's.
 
 ```julia
@@ -541,15 +545,16 @@ qs = Quad.Quadratic(5; b = ones(5), D = [2.0, 2, 2, 1, 1],
                     blockSizes = [3, 2],
                     lowRank = [Quad.LowRank(ones(3), 0.0; support = [1]),
                                Quad.LowRank([1.0, 1.0], 0.0; support = [2])])
-split = Quad.blockPlan(qs)                    # two chunks, blocks 1 and 2
+split = Quad.blockPlan(qs; path = :blocks)   # two chunks, blocks 1 and 2
 whole = Quad.blockPlan(qs; path = :whole)
+length(Quad.blockPlan(qs).chunks)             # 1: :auto keeps it whole
 Quad.solve(qs; plan = split).x ≈ Quad.solve(qs; plan = whole).x    # true
 Quad.definiteCheck(qs; plan = split).λ ≈
     Quad.definiteCheck(qs; plan = whole).λ                          # true
 ```
 
 - **!** A plan is made for one structure (the layout, the groups' supports, the couplings' patterns): pass it to quadratics of that structure only, whatever their values; another structure is refused.
-- **!** The iterative methods ignore the plan, and a Lagrangian's evaluation slots solve on the path `:whole`.
+- **!** The iterative methods ignore the plan. A Lagrangian holds one for all its evaluation slots, made when it is constructed (§6.2).
 
 ## 5. What a dual step needs
 
@@ -661,15 +666,17 @@ duplicates.representative.couplings[1].ξ             # [-1.0, -1.0, -1.0]
 
 ### 6.2 `Lagrangian` and its accessors
 
-`Lagrangian(objective, families; multipliers, instances = 1, stores = 1, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod = DirectSolve(T; statusCounts = false), eigenMethod = DirectEigen(T), barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
+`Lagrangian(objective, families; multipliers, instances = 1, stores = 1, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod = DirectSolve(T; statusCounts = false), eigenMethod, blockPath = :auto, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
+`solveMethod` and `eigenMethod` are the defaults of `solve!` and `definiteCheck!` on a slot (§6.3); `eigenMethod` follows the structure, as `definiteCheck(q)`'s default does: `DirectEigen(T)`, or `CertifiedDavidson(T)` where a rule of the objective or of a family is known only by its products (§7.5).
 The element type and device are the objective's: the families are converted and moved to them.
+The direct methods of every slot follow one block plan (§4.5), made here from the slots' structure with the path `blockPath` and valid at every multiplier point: on the block path (`:blocks`, `:grouped`, or `:auto` where its cost model finds the split cheaper) the chunks (the components of the blocks that the factor groups and couplings join, the families' terms included) are solved, differentiated and checked as quadratics of their own, in concurrent tasks, and a border's groups compose with them; `:whole` keeps the whole quadratic.
 
 `instances` and `stores` give each family's numbers of representatives and compressed constraints, $m_{f}$ and $s_{f}$: one number for every family that is not a scalar constraint, or one per family (a scalar constraint has one of each, and its store is never active).
 The first instance is the family's own representative, with `multipliers`' $\lambda_{f}$; the others start as copies of it at multiplier zero, inactive until `updateRepresentative!(L, f, r; instance = i)` writes them, and each store is inactive until its first fold (§6.5).
 A slot keeps one term per family whatever $m_{f}$ and $s_{f}$, the sum of its instances and its stores, so instances and stores add multipliers but no columns: the same representatives as families of their own would each bring theirs.
 `multiplierIndices(L, f)` gives family $f$'s places in the layout, the ranges of its $\lambda_{f,i}$ and of its $\nu_{f,j}$.
 
-The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `multiplierIndices(L, f)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one, and after an `InertiaCount` check); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$, and `wallCapacity(L)`, the number of sources there is room for; `barrierModel(L)`, the barrier model or `nothing` (§6.6); and `hessianReport(L, k)` (§6.3).
+The accessors: `currentEvalSlot(L)`; `quadratic(L, k)`, the slot's assembled quadratic; `moments(L, k)`, $\mathbf{x}$ and the fields $\hat{\mathbf{Y}}$ of the *unit* wall sources of slot $k$; `multipliers(L, k)`; `multiplierIndices(L, f)`; `activeMultipliers(L)`; `labels(L)`; `definiteness(L, k)` (`:unverified`, `:violated`, `:verified` or `:singular`) and beside it `definitenessFailureProbability(L, k)`, at most the probability that the label is wrong: 0 for every deterministic certificate, the default ones included, and a probabilistic certificate's failure probability where it verified the slot (the filtered certificate as `CertifiedDavidson`'s stage, §7.3); `wallDirection(L, k)`, the slot's wall direction at its current multipliers (the eigenvector of its last eigenpair check, or a solve's direction of negative curvature; `nothing` before one, and after an `InertiaCount` check); `wallSources(L)`, the unit directions $\hat{\mathbf{W}}$ and magnitudes $\boldsymbol{\mu}$, and `wallCapacity(L)`, the number of sources there is room for; `barrierModel(L)`, the barrier model or `nothing` (§6.6); `blockPlan(L)`, the slots' block plan; and `hessianReport(L, k)` (§6.3).
 At a solved slot, `wallGrams(L, k)` gives the $K\times K$ Grams $(\hat{\mathbf{W}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{Y}}^{\dagger}\hat{\mathbf{Y}}, \hat{\mathbf{W}}^{\dagger}\hat{\mathbf{W}})$ on the host, the first the matrix of $`\mathbf{A}_{\boldsymbol{\lambda}}`$ on the fields' span, and `slotCrossGram(L, k₁, k₂)` the overlaps $`\hat{\mathbf{Y}}_{k_{1}}^{\dagger}\hat{\mathbf{Y}}_{k_{2}}`$ of two slots' fields, each solved or holding its fields across a representative update (§6.5): reductions on the device, from which the barrier model works (§6.6).
 
 ```julia
@@ -690,13 +697,14 @@ An operation on a slot that has not reached the stage it needs throws `StaleEval
 `definiteCheck!(L, k; method, warmStart)` is the only operation that labels a slot `:verified` or `:singular`.
 Its `warmStart` starts the iterative methods (the direct ones take none).
 By default (`:auto`) the Davidson methods of §7 start from the slot's last wall direction, found at its earlier multipliers and kept by `setMultipliers!` for this: in a dual loop the bottom of the spectrum moves little from one point to the next (developer notes §11, "A start from the previous point").
-When the method starts from that one vector (`blockSize = 1`), the start gains `startPerturbation` (0.05) of its norm along a random direction, so that it reaches every eigenvector; `rng` (`Xoshiro(0)`) draws it and the random vectors that fill a start, as in `definiteCheck` (§3.3).
+Where the check that found it verified the rule side (its eigenvector the other blocks' own, §7.3), the slot keeps that verification's vector too, and a method whose start holds two vectors or more (`blockSize`, 2 by default) starts from both, as they are: the verification then starts near the rule side's bottom (developer notes §11, "The verification's vector, carried to the next point").
+When the method starts from the wall direction alone (`blockSize = 1`), the start gains `startPerturbation` (0.05) of its norm along a random direction, so that it reaches every eigenvector; `rng` (`Xoshiro(0)`) draws it and the random vectors that fill a start, as in `definiteCheck` (§3.3).
 `PreconditionedLanczos` starts from $[\mathbf{x}\ \hat{\mathbf{Y}}]$ on a solved slot, and `SplitLanczos` and `CarriedSplit` from that and the slot's last wall direction.
 `solve!(L, k; deflation)` and `solve!(Z, L, k, G; deflation)` pass directions to deflate to the iterative solves (§3.1), the fields at the last point, say.
 `warmStart = nothing` starts any method from its own start, and a vector or a block with $n$ rows on the quadratic's device starts it there, as in `definiteCheck` (§3.3).
 A solved slot gives:
 
-- `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$ (within `energyError`), the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label, whether the multipliers are in the cone, `certified` (a bound only then), and the solve's, the refinement's (`refine = true`) and the check's certificates;
+- `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$ (within `energyError`), the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label and `definitenessFailureProbability` beside it, whether the multipliers are in the cone, `certified` (a bound only then, and with a positive `definitenessFailureProbability` a bound except with that probability; `dual` is the same value), and the solve's, the refinement's (`refine = true`) and the check's certificates;
 - `gradient!(g, L, k)`: the gradient of the penalized dual in the multipliers, in their layout ($M + M_{\nu}$ entries, $2F$ with one instance and one store per family);
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$; with `fields = Y′` ($n\times K'$), those of other fields in place of the slot's $\mathbf{Y}$, such as a recombination of the sources would give;
 - `crossPairings!(P, L, k, f)`: the $K\times K$ largest cross pairings $`\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert`$ of the fields with family $f$'s underlying constraints, half of what superposing sources $k$ and $l$ would move its point errors by;
@@ -712,6 +720,7 @@ A solved slot gives:
 
 Every operation that needs scratch storage takes `workspace = k` (`setMultipliers!`, `assemble!`, `wallGrams` and `slotCrossGram` take none); operations on distinct slots in distinct workspaces may run concurrently (`Threads.@spawn`), with the results of the same calls in sequence.
 A direct solve keeps its setup with the slot while it is solved, so that the Hessian and the direct definite checks build none of it again; the slot owns that storage, one setup's worth per slot.
+From 64 factored columns, where the slot's plan keeps the whole quadratic and there are no rule parts or couplings, the slot also keeps its factor groups' Gram matrix across solves, with copies of the columns and cores it was formed from, so that a setup whose columns have not changed forms none of it again: such a slot holds its groups' columns and cores twice (developer notes §10, "The Gram matrix of a wide factor").
 
 ```julia
 try Quad.certificates(L, 1) catch err; err isa Quad.StaleEvalSlotError end   # true
@@ -985,7 +994,7 @@ A rule is one of three kinds, each with what it must implement:
 `applyRule!(Y, rule, ϑ, X)` applies any rule, $\mathbf{Y} = \mathbf{R}(\boldsymbol{\vartheta})\mathbf{X}$; `ruleNormBound(rule, ϑ)` bounds $\lVert\mathbf{R}(\boldsymbol{\vartheta})\rVert_{2}$ from the rule's bounds (`operatorNormBound`, `portNormBound`; estimated from products where it gives none, and for a parameter of your own unless the rule defines `ruleNormBound`: by a quadratic's operations on its device and in its element type, and called alone on the device of the parameter's arrays); `absorb!(ϑ, j, l, v)` adds $`\mathbf{L}_{j}^{\dagger}\mathrm{Diagonal}(\mathbf{v})\mathbf{L}_{l}`$ and its adjoint, `combineParameters!(dest, α, sources)` forms $`\sum_{t}\alpha_{t}\boldsymbol{\vartheta}_{t}`$, `parameterSize(ϑ)` is the number of pixels, `absorbsPorts(ϑ, ports)` whether the parameter can take an update on the ports of the sorted tuple `ports`, such as `(1,)` or `(1, 2)`, and `parameterArrays(ϑ)` its arrays, which say where it lives and what it brings to a quadratic's element type (empty by default for a parameter of your own).
 Optional methods unlock more routes, each behind a trait that is false by default:
 
-- `rulePreconditioner(rule, ϑ, σ)`, a positive definite $\mathbf{M}\approx\lvert\mathbf{R}(\boldsymbol{\vartheta}) - \sigma\rvert$ given as any object with `ldiv!`; by default Jacobi's when the rule gives its diagonals (`operatorDiagonal` for an operator rule; `portDiagonal(rule, j)` and `portColumnNorms(rule, j)` for a port rule, which for a Green function one probe at a central pixel gives), and the identity otherwise;
+- `rulePreconditioner(rule, ϑ, σ)`, a positive definite $\mathbf{M}\approx\lvert\mathbf{R}(\boldsymbol{\vartheta}) - \sigma\rvert$ given as any object with `ldiv!`; by default Jacobi's when the rule gives its diagonals (`operatorDiagonal` for an operator rule; `portDiagonal(rule, j)` for every port of a port rule, with `portColumnNorms(rule, j)` adding the terms of the port's own block where the rule gives them; for a Green function one probe at a central pixel gives both), and the identity otherwise;
 - `ruleFactorization(rule, ϑ, σ)` with `hasRuleFactorization(rule) = true`: a factorization of $\mathbf{R}(\boldsymbol{\vartheta}) - \sigma$ with `ldiv!`, `ruleInertia` and `perturbedPivots` (and optionally `backwardError`), which brings exact solves and counts;
 - `ruleWitnesses(rule, ϑ, count)`: candidate vectors for the bottom of $\mathbf{R}(\boldsymbol{\vartheta})$'s spectrum (plane waves at the extremes of a translation-invariant operator's symbol, say), from which `TwoPathDavidson` starts.
 
@@ -1039,21 +1048,23 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
 
 - `solve(q)` with `DirectSolve` eliminates the other blocks exactly into the rule's parameter and solves the rule block with its factorization when it has one: exact solves, and exact eigenvalue counts for the status and `negativeCount`.
   A rule without a factorization is solved instead by MINRES preconditioned with its `rulePreconditioner`, to `ruleTolerance` ($\sqrt{\varepsilon}$) within `ruleIterations` (1000), inside up to `ruleRefinementSteps` (10) steps of refinement on the true residual; such a solve has no counts (`negativeCount === nothing`).
-- `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations (a `RuleUnsupportedError` names the route that works otherwise).
-  `TwoPathDavidson(T; tolerance, maxIterations, blockSize, basisSize, restartSize, paths, couplingCorrection, newtonTolerance, newtonSteps, deflatedNewtonSteps, packageTolerance, poleMargin, ownWeight, marginResolution, smallDiagonal, coreTolerance, pointwise)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`), at its own (`:blockwise`) or both (`:both`, the default).
+- `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations (a `RuleUnsupportedError` names the route that works otherwise), so `definiteCheck(q)`'s default follows the structure: `DirectEigen` where every rule has a factorization (or there are none), and `CertifiedDavidson` where a rule is known only by its products (below). `solve(q)`'s default stays `DirectSolve`.
+  `TwoPathDavidson(T; tolerance, maxIterations, blockSize, basisSize, restartSize, paths, couplingCorrection, newtonTolerance, newtonSteps, deflatedNewtonSteps, packageTolerance, poleMargin, ownWeight, marginResolution, smallDiagonal, coreTolerance, pointwise)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`, the default), at its own (`:blockwise`) or both (`:both`, about 1.6 times the solves on the photonic toy, developer notes §11).
   Its bracket is $(-\infty, \lambda)$: from products it certifies a negative eigenvalue, never definiteness. It needs rule parts (an `ArgumentError` otherwise).
   The options after `couplingCorrection` steer the search for the Rayleigh functional's root near the other blocks' spectrum (developer notes §11): `newtonSteps` (200) and `deflatedNewtonSteps` (100) cap its steps, and `packageTolerance` ($10^{-8}$) and `poleMargin` ($10^{-6}$) set the lower bound on the other blocks' $\lambda_{\min}$ that Newton starts from; `poleMargin` also sets the window within which the other blocks' lowest eigenvalues count as a cluster (equal blocks, a symmetry) and are deflated together, where the root sits at their pole.
-  When the vector it converges to lives on the other blocks alone (the weight of its rule rows at most `ownWeight`, by default the tolerance), its residual says nothing about the rule blocks, and the method verifies them before it stops: it iterates on the rule side until the lowest eigenpair there, at the shift $\lambda$, is resolved above zero (its residual at most `marginResolution`, a tenth, of its eigenvalue through a few expansions, or at most the tolerance), or finds the lower eigenvalue. `details` then holds `verificationSteps`, `ruleMargin`, about how far above $\lambda$ the rule side's lowest eigenvalue lies, and `ruleVector`, that eigenvalue's vector: at the next point of a dual loop, `warmStart = [w ruleVector]` from the last check (`w` its eigenvector) starts the verification near the rule side's bottom, where the eigenvector alone starts it cold (developer notes §11). A negative `ownWeight` turns the verification off, and `marginResolution = 0` carries it to the tolerance.
-- `ShiftInvertDavidson(T; tolerance, innerIterations, startMethod, …)` is Davidson on full vectors whose new direction solves $(\mathbf{A} - \sigma)\mathbf{t} = \mathbf{r}$ for the Ritz residual at a shift below the estimate, through `DirectSolve`'s elimination: the other blocks eliminated exactly into the rule's reduced parameter, and the rule block solved by `innerIterations` (2) of MINRES with `rulePreconditioner` there (the preconditioner of `TwoPathDavidson`'s `:reduced` path), or exactly by the rule's factorization.
+  When the vector it converges to lives on the other blocks alone (the weight of its rule rows at most `ownWeight`, by default the tolerance), its residual says nothing about the rule blocks, and the method verifies them before it stops: it iterates on the rule side until the lowest eigenpair there, at the shift $\lambda$, is resolved above zero (its residual at most `marginResolution`, a tenth, of its eigenvalue through a few expansions, or at most the tolerance), or finds the lower eigenvalue. `details` then holds `verificationSteps`, `ruleMargin`, about how far above $\lambda$ the rule side's lowest eigenvalue lies, and `ruleVector`, that eigenvalue's vector: at the next point of a dual loop, `warmStart = [w ruleVector]` from the last check (`w` its eigenvector) starts the verification near the rule side's bottom, where the eigenvector alone starts it cold, and a Lagrangian's slot starts so by itself (§6.3; developer notes §11). A negative `ownWeight` turns the verification off, and `marginResolution = 0` carries it to the tolerance.
+- `ShiftInvertDavidson(T; tolerance, innerIterations, startMethod, …)`, experimental (kept until its use case, the factored regime on a real problem, decides; developer notes §11), is Davidson on full vectors whose new direction solves $(\mathbf{A} - \sigma)\mathbf{t} = \mathbf{r}$ for the Ritz residual at a shift below the estimate, through `DirectSolve`'s elimination: the other blocks eliminated exactly into the rule's reduced parameter, and the rule block solved by `innerIterations` (2) of MINRES with `rulePreconditioner` there (the preconditioner of `TwoPathDavidson`'s `:reduced` path), or exactly by the rule's factorization.
   By default `TwoPathDavidson` at $10^{-6}$ finds the neighbourhood first (`startMethod`; `nothing` starts cold), and one or two shifts lock in.
   With a factorization of every rule (or without rule parts, the exact shift-and-invert of `DirectEigen`'s systems) each shift counts, and a closing count at $\lambda - \delta$ certifies the bracket $(\lambda - \delta, \lambda)$: on the photonic toy in two factorizations where `DirectEigen` took 4 to 25 (developer notes §11).
   Without one it certifies nothing below, as `TwoPathDavidson`, and costs about 1.2 times its sparse solves on the photonic toy (cold, 1.5 to 2 times, and a cold start can converge to a higher eigenvalue).
-  `details` holds its shifts, factorizations, counts and MINRES iterations; `products` counts the rule products inside MINRES too.
-- Both Davidson methods start from `warmStart` when given (`ShiftInvertDavidson` through its `startMethod`, or itself with `startMethod = nothing`): from the eigenvector of a nearby quadratic they start near the answer. On a Lagrangian's slot `definiteCheck!` gives them its last wall direction by default (§6.3); on the photonic toy that took 0.55 to 0.94 of the cold start's solves (developer notes §11).
+  `details` holds its shifts, factorizations, counts and MINRES iterations, and its start's `ruleVector` where the start verified the rule side; `products` counts the rule products inside MINRES too.
+- Both Davidson methods start from `warmStart` when given (`ShiftInvertDavidson` through its `startMethod`, or itself with `startMethod = nothing`): from the eigenvector of a nearby quadratic they start near the answer. On a Lagrangian's slot `definiteCheck!` gives them its last wall direction by default, and the verification's vector beside it where the last check made one (§6.3); on the photonic toy the wall direction took 0.55 to 0.94 of the cold start's solves (developer notes §11).
 - **!** `ShiftInvertDavidson` extracts by Rayleigh–Ritz on products, which round at $\varepsilon\lVert\mathbf{A}\rVert$: on graded subset-sum Lagrangians, whose $\lVert\mathbf{A}\rVert$ dwarfs the gaps at the bottom, it cannot resolve $\lambda_{\min}$ however exact its solves, and ends at `maxIterations` with only its counted bracket; `DirectEigen` is the method there (developer notes §11).
-- `filteredCertificate(q; lower, upper = normBound(q), failureProbability = 1e-10)` certifies definiteness from products, with a probability: that $\mathbf{A}$ has no eigenvalue at or below zero, except with probability `failureProbability` over its random start, by Lanczos on a Chebyshev filter that is small on $[\mathtt{lower}, \mathtt{upper}]$ and large on $(-\infty, 0]$ (a `CertificateReport`; developer notes §11).
-  `lower` and `upper` are tentative, a fraction of the $\lambda$ above and the norm bound: a wrong one makes the check inconclusive, never false. `lower` must exceed what products with $\mathbf{A}$ resolve, $100\varepsilon$ times `upper` (an `ArgumentError` otherwise).
-  It costs about $1.3\sqrt{u/\ell}$ products per Lanczos step, about twenty steps, and labels nothing.
+- `CertifiedDavidson(T; search = TwoPathDavidson(T), certificate = SplitLanczos(T))`, or `CertifiedDavidson(search, certificate)`, is that default: the check certified both ways from products, in two stages. `search` runs first, and a $\lambda\leq 0$ it finds stands (a Rayleigh quotient: a negative one certifies a negative eigenvalue); otherwise `certificate`, from its own start, bounds $\lambda_{\min}$ below, deterministically (`details.failureProbability` is 0). The result takes the lower of the stages' $\lambda$ with its vector, the better lower end, both stages' `iterations` and `products`, and in `details` the search's own (its `ruleVector`, a slot's start), `searchProducts`, the certificate's result (`certificate`, `nothing` where the search's $\lambda$ stood) and its `split`. A Lagrangian whose rules give only products takes it as its default `eigenMethod` (§7.5; developer notes §11, "Defaults by structure").
+  `certificate = FilteredCertificate(T; fraction = 0.5, belowFraction = 0.5, failureProbability = 1e-10, growth = 2)` makes the filtered certificate (below) the stage instead: from the search's $\lambda$, on $[\lambda/2, \mathtt{normBound}(q)]$, it certifies that no eigenvalue lies at or below $\lambda/4$, so that the bracket is $(\lambda/4, \lambda)$ except with probability `failureProbability`, which `details.failureProbability` reports (0 wherever the result is deterministic) and a Lagrangian's slot keeps beside its label (§6.2). `details.certificate` is then the filter's report.
+- `filteredCertificate(q; lower, upper = normBound(q), below = 0, failureProbability = 1e-10)` certifies definiteness from products, with a probability: that $\mathbf{A}$ has no eigenvalue at or below `below` (zero by default), except with probability `failureProbability` over its random start, by Lanczos on a Chebyshev filter that is small on $[\mathtt{lower}, \mathtt{upper}]$ and large on $(-\infty, 0]$ (a `CertificateReport`; developer notes §11).
+  `lower` and `upper` are tentative, a fraction of the $\lambda$ above and the norm bound: a wrong one makes the check inconclusive, never false. `lower` must exceed `below` by more than what products with $\mathbf{A}$ resolve, $100\varepsilon$ times `upper` (an `ArgumentError` otherwise).
+  It costs about $1.3\sqrt{u/(\ell - \mathtt{below})}$ products per Lanczos step, about twenty steps: a positive `below` costs about $\sqrt{\ell/(\ell - \mathtt{below})}$ times the products at zero, 1.41 at $\ell/2$. Called alone it labels nothing; as `CertifiedDavidson`'s stage it labels a slot `:verified` with its failure probability beside the label (§6.2).
 - `ConjugateGradient` and `PreconditionedLanczos` work as without rules: conjugate gradients precondition each rule block with its `rulePreconditioner` (at the block's parameter, its rows of $\mathbf{D}$ absorbed), and Lanczos scales the rule rows of its congruence by a constant, $1/\sqrt{\lVert\mathbf{R}\rVert}$ (developer notes §11). `SplitLanczos` runs on them too, and `CarriedSplit` where the rules bound their norms (`hasNormBound`).
 
 ```julia
@@ -1074,7 +1085,13 @@ si.λ ≈ eigmin(Symmetric(Ap)), si.bracket[1]   # (true, -Inf)
 sf = Quad.definiteCheck(qp; method = Quad.ShiftInvertDavidson())
 sf.λ ≈ eigmin(Symmetric(Ap)), isfinite(sf.bracket[1])   # (true, true): counted
 Quad.filteredCertificate(productsOnly; lower = dp.λ / 2).certified   # true
-try Quad.definiteCheck(productsOnly) catch err; err isa Quad.RuleUnsupportedError end   # true
+dc = Quad.definiteCheck(productsOnly)         # CertifiedDavidson, by structure
+dc.λ ≈ eigmin(Symmetric(Ap)), dc.bracket[1] > 0   # (true, true)
+dc.details.failureProbability                 # 0.0: the split certificate
+filtered = Quad.CertifiedDavidson(certificate = Quad.FilteredCertificate())
+df = Quad.definiteCheck(productsOnly; method = filtered)
+df.bracket[1] ≈ df.λ / 4, df.details.failureProbability   # (true, 1.0e-10)
+try Quad.definiteCheck(productsOnly; method = Quad.DirectEigen()) catch err; err isa Quad.RuleUnsupportedError end   # true
 ```
 
 - **!** Near the wall `filteredCertificate` gets expensive ($u/\ell$ large); with a factorization, `DirectEigen` gives a certified bracket instead.
@@ -1109,12 +1126,12 @@ lap = Quad.Quadratic(10; b = ones(10), D = [zeros(8); 1.0; 1.0],
                      couplings = Quad.PointwiseCoupling(2, 1, [1, 2], [1, 8],
                                                         [0.2, 0.2]))
 Quad.solve(lap).status                        # :converged (by MINRES)
-Quad.definiteCheck(lap; method = Quad.TwoPathDavidson()).λ   # 0.6148416450840682
+Quad.definiteCheck(lap; method = Quad.TwoPathDavidson()).λ   # 0.6148416450840681
 # (2 − 2cos(π/9) + 0.5 = 0.6206 for the rule block alone)
 ```
 
 - **!** A rule's products must be written for matrices `X` of any number of columns (the methods multiply blocks), and with broadcasts and products only if the rule is to run on a GPU.
-- **!** Without `operatorNormBound` (or `portNormBound`) the norm is a power-iteration estimate: a scale for tolerances, not a bound, so the certificates that need a trusted norm are not available.
+- **!** Without `operatorNormBound` (or `portNormBound`) the norm is an estimate from products (fifteen Lanczos steps): a scale for tolerances, not a bound, so the certificates that need a trusted norm are not available.
 
 A rule whose parameter fits neither built-in kind brings a parameter of its own (§7.1), such as $`\mathbf{R}(\boldsymbol{\vartheta}) = \sum_{k}\theta_{k}\mathbf{R}_{k} + \mathrm{Diagonal}(\mathbf{d})`$ for fixed Hermitian $`\mathbf{R}_{1}, \dots, \mathbf{R}_{K}`$, whose parameter $(\boldsymbol{\theta}, \mathbf{d})$ absorbs the eliminations' updates on port 1 into $\mathbf{d}$.
 It runs through every operation and method above; `ruleNormBound` of its own, as for an operator rule's `operatorNormBound`, makes its norm a bound rather than an estimate.
@@ -1169,7 +1186,7 @@ Quad.definiteCheck(qx; method = Quad.TwoPathDavidson()).λ ≈
 ### 7.5 Rules in a Lagrangian
 
 A family whose representative carries a rule term needs nothing new: its `update!` writes the parameter, its `combine!` combines parameters with `combineParameters!` (which reads its sources before writing, so `T === Q` is safe), and every term on one block, the objective's included, shares the block's rule.
-With rule parts the direct method forms the Hessian by one solve with its columns (`hessianReport(L, k).form === :solve`), and a Lagrangian whose rules give only products needs an `eigenMethod` that works from products, since the default `DirectEigen` refuses them, on a solved slot as on an assembled one: `TwoPathDavidson()` labels a slot `:violated` when it finds a negative eigenvalue and otherwise leaves it `:unverified`, its positive $\lambda$ certifying nothing, while `SplitLanczos()` and `PreconditionedLanczos()` bound $\lambda_{\min}$ below from products and label a definite slot `:verified`, with a certified dual.
+With rule parts the direct method forms the Hessian by one solve with its columns (`hessianReport(L, k).form === :solve`), and a Lagrangian whose rules give only products needs an `eigenMethod` that works from products, since `DirectEigen` refuses them, on a solved slot as on an assembled one: its default is then `CertifiedDavidson(T)` (§7.3), which labels a slot `:violated` by a negative eigenvalue and `:verified` where its certificate bounds $\lambda_{\min}$ above zero, with a certified dual, as `definiteCheck(q)` chooses by the same rule (with rules of both kinds across the families, too). `TwoPathDavidson()` alone labels a slot `:violated` when it finds a negative eigenvalue and otherwise leaves it `:unverified`, its positive $\lambda$ certifying nothing, while `SplitLanczos()` and `PreconditionedLanczos()` bound $\lambda_{\min}$ below from products and label a definite slot `:verified`, with a certified dual.
 
 ```julia
 ϑ₀ = zeros(3, 2, 2)                           # qᵢ = c₀ᵢ − Re(conj(xᵢ)(G₀x)ᵢ)
@@ -1202,7 +1219,7 @@ Quad.hessian!(zeros(2, 2), Lr, 1)[1, 1] > 0   # true
 Quad.hessianReport(Lr, 1).form                # :solve
 ```
 
-In a dual loop the slot starts each point's check from the last point's eigenvector by itself (`warmStart = :auto`, §6.3); `warmStart = nothing` starts the method cold, and a vector of your own starts it there.
+In a dual loop the slot starts each point's check from the last point's eigenvector by itself, and from the verification's vector beside it where the last check verified the rule side (`warmStart = :auto`, §6.3); `warmStart = nothing` starts the method cold, and a vector of your own starts it there.
 
 ```julia
 davidson = Quad.TwoPathDavidson()
@@ -1223,11 +1240,11 @@ warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 | `DimensionMismatch` | an argument's size does not match the quadratic (`x` of length $n$, `Y` with $n$ rows), or a placed block's size its target's | check the layout (`blockRange`) |
 | `ArgumentError` | an invalid option or argument: negative tolerances, outputs that alias inputs, a support beyond the blocks, an inactive multiplier that is not zero, too many wall sources, a non-finite quadratic in the direct methods | the message names it |
 | `RuleUndefinedError` | an operation on a quadratic with a `:rule` label but no rule term for it (§4.3) | give the rule as `rules = RuleTerm(…)`, or couple other blocks to its ports |
-| `RuleCouplingError` | the parts of a quadratic with rule parts do not compose for `DirectSolve`, `DirectEigen`, `InertiaCount` and both Davidson methods (§7.2, §7.3) | change the couplings, or use `ConjugateGradient`, `PreconditionedLanczos` or `SplitLanczos` |
+| `RuleCouplingError` | the parts of a quadratic with rule parts do not compose for `DirectSolve`, `DirectEigen`, `InertiaCount` and the Davidson methods (`CertifiedDavidson` through its search; §7.2, §7.3) | change the couplings, or use `ConjugateGradient`, `PreconditionedLanczos` or `SplitLanczos` |
 | `RuleUnsupportedError` | a method needs what a rule does not provide: counts without a factorization, `traceInner` with rules (§7.2, §7.3) | the message names the route that works |
 | `StaleEvalSlotError` | an operation on an evaluation slot before the stage it needs (§6.3) | `assemble!` and `solve!` the slot |
 | `SingularException`, `PosDefException` | `solveLU` on an exactly singular matrix, `choleskySolve` on one that is not positive definite (§3.5) | |
-| `ErrorException` | faer's bridge failed: its library is not built, a routine panicked, or the Hermitian eigensolver did not converge | the message says which; `Pkg.build("Quadratics")` builds the library, and `setCPUBackend!(LapackBackend())` runs the same routines through LAPACK |
+| `ErrorException` | faer's bridge failed: its library is not built (with faer selected), a routine panicked, or the Hermitian eigensolver did not converge | the message says which; `Pkg.build("Quadratics")` builds the library, and `setCPUBackend!(LapackBackend())` runs the same routines through LAPACK |
 
 ```julia
 try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
@@ -1251,15 +1268,16 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `PointwiseCoupling`, `PointwiseStructure`, `PointwiseFactorization` | §4.2 |
 | `RuleUndefinedError` | §4.3, §8 |
 | `place`, `PlacedQuadratic`, `embed` | §4.4 |
+| `blockPlan`, `BlockPlan` | §4.5, §6.2 |
 | `Workspace`, `workspaceArray` | §5.1 |
 | `solve!`, `definiteCheck!` | §5.2 |
 | `sumPlan`, `SumPlan` | §5.3 |
 | `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `DifferenceFamily`, `ScalarConstraint` | §6.1 |
-| `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `wallDirection`, `wallSources`, `wallCapacity`, `wallGrams`, `slotCrossGram` | §6.2 |
+| `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `definitenessFailureProbability`, `wallDirection`, `wallSources`, `wallCapacity`, `wallGrams`, `slotCrossGram` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `solve!` for a slot's right-hand sides, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `growWalls!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
 | `BarrierOptions`, `BarrierModel`, `BarrierReport`, `setBarrier!`, `barrierModel`, `updateBarrier!`, `recentreWalls!`, `refreshWalls!`, `shrinkWalls!`, `barrierBudget`, `setBarrierBudget!`, `observeWall!`, `consolidateWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
-| `TwoPathDavidson`, `ShiftInvertDavidson`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
+| `TwoPathDavidson`, `ShiftInvertDavidson`, `CertifiedDavidson`, `FilteredCertificate`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
 | `checkRule`, `RuleReport` | §7.4 |

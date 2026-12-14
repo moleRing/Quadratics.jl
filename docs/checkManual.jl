@@ -28,7 +28,10 @@ for (k, block) in enumerate(blocks)
             continue
         end
         if comment !== nothing && !startswith(strip(last(lines)), "#")
-            shown = sprint(show, value; context = :limit => true)
+            # The package loads inside this loop, so its `show` methods are
+            # newer than the loop's world: call them in the latest one.
+            shown = Base.invokelatest(sprint, show, value;
+                                      context = :limit => true)
             length(shown) > 100 && (shown = first(shown, 100) * "…")
             code = strip(replace(last(lines), r"#.*$" => ""))
             println("  ", first(code, 50), "\n      → ", shown,

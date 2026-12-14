@@ -129,7 +129,7 @@ end
 # Whether `ruleNormBound(rule, ϑ)` is a bound: a rule's own is, by the
 # interface's contract; the package's (`_packageNormBound`) is for the
 # built-in kinds at a parameter of their kind where the rule gives ‖R₀‖ (or
-# its weight is zero) or every port's norm, and the power estimate is not.
+# its weight is zero) or every port's norm, and an estimate is not.
 _ruleBounded(rule::RulePart, ϑ)::Bool =
     !_genericNormBound(rule, ϑ) || _packageBounded(rule, ϑ)
 

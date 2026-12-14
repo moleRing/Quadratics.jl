@@ -34,14 +34,15 @@ at k package solves per Newton step. The completed Ritz vector's residual has
 zero package rows, and its rule rows r_x give up to two directions per step,
 by the two paths of `paths`:
 
-- `:reduced` (path 1): the rule's [`rulePreconditioner`](@ref) at its reduced
-  parameter ϑ_eff(θ), the package side's pointwise part eliminated into it as
-  in the direct methods;
+- `:reduced` (path 1, the default): the rule's [`rulePreconditioner`](@ref)
+  at its reduced parameter ϑ_eff(θ), the package side's pointwise part
+  eliminated into it as in the direct methods;
 - `:blockwise` (path 2): the rule's preconditioner at its own parameter, and
   with `couplingCorrection` its first coupling correction,
   M⁻¹r_x + M⁻¹C(Q − θ)⁻¹CᴴM⁻¹r_x;
-- `:both` (the default): both, so that the extraction is never worse than
-  either path alone.
+- `:both`: both, so that the extraction is never worse than either path
+  alone, at two directions per step (on the photonic toy about 1.6 times
+  the solves of `:reduced`: developer notes §11).
 
 λ is the Rayleigh quotient of the returned vector, from a product with A,
 and the residual is measured against it. Products cannot certify that
@@ -102,7 +103,7 @@ the tolerance); and the options of the package's direct solves,
 TwoPathDavidson(T::Type{<:Number} = Float64;
                 tolerance = eps(real(T))^(2 / 3), maxIterations = 200,
                 blockSize = 2, basisSize = 30, restartSize = 4,
-                paths = :both, couplingCorrection = true,
+                paths = :reduced, couplingCorrection = true,
                 newtonTolerance = 10 * eps(real(T)), newtonSteps = 200,
                 deflatedNewtonSteps = 100, packageTolerance = 1e-8,
                 poleMargin = 1e-6, ownWeight = tolerance,

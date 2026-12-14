@@ -195,8 +195,8 @@ operatorDiagonal(::OperatorRule)::Union{Nothing, AbstractVector} = nothing
 
 A bound on ‖Lⱼ‖₂ for port j ≥ 2 of a rule with ports, or `nothing` (the
 default), in which case it is estimated from products where a scale is
-needed (a power iteration of about 60 products per call, so a rule used
-often should give one).
+needed (fifteen Lanczos steps on LⱼᴴLⱼ, 30 products per call, so a rule
+used often should give one).
 """
 portNormBound(::RulePart, j)::Union{Nothing, Real} = nothing
 
@@ -576,12 +576,12 @@ function _estimateLike(ϑ, like, caller::String)::Tuple
     return array, false
 end
 
-# The power estimate of ‖R(ϑ)‖₂, on vectors like `like` for a parameter of
-# one's own (`_estimateLike`).
+# The estimate of ‖R(ϑ)‖₂ from products (`_normEstimate`), on vectors like
+# `like` for a parameter of one's own (`_estimateLike`).
 function _estimatedRuleNorm(rule::RulePart, ϑ, like)::Real
     probe, isReal = _estimateLike(ϑ, like, "ruleNormBound")
-    return _powerEstimate(X -> _applied(applyRule!, similar(X), rule, ϑ, X),
-                          probe, parameterSize(ϑ), isReal)
+    return _normEstimate(X -> _applied(applyRule!, similar(X), rule, ϑ, X),
+                         probe, parameterSize(ϑ), isReal)
 end
 
 # ‖R(ϑ)‖₂ beside a quadratic: `ruleNormBound(rule, ϑ)`, except that the
@@ -608,7 +608,7 @@ _genericNormBound(rule::RulePart, ϑ)::Bool =
 # (`_estimateLike`): from the bounds of the built-in kinds at their
 # parameters, |w|·‖R₀‖ + max|dᵢ| and maxᵢ‖ϑᵢ‖₂ · Σⱼ‖Lⱼ‖² with each norm the
 # rule does not bound estimated (or read from `norms`, `_RuleNorms`), and
-# otherwise the power estimate of R(ϑ), which depends on ϑ.
+# otherwise the estimate of R(ϑ) from products, which depends on ϑ.
 _packageNormBound(rule::RulePart, ϑ, like, norms = nothing)::Real =
     _estimatedRuleNorm(rule, ϑ, like)
 
@@ -679,22 +679,22 @@ function _largestBlockNorm(ϑ::PortParameter)::Real
 end
 
 # ‖R₀‖₂ of an operator rule: the one `norms` (`_RuleNorms`) holds, else its
-# bound, or an estimate from products on vectors like `like`
-# (`_estimateLike`).
+# bound, or an estimate from products (`_normEstimate`) on vectors like
+# `like` (`_estimateLike`).
 function _operatorNorm(rule::OperatorRule, ϑ::DiagonalParameter,
                        like = nothing, norms = nothing)::Real
     norms === nothing || norms.operator === nothing || return norms.operator
     bound = operatorNormBound(rule)
     bound === nothing || return bound
     probe, isReal = _estimateLike(ϑ, like, "the norm of R₀")
-    return _powerEstimate(X -> _applied(applyOperator!, similar(X), rule, X),
-                          probe, length(ϑ.d), isReal)
+    return _normEstimate(X -> _applied(applyOperator!, similar(X), rule, X),
+                         probe, length(ϑ.d), isReal)
 end
 
 # ‖Lⱼ‖₂ of port j of any rule with ports (the port functions are all that
 # is asked, not the abstract type): the one `norms` (`_RuleNorms`) holds,
-# else its bound, or an estimate from products with LⱼᴴLⱼ, on vectors like
-# `like` (`_estimateLike`).
+# else its bound, or the root of an estimate of ‖LⱼᴴLⱼ‖ from products
+# (`_normEstimate`), on vectors like `like` (`_estimateLike`).
 function _portNorm(rule::RulePart, ϑ, j::Integer, like = nothing,
                    norms = nothing)::Real
     if norms !== nothing
@@ -704,35 +704,53 @@ function _portNorm(rule::RulePart, ϑ, j::Integer, like = nothing,
     bound = portNormBound(rule, j)
     bound === nothing || return bound
     probe, isReal = _estimateLike(ϑ, like, "the norm of port $j")
-    return sqrt(_powerEstimate(
+    return sqrt(_normEstimate(
         X -> _applied(applyPortAdjoint!, similar(X), rule, j,
                       _applied(applyPort!, similar(X), rule, j, X)),
         probe, parameterSize(ϑ), isReal))
 end
 
 # An estimate of the largest |eigenvalue| of a Hermitian operator `apply` on
-# vectors of size m, by power iteration from a fixed random start (on the
-# device of `like`), with a safety factor: a scale, not a bound. Thirty steps
-# reached 0.9541 to 1 of the norm from 50 starts on the operators rules meet
-# (twenty 0.9255, ten 0.8757), which the factor lifts above it; scaled by ¼
-# to 4, the estimate moved the methods' results by rounding only (developer
-# notes §11).
-function _powerEstimate(apply, like, m::Integer, isReal::Bool;
-                        iterations::Integer = 30)::Real
+# vectors of size m, its norm, with a safety factor: a scale, not a bound.
+# It is the largest |Ritz value| of `steps` Lanczos steps from a fixed random
+# start (on the device of `like`, real or complex by `isReal`), one product
+# a step, each new vector orthogonalized twice against the whole basis; the
+# steps stop where the space is exhausted (m < steps) or β vanishes to the
+# type's resolution (`_dependenceThreshold` of the product's norm: the space
+# is invariant), and the tridiagonal's eigenvalues are taken on the host, in
+# the real type. A product that is not finite, or a first one that is zero,
+# ends it with that product's norm. Fifteen steps reached 0.9676 to 1 of the
+# norm from 50 starts on the operators rules meet, on every one at least as
+# close as the thirty power steps that it replaced (0.9541 to 1), and the
+# factor lifts it above the norm; scaled by ¼ to 4, the estimate moved the
+# methods' results by rounding only (developer notes §11).
+function _normEstimate(apply, like, m::Integer, isReal::Bool;
+                       steps::Integer = 15,
+                       rng::AbstractRNG = Xoshiro(17))::Real
     T = isReal ? real(float(eltype(like))) : complex(float(eltype(like)))
     RealT = real(T)
     m == 0 && return zero(RealT)
-    x = _randomBlock(Xoshiro(17), like, T, m, 1)
-    x ./= norm(x)
-    estimate = zero(RealT)
-    for _ in 1:iterations
-        y = apply(x)
-        ν = RealT(norm(y))
-        (isfinite(ν) && ν > 0) || return ν
-        estimate = ν
-        x = y ./ ν
+    k = min(steps, m)
+    v = _randomBlock(rng, like, T, m, 1)
+    v ./= norm(v)
+    basis = v
+    α, β = RealT[], RealT[]
+    for j in 1:k
+        w = apply(v)
+        ν = RealT(norm(w))
+        (isfinite(ν) && (ν > 0 || j > 1)) || return ν
+        push!(α, _rayleighQuotient(v, w))
+        j == k && break
+        w .-= multiply(basis, multiply(basis', w))  # twice: orthogonal to
+        w .-= multiply(basis, multiply(basis', w))  # working precision
+        b = RealT(norm(w))
+        b > _dependenceThreshold(RealT) * ν || break
+        push!(β, b)
+        v = w ./ b
+        basis = hcat(basis, v)
     end
-    return RealT(1.1) * estimate
+    values = hermitianEigenvalues(Matrix(SymTridiagonal(α, β)))
+    return RealT(1.1) * max(abs(first(values)), abs(last(values)))
 end
 
 # Y after the in-place `f!(Y, args…)`: the user's methods need not return

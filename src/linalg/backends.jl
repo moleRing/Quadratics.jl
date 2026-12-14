@@ -3,10 +3,11 @@
 #
 #   FaerBackend    CPU arrays of Float32, Float64, ComplexF32 or ComplexF64:
 #                  faer, called from Rust (rust/, wrapped in faer.jl); the
-#                  default.
+#                  default where its library is built.
 #   LapackBackend  the same arrays through Julia's LinearAlgebra, BLAS and
 #                  LAPACK (lapack.jl): the parallel route, chosen with
-#                  `setCPUBackend!`.
+#                  `setCPUBackend!`, and the default where faer's library
+#                  is not built (an install without Rust).
 #   DeviceBackend  GPU arrays: the vendor libraries through `mul!`, with small
 #                  factorizations copied to the host (device.jl).
 #   JuliaBackend   everything else, in particular the high-precision tiers
@@ -18,7 +19,8 @@
 # apart, so the dense work handed to these routines is r × n or r × r.
 # Elementwise work (diagonal scalings, weighted sums) stays as broadcasts.
 
-# The backend for CPU arrays of machine floats.
+# The backend for CPU arrays of machine floats, chosen when the module loads
+# (`__init__`, `_cpuBackendFromEnvironment`).
 const _cpuBackend = Ref{Union{FaerBackend, LapackBackend}}(FaerBackend())
 
 # -----------------------------------------------------------------------------
@@ -29,11 +31,13 @@ const _cpuBackend = Ref{Union{FaerBackend, LapackBackend}}(FaerBackend())
     setCPUBackend!(backend)
 
 Select the backend for CPU arrays of Float32, Float64, ComplexF32 and
-ComplexF64, [`FaerBackend`](@ref) (the default) or [`LapackBackend`](@ref),
-and return the previous one. It is a process-wide setting, read by every call:
-set it once, before computing, not per task. The environment variable
-`QUADRATICS_CPU_BACKEND` (`faer` or `lapack`) sets it when the package loads;
-[`cpuBackend`](@ref) returns the current one.
+ComplexF64, [`FaerBackend`](@ref) or [`LapackBackend`](@ref), and return the
+previous one. It is a process-wide setting, read by every call: set it once,
+before computing, not per task. When the package loads, the environment
+variable `QUADRATICS_CPU_BACKEND` (`faer` or `lapack`) sets it; unset, it is
+faer where faer's library is built and LAPACK where it is not (an install
+without Rust). [`cpuBackend`](@ref) returns the current one. Selecting faer
+without its library is allowed: its routines then throw, saying so.
 """
 function setCPUBackend!(backend::Union{FaerBackend, LapackBackend}
                         )::Union{FaerBackend, LapackBackend}
@@ -46,7 +50,9 @@ end
     cpuBackend()
 
 The backend for CPU arrays of machine floats: `FaerBackend()` or
-`LapackBackend()`, as set by [`setCPUBackend!`](@ref).
+`LapackBackend()`, as chosen when the package loaded (faer where its library
+is built, unless `QUADRATICS_CPU_BACKEND` says otherwise) or set since by
+[`setCPUBackend!`](@ref).
 """
 cpuBackend()::Union{FaerBackend, LapackBackend} = _cpuBackend[]
 
@@ -254,12 +260,24 @@ hermitianInertia(A::AbstractMatrix)::NTuple{3, Int} =
 # Helpers
 # =============================================================================
 
-function _cpuBackendFromEnvironment()::Union{FaerBackend, LapackBackend}
-    choice = lowercase(get(ENV, "QUADRATICS_CPU_BACKEND", "faer"))
-    choice in ("faer", "lapack") || error(
-        "QUADRATICS_CPU_BACKEND must be \"faer\" or \"lapack\"; got " *
-        "\"$choice\"")
-    return choice == "lapack" ? LapackBackend() : FaerBackend()
+# The CPU backend when the module loads (`__init__`, at every load and never
+# at precompilation, since faer's library may be built after it).
+_cpuBackendFromEnvironment()::Union{FaerBackend, LapackBackend} =
+    _cpuBackendFor(get(ENV, "QUADRATICS_CPU_BACKEND", ""), _faerLibraryBuilt())
+
+# The choice from the value of QUADRATICS_CPU_BACKEND ("" when it is not set)
+# and whether faer's library is built: the backend the variable names, and
+# without it faer where the library is built and LAPACK where it is not
+# (developer notes §8). A choice of faer stands without the library, so that
+# its routines say why they cannot run rather than LAPACK running unasked.
+function _cpuBackendFor(choice::AbstractString,
+                        faerBuilt::Bool)::Union{FaerBackend, LapackBackend}
+    choice = lowercase(choice)
+    isempty(choice) && return faerBuilt ? FaerBackend() : LapackBackend()
+    choice == "faer" && return FaerBackend()
+    choice == "lapack" && return LapackBackend()
+    error("QUADRATICS_CPU_BACKEND must be \"faer\" or \"lapack\"; got " *
+          "\"$choice\"")
 end
 
 # The array that holds the data of a (possibly transposed) operand.
@@ -319,6 +337,11 @@ _solutionLike(A, B)::AbstractVecOrMat =
 
 # The inertia of a block diagonal Hermitian B with real diagonal `d` and
 # subdiagonal `s`, a nonzero s[i] marking the 2 × 2 block at (i, i + 1).
+# The signs are added one by one rather than counted over a tuple of the
+# block's values: `count` on a tuple goes through Base's `mapfoldl`, which
+# the compiler took for a recursion of a caller's own `foldl` over a value
+# it did not know (developer notes §9, "The script that did not finish
+# compiling").
 function _blockInertia(d::AbstractVector{<:Real},
                        s::AbstractVector)::NTuple{3, Int}
     positive = negative = 0
@@ -326,12 +349,14 @@ function _blockInertia(d::AbstractVector{<:Real},
     while i <= length(d)
         if i < length(d) && !iszero(s[i])
             μ₁, μ₂ = _eigen2(d[i], d[i+1], conj(s[i]))
-            values, i = (μ₁, μ₂), i + 2
+            positive += (μ₁ > 0) + (μ₂ > 0)
+            negative += (μ₁ < 0) + (μ₂ < 0)
+            i += 2
         else
-            values, i = (d[i],), i + 1
+            positive += d[i] > 0
+            negative += d[i] < 0
+            i += 1
         end
-        positive += count(>(0), values)
-        negative += count(<(0), values)
     end
     return positive, negative, length(d) - positive - negative
 end

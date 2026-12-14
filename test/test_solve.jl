@@ -634,7 +634,7 @@ end
     # scaled by a power of two it is finite, and both deflate it: Float32
     # then resolves no curvature on the complement, at 30 bits as at 20
     # (developer notes §7).
-    results = map((FaerBackend(), LapackBackend())) do backend
+    results = map(CPU_BACKENDS) do backend
         previous = setCPUBackend!(backend)
         try
             rng = Xoshiro(52)

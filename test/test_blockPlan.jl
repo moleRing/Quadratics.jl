@@ -41,7 +41,7 @@ end
 @testset "block plans: structure" begin
     rng = Xoshiro(90)
     q = chunkedQuadratic(rng, Float64, 8.0)
-    plan = blockPlan(q)
+    plan = blockPlan(q; path = :blocks)
     @test plan isa BlockPlan
     @test [chunk.blocks for chunk in plan.chunks] ==
           [[1, 2], [3], [4, 5, 6], [7, 8], [9]]
@@ -52,10 +52,12 @@ end
     @test plan.pairs == [(1, 1), (2, 2), (3, 3), (4, 4)]
     @test vcat(plan.runs...) == 1:5
     @test occursin("5 chunks", sprint(show, plan))
-    # The path :whole: one chunk, the pairs the same.
+    # The path :whole: one chunk, the pairs the same; and :auto's, for a
+    # quadratic this small (developer notes §6, "Who decides the path").
     whole = blockPlan(q; path = :whole)
     @test length(whole.chunks) == 1 && whole.chunks[1].path === :whole
     @test whole.pairs == plan.pairs
+    @test only(blockPlan(q).chunks).path === :whole
     # Groups that share a block pair up through it, and only those.
     layout = BlockLayout([1, 1, 1, 1])
     @test Quadratics._groupPairs(layout, [[1, 2], [2], [3], [3, 4], [4]]) ==
@@ -68,7 +70,9 @@ end
     # the same draws at another shift solve as with a plan of their own.
     shifted = chunkedQuadratic(Xoshiro(90), Float64, 9.0)
     reused = solve(shifted; plan)
-    @test reused.status === :converged && reused.x == solve(shifted).x
+    @test reused.status === :converged &&
+          reused.x == solve(shifted; plan = blockPlan(shifted;
+                                                      path = :blocks)).x
     # A plan of another structure is refused: another layout, or couplings
     # drawn at other coordinates of the same blocks (couplings 2 and 3).
     other = chunkedQuadratic(rng, Float64, 8.0)
@@ -82,8 +86,9 @@ end
                            blockSizes = [2, 2, 2],
                            couplings = PointwiseCoupling(1, 2, [r], [r], [0.9]),
                            lowRank = LowRank([1.0, 1.0], 0.0; support = [3]))
-    moved, elsewhere = coupled(2), blockPlan(coupled(1))
-    @test definiteCheck(moved; plan = blockPlan(moved)).λ ≈ 1.0
+    moved, elsewhere = coupled(2), blockPlan(coupled(1); path = :blocks)
+    @test definiteCheck(moved; plan = blockPlan(moved; path = :blocks)).λ ≈
+          1.0
     @test_throws ArgumentError definiteCheck(moved; plan = elsewhere)
     @test_throws ArgumentError solve(moved; plan = elsewhere)
     # Exact counts (a window of zero) on the block path, as on the whole: an
@@ -96,7 +101,7 @@ end
                               plan = blockPlan(indefinite; path))
         @test check.status === :notConcave && check.negativeCount == 1
     end
-    @test_throws ArgumentError blockPlan(q; path = :grouped)
+    @test_throws ArgumentError blockPlan(q; path = :nowhere)
 end
 
 @testset "block path against the whole and exact references: $(B.name), \
@@ -104,7 +109,8 @@ end
     rng = Xoshiro(91)
     for (shift, loose) in ((8.0, false), (0.0, false), (8.0, true))
         q = B.to(chunkedQuadratic(rng, T, shift; loose))
-        blocks, whole = blockPlan(q), blockPlan(q; path = :whole)
+        blocks, whole = blockPlan(q; path = :blocks),
+                        blockPlan(q; path = :whole)
         @test length(blocks.chunks) == 5
         A, rhs = exactSystem(q)
         λexact = hermitianEigen(JuliaBackend(), A)[1]
@@ -175,7 +181,7 @@ end
     rng = Xoshiro(92)
     for shift in (8.0, 0.0)
         q = chunkedQuadratic(rng, Float64, shift)
-        plan = blockPlan(q)
+        plan = blockPlan(q; path = :blocks)
         results = map(([1:5], [1:2, 3:5], [1:1, 2:2, 3:3, 4:4, 5:5])) do runs
             planned = BlockPlan(plan.layout, plan.supports, plan.closures,
                                 plan.pairs, plan.chunks, runs)
@@ -194,7 +200,7 @@ end
 @testset "block path: statuses and options compose" begin
     rng = Xoshiro(93)
     q = chunkedQuadratic(rng, Float64, 8.0)
-    plan = blockPlan(q)
+    plan = blockPlan(q; path = :blocks)
     # Without status counts only the count at 0 is taken, as for the whole.
     method = DirectSolve(Float64; statusCounts = false)
     @test solve(q; method, plan).x ==
@@ -210,4 +216,226 @@ end
     @test solve(q; method = ConjugateGradient(), plan).status === :converged
     @test definiteCheck(q; method = PreconditionedLanczos(), plan).status ===
           :converged
+end
+
+# A quadratic with a border (developer notes §6, "The border"): six blocks of
+# three, groups of their own on blocks 1, 3 and 5, blocks 1 and 3 coupled
+# entrywise, and a group of rank one over every block (an objective over
+# every item), so that blocks 2, 4 and 6, which nothing else joins, are
+# loose. `shift` moves the diagonal: at 8, A ≻ 0; at 0, A is indefinite.
+# With `tiny`, a loose coordinate's diagonal entry is 10⁻¹⁴, in the border's
+# small set at σ = 0; with `singular`, block 5's diagonal is zero, so that
+# its chunk, a group of rank two on three coordinates, is singular at σ = 0
+# in a direction the border reaches (A itself is not).
+function borderedQuadratic(rng, T, shift; tiny = false, singular = false)
+    RealT = real(T)
+    sizes = fill(3, 6)
+    n = sum(sizes)
+    M = rnd(rng, T, 2, 2)
+    groups = [LowRank(rnd(rng, T, 3, 2), rnd(rng, T, 2), Hermitian(M * M');
+                      support = [1]),
+              LowRank(rnd(rng, T, 3, 2), rnd(rng, T, 2),
+                      RealT[1 0.3; 0.3 -0.5]; support = [3]),
+              LowRank(rnd(rng, T, 3, 2), rnd(rng, T, 2),
+                      RealT[0.5 0; 0 1]; support = [5]),
+              LowRank(rnd(rng, T, n, 1) ./ 2, rnd(rng, T, 1),
+                      ones(RealT, 1, 1))]
+    d = RealT.(shift .+ rand(rng, n))
+    tiny && (d[4] = RealT(1e-14))
+    singular && (d[13:15] .= 0)
+    return Quadratic{T}(n; c = rnd(rng, RealT), b = rnd(rng, T, n),
+                        D = Diagonal(d), lowRank = groups,
+                        couplings = [PointwiseCoupling(1, 3,
+                                                       rnd(rng, T, 3) ./ 4)],
+                        blockSizes = sizes)
+end
+
+@testset "the border: structure, options and the fallback" begin
+    rng = Xoshiro(94)
+    q = borderedQuadratic(rng, Float64, 8.0)
+    plan = blockPlan(q; path = :blocks)
+    @test plan.border == [4] && plan.loose == [2, 4, 6]
+    @test [chunk.blocks for chunk in plan.chunks] == [[1, 3], [5]]
+    @test [chunk.groups for chunk in plan.chunks] == [[1, 2], [3]]
+    @test occursin("a border of 1 group", sprint(show, plan))
+    # Without its border the structure is one chunk, which an empty border
+    # on the block path keeps; :auto keeps a quadratic this small whole.
+    auto = blockPlan(q)
+    @test only(auto.chunks).path === :whole && isempty(auto.border)
+    @test isempty(blockPlan(q; path = :blocks, border = Int[]).border)
+    @test blockPlan(q; path = :blocks, border = [4]).border == [4]
+    @test_throws ArgumentError blockPlan(q; path = :blocks, border = :none)
+    @test_throws ArgumentError blockPlan(q; path = :blocks, border = [5])
+    # A shared block: block 1 met by four groups that reach other blocks
+    # (level two's shape) casts their rows as a border of groups.
+    star = Quadratic(15; D = ones(15), blockSizes = fill(3, 5),
+                     lowRank = [LowRank(ones(3), 0.0; support = [1]);
+                                [LowRank(ones(6), 0.0; support = [1, k])
+                                 for k in 2:5]])
+    starPlan = blockPlan(star; path = :blocks)
+    @test starPlan.border == 2:5 && starPlan.loose == 2:5
+    @test only(starPlan.chunks).groups == [1]
+    # The results do not depend on the runs.
+    solutions = map(([1:2], [1:1, 2:2])) do runs
+        planned = BlockPlan(plan.layout, plan.supports, plan.closures,
+                            plan.pairs, plan.chunks, runs, plan.border,
+                            plan.loose)
+        (solve(q; plan = planned), definiteCheck(q; plan = planned))
+    end
+    @test solutions[1][1].x == solutions[2][1].x
+    @test solutions[1][2].λ == solutions[2][2].λ &&
+          solutions[1][2].w == solutions[2][2].w
+    # A chunk singular at σ = 0 in a direction the border reaches: the
+    # composition is not trusted there, and the solve's setup is the whole
+    # quadratic's; elsewhere it composes.
+    singular = borderedQuadratic(Xoshiro(95), Float64, 8.0; singular = true)
+    singularPlan = blockPlan(singular; path = :blocks)
+    @test Quadratics._directSetup(DirectSolve(), singular, Workspace(),
+                                  singularPlan) isa Quadratics._DirectSetup
+    @test Quadratics._directSetup(DirectSolve(), q, Workspace(),
+                                  plan) isa Quadratics._ChunkedSetup
+    @test solve(singular; plan = singularPlan).status === :converged
+end
+
+@testset "the border against the whole and exact references: $(B.name), \
+          $T" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(96)
+    for (shift, options) in ((8.0, (;)), (0.0, (;)), (8.0, (; tiny = true)),
+                             (8.0, (; singular = true)))
+        q = B.to(borderedQuadratic(rng, T, shift; options...))
+        bordered, whole = blockPlan(q; path = :blocks),
+                          blockPlan(q; path = :whole)
+        @test bordered.border == [4]
+        A, rhs = exactSystem(q)
+        λexact = hermitianEigen(JuliaBackend(), A)[1]
+        normA = normBound(q)
+        separated = minimum(abs, λexact) > 1e6 * ε(T) * normA
+        condition = Float64(maximum(abs, λexact) / minimum(abs, λexact))
+
+        # The stationary point and the fields.
+        byBorder, byWhole = solve(q; plan = bordered), solve(q; plan = whole)
+        @test B.name == "CPU" || byBorder.x isa B.array
+        @test byBorder.status === byWhole.status
+        @test byBorder.negativeCount == byWhole.negativeCount
+        @test byBorder.coreRank == byWhole.coreRank
+        @test byBorder.residual <= 100 * ε(T)
+        @test relativeError(byBorder.x, A \ rhs) <= 1e3 * condition * ε(T)
+        separated && @test byBorder.negativeCount == count(<(0), λexact)
+        W = rnd(rng, T, q.n, 2)
+        fields = solve(q, B.to(W); plan = bordered)
+        @test fields.residual <= 100 * ε(T)
+        @test relativeError(fields.x, A \ big.(W)) <= 1e3 * condition * ε(T)
+        x, Y = similar(fields.x, q.n), similar(fields.x)
+        stationary, both = solve!(x, Y, q, B.to(W); plan = bordered)
+        @test Array(x) == Array(byBorder.x) && Array(Y) == Array(fields.x)
+
+        # λ_min, its eigenvector and the counts.
+        eigen = definiteCheck(q; plan = bordered)
+        reference = definiteCheck(q; plan = whole)
+        @test eigen.status === :converged
+        @test abs(eigen.λ - λexact[1]) <= 1e3 * ε(T) * normA
+        @test abs(eigen.λ - reference.λ) <= 1e3 * ε(T) * normA
+        @test eigen.bracket[1] <= λexact[1] + 1e3 * ε(T) * normA
+        @test eigen.bracket[2] >= λexact[1] - 1e3 * ε(T) * normA
+        @test eigen.negativeCount == reference.negativeCount
+        @test eigen.coreRank == reference.coreRank
+        @test eigen.residual <= 1e3 * ε(T)
+        @test B.name == "CPU" || eigen.w isa B.array
+        separated && @test eigen.negativeCount == count(<(0), λexact)
+        counts = definiteCheck(q; method = InertiaCount(T), plan = bordered)
+        @test counts.status ===
+              definiteCheck(q; method = InertiaCount(T), plan = whole).status
+        @test counts.status === (λexact[1] > 0 ? :definite : :notConcave)
+
+        # A workspace reused keeps every result.
+        workspace = Workspace()
+        solve(q; plan = bordered, workspace)
+        definiteCheck(q; plan = bordered, workspace)
+        @test isequal(Array(solve(q; plan = bordered, workspace).x),
+                      Array(byBorder.x))
+        @test definiteCheck(q; plan = bordered, workspace).λ == eigen.λ
+    end
+end
+
+# Many small components (developer notes §6, "Many small chunks"): blocks
+# of one coordinate, as many as two and a half times the order the grouped
+# path merges up to, each with a group of rank one of its own, the first
+# twenty paired by couplings; with `spanning`, a group of rank one over
+# every block too, the border. `shift` moves the diagonal: at 4, A ≻ 0; at
+# 0, A is indefinite.
+function smallComponents(rng, T, shift; spanning = false)
+    RealT = real(T)
+    n = 5 * Quadratics._MERGED_COLUMNS ÷ 2
+    groups = [LowRank(rnd(rng, T, 1, 1) ./ 2, rnd(rng, T, 1),
+                      fill(RealT(randn(rng)), 1, 1); support = [k])
+              for k in 1:n]
+    spanning && push!(groups, LowRank(rnd(rng, T, n, 1) ./ 4,
+                                      rnd(rng, T, 1), ones(RealT, 1, 1)))
+    couplings = [PointwiseCoupling(k, k + 1, rnd(rng, T, 1) ./ 4)
+                 for k in 1:2:20]
+    return Quadratic{T}(n; c = rnd(rng, RealT), b = rnd(rng, T, n),
+                        D = Diagonal(RealT.(shift .+ rand(rng, n))),
+                        lowRank = groups, couplings, blockSizes = ones(Int, n))
+end
+
+@testset "the grouped path: small components share chunks ($(B.name), \
+          $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(97)
+    for (shift, spanning) in ((4.0, false), (0.0, false), (4.0, true))
+        q = B.to(smallComponents(rng, T, shift; spanning))
+        blocks, grouped, whole = blockPlan(q; path = :blocks),
+                                 blockPlan(q; path = :grouped),
+                                 blockPlan(q; path = :whole)
+        # Consecutive components merged, none past the merged order, and
+        # the border, where there is one, the same.
+        @test 1 < length(grouped.chunks) < length(blocks.chunks)
+        @test vcat((chunk.blocks for chunk in grouped.chunks)...) ==
+              vcat((chunk.blocks for chunk in blocks.chunks)...)
+        @test all(chunk -> length(chunk.groups) <=
+                           Quadratics._MERGED_COLUMNS, grouped.chunks)
+        @test grouped.border == blocks.border == (spanning ? [q.n + 1] :
+                                                              Int[])
+        A, rhs = exactSystem(q)
+        λexact = hermitianEigen(JuliaBackend(), A)[1]
+        normA = normBound(q)
+        separated = minimum(abs, λexact) > 1e6 * ε(T) * normA
+        condition = Float64(maximum(abs, λexact) / minimum(abs, λexact))
+
+        byGroups, byWhole = solve(q; plan = grouped), solve(q; plan = whole)
+        @test byGroups.status === byWhole.status
+        @test byGroups.negativeCount == byWhole.negativeCount
+        separated && @test byGroups.negativeCount == count(<(0), λexact)
+        @test byGroups.residual <= 100 * ε(T)
+        @test relativeError(byGroups.x, A \ rhs) <= 1e3 * condition * ε(T)
+        eigen = definiteCheck(q; plan = grouped)
+        @test eigen.status === :converged
+        @test abs(eigen.λ - λexact[1]) <= 1e3 * ε(T) * normA
+        separated && @test eigen.negativeCount == count(<(0), λexact)
+        @test eigen.residual <= 1e3 * ε(T)
+        @test definiteCheck(q; method = InertiaCount(T),
+                            plan = grouped).status ===
+              definiteCheck(q; method = InertiaCount(T), plan = whole).status
+    end
+end
+
+@testset "who decides the path: the cost model's choices" begin
+    # Small quadratics stay whole, of level two's shape too (groups that
+    # meet on one block, which a border would take whole); many components
+    # take the grouped path's chunks, and a group over every block among
+    # them the border.
+    many(G; spanning = 0, shared = false) =
+        Quadratic(2 * (G + 1); D = ones(2 * (G + 1)),
+                  blockSizes = fill(2, G + 1),
+                  lowRank = [[LowRank(ones(shared && k > 1 ? 4 : 2), 0.0, 1.0;
+                                      support = shared && k > 1 ? [1, k] :
+                                                [k]) for k in 1:G+1];
+                             [LowRank(ones(2 * (G + 1)), 0.0, 1.0)
+                              for _ in 1:spanning]])
+    @test only(blockPlan(many(3)).chunks).path === :whole
+    @test only(blockPlan(many(3; spanning = 1)).chunks).path === :whole
+    large = blockPlan(many(4000))
+    @test 1 < length(large.chunks) < 4001 && isempty(large.border)
+    bordered = blockPlan(many(4000; spanning = 1))
+    @test length(bordered.chunks) > 1 && bordered.border == [4002]
+    @test only(blockPlan(many(8; shared = true)).chunks).path === :whole
 end

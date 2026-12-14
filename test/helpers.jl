@@ -70,13 +70,21 @@ const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:2]
 # the other types.
 jlArraysHold(T::Type)::Bool = isbitstype(T)
 
-# Whether the CPU's dense routines are faer's, the default. OpenBLAS's, behind
-# the LAPACK backend, round by the processor, the operands' alignment and the
-# block's width (developer notes §8), so a test that compares bit for bit
-# across storage (a slot's views against new arrays, a block of columns
-# against each alone), or a cost that rounding steers, claims that on faer,
-# where these instances keep it, and agreement to rounding on LAPACK.
+# Whether the CPU's dense routines are faer's, the default where its library
+# is built. OpenBLAS's, behind the LAPACK backend, round by the processor, the
+# operands' alignment and the block's width (developer notes §8), so a test
+# that compares bit for bit across storage (a slot's views against new
+# arrays, a block of columns against each alone), or a cost that rounding
+# steers, claims that on faer, where these instances keep it, and agreement
+# to rounding on LAPACK.
 onFaer()::Bool = cpuBackend() isa FaerBackend
+
+# The CPU backends of machine floats that this install runs: faer only where
+# its library is built, so that the tests pass where Rust is not installed
+# (developer notes §8). A testset that compares the two, or names faer,
+# loops over these.
+const CPU_BACKENDS = Quadratics._faerLibraryBuilt() ?
+                     (FaerBackend(), LapackBackend()) : (LapackBackend(),)
 
 # Random data of element type T, drawn in Float64/ComplexF64 and converted.
 rnd(rng, T, dims...) = T.(randn(rng, T <: Complex ? ComplexF64 : Float64,
@@ -370,6 +378,7 @@ using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
     updateRepresentative!, compress!, addWallSource!, removeWallSource!,
     setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,
     multipliers, multiplierIndices, activeMultipliers, labels, definiteness,
+    definitenessFailureProbability,
     wallDirection, wallSources, hessianReport, HessianReport, SolveResult,
     EigenResult
 
@@ -466,7 +475,8 @@ using Quadratics: RuleTerm, DiagonalParameter, PortParameter, DenseRule,
     RuleUnsupportedError, applyRule!, ruleFactorization, ruleInertia,
     hasRuleFactorization, rulePreconditioner, ruleNormBound, absorb!,
     combineParameters!, parameterSize, absorbsPorts, portCount,
-    TwoPathDavidson, ShiftInvertDavidson
+    TwoPathDavidson, ShiftInvertDavidson, CertifiedDavidson,
+    FilteredCertificate, CertificateReport
 
 using Quadratics: checkRule, RuleReport
 

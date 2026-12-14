@@ -618,7 +618,7 @@ end
     deflationReport(L, evalSlot; rotate = true, workspace = 1)
 
 What removing fields would do, at a solved evaluation slot (developer notes
-§10, "Deflation by fields" and "Two merges"). The candidates are the
+§1, "Deflation by fields" and "Two merges"). The candidates are the
 unpacked sources' fields rotated to their singular vectors (or, with
 `rotate = false`, each source on its own) and each pack whole; the sources
 added since the last re-centring are protected. They are scanned from the
@@ -703,7 +703,7 @@ end
     packingReport(L, evalSlot; workspace = 1)
 
 What superposing sources would do, at a solved evaluation slot (developer
-notes §10, "Two merges"): packing sources k and l, wₖ + wₗ with the field
+notes §1, "Two merges"): packing sources k and l, wₖ + wₗ with the field
 yₖ + yₗ (no solve), moves every point error by −2Re(yₖᴴA_{f,i}yₗ), the gap
 term by −2Σⱼmⱼ Re(yₖᴴA_jyₗ), the penalized dual by 2Re(μₖμₗGₖₗ) and, when
 the first two vanish, by the objective's cross pairing 2Re(yₖᴴA₀yₗ), a

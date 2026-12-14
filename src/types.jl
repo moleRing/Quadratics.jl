@@ -42,11 +42,12 @@ abstract type LinearAlgebraBackend end
     FaerBackend()
 
 faer, called from Rust, for CPU arrays of Float32, Float64, ComplexF32 and
-ComplexF64: the default for them. Arrays and strided views are passed by
-pointer and strides, without copies, and faer runs sequentially, so results
-are reproducible run to run. faer's own double-double type (`fx128`) is not
-used: it is broken in faer 0.24.4 (developer notes §8), so double-double runs
-on [`JuliaBackend`](@ref).
+ComplexF64: the default for them where its library is built
+(`Pkg.build("Quadratics")`, which needs Rust's cargo; developer notes §8).
+Arrays and strided views are passed by pointer and strides, without copies,
+and faer runs sequentially, so results are reproducible run to run. faer's own
+double-double type (`fx128`) is not used: it is broken in faer 0.24.4
+(developer notes §8), so double-double runs on [`JuliaBackend`](@ref).
 """
 struct FaerBackend <: LinearAlgebraBackend end
 
@@ -58,10 +59,12 @@ ComplexF64: BLAS for the products and LAPACK for the factorizations (`getrf`,
 `potrf`, `syevr`/`heevr`, `sytrf`/`hetrf`) through libblastrampoline, so
 OpenBLAS by default and MKL when MKL.jl is loaded, and SuiteSparse's AMD for
 the orderings of the sparse factorization. The parallel route to
-[`FaerBackend`](@ref), selected with [`setCPUBackend!`](@ref), with nothing to
-build; its results agree with faer's to rounding. BLAS's thread count is
-process-wide (`BLAS.set_num_threads`): with several computations running in
-Julia threads, set it to 1.
+[`FaerBackend`](@ref), with nothing to build: the default where faer's library
+is not built (an install without Rust), and otherwise selected with
+[`setCPUBackend!`](@ref) or `QUADRATICS_CPU_BACKEND=lapack`; its results agree
+with faer's to rounding. BLAS's thread count is process-wide
+(`BLAS.set_num_threads`): with several computations running in Julia threads,
+set it to 1.
 """
 struct LapackBackend <: LinearAlgebraBackend end
 
@@ -495,12 +498,13 @@ end
     CertificateReport
 
 What [`filteredCertificate`](@ref) found: `certified`, whether A has no
-eigenvalue at or below zero except with probability at most
-`failureProbability` over the random start; the Lanczos `estimate` of
+eigenvalue at or below `below` (zero by default) except with probability at
+most `failureProbability` over the random start; the Lanczos `estimate` of
 λ_max(h(A)) against the `threshold` growth²/2; the interval
-[`lower`, `upper`] of the filter, its `degree`, the Lanczos `steps` and the
-`products` with A; and the Rayleigh `quotient` of A at the top Ritz
-`vector` of h(A) (negative: a negative eigenvalue, certified outright).
+[`lower`, `upper`] of the filter, the level `below`, its `degree`, the
+Lanczos `steps` and the `products` with A; and the Rayleigh `quotient` of A
+at the top Ritz `vector` of h(A) (negative: a negative eigenvalue, certified
+outright).
 """
 struct CertificateReport{TV<:AbstractVector}
     certified::Bool
@@ -508,6 +512,7 @@ struct CertificateReport{TV<:AbstractVector}
     threshold::Float64
     lower::Float64
     upper::Float64
+    below::Float64
     degree::Int
     steps::Int
     products::Int
@@ -988,6 +993,12 @@ struct BlockPlan
     # as concurrent tasks.
     chunks::Vector{_PlanChunk}
     runs::Vector{UnitRange{Int}}
+    # The border: the factor groups set aside before the chunks were formed
+    # (sorted; none without a border), and the blocks that no chunk holds,
+    # those that neither a group outside the border nor a coupling joins,
+    # which the border's system takes (developer notes §6, "The border").
+    border::Vector{Int}
+    loose::Vector{Int}
 end
 
 # =============================================================================
@@ -1280,6 +1291,40 @@ struct TwoPathDavidson <: EigenMethod
     end
 end
 
+# The filtered certificate as the certifying stage of CertifiedDavidson: the
+# filter's interval from the search's λ (ℓ = fraction·λ, to normBound) and
+# the level it certifies below (belowFraction·ℓ). Constructor, defaults and
+# documentation: src/rules/certified.jl.
+struct FilteredCertificate
+    fraction::Float64
+    belowFraction::Float64
+    failureProbability::Float64
+    growth::Float64
+    function FilteredCertificate(fraction::Real, belowFraction::Real,
+                                 failureProbability::Real,
+                                 growth::Real)::FilteredCertificate
+        0 < fraction <= 1 || throw(ArgumentError(
+            "fraction must lie in (0, 1]; got $fraction"))
+        0 <= belowFraction < 1 || throw(ArgumentError(
+            "belowFraction must lie in [0, 1); got $belowFraction"))
+        0 < failureProbability < 1 || throw(ArgumentError(
+            "failureProbability must lie in (0, 1)"))
+        growth > 1 || throw(ArgumentError("growth must exceed 1"))
+        return new(fraction, belowFraction, failureProbability, growth)
+    end
+end
+
+# The definite check certified both ways from products: a search for λ_min
+# from above (a Davidson method), then a certificate of the lower bound from
+# its vector. Constructor, defaults and documentation:
+# src/rules/certified.jl.
+struct CertifiedDavidson{S<:EigenMethod,
+                         C<:Union{EigenMethod, FilteredCertificate}} <:
+       EigenMethod
+    search::S
+    certificate::C
+end
+
 # The options of the shift-and-invert Davidson method: Davidson on full
 # vectors, its directions from inexact solves with A − σ through the coupled
 # system of the direct methods. Constructor, defaults and documentation:
@@ -1416,15 +1461,26 @@ certificates:
   ±singularTolerance·d_max, as its counts place λ_min.
   `ShiftInvertDavidson`: above, λ; below, the count that closed it when
   every rule has a factorization (or there are none), −Inf otherwise.
+  `CertifiedDavidson`: above, the lower of its stages' λ; below, the better
+  of their lower ends (the certificate's, where it ran: the split's, or the
+  filtered certificate's λ/4, which holds except with its failure
+  probability).
 - `details`: a method's counts of its own work, which certify nothing (an
   empty NamedTuple for most methods), and the split certificates' split,
   `details.split`, by which [`certificates`](@ref) bounds the dual's
   correction ([`SplitLanczos`](@ref)). `ShiftInvertDavidson`: `shifts`,
   `factorizations`, `counts`, `innerIterations`, `borderIterations`,
-  `ruleProducts` and `portProducts`. `TwoPathDavidson`, where it verified
-  the rule side under a vector of the other blocks alone:
-  `verificationSteps`, `ruleMargin` and `ruleVector`, the verification's
-  vector (a start for the next point's check beside the eigenvector).
+  `ruleProducts`, `portProducts`, `startIterations` and `startProducts`,
+  and its start's `ruleVector` where the start verified the rule side.
+  `TwoPathDavidson`, where it verified the rule side under a vector of the
+  other blocks alone: `verificationSteps`, `ruleMargin` and `ruleVector`,
+  the verification's vector (a start for the next point's check beside the
+  eigenvector, which a Lagrangian's evaluation slot keeps for this).
+  `CertifiedDavidson`: its search's details, `searchProducts`, the
+  certificate's result or report as `certificate` (`nothing` where the
+  search's λ decided), a split certificate's `split`, and
+  `failureProbability`, the probability that the lower end is wrong (0 but
+  where the filtered certificate certified).
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
@@ -1626,19 +1682,54 @@ struct _DirectSetup{SS<:_ShiftedSystems, F, C<:_Compressed, P<:_Partition,
     status::Symbol
 end
 
+# The border of a block plan at one call (src/blockPlan.jl): the border
+# groups compressed (a `_Compressed` over the whole layout, whose diagonal is
+# the quadratic's), and for each chunk the compressed border groups that
+# reach it, their columns in the border's stacked core Λ_b and their rows on
+# the chunk's coordinates (n_c × r_c on the device, nothing where none
+# reaches it); the mask of the loose coordinates on the device.
+struct _Border{C, TM}
+    compressed::C
+    groups::Vector{Vector{Int}}
+    columns::Vector{Vector{Int}}
+    rows::Vector{Any}
+    loose::TM
+end
+
+# The composition of the chunks and the border at a shift σ
+# (src/blockPlan.jl): each chunk's structure at σ, (factor, compressed,
+# system) as `_shifted` and `_solvingSystem` give them, and its rows of the
+# border solved through it, X_c = (A_c − σ)⁻¹Ũ_{b,c} (nothing where no border
+# group reaches it); the border's own bordered system over the loose
+# coordinates of its small set and the border's core, with the chunks' Schur
+# complements Ũ_{b,c}ᴴX_c taken off its core block; and the number of A's
+# eigenvalues below σ, the chunks' counts and the border's added.
+struct _BorderedShift{RealT, B<:_BorderedSystem}
+    σ::RealT
+    chunks::Vector{Any}
+    X::Vector{Any}
+    system::B
+    count::Int
+end
+
 # What every right-hand side of a direct solve by a block plan's chunks
 # shares (src/blockPlan.jl): the plan, each chunk's quadratic, setup and
 # workspace (a workspace per chunk, since a setup keeps storage in its
-# workspace), the whole quadratic's ‖A‖, and the count of negative
-# eigenvalues and the status, composed from the chunks'.
+# workspace), the whole quadratic's scales that every chunk took (‖A‖, the
+# scale of D + Ξ and d_max, `_chunkScales`), and the count of negative
+# eigenvalues and the status, composed from the chunks'; with a border, the
+# border (`_Border`) and the composition at σ = 0 that the solves go
+# through (`_BorderedShift`), nothing without.
 struct _ChunkedSetup{RealT}
     plan::BlockPlan
     quadratics::Vector{Quadratic}
     setups::Vector{_DirectSetup}
     workspaces::Vector{Workspace}
-    normA::RealT
+    scales::NamedTuple{(:normA, :scale, :dMax), NTuple{3, RealT}}
     negativeCount::Union{Nothing, Int}
     status::Symbol
+    border::Union{Nothing, _Border}
+    shift::Union{Nothing, _BorderedShift}
 end
 
 # Internal: conjugate gradients.
@@ -2030,14 +2121,16 @@ end
 
 # One evaluation slot of a Lagrangian: its multipliers (λ, ν), its copies T_f
 # of the families' structures (nothing for scalar constraints, which enter by
-# their representative), the assembled quadratic and the plan of its sum, the
+# their representative), the assembled quadratic, the plan of its sum and the
+# block plan of its direct methods (the Lagrangian's slots share one), the
 # moment factor [x Ŷ] with Ŷ allocated for K_max sources (replaced when the
-# capacity grows, `growWalls!`), the wall direction, the results of its last
-# solve and definite check, its definiteness label and its stage; the setup
-# of its last direct solve, valid while it is solved, in storage of its own,
-# the report of its last Hessian, and the Gram matrix of its factor groups
-# kept across solves (`_KeptGram`). Built and documented in
-# src/qcqp/lagrangian.jl.
+# capacity grows, `growWalls!`), the wall direction (with the verification's
+# vector that came with it), the results of its last solve and definite
+# check, its definiteness label and its stage; the setup of its last direct
+# solve, valid while it is solved, in storage of its own (by the block
+# plan's chunks where it has several), the report of its last Hessian, and
+# the Gram matrix of its factor groups kept across solves (`_KeptGram`).
+# Built and documented in src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
     # λ family by family, instance by instance (M entries), then ν family by
@@ -2046,6 +2139,7 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     const copies::Vector{Union{Nothing, Quadratic}}
     const quadratic::Q
     const plan::SumPlan
+    const blockPlan::BlockPlan
     const x::V
     Ŷ::M
     const wall::V
@@ -2054,13 +2148,25 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     # this slot, at any multipliers: the Davidson methods' default start
     # (definiteCheck!, src/qcqp/evalSlots.jl). New multipliers keep it.
     hasLastWall::Bool
+    # Beside it, the vector of the verification of the rule side that the
+    # check which found it made (TwoPathDavidson's `details.ruleVector`),
+    # the second vector of that start: in storage of the slot's own,
+    # allocated at the first, valid while hasRuleVector. New multipliers keep
+    # it too (`_keepRuleVector!`, src/qcqp/evalSlots.jl).
+    ruleVector::Union{Nothing, V}
+    hasRuleVector::Bool
     stationary::Union{Nothing, SolveResult}
     fields::Union{Nothing, SolveResult}
     check::Union{Nothing, EigenResult}
     definiteness::Symbol    # :unverified, :violated, :verified or :singular
+    # The probability, at most, that the label is wrong, over the random
+    # start of the certificate that gave it: 0 for every deterministic one,
+    # the filtered certificate's failure probability where it verified
+    # (definiteCheck!, src/qcqp/evalSlots.jl); read only under :verified.
+    definitenessFailureProbability::Float64
     stage::Symbol           # :multipliers, :assembled or :solved
     const setupWorkspace::Workspace      # the kept setup's arrays
-    setup::Union{Nothing, _DirectSetup}
+    setup::Union{Nothing, _DirectSetup, _ChunkedSetup}
     hessian::Union{Nothing, HessianReport}
     solves::Int                          # solves so far: which fields it holds
     # The Lagrangian's wallChanges when a reset of its quadratic (a
@@ -2123,6 +2229,7 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const μ::Vector{RealT}               # magnitudes of the K active sources
     const solveMethod::SM
     const eigenMethod::EM
+    const blockPath::Symbol              # the path asked of its block plan
     # Counts the changes of the sources' directions (added, removed,
     # recombined), so that its barrier model sees changes made without it.
     wallChanges::Int
@@ -2199,10 +2306,18 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
   in the second-order form.
 - `definiteness`: the slot's label, `:unverified`, `:violated`, `:verified`
   or `:singular`.
+- `definitenessFailureProbability`: δ, at most the probability that the
+  label is wrong, over the random start of the certificate that gave it
+  ([`definitenessFailureProbability`](@ref)): 0 for every label but a
+  `:verified` one from a probabilistic certificate (the filtered
+  certificate, [`FilteredCertificate`](@ref)), and that certificate's
+  failure probability there.
 - `inCone`: every active inequality multiplier is nonnegative.
 - `certified`: the label is `:verified` and the multipliers are in the cone,
   so `dual` bounds the primal (for valid representatives and folds, which
-  nothing checks); otherwise no bound is certified.
+  nothing checks); with δ > 0 it is a bound except with probability δ, and
+  `dual` is the same value (nothing of δ is folded into it). Otherwise no
+  bound is certified.
 - `status`, `residual`, `factorizationError`, `coreRank`: the solve's: the
   first status that is not `:converged` (the stationary point's first), the
   larger residual and factorization error. The fields' status is
@@ -2237,6 +2352,7 @@ struct DualCertificates{R<:Real}
     gradientError::R
     energyError::R
     definiteness::Symbol
+    definitenessFailureProbability::Float64
     inCone::Bool
     certified::Bool
     status::Symbol

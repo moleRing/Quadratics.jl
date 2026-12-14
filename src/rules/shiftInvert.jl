@@ -25,19 +25,22 @@
                         gapFraction, resolution, reshift, minimumMargin,
                         smallDiagonal, coreTolerance, pointwise, startMethod)
 
+Experimental: kept until its use case, the factored regime on a real
+problem, decides (developer notes §11, "The group's call").
+
 The minimum eigenvalue of A and its eigenvector by shift-and-invert
-Davidson (developer notes §11, "Shift-and-invert Davidson"): Davidson on
-full vectors, with Rayleigh–Ritz on A, whose new direction at each step
-solves (A − σ)t = r for the residual r = Au − θu of the lowest Ritz pair
-(θ, u) at a shift σ below θ. The solve is the elimination of the direct
-methods: the other blocks are eliminated exactly into each rule's reduced
-parameter ϑ_eff(σ), once per shift with the border of the coupled system,
-and the rule block is solved with the rule's factorization when it has one,
-and otherwise by `innerIterations` of MINRES preconditioned with
-[`rulePreconditioner`](@ref) at (ϑ_eff, σ), the preconditioner of
-[`TwoPathDavidson`](@ref)'s path `:reduced`. A quadratic without rule parts
-is solved exactly at each shift, by the bordered systems of
-[`DirectEigen`](@ref).
+Davidson (developer notes §11, "The minimum eigenvalue by shift-and-invert
+Davidson"): Davidson on full vectors, with Rayleigh–Ritz on A, whose new
+direction at each step solves (A − σ)t = r for the residual r = Au − θu of
+the lowest Ritz pair (θ, u) at a shift σ below θ. The solve is the
+elimination of the direct methods: the other blocks are eliminated exactly
+into each rule's reduced parameter ϑ_eff(σ), once per shift with the border
+of the coupled system, and the rule block is solved with the rule's
+factorization when it has one, and otherwise by `innerIterations` of MINRES
+preconditioned with [`rulePreconditioner`](@ref) at (ϑ_eff, σ), the
+preconditioner of [`TwoPathDavidson`](@ref)'s path `:reduced`. A quadratic
+without rule parts is solved exactly at each shift, by the bordered systems
+of [`DirectEigen`](@ref).
 
 `startMethod` finds the neighbourhood of λ_min first: its vector alone
 starts the basis, and the shifts and solves then lock in. By default it is
@@ -87,8 +90,10 @@ rule block inside MINRES and in the error checks of the rule's solves (one
 per column); `details` has the shifts, the factorizations (a rule's, at
 each shift and closing count), the counts, the MINRES iterations of the
 expansions (`innerIterations`) and of the borders (`borderIterations`), the
-rule products among `products`, the elimination's port products, and the
-start's iterations and products. `factorizationError` is that of the
+rule products among `products`, the elimination's port products, the
+start's iterations and products, and the start's `ruleVector` where it
+verified the rule side (a start for the next point's check, as
+[`TwoPathDavidson`](@ref)'s). `factorizationError` is that of the
 factorizations (the package's pointwise part, the rules', the start's); a
 rule block's MINRES solves are inexact by design and are not in it.
 """
@@ -127,7 +132,10 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
 
     # Started by another method: its vector alone starts the basis, so that
     # the first margin is its residual rather than a gap to a random vector.
+    # Its verification's vector (TwoPathDavidson's, where it verified the
+    # rule side) goes into the result's details, for the next point's start.
     blockSize = method.blockSize
+    ruleVector = nothing
     if method.startMethod !== nothing &&
        !(method.startMethod isa TwoPathDavidson && q.rules === nothing)
         startWorkspace = _subWorkspace(workspace, :shiftInvertStart)
@@ -144,6 +152,7 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
         systems.factorizationError[] = max(systems.factorizationError[],
                                            start.factorizationError)
         warmStart, blockSize = start.w, 1
+        ruleVector = get(start.details, :ruleVector, nothing)
     end
     V = _shiftInvertStart(q, blockSize, warmStart, rng)
     AV = applyA(q, V)
@@ -289,20 +298,24 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
     return EigenResult(λ, vec(u), residual, status, iterations,
                        cost.products, negativeCount,
                        systems.factorizationError[], coreRank,
-                       (lower, min(RealT(λ), upper)), _details(cost))
+                       (lower, min(RealT(λ), upper)),
+                       _details(cost, ruleVector))
 end
 
 # =============================================================================
 # Helpers
 # =============================================================================
 
-_details(cost::_ShiftInvertCost)::NamedTuple =
-    (shifts = cost.shifts, factorizations = cost.factorizations,
-     counts = cost.counts, innerIterations = cost.innerIterations,
-     borderIterations = cost.borderIterations,
-     ruleProducts = cost.ruleProducts, portProducts = cost.portProducts,
-     startIterations = cost.startIterations,
-     startProducts = cost.startProducts)
+function _details(cost::_ShiftInvertCost, ruleVector)::NamedTuple
+    details = (shifts = cost.shifts, factorizations = cost.factorizations,
+               counts = cost.counts, innerIterations = cost.innerIterations,
+               borderIterations = cost.borderIterations,
+               ruleProducts = cost.ruleProducts,
+               portProducts = cost.portProducts,
+               startIterations = cost.startIterations,
+               startProducts = cost.startProducts)
+    return ruleVector === nothing ? details : (; details..., ruleVector)
+end
 
 # The shifted systems of the start method, shared with the iteration's own
 # (`_ShiftedSystems(systems, method, workspace)`: the pairs, the scales, the

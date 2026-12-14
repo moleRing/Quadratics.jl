@@ -25,7 +25,7 @@
     Lagrangian(objective, families; multipliers, instances = 1, stores = 1,
                evalSlots = 2, workspaces = 1, wallCapacity = 0,
                solveMethod = DirectSolve(T; statusCounts = false),
-               eigenMethod = DirectEigen(T), barrier = nothing)
+               eigenMethod, blockPath = :auto, barrier = nothing)
 
 The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
 of the objective q₀ and the [`ConstraintFamily`](@ref)s `families` (a vector
@@ -87,7 +87,23 @@ notes §10).
 - **Methods.** `solveMethod` and `eigenMethod` are the defaults of
   [`solve!`](@ref) and [`definiteCheck!`](@ref) on an evaluation slot: by
   default a direct solve that checks nothing about definiteness beyond its own
-  count at zero, and the direct eigenvalue method.
+  count at zero, and the eigenvalue method that [`definiteCheck`](@ref)
+  takes by default for the slots' structure: `DirectEigen(T)`, or where a
+  rule of the objective or of a family is known only by its products
+  [`CertifiedDavidson`](@ref)`(T)`, certified both ways from products
+  (developer notes §11, "Defaults by structure").
+- **Block plan.** The direct methods of every evaluation slot follow one
+  [`BlockPlan`](@ref), made here from the slots' structure with the path
+  `blockPath` (`:auto`, `:whole`, `:blocks` or `:grouped`, as for
+  [`blockPlan`](@ref)`(q)`) and valid at every multiplier point, since the
+  multipliers change values and never the structure. A Lagrangian whose
+  blocks fall into several chunks (the components of the blocks that its
+  factor groups and couplings join, the families' terms included, a border
+  of the groups over many blocks set aside) can solve, differentiate and
+  check them as quadratics of their own, in concurrent tasks; `:auto` does
+  where a cost model of the structure finds it cheaper than the whole
+  quadratic, so that small Lagrangians stay whole (developer notes §6, "Who
+  decides the path"). [`blockPlan`](@ref)`(L)` returns it.
 - **Barrier.** `barrier = BarrierOptions(…)` gives the Lagrangian a barrier
   model that manages its wall sources ([`BarrierOptions`](@ref), manual §6.6).
   A solve or a definite check that finds its slot past the wall says so by
@@ -109,7 +125,11 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                     wallCapacity::Integer = 0,
                     solveMethod::SolveMethod =
                         DirectSolve(T; statusCounts = false),
-                    eigenMethod::EigenMethod = DirectEigen(T),
+                    eigenMethod::EigenMethod = _defaultEigenMethod(
+                        T, (objective, (family.representative
+                                        for family in families
+                                        if family isa ConstraintFamily)...)),
+                    blockPath::Symbol = :auto,
                     barrier::Union{Nothing, BarrierOptions} = nothing
                     )::Lagrangian where {T}
     RealT = real(T)
@@ -169,9 +189,15 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     # λ_{f,1} from `multipliers`; every other multiplier zero.
     start = zeros(RealT, sum(counts) + sum(storeCounts))
     start[offsets .+ 1] .= multipliers
-    evalSlotList = [_newEvalSlot(q₀, families, firsts, into, layout,
-                                 copy(start), wallCapacity, like)
-                    for _ in 1:evalSlots]
+    # The slots share the block plan made from the first one's quadratic.
+    slot₁ = _newEvalSlot(q₀, families, firsts, into, layout, copy(start),
+                         wallCapacity, like, blockPath)
+    evalSlotList = [slot₁]
+    for _ in 2:evalSlots
+        push!(evalSlotList,
+              _newEvalSlot(q₀, families, firsts, into, layout, copy(start),
+                           wallCapacity, like, slot₁.blockPlan))
+    end
     Ŵ = _zerosLike(like, T, objective.n, wallCapacity)
     ruleNorms = _lagrangianRuleNorms(q₀, firsts)
     L = Lagrangian{T, RealT, typeof(q₀), eltype(evalSlotList), typeof(Ŵ),
@@ -181,7 +207,7 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces], Ŵ,
-        RealT[], solveMethod, eigenMethod, 0, nothing)
+        RealT[], solveMethod, eigenMethod, blockPath, 0, nothing)
     barrier === nothing || setBarrier!(L, barrier)
     return L
 end
@@ -215,7 +241,10 @@ function Base.show(io::IO, c::DualCertificates)::Nothing
           c.penalizedDual, ", P̆ = ", c.shor, ", λᵀe = ", c.gap, ", ‖e‖∞ = ",
           c.pointErrors, ", defect = ", c.defect, ", :", c.definiteness,
           c.inCone ? ", in the cone" : ", outside the cone",
-          c.certified ? ", certified" : "", ", solve :", c.status,
+          !c.certified ? "" :
+          iszero(c.definitenessFailureProbability) ? ", certified" :
+          ", certified except with probability " *
+          string(c.definitenessFailureProbability), ", solve :", c.status,
           " residual ", c.residual, ")")
 end
 
@@ -269,6 +298,16 @@ multipliers once it is assembled ([`assemble!`](@ref)):
 """
 quadratic(L::Lagrangian, evalSlot::Integer)::Quadratic =
     _evalSlot(L, evalSlot).quadratic
+
+"""
+    blockPlan(L)
+
+The [`BlockPlan`](@ref) that the direct methods of every evaluation slot of
+`L` follow, its solves, Hessians and checks alike: made at construction from
+the slots' structure with the path `blockPath` ([`Lagrangian`](@ref)) and
+shared by the slots at every multiplier point.
+"""
+blockPlan(L::Lagrangian)::BlockPlan = first(L.evalSlots).blockPlan
 
 """
     moments(L, evalSlot)
@@ -345,6 +384,21 @@ at its tolerance: the wall).
 """
 definiteness(L::Lagrangian, evalSlot::Integer)::Symbol =
     _evalSlot(L, evalSlot).definiteness
+
+"""
+    definitenessFailureProbability(L, evalSlot)
+
+At most the probability that the evaluation slot's label
+([`definiteness`](@ref)) is wrong, over the random start of the certificate
+that gave it: 0 for every label but a `:verified` one from a probabilistic
+certificate (the filtered certificate as [`CertifiedDavidson`](@ref)'s
+stage, [`FilteredCertificate`](@ref)), and that certificate's failure
+probability there; 0 for the default checks, deterministic. A slot
+`certified` by its [`DualCertificates`](@ref) then bounds the primal except
+with this probability.
+"""
+definitenessFailureProbability(L::Lagrangian, evalSlot::Integer)::Float64 =
+    _definitenessFailureProbability(_evalSlot(L, evalSlot))
 
 """
     wallDirection(L, evalSlot)
@@ -618,7 +672,8 @@ end
 """
     embed(L, blockSizes, into; objective, families = [], multipliers = [],
           instances = 1, stores = 1, evalSlots = all, wallSources = all,
-          wallCapacity, workspaces, solveMethod, eigenMethod, barrier)
+          wallCapacity, workspaces, solveMethod, eigenMethod, blockPath,
+          barrier)
 
 The Lagrangian `L` in a larger layout, as when new moments enter as auxiliary
 variables: block k of L becomes block `into[k]` of the layout `blockSizes`, as
@@ -635,8 +690,9 @@ for a quadratic ([`embed`](@ref)`(q, blockSizes, into)`). Carried over:
   zeros on the new blocks and kept to the last bit, with its magnitude, and
   room for `wallCapacity` sources (L's capacity by default, and at least the
   sources carried);
-- the solve and eigenvalue methods and the number of workspaces, unless
-  given;
+- the solve and eigenvalue methods, the number of workspaces and the path
+  of the block plan, unless given (the plan itself is made anew, for the new
+  structure);
 - the barrier model's options, at the budget it has reached (a new model,
   which adopts the carried sources), unless `barrier` is given.
 
@@ -664,6 +720,7 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                workspaces::Integer = length(L.workspaces),
                solveMethod::SolveMethod = L.solveMethod,
                eigenMethod::EigenMethod = L.eigenMethod,
+               blockPath::Symbol = L.blockPath,
                barrier::Union{Nothing, BarrierOptions} =
                    _carriedBarrier(L)
                )::Lagrangian where {T, RealT}
@@ -710,7 +767,7 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                    stores = vcat(L.stores,
                                  _familyCounts(stores, families, "store")),
                    evalSlots = length(evalSlots), workspaces, wallCapacity,
-                   solveMethod, eigenMethod)
+                   solveMethod, eigenMethod, blockPath)
     # The other instances, the stores and their folds, before the
     # multipliers that use them; L's families come first in E, at the same
     # positions. Each is a copy in E's element type, on its device, as the
@@ -885,8 +942,11 @@ function _invalidate!(s::_EvalSlot)::_EvalSlot
     s.stage === :multipliers || (s.held = -1)
     s.stage = :multipliers
     s.definiteness = :unverified
+    s.definitenessFailureProbability = 0.0
     # The wall direction, the last check, the Hessian's report and the setup
-    # belong to the quadratic that is about to change.
+    # belong to the quadratic that is about to change; the last wall
+    # direction and the verification's vector stay, as the Davidson
+    # methods' start (definiteCheck!), which certifies nothing.
     s.hasWall = false
     s.check = nothing
     s.hessian = nothing
@@ -895,19 +955,23 @@ function _invalidate!(s::_EvalSlot)::_EvalSlot
 end
 
 # A new evaluation slot at the given multipliers: the structure of its sum
-# (`_evalSlotStructure`) and its moment factor, with room for the wall
-# sources, and storage of its own for the setup of its solves.
+# (`_evalSlotStructure`), its block plan (`blocks`, or one made from its
+# quadratic with the path `blocks`), and its moment factor, with room for the
+# wall sources, and storage of its own for the setup of its solves.
 function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                       layout::BlockLayout, multipliers, wallCapacity::Integer,
-                      like)::_EvalSlot where {T}
+                      like, blocks::Union{Symbol, BlockPlan}
+                      )::_EvalSlot where {T}
     copies, plan, quadratic =
         _evalSlotStructure(q₀, families, representatives, into, layout)
-    return _EvalSlot(multipliers, copies, quadratic, plan,
+    blocks isa BlockPlan || (blocks = blockPlan(quadratic; path = blocks))
+    return _EvalSlot(multipliers, copies, quadratic, plan, blocks,
                      _zerosLike(like, T, q₀.n),
                      _zerosLike(like, T, q₀.n, wallCapacity),
                      _zerosLike(like, T, q₀.n), false, false, nothing,
-                     nothing, nothing, :unverified, :multipliers,
-                     Workspace(), nothing, nothing, 0, -1, nothing)
+                     false, nothing, nothing, nothing, :unverified, 0.0,
+                     :multipliers, Workspace(), nothing, nothing, 0, -1,
+                     nothing)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'

@@ -67,6 +67,7 @@ include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
 include("rules/davidson.jl")        # the two-path Davidson method,
 include("rules/shiftInvert.jl")     # shift-and-invert Davidson,
+include("rules/certified.jl")       # the check certified both ways,
 include("rules/conformance.jl")     # and the conformance kit
 include("certificate.jl")            # the filtered one-sided certificate
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
@@ -145,8 +146,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   carried from a nearby operator)                     src/splitCertificate.jl
 #   TwoPathDavidson (with rule parts)                      src/rules/davidson.jl
 #   ShiftInvertDavidson (any quadratic)                 src/rules/shiftInvert.jl
+#   CertifiedDavidson (with rule parts, the default by structure)
+#                                                       src/rules/certified.jl
 @compat public SplitLanczos, CarriedSplit, TwoPathDavidson,
-               ShiftInvertDavidson
+               ShiftInvertDavidson, CertifiedDavidson, FilteredCertificate
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
@@ -154,8 +157,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 # representatives (its instances) and one or more compressed constraints (its
 # stores).
 #   the families and the built-in structures              src/qcqp/families.jl
-#   the type, its accessors, the operations on its shared state, and embedding
-#   it into a larger layout (embed, above)                src/qcqp/lagrangian.jl
+#   the type, its accessors (blockPlan(L) among them, public above), the
+#   operations on its shared state, and embedding it into a larger layout
+#   (embed, above)                                        src/qcqp/lagrangian.jl
 #   the operations on an evaluation slot: those below, and the methods of
 #   solve! and definiteCheck! (public above) for a slot, with
 #   solve!(Z, L, k, G) for a caller's right-hand sides    src/qcqp/evalSlots.jl
@@ -164,6 +168,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public Lagrangian, StaleEvalSlotError
 @compat public currentEvalSlot, quadratic, moments, multipliers,
                multiplierIndices, activeMultipliers, labels, definiteness,
+               definitenessFailureProbability,
                wallDirection, wallSources, wallCapacity, hessianReport
 @compat public updateRepresentative!, compress!, addWallSource!,
                removeWallSource!, growWalls!, setWallMagnitudes!, accept!
@@ -233,8 +238,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                choleskySolve, isPositiveDefinite, hermitianEigen,
                hermitianEigenvalues, hermitianInertia
 
-# The CPU backend that QUADRATICS_CPU_BACKEND names, if any, when the module
-# loads.
+# The CPU backend, chosen at every load (faer's library may be built after
+# precompilation): the one QUADRATICS_CPU_BACKEND names, and otherwise faer
+# where its library is built and LAPACK where it is not (developer notes §8).
 __init__()::Nothing = (_cpuBackend[] = _cpuBackendFromEnvironment(); nothing)
 
 end # module

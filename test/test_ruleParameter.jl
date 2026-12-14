@@ -335,7 +335,8 @@ end
         @test Array(solve(q, B.to(W)).x) ≈ A \ W rtol = 1e5 * eps(real(T))
 
         # The minimum eigenvalue: by DirectEigen and the counts with a
-        # factorization (refused without one), by the two Davidson methods.
+        # factorization (refused without one, where the default check is
+        # CertifiedDavidson), by the two Davidson methods.
         if factorization
             check = definiteCheck(q)
             @test abs(check.λ - λmin) <= 1e3 * eps(real(T)) * scale
@@ -343,7 +344,9 @@ end
             counts = definiteCheck(q; method = InertiaCount(T))
             @test counts.status === (λmin > 0 ? :definite : :notConcave)
         else
-            @test_throws RuleUnsupportedError definiteCheck(q)
+            @test_throws RuleUnsupportedError definiteCheck(
+                q; method = DirectEigen(T))
+            @test Quadratics._defaultEigenMethod(q) isa CertifiedDavidson
         end
         two = definiteCheck(q; method = TwoPathDavidson(T; tolerance))
         @test two.status === :converged
