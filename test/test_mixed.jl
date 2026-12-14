@@ -835,6 +835,10 @@ end
     x, Ŷ = moments(L, 1)
     @test c.rawDual - D <= c.dualRounding && D <= c.dual
     @test norm(big.(Array(x)) - xExact) <= c.displacement
+    # Refined in the extended precision, on the host: the bounds hold too.
+    refined = certificates(L, 1; refine = true)
+    @test D <= refined.dual &&
+          norm(big.(Array(x)) - xExact) <= refined.displacement
     # g = Σᵢ eᵢ for each family (each representative's weights are ones).
     layout = length(L.representatives) + length(L.compressed)
     g = gradient!(zeros(T, layout), L, 1)
