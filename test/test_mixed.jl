@@ -249,10 +249,10 @@ end
     q = Quadratic(n; b = z, blockSizes = sizes, fields)
     @test_throws ArgumentError evaluate(q, complex(zeros(n)))
     @test_throws ArgumentError applyA(q, complex(zeros(n)))
-    # Rule parts wait for mixed rules (stage 3 of the plan).
-    rule = DenseRule(Matrix(1.0I, 3, 3))
+    # A complex rule on a real block (test_mixedRules.jl has the rest).
+    rule = DenseRule(Matrix{ComplexF64}(I, 2, 2))
     @test_throws ArgumentError Quadratic(
-        n; rules = RuleTerm(2, rule, DiagonalParameter(1.0, zeros(3))),
+        n; rules = RuleTerm(1, rule, DiagonalParameter(1.0, zeros(2))),
         blockSizes = sizes, fields)
 end
 
@@ -268,11 +268,6 @@ end
                                 verbose = false)
     @test all(≤(1e-60), values(worst))
 end
-
-# The reference's data for a battery in T: Float64 data, or for a wider T
-# data with bits beyond Float64's (stored in T, so rounded to it once).
-mixedData(rng, T; kwargs...) =
-    randomMixedData(rng; T = T == Float64 ? Float64 : BigFloat, kwargs...)
 
 @testset "mixed operations against the reference ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
@@ -612,15 +607,22 @@ end
         blockSizes = sizes, fields))
     @test Array(homogeneousMatrix(weightedSum([1, 1], [q1, forward]))) ≈
           Array(homogeneousMatrix(weightedSum([1, 1], [q1, backward])))
-    # Rule parts do not enter a mixed sum, placed or embedded: the
-    # realification, on which every structural method runs, would drop them.
+    # Rule parts enter a mixed sum, placed or embedded, onto blocks of
+    # their field (test_mixedRules.jl tests them further).
     qrule = B.to(Quadratic(2; b = ones(2), D = ones(2),
                            rules = RuleTerm(1, DenseRule(Matrix(2.0I, 2, 2)),
                                             DiagonalParameter(1.0,
                                                               zeros(2)))))
-    @test_throws ArgumentError weightedSum([1, 1], [q1, place(qrule, [1])])
-    @test_throws ArgumentError embed(qrule, [2, 1], [1];
-                                     fields = [:real, :complex])
+    Hrule = Array(homogeneousMatrix(qrule))
+    H = Array(homogeneousMatrix(q1))
+    H[1:3, 1:3] .+= Hrule
+    @test Array(homogeneousMatrix(
+        weightedSum([1, 1], [q1, place(qrule, [1])]))) ≈ H
+    embedded = embed(qrule, [2, 1], [1]; fields = [:real, :complex])
+    @test isMixed(embedded) && length(embedded.rules) == 1
+    H = zeros(5, 5)
+    H[1:3, 1:3] .= Hrule
+    @test Array(homogeneousMatrix(embedded)) ≈ H
     # The trace inner product pairs quadratics of the same blocks and fields:
     # not ℝ ⊕ ℝ² with ℝ ⊕ ℂ, whose rows agree, nor a mixed quadratic with a
     # pure complex one, which pairs as realified(q).

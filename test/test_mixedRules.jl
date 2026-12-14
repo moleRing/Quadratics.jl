@@ -1,0 +1,463 @@
+# Tests for rule parts on mixed layouts (src/rules/realified.jl, and the
+# rules' paths through src/mixed.jl, src/rules/structure.jl and
+# src/rules/coupled.jl): a complex rule on a complex block of a mixed
+# quadratic, beside real blocks coupled to its ports, whose eliminations
+# leave an improper parameter (developer notes §11; the plan's §14). The
+# references: the dense reference of mixedReference.jl with its rules
+# (denseMixed), the complex quadratic whose realification an all-complex
+# mixed one is, and the Lagrangian with the rule written as a factor group.
+# The photonic shape is the one of the programs this serves: a complex field
+# with its rule (the volume integral's, known by products, or FDFD's, which
+# factors) beside a real density coupled to the rule's port. Helpers
+# (mixedQuadratic, complexQuadratic, ProperOnlyRule, …) come from helpers.jl.
+
+using Quadratics: ImproperParameter, hasImproperFactorization, isMixed,
+    realified, coordinates, ShiftInvertDavidson, CertifiedDavidson,
+    TwoPathDavidson, RuleUnsupportedError
+
+# The photonic shape on m pixels: a complex field p (block 1) with its port
+# rule (ports I and G, per-pixel blocks Θ with Θ₁₁ about `shift`, and an
+# improper part where `improper`), the density ρ (block 2, of the field
+# `density`) coupled to the rule's port 2 at each pixel, a positive diagonal
+# on ρ, and a complex group across both blocks. In the reference's format
+# (mixedReference.jl).
+function photonicData(rng, m; shift = 1.0, improper = false,
+                      density = :real)
+    G = randn(rng, ComplexF64, m, m) ./ sqrt(m)
+    Θ = zeros(ComplexF64, m, 2, 2)
+    Θ[:, 1, 1] .= shift .+ 0.5 .* randn(rng, m)
+    v = 0.4 .* randn(rng, ComplexF64, m)
+    Θ[:, 1, 2] .= v
+    Θ[:, 2, 1] .= conj.(v)
+    Θ[:, 2, 2] .= 0.3 .* randn(rng, m)
+    K = nothing
+    if improper
+        K = zeros(ComplexF64, m, 2, 2)
+        for j in 1:2, l in j:2
+            K[:, j, l] .= K[:, l, j] .= 0.2 .* randn(rng, ComplexF64, m)
+        end
+    end
+    complexDensity = density == :complex
+    ξ = 0.5 .* randn(rng, ComplexF64, m)
+    U = randn(rng, ComplexF64, 2m, 2) ./ sqrt(2m)
+    bρ = complexDensity ? randn(rng, ComplexF64, m) : complex.(randn(rng, m))
+    return (sizes = [m, m], fields = [:complex, density], c = randn(rng),
+            b = vcat(randn(rng, ComplexF64, m), bρ),
+            D = vcat(zeros(m), 1 .+ rand(rng, m)),
+            groups = [(U = U, β = randn(rng, ComplexF64, 2),
+                       C = [0.3 0.0; 0.0 -0.2], support = [1, 2])],
+            couplings = [(k = 1, l = 2, rows = collect(1:m),
+                          cols = collect(1:m), ξ = ξ, ports = (2, 1))],
+            rules = [(block = 1, Θ = Θ, L = [G], K = K)])
+end
+
+# The dense A and the linear part of the data, and A's eigenvalues, in
+# BigFloat.
+function denseProblem(data)
+    Q, _ = denseMixed(data)
+    A = -Q[2:end, 2:end]
+    return A, Q[2:end, 1], jacobiEigenvalues(A)
+end
+
+# =============================================================================
+# Every operation against the reference
+# =============================================================================
+
+@testset "mixed quadratics with rules against the reference ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    for seed in 1:(EXTENDED ? 8 : 2)
+        rng = MersenneTwister(300 + seed)
+        data = mixedData(rng, T; rules = true, rows = isodd(seed))
+        Q, M = denseMixed(data)
+        scale = maximum(M)
+        q = B.to(mixedQuadratic(data, T))
+        n = q.n
+        # The stored parts, through the realification (its rules realified,
+        # the improper part included), against the data.
+        R, _ = denseHomogeneous(Quadratics._realification(q))
+        @test maximum(abs, R - Q) <= tol * scale
+        @test maximum(abs, BigFloat.(Array(homogeneousMatrix(q))) - Q) <=
+              tol * scale
+        # The pairings and products, natively.
+        x, Y = rnd(rng, T, n), rnd(rng, T, n, 2)
+        x̂ = vcat(1, big.(x))
+        magnitude(f̂) = sum(abs.(f̂) .* (M * abs.(f̂)))
+        @test within(evaluate(q, B.to(x)), dot(x̂, Q * x̂);
+                     atol = tol * magnitude(x̂))
+        Ŷ = vcat(zeros(BigFloat, 1, 2), big.(Y))
+        @test within(pair(q, B.to(x), B.to(Y)),
+                     dot(x̂, Q * x̂) + sum(Ŷ .* (Q * Ŷ));
+                     atol = tol * (magnitude(x̂) + magnitude(Ŷ)))
+        V = rnd(rng, T, n, 2)
+        AV = applyA(q, B.to(V))
+        @test AV isa B.array{T}
+        @test all(abs.(Array(AV) + Q[2:end, 2:end] * V) .<=
+                  tol .* (M[2:end, 2:end] * abs.(V)))
+        @test all(abs.(Array(linearTerm(q)) - Q[2:end, 1]) .<=
+                  tol .* M[2:end, 1])
+        # The bounds bound the spectrum of the realified A, and are bounds:
+        # the reference rules bound their ports.
+        λ = eigvals(Symmetric(Float64.(-Q[2:end, 2:end])))
+        lower, upper = spectrumBounds(q)
+        width = maximum(abs, λ)
+        @test lower <= minimum(λ) + 1e-12 * width &&
+              upper >= maximum(λ) - 1e-12 * width
+        @test normBound(q) >= width * (1 - 1e-12)
+        @test hasNormBound(q)
+    end
+end
+
+# =============================================================================
+# The photonic shape, by every method
+# =============================================================================
+
+# With the rule's improper factorization (FDFD's case) every direct method
+# applies, the counts in real dimensions included; known by products alone
+# (the volume integral's case), the direct solves take MINRES on the rule's
+# block and the counting methods refuse. Definite and indefinite, with and
+# without a stored improper part.
+@testset "the photonic shape: a field and its rule beside a real density \
+          ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    cases = [(shift = 2.0, factorization = true, improper = false),
+             (shift = 2.0, factorization = false, improper = true),
+             (shift = -0.5, factorization = true, improper = true),
+             (shift = -0.5, factorization = false, improper = false)]
+    for (c, case) in enumerate(cases)
+        rng = MersenneTwister(400 + c)
+        data = photonicData(rng, 6; case.shift, case.improper)
+        A, ℓ, λ = denseProblem(data)
+        λmin, width = Float64(minimum(λ)), Float64(maximum(abs, λ))
+        stationary = A \ ℓ
+        q = B.to(mixedQuadratic(data, T; case.factorization))
+        rule = Quadratics._realification(q).rules[1].rule
+        @test hasImproperFactorization(rule) == case.factorization
+        result = solve(q)
+        @test result.x isa B.array{T}
+        @test norm(BigFloat.(Array(result.x)) - stationary) <=
+              sqrt(tol) * norm(stationary)
+        if case.factorization
+            counted = solve(q; method = DirectSolve(T; statusCounts = true))
+            @test counted.negativeCount == count(<(0), λ)
+            check = definiteCheck(q; method = DirectEigen(T))
+            @test within(check.λ, λmin; atol = sqrt(tol) * width)
+            @test check.bracket[1] <= λmin + sqrt(tol) * width <=
+                  check.bracket[2] + 2 * sqrt(tol) * width
+            @test definiteCheck(q; method = InertiaCount(T)).status ===
+                  (λmin > 0 ? :definite : :notConcave)
+        else
+            # No counts: the solve leaves them out, the counting methods
+            # refuse.
+            @test solve(q; method = DirectSolve(T; statusCounts = true)
+                        ).negativeCount === nothing
+            for method in (DirectEigen(T), InertiaCount(T))
+                @test_throws RuleUnsupportedError definiteCheck(q; method)
+            end
+        end
+        # The methods from products, and shift-and-invert, whose solves
+        # eliminate into the reduced parameter (factored, or by MINRES).
+        davidson = definiteCheck(q; method = TwoPathDavidson(
+            T; tolerance = 1e-10))
+        @test within(davidson.λ, λmin; atol = 1e-7 * width)
+        inverted = definiteCheck(q; method = ShiftInvertDavidson(
+            T; tolerance = 1e-10))
+        @test within(inverted.λ, λmin; atol = 1e-7 * width)
+        lower, upper = inverted.bracket
+        @test lower <= λmin + 1e-9 * width && upper >= λmin - 1e-9 * width
+        @test isfinite(lower) == case.factorization
+        lanczos = definiteCheck(q; method = PreconditionedLanczos(T))
+        @test within(lanczos.λ, λmin; atol = sqrt(sqrt(tol)) * width)
+        split = definiteCheck(q; method = SplitLanczos(T))
+        @test split.bracket[1] <= λmin + 1e-9 * width
+        cg = solve(q; method = ConjugateGradient(T))
+        λmin > 0 && @test norm(BigFloat.(Array(cg.x)) - stationary) <=
+                          1e3 * eps(T)^(2 / 3) * norm(stationary) *
+                          Float64(maximum(λ) / minimum(λ))
+    end
+end
+
+# =============================================================================
+# The complex-path oracle with rules
+# =============================================================================
+
+# A complex field with its rule beside a complex auxiliary block: the
+# realification of the complex quadratic, `realified(qc)`, is the mixed one
+# of the same data with every block complex, and must agree with qc on every
+# value, solve and eigenvalue, the counts doubled. Its eliminations are
+# proper at every pixel (each complex coordinate's two rows pivot as a
+# pair), so a rule that factors proper parameters only still counts.
+@testset "the complex-path oracle with rules ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    rng = MersenneTwister(31)
+    data = photonicData(rng, 5; shift = 0.5, density = :complex)
+    _, _, λR = denseProblem(data)
+    for wrap in (identity, ProperOnlyRule)
+        qc = B.to(complexQuadratic(data, T; wrap))
+        qr = realified(qc)
+        @test isMixed(qr) && eltype(qr) == T && qr.n == 2 * qc.n
+        qm = B.to(mixedQuadratic(data, T; wrap))
+        @test Array(homogeneousMatrix(qr)) ≈ Array(homogeneousMatrix(qm))
+        realification = Quadratics._realification(qr)
+        @test all(realification.ruleStructure.properPixels[1])
+        z = B.to(rnd(rng, Complex{T}, qc.n))
+        x = realified(qc, z)
+        scale = normBound(qc) * (1 + norm(z))^2
+        @test within(evaluate(qr, x), evaluate(qc, z); atol = tol * scale)
+        @test Array(coordinates(qc, applyA(qr, x))) ≈ Array(applyA(qc, z))
+        sc, sr = solve(qc), solve(qr)
+        @test Array(coordinates(qc, sr.x)) ≈ Array(sc.x) rtol = sqrt(tol)
+        counted(q) = solve(q; method = DirectSolve(T; statusCounts = true))
+        @test counted(qr).negativeCount == 2 * counted(qc).negativeCount ==
+              count(<(0), λR)
+        ec = definiteCheck(qc; method = DirectEigen(T))
+        er = definiteCheck(qr; method = DirectEigen(T))
+        @test within(er.λ, ec.λ; atol = sqrt(tol) * normBound(qc))
+        @test within(er.λ, Float64(minimum(λR));
+                     atol = sqrt(tol) * normBound(qc))
+    end
+end
+
+# =============================================================================
+# A rule that factors proper parameters only
+# =============================================================================
+
+@testset "a rule that factors proper parameters only, on mixed layouts \
+          ($(B.name))" for B in BACKENDS
+    rng = MersenneTwister(41)
+    data = photonicData(rng, 5; shift = 2.0)
+    A, ℓ, λ = denseProblem(data)
+    q = B.to(mixedQuadratic(data; wrap = ProperOnlyRule))
+    # The density's eliminations make the reduced parameter improper: the
+    # solves take MINRES on the rule's block, and the counting methods
+    # refuse, naming the rule and the methods that work.
+    stationary = A \ ℓ
+    @test norm(BigFloat.(Array(solve(q).x)) - stationary) <=
+          1e-10 * norm(stationary)
+    err = try definiteCheck(q; method = DirectEigen()) catch caught; caught end
+    @test err isa RuleUnsupportedError
+    message = sprint(showerror, err)
+    @test occursin("ProperOnlyRule", message) &&
+          occursin("SplitLanczos", message)
+    inverted = definiteCheck(q; method = ShiftInvertDavidson(
+        tolerance = 1e-10))
+    @test inverted.λ ≈ Float64(minimum(λ)) rtol = 1e-7
+    @test !isfinite(inverted.bracket[1])
+    # A diagonal that differs between a complex coordinate's two rows makes
+    # the rule's parameter improper by itself, with no real coordinate.
+    complexData = photonicData(rng, 4; shift = 2.0, density = :complex)
+    rows = 2 * sum(complexData.sizes)
+    DRows = zeros(rows)
+    DRows[1] = 0.25                   # the real row of the rule's pixel 1
+    skewed = merge(complexData, (DRows = DRows,))
+    qs = B.to(mixedQuadratic(skewed; wrap = ProperOnlyRule))
+    @test_throws RuleUnsupportedError definiteCheck(qs;
+                                                    method = DirectEigen())
+    As, ℓs, _ = denseProblem(skewed)
+    @test norm(BigFloat.(Array(solve(qs).x)) - As \ ℓs) <=
+          1e-10 * norm(As \ ℓs)
+    # Without it the same quadratic counts.
+    qp = B.to(mixedQuadratic(complexData; wrap = ProperOnlyRule))
+    _, _, λp = denseProblem(complexData)
+    @test within(definiteCheck(qp; method = DirectEigen()).λ,
+                 Float64(minimum(λp)); atol = 1e-10)
+end
+
+# =============================================================================
+# What is refused
+# =============================================================================
+
+@testset "rules on mixed layouts: what is refused" begin
+    m = 3
+    rng = MersenneTwister(51)
+    complexRule = DensePortRule(randn(rng, ComplexF64, m, m))
+    realRule = DensePortRule(randn(rng, m, m))
+    ϑc = PortParameter(randomPortBlocks(rng, ComplexF64, m, 2))
+    ϑr = PortParameter(randomPortBlocks(rng, Float64, m, 2))
+    K = zeros(ComplexF64, m, 2, 2)
+    K[:, 1, 2] .= K[:, 2, 1] .= 0.5
+    mixed(rules) = Quadratic(3m; blockSizes = [m, m],
+                             fields = [:complex, :real], rules)
+    # A complex rule needs a complex block, an improper part a complex block
+    # of a mixed quadratic.
+    @test_throws ArgumentError mixed(RuleTerm(2, complexRule, ϑc))
+    @test_throws ArgumentError mixed(RuleTerm(2, realRule,
+                                              ImproperParameter(ϑr, K)))
+    @test_throws ArgumentError Quadratic{ComplexF64}(
+        m; rules = RuleTerm(1, complexRule, ImproperParameter(ϑc, K)))
+    # An improper part over the rule's ports, symmetric, of the parameter's
+    # size, and not itself improper.
+    @test_throws DimensionMismatch mixed(RuleTerm(1, complexRule,
+        ImproperParameter(ϑc, zeros(ComplexF64, m, 3, 3))))
+    asymmetric = copy(K)
+    asymmetric[1, 1, 2] = 2
+    @test_throws ArgumentError ImproperParameter(ϑc, asymmetric)
+    @test_throws DimensionMismatch ImproperParameter(
+        ϑc, zeros(ComplexF64, m + 1, 2, 2))
+    @test_throws ArgumentError ImproperParameter(ImproperParameter(ϑc, K), K)
+    # What is accepted: a real rule on the real block beside a complex one
+    # with its improper part, which the quadratic stores in Complex{T}.
+    q = mixed([RuleTerm(1, complexRule, ImproperParameter(ϑc, K)),
+               RuleTerm(2, realRule, ϑr)])
+    @test isMixed(q) && length(q.rules) == 2
+    @test q.rules[1].ϑ isa ImproperParameter &&
+          eltype(q.rules[1].ϑ.K) == ComplexF64
+    @test eltype(q.rules[2].ϑ.blocks) == Float64
+    @test occursin("ImproperParameter", sprint(show, q.rules[1].ϑ))
+end
+
+# =============================================================================
+# Sums and placement
+# =============================================================================
+
+# A weighted sum of mixed quadratics with the same rules: the rule's
+# parameters combine, the improper parts with them (a term without one
+# counts as zero), and the sum's homogeneous matrix is the weighted sum of
+# the terms' references.
+@testset "mixed sums with rules ($(B.name))" for B in BACKENDS
+    rng = MersenneTwister(61)
+    data₁ = mixedData(rng, Float64; rules = true, rows = false)
+    # The same rules (their ports) at other parameters, one without its
+    # improper part.
+    rules₂ = [merge(rule, (Θ = randomPortBlocks(rng, eltype(rule.Θ),
+                                                 size(rule.Θ, 1),
+                                                 size(rule.Θ, 2)),
+                           K = nothing))
+              for rule in data₁.rules]
+    data₂ = merge(data₁, (c = 0.3, rules = rules₂, D = data₁.D .* 2))
+    Q₁, M₁ = denseMixed(data₁)
+    Q₂, M₂ = denseMixed(data₂)
+    q₁ = B.to(mixedQuadratic(data₁))
+    q₂ = B.to(mixedQuadratic(data₂))
+    α = [0.7, -1.3]
+    total = weightedSum(α, [q₁, q₂])
+    @test isMixed(total)
+    expected = α[1] .* Q₁ .+ α[2] .* Q₂
+    scale = maximum(abs(α[1]) .* M₁ .+ abs(α[2]) .* M₂)
+    @test maximum(abs, BigFloat.(Array(homogeneousMatrix(total))) -
+                       expected) <= 1e3 * eps() * scale
+    complexTerm = only(term for term in total.rules
+                       if term.block in findall(==(:complex), data₁.fields))
+    @test complexTerm.ϑ isa ImproperParameter
+    # Into a destination of the sum's structure, by its plan.
+    plan = sumPlan([q₁, q₂])
+    dest = weightedSum([1.0, 1.0], plan)
+    weightedSum!(dest, α, plan)
+    @test Array(homogeneousMatrix(dest)) == Array(homogeneousMatrix(total))
+end
+
+# A complex quadratic with its rule embedded onto the complex block of a
+# mixed layout adds what its realification would.
+@testset "a complex quadratic with a rule embedded into a mixed layout \
+          ($(B.name))" for B in BACKENDS
+    rng = MersenneTwister(71)
+    data = photonicData(rng, 4; density = :complex)
+    qc = B.to(complexQuadratic(data))
+    sizes, fields = [3, 4, 4], [:real, :complex, :complex]
+    embedded = embed(qc, sizes, [2, 3]; fields)
+    @test isMixed(embedded)
+    qr = realified(qc)
+    rows = 3 .+ (1:qr.n)
+    E = Array(homogeneousMatrix(embedded))
+    R = Array(homogeneousMatrix(qr))
+    @test E[1 .+ rows, 1 .+ rows] ≈ R[2:end, 2:end]
+    @test norm(E[2:4, :]) == 0
+    @test E[1 .+ rows, 1] ≈ R[2:end, 1]
+    x = randn(rng, embedded.n)
+    @test evaluate(embedded, B.to(x)) ≈ evaluate(qr, B.to(x[rows]))
+end
+
+# =============================================================================
+# The Lagrangian with rule families on a mixed layout
+# =============================================================================
+
+# The photonic program on a mixed layout: the field (block 1, complex) with
+# its rule, the local families on it (complex, their functions reading the
+# field's coordinates), and a binary family on a real block (block 2)
+# coupled to the field. Against the same program with the rule written as a
+# factor group, which the plain direct methods solve on the realification.
+function mixedLocalProgram(seed; m = 6, n₂ = 4, rule = true,
+                           factorization = true)
+    rng = Xoshiro(seed)
+    T = ComplexF64
+    G₀ = 0.5 .* rnd(rng, T, m, m) ./ sqrt(m)
+    port = DensePortRule(G₀; factorization)
+    ϑobj = randomPortBlocks(rng, T, m, 2; scale = 0.2)
+    k = min(m, n₂)
+    coupling = PointwiseCoupling(2, 1, 1:k, 1:k, 0.3 .* rnd(rng, T, k))
+    s, β = 0.3 .* rnd(rng, T, m + n₂), T(0.4)
+    common = (c = randn(rng), b = vcat(rnd(rng, T, m), randn(rng, n₂)),
+              D = 2 .+ rand(rng, m + n₂), couplings = coupling,
+              blockSizes = [m, n₂], fields = [:complex, :real])
+    rows = 2m + n₂
+    objective = rule ?
+        Quadratic(rows; common..., lowRank = LowRank(s, β),
+                  rules = RuleTerm(1, port, PortParameter(ϑobj))) :
+        Quadratic(rows; common...,
+                  lowRank = [LowRank(s, β),
+                             LowRank{T}(hcat(Matrix{T}(I, m, m), Matrix(G₀')),
+                                        zeros(T, 2m), portCore(ϑobj);
+                                        support = [1])])
+    families = [localFamily(rng, T, m, port, G₀; rule,
+                            weights = 0.5 .+ rand(rng, m)),
+                localFamily(rng, T, m, port, G₀; rule,
+                            weights = 0.5 .+ rand(rng, m)),
+                binaryFamily(Float64, n₂; weights = 0.5 .+ rand(rng, n₂),
+                             into = [2])]
+    return objective, families
+end
+
+@testset "a mixed rule Lagrangian against the factor group's form \
+          (factorization = $factorization)" for factorization in (true, false)
+    rng = Xoshiro(801)
+    rows = 16
+    W = randn(rng, rows, 2)
+    ruled, grouped = map((true, false)) do rule
+        objective, families = mixedLocalProgram(800; rule, factorization)
+        L = Lagrangian(objective, families; multipliers = [0.3, -0.2, 0.5],
+                       evalSlots = 2, wallCapacity = 2)
+        compress!(L; families = [1])
+        m = multipliers(L, 1)
+        m[1:4] .= [0.25, -0.15, 0.6, 0.1]
+        setMultipliers!(L, 1, m)
+        addWallSource!(L, W[:, 1]; μ = 0.2)
+        addWallSource!(L, W[:, 2]; μ = 0.1)
+        L
+    end
+    c, cᵍ = solved!(ruled, 1), solved!(grouped, 1)
+    @test c.status === cᵍ.status === :converged
+    tolerance = 1e4 * eps()
+    for name in (:rawDual, :energy, :penalizedDual, :gap, :pointErrors)
+        a, b = getfield(c, name), getfield(cᵍ, name)
+        @test abs(a - b) <= tolerance * max(1, abs(b))
+    end
+    x, Ŷ = moments(ruled, 1)
+    xᵍ, Ŷᵍ = moments(grouped, 1)
+    @test norm(x - xᵍ) <= tolerance * norm(xᵍ)
+    @test norm(Ŷ - Ŷᵍ) <= tolerance * norm(Ŷᵍ)
+    for f in 1:3
+        count = f == 3 ? 4 : 6
+        E, Eᵍ = errors!(zeros(count, 3), ruled, 1, f),
+                errors!(zeros(count, 3), grouped, 1, f)
+        @test norm(E - Eᵍ) <= tolerance * max(1, norm(Eᵍ))
+    end
+    g, gᵍ = gradient!(zeros(6), ruled, 1), gradient!(zeros(6), grouped, 1)
+    @test norm(g - gᵍ) <= tolerance * max(1, norm(gᵍ))
+    H, Hᵍ = hessian!(zeros(6, 6), ruled, 1), hessian!(zeros(6, 6), grouped, 1)
+    @test norm(H - Hᵍ) <= tolerance * norm(Hᵍ)
+    # The slot's checks: by counts with the improper factorization, from
+    # products either way.
+    λmin = eigmin(Symmetric(-homogeneousMatrix(quadratic(grouped, 1))[
+        2:end, 2:end]))
+    if factorization
+        check = definiteCheck!(ruled, 1; method = DirectEigen())
+        @test check.λ ≈ λmin rtol = 1e-8
+    else
+        @test_throws RuleUnsupportedError definiteCheck!(
+            ruled, 1; method = DirectEigen())
+    end
+    check = definiteCheck!(ruled, 1; method = TwoPathDavidson(
+        tolerance = 1e-10))
+    @test check.λ ≈ λmin rtol = 1e-7
+end

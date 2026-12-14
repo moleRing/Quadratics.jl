@@ -28,7 +28,15 @@ failed(report) = Set(check.name for check in report.checks if !check.passed)
         @test report.passed
         report.passed ||
             @info "DensePortRule" factorization preconditioner report
-        @test :ports in Set(check.name for check in report.checks)
+        names = Set(check.name for check in report.checks)
+        @test :ports in names
+        # A complex rule runs the mixed checks too: realified at an improper
+        # parameter, and beside a real block in a mixed quadratic.
+        if T <: Complex
+            @test :realifiedProducts in names && :mixedSolve in names
+            @test (:improperFactorization in names) == factorization
+            @test (:mixedCounts in names) == factorization
+        end
     end
 end
 
@@ -131,6 +139,23 @@ Quadratics.ruleInertia(F::WrongInertia) =
     (i = Quadratics.ruleInertia(F.inner); (i[1] + 1, i[2] - 1, i[3]))
 Quadratics.perturbedPivots(::WrongInertia) = 0
 
+# An improper factorization that factors the proper part alone, ignoring
+# the improper part it claims to take.
+struct IgnoresImproperRule{TR} <: PortRule
+    inner::TR
+end
+Quadratics.portCount(rule::IgnoresImproperRule) = portCount(rule.inner)
+Quadratics.applyPort!(Y, rule::IgnoresImproperRule, j, X) =
+    Quadratics.applyPort!(Y, rule.inner, j, X)
+Quadratics.applyPortAdjoint!(Y, rule::IgnoresImproperRule, j, X) =
+    Quadratics.applyPortAdjoint!(Y, rule.inner, j, X)
+Quadratics.hasRuleFactorization(::IgnoresImproperRule) = true
+Quadratics.hasImproperFactorization(::IgnoresImproperRule) = true
+Quadratics.ruleFactorization(rule::IgnoresImproperRule, ϑ, σ) =
+    ruleFactorization(rule.inner, Quadratics._properPart(ϑ), σ)
+Quadratics.rulePreconditioner(rule::IgnoresImproperRule, ϑ, σ) =
+    rulePreconditioner(rule.inner, Quadratics._properPart(ϑ), σ)
+
 # A norm bound below the norm.
 struct SmallBoundRule{TM} <: OperatorRule
     R₀::TM
@@ -159,6 +184,15 @@ EXTENDED && @testset "conformance kit: broken rules fail their checks" begin
     @test :perturbedPivots in failed(checkRule(PerturbingRule(DenseRule(R₀)),
                                                ϑ))
     @test :normBound in failed(checkRule(SmallBoundRule(R₀), ϑ))
+    # A complex rule whose improper factorization ignores the improper part
+    # fails the mixed checks' factorization (its solves, and its counts,
+    # which are the complex form's, not in real dimensions); one that
+    # factors proper parameters only passes, its mixed checks by MINRES.
+    cϑ = PortParameter(randomPortBlocks(rng, ComplexF64, m, 2))
+    port = DensePortRule(randn(rng, ComplexF64, m, m))
+    @test [:improperFactorization, :improperInertia] ⊆
+          failed(checkRule(IgnoresImproperRule(port), cϑ))
+    @test checkRule(ProperOnlyRule(port), cϑ).passed
     # The minimal interface (products only) passes, with an estimated norm.
     report = checkRule(ProductsOnlyRule(R₀), ϑ)
     @test report.passed

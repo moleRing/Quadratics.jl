@@ -500,7 +500,8 @@ end
 # =============================================================================
 
 using Quadratics: RuleTerm, DiagonalParameter, PortParameter, DenseRule,
-    DensePortRule, RulePart, OperatorRule, PortRule, RuleCouplingError,
+    DensePortRule, ImproperParameter, RulePart, OperatorRule, PortRule,
+    RuleCouplingError,
     RuleUnsupportedError, applyRule!, ruleFactorization, ruleInertia,
     hasRuleFactorization, rulePreconditioner, ruleNormBound, absorb!,
     combineParameters!, parameterSize, absorbsPorts, portCount,
@@ -540,6 +541,41 @@ function denseRule(rule::DensePortRule, ϑ::PortParameter, W = nothing)
 end
 portMatrix(rule::DensePortRule, j, W = nothing) =
     _as(W, Array(rule.ports[j - 1]))
+# A complex rule in a mixed quadratic's realification (realified.jl): R(ϑ)
+# and its ports on interleaved rows, with the improper part's
+# Bx̄ = Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)), from the rule's matrices.
+function denseRule(ρ::Quadratics._RealifiedRule, ϑ, W = nothing)
+    proper = ϑ isa ImproperParameter ? ϑ.proper : ϑ
+    R = denseRule(ρ.rule, proper, W)
+    m = size(R, 1)
+    B = zeros(complex(eltype(R)), m, m)
+    if ϑ isa ImproperParameter && !isempty(ϑ.K)
+        K = _as(W, Array(ϑ.K))
+        Φ = [j == 1 ? Matrix{eltype(B)}(I, m, m) : portMatrix(ρ.rule, j, W)
+             for j in 1:size(K, 2)]
+        for j in eachindex(Φ), l in eachindex(Φ)
+            B .+= Φ[j]' * Diagonal(conj.(K[:, j, l])) * conj.(Φ[l])
+        end
+    end
+    return realifiedMatrix(R, B)
+end
+portMatrix(ρ::Quadratics._RealifiedRule, j, W = nothing) =
+    realifiedMatrix(portMatrix(ρ.rule, j, W))
+
+# The real matrix of x ↦ Ax + B conj(x) on interleaved rows (each
+# coordinate's real and imaginary parts side by side), by its 2 × 2 blocks
+# [Re A + Re B  −Im A + Im B; Im A + Im B  Re A − Re B].
+function realifiedMatrix(A::AbstractMatrix, B = zeros(eltype(A), size(A)))
+    R = zeros(real(eltype(A)), 2 .* size(A))
+    for i in axes(A, 1), j in axes(A, 2)
+        a, b = A[i, j], B[i, j]
+        R[2i - 1, 2j - 1] = real(a) + real(b)
+        R[2i - 1, 2j] = -imag(a) + imag(b)
+        R[2i, 2j - 1] = imag(a) + imag(b)
+        R[2i, 2j] = real(a) - real(b)
+    end
+    return R
+end
 # x in the working precision: as it is, or converted to W (complex(W) for
 # complex x).
 _as(::Nothing, x) = x
@@ -653,6 +689,30 @@ Quadratics.ruleInertia(F::PerturbedFactorization) =
     Quadratics.ruleInertia(F.inner)
 Quadratics.perturbedPivots(::PerturbedFactorization) = 1
 
+# A port rule that factors its proper parameters only (as a solver of the
+# complex form alone would: hasImproperFactorization false). On a mixed
+# layout its block is solved by MINRES where the reduced parameter is
+# improper, and counted only where it is proper.
+struct ProperOnlyRule{TR} <: PortRule
+    inner::TR
+end
+Quadratics.portCount(rule::ProperOnlyRule) = portCount(rule.inner)
+Quadratics.applyPort!(Y, rule::ProperOnlyRule, j, X) =
+    Quadratics.applyPort!(Y, rule.inner, j, X)
+Quadratics.applyPortAdjoint!(Y, rule::ProperOnlyRule, j, X) =
+    Quadratics.applyPortAdjoint!(Y, rule.inner, j, X)
+Quadratics.portNormBound(rule::ProperOnlyRule, j::Integer) =
+    Quadratics.portNormBound(rule.inner, j)
+Quadratics.hasRuleFactorization(::ProperOnlyRule) = true
+Quadratics.ruleFactorization(rule::ProperOnlyRule, ϑ, σ) =
+    ruleFactorization(rule.inner, ϑ, σ)
+Quadratics.rulePreconditioner(rule::ProperOnlyRule, ϑ, σ) =
+    rulePreconditioner(rule.inner, ϑ, σ)
+Adapt.adapt_structure(to, rule::ProperOnlyRule) =
+    ProperOnlyRule(adapt(to, rule.inner))
+denseRule(rule::ProperOnlyRule, ϑ, W = nothing) = denseRule(rule.inner, ϑ, W)
+portMatrix(rule::ProperOnlyRule, j, W = nothing) = portMatrix(rule.inner, j, W)
+
 # The shapes the coupled methods meet (see ruleQuadratic above).
 const RULE_SHAPES = [
     (kind = :operator, n₄ = 0, pairs = false, groups = true),
@@ -720,6 +780,123 @@ Quadratics.portDiagonal(rule::DiagonalKnowingPortRule, j) = diag(rule.L)
 Quadratics.portColumnNorms(rule::DiagonalKnowingPortRule, j) =
     vec(sum(abs2, rule.L; dims = 1))
 
+# The local families of the rule Lagrangians (test_ruleLagrangian.jl, and
+# their mixed form in test_mixedRules.jl): constraints, one per pixel, on a
+# port rule with the ports I and G₀, q_i(x) = c₀ᵢ + 2 Re(conj(b₀ᵢ)xᵢ) −
+# Σⱼₗ conj((Lⱼx)ᵢ) ϑ₀[i, j, l] (Lₗx)ᵢ, as the local energy constraints are.
+
+# The representative for r is Σᵢ rᵢqᵢ: c = Σᵢ rᵢc₀ᵢ, b = r ∘ b₀, and, on the
+# rule, the parameter r ∘ ϑ₀ (pixel i's block scaled by rᵢ).
+struct LocalRuleUpdate{TC, TB, TP}
+    c₀::TC
+    b₀::TB
+    ϑ₀::TP
+end
+Adapt.@adapt_structure LocalRuleUpdate
+function (u::LocalRuleUpdate)(R::Quadratic, r::AbstractVector)
+    R.c = sum(r .* u.c₀)
+    R.b .= r .* u.b₀
+    only(R.rules).ϑ.blocks .= r .* u.ϑ₀
+    return R
+end
+
+struct LocalRuleCombine end
+function (::LocalRuleCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real,
+                              Q::Quadratic)
+    T.c = λ * R.c + ν * Q.c
+    T.b .= λ .* R.b .+ ν .* Q.b
+    combineParameters!(only(T.rules).ϑ, [λ, ν],
+                       [only(R.rules).ϑ, only(Q.rules).ϑ])
+    return T
+end
+
+# The same family with the rule as a factor group: the core holds the
+# blocks of r ∘ ϑ₀ on its per-pixel diagonals (on the host).
+struct LocalGroupUpdate{TC, TB, TP}
+    c₀::TC
+    b₀::TB
+    ϑ₀::TP
+end
+function (u::LocalGroupUpdate)(R::Quadratic, r::AbstractVector)
+    R.c = sum(r .* u.c₀)
+    R.b .= r .* u.b₀
+    only(R.lowRank).C .= portCore(r .* u.ϑ₀)
+    return R
+end
+
+struct LocalGroupCombine end
+function (::LocalGroupCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real,
+                               Q::Quadratic)
+    T.c = λ * R.c + ν * Q.c
+    T.b .= λ .* R.b .+ ν .* Q.b
+    only(T.lowRank).C .= λ .* only(R.lowRank).C .+ ν .* only(Q.lowRank).C
+    return T
+end
+
+# The point errors of either form, from the ports' values at x and at the
+# fields: E[i, 1] = q_i(x), E[i, 1 + k] = −Σⱼₗ conj((Lⱼyₖ)ᵢ) ϑ₀[i, j, l]
+# (Lₗyₖ)ᵢ.
+struct LocalErrors{TC, TB, TP, TL}
+    c₀::TC
+    b₀::TB
+    ϑ₀::TP
+    G₀::TL
+end
+Adapt.@adapt_structure LocalErrors
+function (e::LocalErrors)(E::AbstractMatrix, x::AbstractVector,
+                          Y::AbstractMatrix)
+    X = similar(Y, eltype(Y), size(Y, 1), 1 + size(Y, 2))
+    view(X, :, 1) .= x
+    view(X, :, 2:size(X, 2)) .= Y
+    ports = (X, multiply(e.G₀, X))
+    energies = fill!(similar(E, real(eltype(X)), size(X)...), 0)
+    for j in 1:2, l in 1:2
+        energies .+= real.(conj.(ports[j]) .* view(e.ϑ₀, :, j, l) .*
+                           ports[l])
+    end
+    view(E, :, 1) .= e.c₀ .+ 2 .* real.(conj.(e.b₀) .* x) .-
+                     view(energies, :, 1)
+    view(E, :, 2:size(E, 2)) .= .-view(energies, :, 2:size(X, 2))
+    return E
+end
+
+# The core of a factor group with the per-pixel blocks (m × r × r) on its
+# diagonals: U C Uᴴ = Σⱼₗ Lⱼᴴ Diagonal(ϑⱼₗ) Lₗ for U = [L₁ᴴ … L_rᴴ].
+function portCore(blocks::AbstractArray)
+    host = Array(blocks)
+    m, r = size(host, 1), size(host, 2)
+    C = zeros(eltype(host), r * m, r * m)
+    for j in 1:r, l in 1:r, i in 1:m
+        C[(j - 1) * m + i, (l - 1) * m + i] = host[i, j, l]
+    end
+    return C
+end
+
+# One port family: the rule's (`rule = true`) or the factor group's form,
+# with its data in T.
+function localFamily(rng, T, m, port, G₀; rule, weights)
+    RealT = real(T)
+    c₀, b₀ = RealT.(randn(rng, m)), rnd(rng, T, m)
+    ϑ₀ = randomPortBlocks(rng, T, m, 2)
+    r = RealT.(weights)
+    errors = LocalErrors(c₀, b₀, ϑ₀, G₀)
+    if rule
+        R = Quadratic{T}(m; c = sum(r .* c₀), b = r .* b₀,
+                         rules = RuleTerm(1, port, PortParameter(r .* ϑ₀)))
+        return ConstraintFamily(R, LocalRuleUpdate(c₀, b₀, ϑ₀),
+                                LocalRuleCombine(), errors; count = m,
+                                label = :equality, into = [1])
+    end
+    U = hcat(Matrix{T}(I, m, m), Matrix(G₀'))
+    R = Quadratic{T}(m; c = sum(r .* c₀), b = r .* b₀,
+                     lowRank = LowRank{T}(U, zeros(T, 2m),
+                                          portCore(r .* ϑ₀)))
+    return ConstraintFamily(R, LocalGroupUpdate(c₀, b₀, ϑ₀),
+                            LocalGroupCombine(), errors; count = m,
+                            label = :equality, into = [1],
+                            fixedColumns = :all)
+end
+
 # =============================================================================
 # Mixed real and complex quadratics
 # =============================================================================
@@ -729,15 +906,24 @@ Quadratics.portColumnNorms(rule::DiagonalKnowingPortRule, j) =
 # data, for test_mixed.jl and the stress campaigns.
 include(joinpath(@__DIR__, "mixedReference.jl"))
 
+# The reference's data for a battery in T: Float64 data, or for a wider T
+# data with bits beyond Float64's (stored in T, so rounded to it once).
+mixedData(rng, T; kwargs...) =
+    randomMixedData(rng; T = T == Float64 ? Float64 : BigFloat, kwargs...)
+
 # The package's quadratic of the reference's data (mixedReference.jl), of
 # element type T: b per coordinate, or on the rows where the data have
 # parts there too (b's rows from the reference's layout, summed in
 # BigFloat); the diagonal's parts as OffsetDiagonals, per coordinate or on
 # the rows (D and DRows with zero offsets); the groups and couplings as they
-# are. Without completed squares unless asked, so that the stored parts are
-# the data's.
+# are; each rule a DensePortRule (`factorization`, `preconditioner`; made
+# into another by `wrap`) at the PortParameter Θ, with K as its
+# ImproperParameter. Without completed squares unless asked, so that the
+# stored parts are the data's.
 function mixedQuadratic(data, ::Type{T} = Float64;
-                        completeSquares = false) where {T}
+                        completeSquares = false, factorization = true,
+                        preconditioner = :spectral,
+                        wrap = identity) where {T}
     L = mixedLayout(data)
     b, bRows = mixedPart(data, :b), mixedPart(data, :bRows)
     if b !== nothing && bRows !== nothing
@@ -764,12 +950,70 @@ function mixedQuadratic(data, ::Type{T} = Float64;
                       g.C; support = g.support)
               for g in vcat(something(mixedPart(data, :groups), []),
                             something(mixedPart(data, :groupsRows), []))]
-    couplings = [PointwiseCoupling(x.k, x.l, x.rows, x.cols, x.ξ)
+    couplings = [PointwiseCoupling(x.k, x.l, x.rows, x.cols, x.ξ;
+                                   ports = couplingPorts(x))
                  for x in something(mixedPart(data, :couplings), [])]
+    rules = map(something(mixedPart(data, :rules), [])) do rule
+        S = data.fields[rule.block] == :complex ? Complex{T} : T
+        # Real ports on a complex block are a real rule there.
+        SL = all(L -> eltype(L) <: Real, rule.L) ? T : S
+        port = wrap(DensePortRule((SL.(L) for L in rule.L)...;
+                                  factorization, preconditioner))
+        ϑ = PortParameter(S.(rule.Θ))
+        K = get(rule, :K, nothing)
+        RuleTerm(rule.block, port,
+                 K === nothing ? ϑ : ImproperParameter(ϑ, Complex{T}.(K)))
+    end
     return Quadratic{T}(L.nR; c = data.c, b,
                         D = isempty(parts) ? nothing : parts,
                         lowRank = isempty(groups) ? nothing : groups,
                         couplings = isempty(couplings) ? nothing : couplings,
+                        rules = isempty(rules) ? nothing : rules,
                         blockSizes = data.sizes, fields = data.fields,
                         completeSquares)
+end
+
+# The complex quadratic of all-complex data in coordinates, of element type
+# Complex{T}, as mixedQuadratic builds the mixed one: the oracle whose
+# realification that one is.
+function complexQuadratic(data, ::Type{T} = Float64; factorization = true,
+                          preconditioner = :spectral,
+                          wrap = identity) where {T}
+    all(==(:complex), data.fields) ||
+        throw(ArgumentError("complexQuadratic: data with a real block"))
+    for name in (:bRows, :DRows, :offsetsRows, :groupsRows)
+        mixedPart(data, name) === nothing ||
+            throw(ArgumentError("complexQuadratic: $name is on rows"))
+    end
+    N = sum(data.sizes)
+    parts = OffsetDiagonal[]
+    D = mixedPart(data, :D)
+    D === nothing || push!(parts, OffsetDiagonal(D, zeros(N)))
+    for part in something(mixedPart(data, :offsets), [])
+        push!(parts, OffsetDiagonal(part.d, part.o))
+    end
+    groups = [LowRank(g.U, something(get(g, :β, nothing),
+                                     zeros(eltype(g.U), size(g.U, 2))),
+                      g.C; support = g.support)
+              for g in something(mixedPart(data, :groups), [])]
+    couplings = [PointwiseCoupling(x.k, x.l, x.rows, x.cols, x.ξ;
+                                   ports = couplingPorts(x))
+                 for x in something(mixedPart(data, :couplings), [])]
+    rules = map(something(mixedPart(data, :rules), [])) do rule
+        get(rule, :K, nothing) === nothing || throw(ArgumentError(
+            "complexQuadratic: an improper part is not complex-linear"))
+        port = wrap(DensePortRule((Complex{T}.(L) for L in rule.L)...;
+                                  factorization, preconditioner))
+        RuleTerm(rule.block, port, PortParameter(Complex{T}.(rule.Θ)))
+    end
+    b = mixedPart(data, :b)
+    return Quadratic{Complex{T}}(N; c = data.c,
+                                 b = b === nothing ? nothing : b,
+                                 D = isempty(parts) ? nothing : parts,
+                                 lowRank = isempty(groups) ? nothing : groups,
+                                 couplings = isempty(couplings) ? nothing :
+                                             couplings,
+                                 rules = isempty(rules) ? nothing : rules,
+                                 blockSizes = data.sizes,
+                                 completeSquares = false)
 end

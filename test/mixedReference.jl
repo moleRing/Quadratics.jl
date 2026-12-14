@@ -47,10 +47,20 @@
 #   groupsRows   vector of (U, β, C, support), real: U a row per row of the
 #                support's blocks stacked in block order, C symmetric:
 #                −ζᵀCζ, ζ = Uᵀx_{R,S} + β, x_{R,S} the support's rows
-#   couplings    vector of (k, l, rows, cols, ξ): blocks k ≠ l, rows local
-#                coordinates of block k and cols of block l, no repeats
-#                within either, ξ real or complex:
-#                −2 Re Σₘ conj(x_k[rowsₘ]) ξₘ x_l[colsₘ]
+#   couplings    vector of (k, l, rows, cols, ξ[, ports]): blocks k ≠ l,
+#                rows local coordinates of block k and cols of block l, no
+#                repeats within either, ξ real or complex, and the ports
+#                (j, j′) of the rules on blocks k and l, (1, 1) where absent
+#                (port 1 is the identity; a port beyond it needs a rule on
+#                its block): −2 Re Σₘ conj((Lⱼx_k)[rowsₘ]) ξₘ (L_j′x_l)[colsₘ]
+#   rules        vector of (block, Θ, L, K), at most one per block: a port
+#                rule on a block of n coordinates, with the ports
+#                L₁ = I, L₂, …, L_r (L = [L₂, …, L_r], each n × n), the
+#                per-pixel blocks Θ (n × r × r, Hermitian at each pixel) and
+#                the improper part K (n × r × r, symmetric at each pixel;
+#                nothing for none, and on complex blocks only), real data on
+#                a real block:
+#                −Σᵢⱼₗ conj((Lⱼx)ᵢ) Θᵢⱼₗ (Lₗx)ᵢ − Re Σᵢⱼₗ (Lⱼx)ᵢ Kᵢⱼₗ (Lₗx)ᵢ
 
 using LinearAlgebra, Random
 
@@ -105,6 +115,22 @@ function supportRows(data, L, support)::Vector{Int}
                                  (1:blockRowCount(data, k)))
                          for k in support])
 end
+
+# The ports of block k's rule in Complex{BigFloat}, L₁ = I first: [I] on a
+# block without a rule.
+function blockPorts(data, k::Integer)::Vector{Matrix{Complex{BigFloat}}}
+    n = data.sizes[k]
+    ports = [Matrix{Complex{BigFloat}}(I, n, n)]
+    for rule in something(mixedPart(data, :rules), ())
+        rule.block == k && append!(ports, [Complex{BigFloat}.(L)
+                                           for L in rule.L])
+    end
+    return ports
+end
+
+# A coupling's ports, (1, 1) where it names none.
+couplingPorts(coupling)::Tuple{Int, Int} = Tuple(get(coupling, :ports,
+                                                     (1, 1)))
 
 # A group's U, C and β in Complex{BigFloat}, β zero where absent.
 function bigGroup(g)::Tuple
@@ -166,6 +192,25 @@ function checkMixedData(data)::Nothing
                  "groupsRows: real data")
         end
     end
+    ruleBlocks = Int[]
+    for rule in something(mixedPart(data, :rules), ())
+        b = rule.block
+        need(b in 1:K && !(b in ruleBlocks), "rules: at most one per block")
+        push!(ruleBlocks, b)
+        n, r = sizes[b], 1 + length(rule.L)
+        need(all(L -> size(L) == (n, n), rule.L), "rules: ports n × n")
+        need(size(rule.Θ) == (n, r, r) &&
+             all(i -> ishermitian(rule.Θ[i, :, :]), 1:n),
+             "rules: Θ n × r × r, Hermitian at each pixel")
+        κ = get(rule, :K, nothing)
+        need(κ === nothing || (fields[b] == :complex && size(κ) == (n, r, r) &&
+                               all(i -> issymmetric(κ[i, :, :]), 1:n)),
+             "rules: K n × r × r, symmetric at each pixel, on a complex " *
+             "block")
+        need(fields[b] == :complex ||
+             (isReal(rule.Θ) && all(isReal, rule.L)),
+             "rules: real data on a real block")
+    end
     for coupling in something(mixedPart(data, :couplings), ())
         k, l, rows, cols = coupling.k, coupling.l, coupling.rows, coupling.cols
         need(k in 1:K && l in 1:K && k != l, "couplings: two distinct blocks")
@@ -174,6 +219,10 @@ function checkMixedData(data)::Nothing
         need(allunique(rows) && allunique(cols) &&
              all(in(1:sizes[k]), rows) && all(in(1:sizes[l]), cols),
              "couplings: distinct coordinates of their blocks")
+        j, j′ = couplingPorts(coupling)
+        need(1 ≤ j ≤ length(blockPorts(data, k)) &&
+             1 ≤ j′ ≤ length(blockPorts(data, l)),
+             "couplings: ports of the rules on their blocks")
     end
     return nothing
 end
@@ -231,12 +280,25 @@ function mixedValueAt(data, L, y::AbstractVector{<:Real})::BigFloat
              for a in 1:r]
         v -= sum(ζ[a] * C[a, a′] * ζ[a′] for a in 1:r, a′ in 1:r)
     end
-    for coupling in something(mixedPart(data, :couplings), ()),
-        m in eachindex(coupling.ξ)
-        p = L.coordinateOffsets[coupling.k] + coupling.rows[m]
-        p′ = L.coordinateOffsets[coupling.l] + coupling.cols[m]
-        ξ = bigNumber(coupling.ξ[m])
-        v -= 2 * real(conj(x[p]) * ξ * x[p′])     # −2 Re(x̄ₚ ξ x_p′)
+    # Block k's coordinates, and the values of its rule's port j there.
+    block(k) = x[L.coordinateOffsets[k] .+ (1:data.sizes[k])]
+    port(k, j) = blockPorts(data, k)[j] * block(k)
+    for coupling in something(mixedPart(data, :couplings), ())
+        j, j′ = couplingPorts(coupling)
+        u, w = port(coupling.k, j), port(coupling.l, j′)
+        for m in eachindex(coupling.ξ)     # −2 Re(conj((Lⱼx)ᵣ) ξ (L_j′x)_c)
+            ξ = bigNumber(coupling.ξ[m])
+            v -= 2 * real(conj(u[coupling.rows[m]]) * ξ * w[coupling.cols[m]])
+        end
+    end
+    for rule in something(mixedPart(data, :rules), ())
+        Z = [port(rule.block, j) for j in 1:(1 + length(rule.L))]
+        K = get(rule, :K, nothing)
+        for i in axes(rule.Θ, 1), j in eachindex(Z), l in eachindex(Z)
+            v -= conj(Z[j][i]) * bigNumber(rule.Θ[i, j, l]) * Z[l][i]
+            K === nothing ||
+                (v -= real(Z[j][i] * bigNumber(K[i, j, l]) * Z[l][i]))
+        end
     end
     return real(v)
 end
@@ -308,6 +370,16 @@ end
 #                      Q̂[1, 1] −= d|o|²
 #   coupling ξ         h = −ξ: Q̂[u, s] −= Re ξ, Q̂[u, t] += Im ξ,
 #                      Q̂[v, s] −= Im ξ, Q̂[v, t] −= Re ξ
+#   on ports (j, j′)   for each p of block k and p′ of block l, ξ replaced
+#                      by conj(Lⱼ[r, p]) ξ L_j′[c, p′]
+#   rule (Θ, L)        h = −Σᵢⱼₗ conj(Lⱼ[i, p]) Θᵢⱼₗ Lₗ[i, p′] from every
+#                      p to every p′ of its block (both orders, so no
+#                      mirror): Q̂[u, s] += Re h, Q̂[u, t] −= Im h,
+#                      Q̂[v, s] += Im h, Q̂[v, t] += Re h
+#   improper part K    a bilinear coefficient g = −Σᵢⱼₗ Lⱼ[i, p] Kᵢⱼₗ
+#                      Lₗ[i, p′], Re(xₚ g x_p′) = Re g (us − vt) −
+#                      Im g (ut + vs): Q̂[u, s] += Re g, Q̂[u, t] −= Im g,
+#                      Q̂[v, s] −= Im g, Q̂[v, t] −= Re g
 #   group (U, β, C)    ζ = Σ_α w_α (x̂_R)_α with w₁ = β, w_u = conj(U[σ, :])
 #                      and w_v = i conj(U[σ, :]) for the support's σ-th
 #                      coordinate p; −ζᴴCζ = −Σ_{α,γ} x̂_α x̂_γ w_αᴴCw_γ, so
@@ -387,17 +459,66 @@ function directMixed(data)::Tuple{Matrix{BigFloat}, Matrix{BigFloat}}
         pair!(1, 1 + j, d * o, abs(d * o))
         entry!(1, 1, -d * o^2, abs(d) * o^2)
     end
-    for coupling in something(mixedPart(data, :couplings), ()),
-        m in eachindex(coupling.ξ)
-        p = L.coordinateOffsets[coupling.k] + coupling.rows[m]
-        p′ = L.coordinateOffsets[coupling.l] + coupling.cols[m]
-        ξ = bigNumber(coupling.ξ[m])
+    # −2 Re(x̄ₚ h x_p′) between coordinates of distinct blocks, with the
+    # magnitude of its terms.
+    function coupling!(p, p′, h, magnitude)
         u, v = reIndex(p), imIndex(p)
         s, t = reIndex(p′), imIndex(p′)
-        pair!(u, s, -real(ξ), abs(ξ))
-        v === nothing || pair!(v, s, -imag(ξ), abs(ξ))
-        t === nothing || pair!(u, t, imag(ξ), abs(ξ))
-        v === nothing || t === nothing || pair!(v, t, -real(ξ), abs(ξ))
+        pair!(u, s, -real(h), magnitude)
+        v === nothing || pair!(v, s, -imag(h), magnitude)
+        t === nothing || pair!(u, t, imag(h), magnitude)
+        v === nothing || t === nothing || pair!(v, t, -real(h), magnitude)
+        return nothing
+    end
+    # The coordinates of block k.
+    coordinates(k) = L.coordinateOffsets[k] .+ (1:data.sizes[k])
+    for coupling in something(mixedPart(data, :couplings), ()),
+        m in eachindex(coupling.ξ)
+        ξ = bigNumber(coupling.ξ[m])
+        j, j′ = couplingPorts(coupling)
+        if (j, j′) == (1, 1)
+            coupling!(L.coordinateOffsets[coupling.k] + coupling.rows[m],
+                      L.coordinateOffsets[coupling.l] + coupling.cols[m],
+                      ξ, abs(ξ))
+            continue
+        end
+        Lⱼ = blockPorts(data, coupling.k)[j][coupling.rows[m], :]
+        Lⱼ′ = blockPorts(data, coupling.l)[j′][coupling.cols[m], :]
+        for (a, p) in enumerate(coordinates(coupling.k)),
+            (a′, p′) in enumerate(coordinates(coupling.l))
+            h = conj(Lⱼ[a]) * ξ * Lⱼ′[a′]
+            iszero(h) || coupling!(p, p′, h, abs(Lⱼ[a]) * abs(ξ) * abs(Lⱼ′[a′]))
+        end
+    end
+    for rule in something(mixedPart(data, :rules), ())
+        ports = blockPorts(data, rule.block)
+        Θ = bigNumber.(rule.Θ)
+        K = get(rule, :K, nothing)
+        K === nothing || (K = bigNumber.(K))
+        r = length(ports)
+        for (a, p) in enumerate(coordinates(rule.block)),
+            (a′, p′) in enumerate(coordinates(rule.block))
+            h, hMagnitude = zero(Complex{BigFloat}), zero(BigFloat)
+            g, gMagnitude = zero(Complex{BigFloat}), zero(BigFloat)
+            for i in axes(Θ, 1), j in 1:r, l in 1:r
+                term = conj(ports[j][i, a]) * Θ[i, j, l] * ports[l][i, a′]
+                h, hMagnitude = h - term, hMagnitude + abs(term)
+                K === nothing && continue
+                term = ports[j][i, a] * K[i, j, l] * ports[l][i, a′]
+                g, gMagnitude = g - term, gMagnitude + abs(term)
+            end
+            u, v = reIndex(p), imIndex(p)
+            s, t = reIndex(p′), imIndex(p′)
+            entry!(u, s, real(h), hMagnitude)
+            t === nothing || entry!(u, t, -imag(h), hMagnitude)
+            v === nothing || entry!(v, s, imag(h), hMagnitude)
+            v === nothing || t === nothing || entry!(v, t, real(h), hMagnitude)
+            K === nothing && continue
+            entry!(u, s, real(g), gMagnitude)
+            entry!(u, t, -imag(g), gMagnitude)
+            entry!(v, s, -imag(g), gMagnitude)
+            entry!(v, t, -real(g), gMagnitude)
+        end
     end
     for g in something(mixedPart(data, :groups), ())
         U, C, β = bigGroup(g)
@@ -474,12 +595,30 @@ function complexQuadraticPart(data)::Matrix{Complex{BigFloat}}
             A[p, p′] += U[σ, a] * C[a, a′] * conj(U[σ′, a′])
         end
     end
+    coordinates(k) = L.coordinateOffsets[k] .+ (1:data.sizes[k])
     for coupling in something(mixedPart(data, :couplings), ()),
         m in eachindex(coupling.ξ)
-        p = L.coordinateOffsets[coupling.k] + coupling.rows[m]
-        p′ = L.coordinateOffsets[coupling.l] + coupling.cols[m]
-        A[p, p′] += bigNumber(coupling.ξ[m])
-        A[p′, p] += conj(bigNumber(coupling.ξ[m]))
+        j, j′ = couplingPorts(coupling)
+        Lⱼ = blockPorts(data, coupling.k)[j][coupling.rows[m], :]
+        Lⱼ′ = blockPorts(data, coupling.l)[j′][coupling.cols[m], :]
+        ξ = bigNumber(coupling.ξ[m])
+        for (a, p) in enumerate(coordinates(coupling.k)),
+            (a′, p′) in enumerate(coordinates(coupling.l))
+            h = conj(Lⱼ[a]) * ξ * Lⱼ′[a′]
+            A[p, p′] += h
+            A[p′, p] += conj(h)
+        end
+    end
+    for rule in something(mixedPart(data, :rules), ())
+        get(rule, :K, nothing) === nothing || throw(ArgumentError(
+            "complexQuadraticPart: an improper part is not complex-linear"))
+        ports = blockPorts(data, rule.block)
+        S = coordinates(rule.block)
+        for (a, p) in enumerate(S), (a′, p′) in enumerate(S),
+            i in axes(rule.Θ, 1), j in eachindex(ports), l in eachindex(ports)
+            A[p, p′] += conj(ports[j][i, a]) * bigNumber(rule.Θ[i, j, l]) *
+                        ports[l][i, a′]
+        end
     end
     return A
 end
@@ -541,12 +680,17 @@ end
 # several blocks'. Real blocks get real data unless invisible = true, which
 # adds the parts §1.1 of the plan calls invisible: imaginary parts of b and
 # of the offsets' centres on real blocks, complex ξ between real blocks, and
-# complex groups on real blocks alone. Values are of type T (or Complex{T});
-# a T wider than Float64 gets bits beyond Float64's, so that products of
-# three values round at 256 bits.
+# complex groups on real blocks alone. With rules = true, drawn after the
+# rest (so the other parts are those of the same rng without them): a port
+# rule of 2 or 3 ports on a complex block (its ports real a quarter of the
+# time), with an improper part unless improper = false, and one on a real
+# block, each coupled on a port beyond 1 to every block without a rule.
+# Values are of type T (or Complex{T}); a T wider than Float64 gets bits
+# beyond Float64's, so that products of three values round at 256 bits.
 function randomMixedData(rng::AbstractRNG; sizes = nothing,
                          fields = nothing, rows::Bool = true,
-                         invisible::Bool = false,
+                         invisible::Bool = false, rules::Bool = false,
+                         improper::Bool = true,
                          T::Type{<:AbstractFloat} = Float64)::NamedTuple
     if fields === nothing
         K = sizes === nothing ? rand(rng, 4:5) : length(sizes)
@@ -622,12 +766,57 @@ function randomMixedData(rng::AbstractRNG; sizes = nothing,
                               ξ = draw(m; complex = complexξ)))
         end
     end
-    return (sizes = sizes, fields = fields, c = draw(), b = natural(),
+    data = (sizes = sizes, fields = fields, c = draw(), b = natural(),
             bRows = rows ? draw(L.nR) : nothing,
             D = draw(L.N), DRows = rows ? draw(L.nR) : nothing,
             offsets = [(d = draw(L.N), o = natural()) for _ in 1:2],
             offsetsRows = rows ? [(d = draw(L.nR), o = draw(L.nR))] : nothing,
             groups = groups, groupsRows = groupsRows, couplings = couplings)
+    rules || return data
+    ruleParts = []
+    for (candidates, complexData) in ((complexBlocks, true),
+                                      (realBlocks, false))
+        isempty(candidates) && continue
+        b = rand(rng, candidates)
+        n, r = sizes[b], rand(rng, 2:3)
+        # A real rule on a complex block a quarter of the time.
+        complexPorts = complexData && rand(rng) < 0.75
+        Θ = zeros(complexData ? Complex{T} : T, n, r, r)
+        for i in 1:n, j in 1:r, l in j:r
+            if j == l
+                Θ[i, j, j] = draw()
+            else
+                v = draw(; complex = complexData)
+                Θ[i, j, l], Θ[i, l, j] = v, conj(v)
+            end
+        end
+        improperPart = nothing
+        if complexData && improper
+            improperPart = zeros(Complex{T}, n, r, r)
+            for i in 1:n, j in 1:r, l in j:r
+                improperPart[i, j, l] = improperPart[i, l, j] =
+                    draw(; complex = true)
+            end
+        end
+        push!(ruleParts, (block = b, Θ = Θ,
+                          L = [draw(n, n; complex = complexPorts) ./ sqrt(n)
+                               for _ in 2:r], K = improperPart))
+    end
+    ruleBlocks = [rule.block for rule in ruleParts]
+    portCouplings = []
+    for rule in ruleParts, other in 1:K
+        other in ruleBlocks && continue
+        m = rand(rng, 1:min(sizes[rule.block], sizes[other]))
+        complexξ = :complex in (fields[rule.block], fields[other]) ||
+                   invisible
+        push!(portCouplings, (k = rule.block, l = other,
+                              rows = randperm(rng, sizes[rule.block])[1:m],
+                              cols = randperm(rng, sizes[other])[1:m],
+                              ξ = draw(m; complex = complexξ),
+                              ports = (rand(rng, 2:(1 + length(rule.L))), 1)))
+    end
+    return merge(data, (rules = ruleParts,
+                        couplings = vcat(couplings, portCouplings)))
 end
 
 # =============================================================================
@@ -709,7 +898,11 @@ function checkMixedReference(; seeds = 1:20, verbose::Bool = true)
                 "real" => randomMixedData(rng;
                     fields = fill(:real, rand(rng, 2:4))),
                 "complex" => randomMixedData(rng; rows = false,
-                    fields = fill(:complex, rand(rng, 2:4))))
+                    fields = fill(:complex, rand(rng, 2:4))),
+                "rules" => randomMixedData(rng; rules = true),
+                "complex rules" => randomMixedData(rng; rows = false,
+                    fields = fill(:complex, rand(rng, 2:4)), rules = true,
+                    improper = false))
             for (name, data) in cases
                 label = "seed $seed, $name"
                 instances += 1
@@ -729,7 +922,7 @@ function checkMixedReference(; seeds = 1:20, verbose::Bool = true)
                     gap = abs(dot(x̂, Q * x̂) - mixedValue(data, xR))
                     record!(:c, gap / dot(abs.(x̂), M * abs.(x̂)), label)
                 end
-                if name == "complex"
+                if name in ("complex", "complex rules")
                     λ = jacobiEigenvalues(complexQuadraticPart(data))
                     λR = jacobiEigenvalues(-Q[2:end, 2:end])
                     twice = sort(vcat(λ, λ))

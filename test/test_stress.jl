@@ -3,8 +3,9 @@
 # at once (graded and zero diagonals, diagonal parts with offsets, parallel,
 # opposite, graded and partly zero factor columns, cores that are singular,
 # indefinite, graded or products, couplings between blocks, scales from
-# 10⁻¹⁰⁰ to 10¹⁰⁰), the same on mixed real and complex quadratics,
-# subset-sum Lagrangians tuned to the wall, and quadratics with rule parts.
+# 10⁻¹⁰⁰ to 10¹⁰⁰), the same on mixed real and complex quadratics, with and
+# without rule parts, subset-sum Lagrangians tuned to the wall, and
+# quadratics with rule parts.
 # The references are independent of the package: the dense homogeneous
 # matrix built from the stored parts by loops, in BigFloat (for mixed
 # quadratics the realified one built from their data, denseMixed), and its
@@ -442,13 +443,19 @@ function hardMixedData(rng, data, scale)
     end
     scaled(parts) = parts === nothing ? nothing :
                     [merge(p, (d = scale .* hard(p.d),)) for p in parts]
+    # A rule's blocks and improper part scaled; its ports, which enter A
+    # twice, as they are.
+    rules = [merge(rule, (Θ = scale .* rule.Θ,
+                          K = rule.K === nothing ? nothing : scale .* rule.K))
+             for rule in something(mixedPart(data, :rules), [])]
     return merge(data, (
         D = scale .* hard(data.D),
         DRows = data.DRows === nothing ? nothing : scale .* hard(data.DRows),
         offsets = scaled(data.offsets), offsetsRows = scaled(data.offsetsRows),
         groups = [hardGroup(g) for g in data.groups],
         groupsRows = [hardGroup(g) for g in data.groupsRows],
-        couplings = [merge(x, (ξ = scale .* x.ξ,)) for x in data.couplings]))
+        couplings = [merge(x, (ξ = scale .* x.ξ,)) for x in data.couplings],
+        rules = rules))
 end
 
 # The operations and the solvers of a mixed quadratic against the
@@ -492,6 +499,62 @@ end
     findings = stressCampaign(seed -> mixedStressProbe(seed; scale),
                               1:STRESS_COUNT)
     printFindings(findings, "mixed quadratics, $label")
+    @test isempty(findings)
+end
+
+# Mixed quadratics with rules (mixedReference.jl's: a port rule on a
+# complex block, with its improper part, and one on a real block), made
+# composable for the direct methods: the couplings are the complex rule's,
+# from its ports beyond 1 to the blocks without a rule, so that every other
+# coordinate touches one pixel of one rule, and the real coordinates'
+# eliminations make its reduced parameter improper. The operations, a sum
+# with a second quadratic of the same rules at other parameters, and the
+# solvers (the reference rule factors improper parameters: counts in real
+# dimensions), against the reference.
+function mixedRuleStressProbe(seed; scale = 1.0)
+    rng = Xoshiro(seed)
+    data = hardMixedData(rng, randomMixedData(rng; rows = isodd(seed),
+                                              rules = true), scale)
+    field = only(rule.block for rule in data.rules
+                 if data.fields[rule.block] == :complex)
+    data = merge(data, (couplings = [x for x in data.couplings
+                                     if couplingPorts(x)[1] > 1 &&
+                                        x.k == field],))
+    q = mixedQuadratic(data)
+    Q, M = denseMixed(data)
+    findings = StressFinding[]
+    report(kind, detail = "") = push!(findings,
+                                      StressFinding(kind, seed, detail))
+    ε = eps(Float64)
+    x, Y = randn(rng, q.n), randn(rng, q.n, 2)
+    productsProbe!(report, seed, q, Q, M, x, Y)
+    stressClose(linearTerm(q), Q[2:end, 1], M[2:end, 1], ε) ||
+        report("linearTerm")
+    stressClose(homogeneousMatrix(q), Q, M, ε) || report("homogeneousMatrix")
+    # The second term: the same rules (their ports) at new blocks, without
+    # an improper part, and new parts elsewhere.
+    rules₂ = [merge(rule, (Θ = scale .* randomPortBlocks(
+                               rng, eltype(rule.Θ), size(rule.Θ, 1),
+                               size(rule.Θ, 2)), K = nothing))
+              for rule in data.rules]
+    data₂ = merge(data, (D = scale .* randn(rng, length(data.D)),
+                         rules = rules₂))
+    q₂ = mixedQuadratic(data₂)
+    Q₂, M₂ = denseMixed(data₂)
+    α, β = randn(rng), randn(rng)
+    stressClose(homogeneousMatrix(weightedSum([α, β], [q, q₂])),
+                α .* Q .+ β .* Q₂, abs(α) .* M .+ abs(β) .* M₂, ε) ||
+        report("weightedSum")
+    solverProbe!(findings, seed, q, Float64; exact = exactSpectrum(Q, Float64))
+    return findings
+end
+
+@testset "stress: mixed quadratics with rules, $label" for (label, scale) in (
+        ("unscaled", 1.0), ("scaled by 10¹⁰⁰", 1e100),
+        ("scaled by 10⁻¹⁰⁰", 1e-100))
+    findings = stressCampaign(seed -> mixedRuleStressProbe(seed; scale),
+                              1:STRESS_COUNT)
+    printFindings(findings, "mixed quadratics with rules, $label")
     @test isempty(findings)
 end
 

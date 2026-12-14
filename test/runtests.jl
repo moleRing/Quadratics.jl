@@ -69,6 +69,7 @@ const TEST_FILES = [
     "test_conformance.jl",     # the conformance kit for rules
     "test_ruleLagrangian.jl",  # the Lagrangian with rule parts
     "test_ruleParameter.jl",   # a rule with a parameter of its own
+    "test_mixedRules.jl",      # rules on mixed layouts
     "test_certificate.jl",     # the filtered one-sided certificate
     "test_stress.jl",          # randomized campaigns, dense references
     "test_manual.jl"]          # the manual's examples
