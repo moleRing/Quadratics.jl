@@ -261,7 +261,7 @@ out = zeros(3, 2)
 Quad.applyA!(out, q, [1.0 0.0; 0.0 1.0; 0.0 0.0])   # D's first two columns
 ```
 
-- **!** `normBound` is an upper bound from the structure, not the norm; for a rule that gives no norm bound it rests on a power-iteration estimate, a scale rather than a bound (§7.1). `hasNormBound(q)` says which: true without rule parts and where every rule gives its bounds, false where one is estimated; a certificate that needs a bound (the change a carried certificate allows for, §3.3) should rest on it only where it is true, which nothing checks.
+- **!** `normBound` is an upper bound from the structure, not the norm; for a rule that gives no norm bound it rests on an estimate from products (fifteen Lanczos steps), a scale rather than a bound (§7.1). `hasNormBound(q)` says which: true without rule parts and where every rule gives its bounds, false where one is estimated; a certificate that needs a bound (the change a carried certificate allows for, §3.3) should rest on it only where it is true, which nothing checks.
 - **!** `normBound` adds each group's $`\lvert\mathbf{C}_{g}\rvert`$ on its directions, so where the cores' signs cancel, as in a difference of operators, it can exceed the norm by orders of magnitude; `spectrumBounds` does not, and is the bound to use for a difference of operators. Neither is a bound with a rule whose norm is an estimate.
 - **!** `out` must not share memory with `V` (an `ArgumentError` otherwise).
 
@@ -1129,7 +1129,7 @@ Quad.definiteCheck(lap; method = Quad.TwoPathDavidson()).λ   # 0.61484164508406
 ```
 
 - **!** A rule's products must be written for matrices `X` of any number of columns (the methods multiply blocks), and with broadcasts and products only if the rule is to run on a GPU.
-- **!** Without `operatorNormBound` (or `portNormBound`) the norm is a power-iteration estimate: a scale for tolerances, not a bound, so the certificates that need a trusted norm are not available.
+- **!** Without `operatorNormBound` (or `portNormBound`) the norm is an estimate from products (fifteen Lanczos steps): a scale for tolerances, not a bound, so the certificates that need a trusted norm are not available.
 
 A rule whose parameter fits neither built-in kind brings a parameter of its own (§7.1), such as $`\mathbf{R}(\boldsymbol{\vartheta}) = \sum_{k}\theta_{k}\mathbf{R}_{k} + \mathrm{Diagonal}(\mathbf{d})`$ for fixed Hermitian $`\mathbf{R}_{1}, \dots, \mathbf{R}_{K}`$, whose parameter $(\boldsymbol{\theta}, \mathbf{d})$ absorbs the eliminations' updates on port 1 into $\mathbf{d}$.
 It runs through every operation and method above; `ruleNormBound` of its own, as for an operator rule's `operatorNormBound`, makes its norm a bound rather than an estimate.

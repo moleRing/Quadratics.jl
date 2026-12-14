@@ -12,7 +12,7 @@ The plan's four routes, in its order:
 - **The filtered one-sided certificate**, built 2026-11-26 without a preconditioner (`filteredCertificate`, developer notes §11). What remains:
   - **A preconditioned filter.** On $\mathbf{A}\mathbf{M}^{-1}$, self-adjoint in the $\mathbf{M}^{-1}$ inner product, the filter's degree would follow $\sqrt{\kappa}$ of the preconditioned spectrum rather than of $\mathbf{A}$'s; but Kuczyński and Woźniakowski's bound needs a start uniform in that inner product, $\mathbf{M}^{1/2}\mathbf{g}$, which `ldiv!` alone cannot give, and a Gaussian start in the plain inner product weakens the bound by a factor tied to $\mathrm{cond}(\mathbf{M})$.
 - **The capped count**, the **Frobenius budget** and **propagation** of a certificate from one multiplier point to nearby ones (Weyl, with the change of $`\mathbf{A}_{\boldsymbol{\lambda}}`$ bounded through the rules' norm bounds): as in the plan, after the filtered certificate, whose machinery they share.
-- The filtered certificate needs no trusted norm: its filter exceeds its threshold on all of $(-\infty, 0]$ whatever its interval, so a wrong `upper` makes it inconclusive, never false. The capped count, the budget and propagation do trust `portNormBound` and `operatorNormBound`, which an estimate (power iteration, with its safety factor) must never replace; a rule's author supplies them (the norm of $`\mathbf{G}_{0}`$ from the symbol of its circulant embedding is not planned: dropped 2026-11-26, below).
+- The filtered certificate needs no trusted norm: its filter exceeds its threshold on all of $(-\infty, 0]$ whatever its interval, so a wrong `upper` makes it inconclusive, never false. The capped count, the budget and propagation do trust `portNormBound` and `operatorNormBound`, which an estimate (fifteen Lanczos steps, with its safety factor) must never replace; a rule's author supplies them (the norm of $`\mathbf{G}_{0}`$ from the symbol of its circulant embedding is not planned: dropped 2026-11-26, below).
 
 ## Preconditioners and their policies
 
@@ -51,4 +51,3 @@ Built 2026-11-28 from the group's plan of that day (`ShiftInvertDavidson`, devel
 ## GPU and allocation follow-ups found while building
 
 - `checkRule`'s coupled checks and the reference rules' factorizations run on the host by design (dense, for tests); a rule for production factors on its own device or not at all.
-- **A Lanczos norm estimate** (measured 2026-12-12, §11): fifteen steps reach at least 0.9676 of the norm on every operator measured, better than `_powerEstimate`'s thirty power steps, for half the products; it would move every rule result by rounding.
