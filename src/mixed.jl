@@ -126,7 +126,7 @@ end
 # one), real ones stay as they are, and the rule structure is the
 # realification's, with no proper pixels at a call whose diagonal is
 # improper on a complex coordinate, nor at one that takes the plain
-# structure where complex pairs are phase-normalized (the plan's §14.3).
+# structure where complex pairs are phase-normalized (developer notes §11).
 # Any other quadratic is its own.
 function _realification(q::Quadratic{T}; phases::Bool = true
                         )::Quadratic{T} where {T}
@@ -426,7 +426,7 @@ _realifiedTerms(layout::BlockLayout, rules::Vector)::Vector{RuleTerm} =
      for term in rules]
 
 # The realified rows whose component's pivots are paired, with proper
-# eliminations into a rule (the plan's §14.3): the rows of complex
+# eliminations into a rule (developer notes §11): the rows of complex
 # coordinates of package blocks that no package coupling touches, and those
 # of the complex–complex pairs that the phases make two real pairs of one
 # closed form (`phases.paired`, their rows Re).
@@ -697,7 +697,7 @@ end
 
 # Whether the diagonal is equal on the two rows of every complex coordinate
 # (a weight of |z|², proper): what the proper eliminations into a realified
-# rule need (the plan's §14.3).
+# rule need (developer notes §11, "Properness is structural").
 function _properDiagonal(q::Quadratic)::Bool
     q.D === nothing && return true
     d = q.D.diag
@@ -755,8 +755,8 @@ _phasesHold(phases::_Phases, D::Diagonal)::Bool =
 # with phase-normalized pairs at its call: false without such pairs, and
 # where D made it take the plain structure (`_realifiedPointwise`). With it,
 # R.pointwise.phases.paired gives the complex coordinates (their rows Re)
-# whose pivots the factorization pairs, which stage 3 of the plan reads for
-# a rule's proper pixels (its §14.3).
+# whose pivots the factorization pairs, from which a rule's proper pixels
+# are read (developer notes §11, "Properness is structural").
 _phaseNormalized(R::Quadratic)::Bool =
     R.pointwise isa PointwiseStructure && R.pointwise.phases !== nothing
 

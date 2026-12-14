@@ -124,8 +124,9 @@ end
 # _RuleStructure, src/types.jl). `like` is a device array for the index
 # arrays. A realified rule's pixel is a coordinate on two rows, its channels
 # (`_ruleChannels`), and a component that touches both touches one pixel;
-# `pairedRows` (a realification's: the plan's §14.3) marks the rows whose
-# component is proper with its pivots paired, nothing for none.
+# `pairedRows` (a realification's: developer notes §11, "Properness is
+# structural") marks the rows whose component is proper with its pivots
+# paired, nothing for none.
 function _ruleStructure(layout::BlockLayout, couplings, rules, like;
                         pairedRows = nothing)::_RuleStructure
     n = _dimension(layout)
@@ -302,7 +303,7 @@ function Adapt.adapt_structure(to, structure::_RuleStructure
 end
 
 # The structure with no proper pixels: a realification's at a call whose
-# diagonal is improper on some complex coordinate (the plan's §14.3).
+# diagonal is improper on some complex coordinate (developer notes §11).
 function _withoutProperPixels(structure::_RuleStructure{TI, TM, TB}
                               )::_RuleStructure where {TI, TM, TB}
     return _RuleStructure{TI, TM, TB}(

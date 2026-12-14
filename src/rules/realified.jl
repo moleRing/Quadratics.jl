@@ -1,5 +1,5 @@
-# Complex rules on mixed quadratics (developer notes §11 and §3; the plan's
-# §14): the improper parameter that eliminating real coordinates into a
+# Complex rules on mixed quadratics (developer notes §11 and §3): the
+# improper parameter that eliminating real coordinates into a
 # complex rule produces, the widely-linear products with it, and the real
 # rule that a complex rule is in a mixed quadratic's realification. The
 # types (ImproperParameter, _RealifiedRule and what it returns) are in
@@ -365,7 +365,7 @@ backwardError(F::_RealifiedFactorization)::Union{Nothing, Real} =
 
 # Whether a parameter is proper: its improper part empty or zero, exactly
 # (the closure zeroes it where the eliminations are proper, so this is
-# never a tolerance; the plan's §14.3).
+# never a tolerance; developer notes §11, "Properness is structural").
 _isProper(ϑ)::Bool = true
 _isProper(ϑ::ImproperParameter)::Bool = isempty(ϑ.K) || !any(!iszero, ϑ.K)
 

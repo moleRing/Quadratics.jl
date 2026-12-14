@@ -324,7 +324,7 @@ end
 # factor basis and the padded inverse diagonal (0 on S and the rule rows).
 # For a realified rule the updates are per pair of port-channels, converted
 # per pair of ports into ΔΘ and ΔK (`_absorbChannelPairs!`), ΔK dropped at
-# the proper pixels (the plan's §14.3).
+# the proper pixels (developer notes §11, "Properness is structural").
 function _reducedParameter(q::Quadratic, base::_RuleBase, r::Integer, Vpad,
                            inverse)::Any
     term = q.rules[r]
@@ -658,8 +658,8 @@ end
 
 # Whether the rule's factorization serves at the parameter ϑ: a rule with a
 # factorization, and for a realified rule at an improper parameter one that
-# factors improper parameters (the plan's §14.4). MINRES takes its place
-# otherwise.
+# factors improper parameters (developer notes §11, "The routes"). MINRES
+# takes its place otherwise.
 _factorsAt(rule::RulePart, ϑ)::Bool = hasRuleFactorization(rule)
 _factorsAt(rule::_RealifiedRule, ϑ)::Bool =
     hasRuleFactorization(rule.rule) &&
@@ -703,8 +703,8 @@ end
 #     ΔK = ((s_rr − s_ii) − i(s_ri + s_ir))/2   into the improper part,
 #
 # ΔK dropped at the proper pixels (`proper`; nothing for none), where the
-# eliminations are J-commuting and ΔK their rounding (the plan's §14.2 and
-# §14.3). Returns ϑ.
+# eliminations are J-commuting and ΔK their rounding (developer notes §11,
+# "The improper part" and "Properness is structural"). Returns ϑ.
 function _absorbChannelPairs!(ϑ::ImproperParameter, rule::_RealifiedRule,
                               pairs::Vector{Tuple{Int, Int}}, update,
                               proper)::ImproperParameter

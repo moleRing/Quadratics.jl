@@ -429,21 +429,20 @@ end
 # holds its package side's coordinates in the flat x and its rule side's
 # rows, as index sets on the device, and `channelOf` the channel of its rule
 # side's rows (1 but for a realified rule, whose pixel is a complex
-# coordinate on two rows, the channels 1 and 2: the plan's §14.2). For each
+# coordinate on two rows, the channels 1 and 2: developer notes §11). For each
 # rule: `pixelOf`, the pixel of the rule that each coordinate's package
-# component touches (a device vector over the flat x, the sentinel m + 1
-# where none), `touching`, the coordinates of the components that touch each
-# pixel (a device m × w index matrix, padded with the sentinel n + 1),
-# `portPairs`, the pairs (J, L), J ≤ L, of port-channels (the ports
-# themselves for a rule of one channel) that one component touches at one
-# pixel: the entries of ϑ that eliminations update, and for a realified rule
-# `properPixels`, where every component that touches the pixel is proper
-# (complex, with its pivots paired: §14.3; a device Bool vector over the
-# pixels), nothing otherwise. `portGroups` holds the rules' couplings on
-# ports j ≥ 2 grouped by (rule, port), in that order: (rule, port, their
-# positions in `ruleCouplings`), which the products read. `problem` is empty
-# when the parts compose for the direct methods (developer notes §11), and
-# otherwise says why not.
+# component touches (a device vector over the flat x, the sentinel m + 1 where
+# none), `touching`, the coordinates of the components that touch each pixel (a
+# device m × w index matrix, padded with the sentinel n + 1), `portPairs`, the
+# pairs (J, L), J ≤ L, of port-channels (the ports themselves for a rule of one
+# channel) that one component touches at one pixel: the entries of ϑ that
+# eliminations update, and for a realified rule `properPixels`, where every
+# component that touches the pixel is proper (complex, with its pivots paired; a
+# device Bool vector over the pixels), nothing otherwise. `portGroups` holds the
+# rules' couplings on ports j ≥ 2 grouped by (rule, port), in that order: (rule,
+# port, their positions in `ruleCouplings`), which the products read. `problem`
+# is empty when the parts compose for the direct methods (developer notes §11),
+# and otherwise says why not.
 struct _RuleStructure{TI, TM, TB}
     ruleOf::Vector{Int}
     packageCouplings::Vector{Int}
@@ -537,9 +536,9 @@ struct _IdentityPreconditioner end
 
 # Internal: a complex rule on a complex block of a mixed quadratic, as the
 # real rule of the quadratic's realification on the block's 2m interleaved
-# rows (src/rules/realified.jl; the plan's §14.1): its products gather the
-# complex coordinates of the rows, apply the rule (with the improper part of
-# an ImproperParameter, its parameter there), and write back real and
+# rows (src/rules/realified.jl; developer notes §11): its products gather the
+# complex coordinates of the rows, apply the rule (with the improper part of an
+# ImproperParameter, its parameter there), and write back real and
 # imaginary parts; its ports are the rule's, realified, and its norms,
 # preconditioner, factorization and witnesses the rule's, through the same
 # views. A pixel is a complex coordinate, its two rows the channels of the
@@ -1016,7 +1015,8 @@ end
 # every complex coordinate of the pairs, on which D must agree for the
 # phases to hold (`_realifiedPointwise`). On the host, the rows Re z of the
 # complex coordinates in complex–complex pairs, whose pivots the
-# factorization pairs: what tells a rule's proper pixels (the plan's §14.3).
+# factorization pairs: what tells a rule's proper pixels (developer
+# notes §11).
 struct _Phases{TI}
     re::_Indices{TI}
     im::_Indices{TI}

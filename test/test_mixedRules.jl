@@ -2,7 +2,7 @@
 # rules' paths through src/mixed.jl, src/rules/structure.jl and
 # src/rules/coupled.jl): a complex rule on a complex block of a mixed
 # quadratic, beside real blocks coupled to its ports, whose eliminations
-# leave an improper parameter (developer notes §11; the plan's §14). The
+# leave an improper parameter (developer notes §11). The
 # references: the dense reference of mixedReference.jl with its rules
 # (denseMixed), the complex quadratic whose realification an all-complex
 # mixed one is, and the Lagrangian with the rule written as a factor group.
