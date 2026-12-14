@@ -2171,6 +2171,28 @@ end
                               maximum(abs, scaled[i, 3:5])) < 2, 1:2)
 end
 
+@testset "the bordered system's row of S at a zero pivot beside a \
+          subnormal border" begin
+    # A coordinate whose dᵢ − σ is zero beside a subnormal row of U_S: the
+    # power of two that equilibrates its row, the reciprocal of its largest
+    # entry, overflowed to Inf, and the counts there refused the system as
+    # not finite (found on a mixed quadratic's realification: a complex
+    # coordinate whose only coupling was subnormal, at σ on its diagonal).
+    # A = [10⁻⁶²² 10⁻³¹¹; 10⁻³¹¹ 2], λ ≈ 5 × 10⁻⁶²³ and 2.
+    q = Quadratic(2; D = [0.0, 1.0],
+                  lowRank = LowRank(reshape([1e-311, 1.0], 2, 1), [0.0],
+                                    fill(1.0, 1, 1)))
+    systems = Quadratics._ShiftedSystems(q, DirectEigen(Float64),
+                                         Workspace())
+    @test [Quadratics._countBelow(systems, σ) for σ in (0.0, 1.0, 3.0)] ==
+          [0, 1, 2]
+    result = definiteCheck(q; method = DirectEigen())
+    @test abs(result.λ) <= 4 * eps() &&
+          result.bracket[1] <= 4 * eps() && result.bracket[2] >= -4 * eps()
+    scaling = Quadratics._equilibration([0.0 1e-311; 1e-311 -2.0], 1)
+    @test scaling == [2.0^1023, 1.0]
+end
+
 @testset "DirectEigen without a diagonal: nearly parallel columns of \
           opposite signs, each eigenvalue to its own accuracy: $(B.name), \
           $T" for B in BACKENDS, T in B.eltypes
