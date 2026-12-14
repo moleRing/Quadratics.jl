@@ -128,7 +128,9 @@ end
         rng = MersenneTwister(400 + c)
         data = photonicData(rng, 6; case.shift, case.improper)
         A, ℓ, λ = denseProblem(data)
-        λmin, width = Float64(minimum(λ)), Float64(maximum(abs, λ))
+        # The reference's λ_min in BigFloat, as the BigFloat runs need it;
+        # its width is a scale, and may be rounded.
+        λmin, width = minimum(λ), Float64(maximum(abs, λ))
         stationary = A \ ℓ
         q = B.to(mixedQuadratic(data, T; case.factorization))
         rule = Quadratics._realification(q).rules[1].rule
@@ -176,7 +178,7 @@ end
         @test within(default.λ, λmin; atol = 1e-7 * width)
         @test default.bracket[1] <= λmin + 1e-9 * width
         λmin > 0 && @test default.bracket[1] > 0
-        filtered = filteredCertificate(q; lower = abs(λmin) / 2,
+        filtered = filteredCertificate(q; lower = Float64(abs(λmin)) / 2,
                                        upper = 2 * width)
         @test filtered.certified == (λmin > 0)
         cg = solve(q; method = ConjugateGradient(T))
@@ -202,7 +204,7 @@ end
                    ξ = 0.4 .* randn(rng, ComplexF64, m), ports = (1, 1))
         data = merge(data, (couplings = [data.couplings..., onPort1],))
         A, ℓ, λ = denseProblem(data)
-        λmin, width = Float64(minimum(λ)), Float64(maximum(abs, λ))
+        λmin, width = minimum(λ), Float64(maximum(abs, λ))
         stationary = A \ ℓ
         q = B.to(mixedQuadratic(data, T))
         @test norm(BigFloat.(Array(solve(q).x)) - stationary) <=
@@ -255,8 +257,7 @@ end
         ec = definiteCheck(qc; method = DirectEigen(T))
         er = definiteCheck(qr; method = DirectEigen(T))
         @test within(er.λ, ec.λ; atol = sqrt(tol) * normBound(qc))
-        @test within(er.λ, Float64(minimum(λR));
-                     atol = sqrt(tol) * normBound(qc))
+        @test within(er.λ, minimum(λR); atol = sqrt(tol) * normBound(qc))
     end
 end
 
@@ -361,7 +362,7 @@ end
         counted = solve(q; method = DirectSolve(T; statusCounts = true))
         @test counted.negativeCount == count(<(0), λ)
         e = definiteCheck(q; method = DirectEigen(T))
-        @test within(e.λ, Float64(minimum(λ)); atol = sqrt(tol) * width)
+        @test within(e.λ, minimum(λ); atol = sqrt(tol) * width)
         @test e.bracket[1] <= minimum(λ) + sqrt(tol) * width
         if wrap === ProperOnlyRule
             @test_throws RuleUnsupportedError definiteCheck(
