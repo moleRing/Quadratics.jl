@@ -831,7 +831,7 @@ function _checkDestination(dest::Quadratic, plan::SumPlan)::Nothing
             "dest's rule parameter on block $block has no improper part, " *
             "but a term's has one (a K stored on a complex rule block); " *
             "use a dest whose parameter there has one, such as a new sum " *
-            "(weightedSum) or a copy of that term"))
+            "of these terms (weightedSum)"))
     end
     eltype(dest) <: Real && _sumEltype(plan) <: Complex &&
         throw(ArgumentError(

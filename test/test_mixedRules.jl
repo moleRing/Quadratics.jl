@@ -454,15 +454,14 @@ end
     dest = weightedSum([1.0, 1.0], plan)
     weightedSum!(dest, α, plan)
     @test Array(homogeneousMatrix(dest)) == Array(homogeneousMatrix(total))
-    # A dest whose parameter there has no improper part cannot hold the
+    # A dest of the sum's structure (a sum of two terms, their groups side
+    # by side) whose parameter there has no improper part cannot hold the
     # sum's K: it is refused (until the review it took the proper part and
-    # dropped K, silently). One with an improper part holds any sum: a copy
-    # of q₁ takes the sum, and the sum of terms without K, its K emptied.
-    @test_throws ArgumentError weightedSum!(copy(q₂), α, [q₁, q₂])
-    into = weightedSum!(copy(q₁), α, [q₁, q₂])
-    @test maximum(abs, BigFloat.(Array(homogeneousMatrix(into))) -
-                       expected) <= 1e3 * eps() * scale
-    emptied = weightedSum!(copy(q₁), α, [q₂, q₂])
+    # dropped K, silently). One with an improper part holds a sum of terms
+    # without K, its K emptied (until the review that threw).
+    proper = weightedSum([1.0, 1.0], [q₂, q₂])
+    @test_throws "has no improper part" weightedSum!(proper, α, [q₁, q₂])
+    emptied = weightedSum!(weightedSum([1.0, 1.0], [q₁, q₂]), α, [q₂, q₂])
     @test maximum(abs, BigFloat.(Array(homogeneousMatrix(emptied))) -
                        sum(α) .* Q₂) <= 1e3 * eps() * sum(abs, α) * maximum(M₂)
     @test isempty(only(term for term in emptied.rules
