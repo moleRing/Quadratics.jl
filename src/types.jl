@@ -634,8 +634,8 @@ end
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
-                         TL<:Union{Nothing, Vector{<:LowRank{T}}},
-                         TX<:Union{Nothing, Vector{<:PointwiseCoupling{T}}},
+                         TL<:Union{Nothing, Vector{<:LowRank}},
+                         TX<:Union{Nothing, Vector{<:PointwiseCoupling}},
                          TP,
                          TO<:Union{Nothing, Vector{<:OffsetDiagonal}},
                          TR<:Union{Nothing, Vector{<:RuleTerm}},
@@ -648,7 +648,9 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     const layout::BlockLayout
     const couplings::TX
     const labels::Matrix{Symbol}
-    const pointwise::TP   # nothing, or the couplings' PointwiseStructure
+    # nothing, or the couplings' PointwiseStructure (for a mixed quadratic
+    # its realification's, a _MixedStructure)
+    const pointwise::TP
     const offsets::TO     # nothing, or the diagonal's parts (their d sum to D)
     const rules::TR       # nothing, or the rule terms (one per rule block)
     const ruleStructure::TS   # nothing, or their _RuleStructure
@@ -657,8 +659,9 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     const undefinedRule::Union{Nothing, Tuple{Int, Int}}
     function Quadratic{T}(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, blockSizes = nothing,
-                          couplings = nothing, labels = nothing,
-                          rules = nothing, completeSquares::Bool = true
+                          fields = nothing, couplings = nothing,
+                          labels = nothing, rules = nothing,
+                          completeSquares::Bool = true
                           )::Quadratic{T} where {T<:Number}
         # The work is the next constructor's, called through an inference
         # barrier, so that it is compiled for the arguments that arrive and
@@ -666,19 +669,22 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
         # known to the compiler, Julia 1.10 took 70 s to infer the type built
         # there, for every such caller (developer notes §9, "Compile time").
         build = Base.inferencebarrier(Quadratic{T})
-        return build(_GivenParts(), n, c, b, D, lowRank, blockSizes,
+        return build(_GivenParts(), n, c, b, D, lowRank, blockSizes, fields,
                      couplings, labels, rules, completeSquares)
     end
     function Quadratic{T}(::_GivenParts, n::Integer, c::Real, b, D, lowRank,
-                          blockSizes, couplings, labels, rules,
+                          blockSizes, fields, couplings, labels, rules,
                           completeSquares::Bool
                           )::Quadratic{T} where {T<:Number}
         RealT = real(T)
-        # Checked and copied as T, on one device (src/quadratic.jl).
+        # Checked and copied as T, on one device (src/quadratic.jl), or in
+        # their fields for a mixed quadratic (src/mixed.jl).
         (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
-         rules, ruleStructure) =
+         rules, ruleStructure) = fields === nothing ?
             _quadraticParts(T, n, b, D, lowRank, blockSizes, couplings,
-                            labels, rules)
+                            labels, rules) :
+            _mixedParts(T, n, b, D, lowRank, blockSizes, fields, couplings,
+                        labels, rules)
         c = RealT(c)
         # The offsets of an expanded square (src/quadratic.jl).
         if completeSquares && b !== nothing && lowRank !== nothing
@@ -721,6 +727,33 @@ end
 # A quadratic of a complex variable: the same type, with element type
 # Complex{RealT}. Constructor and documentation: src/quadratic.jl.
 const ComplexQuadratic{RealT} = Quadratic{Complex{RealT}, RealT}
+
+# A real coupling of a mixed quadratic's realification, between the rows of
+# blocks k < l (a one-to-one map, as a PointwiseCoupling's): its rows and
+# columns in the blocks and on the rows layout (index sets on the device of
+# the values), and where its values come from, the coupling `source` of the
+# quadratic and the `part` of its ξ (`_realifiedValues`). Built with the
+# quadratic, as its coupling patterns are; src/mixed.jl.
+struct _RealifiedCoupling{TG}
+    source::Int
+    part::Symbol
+    k::Int
+    l::Int
+    rows::Vector{Int}
+    cols::Vector{Int}
+    globalRows::TG
+    globalCols::TG
+end
+
+# The structure of a mixed quadratic's realification with couplings, held as
+# the quadratic's `pointwise`: the realified couplings' patterns and the
+# pointwise structure of the realification, built with the quadratic from
+# its coupling patterns and the supports of its factor groups. Holds no
+# numbers; src/mixed.jl.
+struct _MixedStructure{TP}
+    couplings::Vector{_RealifiedCoupling}
+    pointwise::TP
+end
 
 # =============================================================================
 # 6. Placement (src/placement.jl)

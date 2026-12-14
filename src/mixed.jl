@@ -1,0 +1,560 @@
+# Mixed real and complex quadratics (developer notes §3; the plan,
+# docs/plans/mixedFields.md): quadratics of x ∈ V = ⊕ₖ 𝔽ₖ^{nₖ}, each block
+# with a field of its own (`BlockLayout(sizes; fields)`, src/blocks.jl), whose
+# vectors are real, the real and imaginary parts of each coordinate of a
+# complex block side by side. The element type T of a mixed quadratic is
+# real, and each part is stored in its field:
+#
+# - the linear part b, the diagonal D and its parts with offsets on the
+#   realified rows, real (an offset's centre has real and imaginary parts
+#   there; the weight of |zᵢ|² fills both rows of a coordinate);
+# - a complex factor group on the coordinates of its support, Complex{T}, and
+#   a real one on the realified rows of its support, T;
+# - a coupling on the coordinates it joins, Complex{T} when either block is
+#   complex, its global indices those of the coordinates.
+#
+# The pairings and products act on the parts as they are (src/quadratic.jl).
+# Every method that reads the structure rather than products runs on the
+# quadratic's realification, the plain real quadratic of the same form on
+# the realified rows (`_realification`), made per call from the stored
+# values: a complex group becomes its 2r realified columns, a coupling the
+# real couplings between the rows it joins. The patterns of those couplings
+# and the pointwise structure of the realification are built with the
+# quadratic (`_MixedStructure`, its `pointwise`).
+
+# =============================================================================
+# The complex-path oracle: a pure complex quadratic as a mixed one
+# =============================================================================
+
+"""
+    realified(q)
+
+The mixed quadratic of a pure complex quadratic's form with every block
+complex ([`isMixed`](@ref)): its vectors are q's realified (`realified(q, x)`
+of q's vector x, [`coordinates`](@ref) back), and its parts are q's, the
+linear part interleaved, the diagonal on both rows of each coordinate, the
+factor groups and couplings as they are (copies). For a quadratic whose
+vectors are real already, a real or a mixed one, q itself. The form in which
+a complex quadratic enters a mixed sum, and the tests' oracle for the mixed
+path.
+"""
+function realified(q::Quadratic{T})::Quadratic where {T}
+    (T <: Real || isMixed(q)) && return q
+    q.rules === nothing || throw(ArgumentError(
+        "rule parts on a mixed quadratic are not supported yet; q has rule " *
+        "parts"))
+    RealT = real(T)
+    layout = _fieldLayout(q)
+    b = q.b === nothing ? nothing :
+        _rowsFromCoordinates(RealT, layout, q.b, "b")
+    D = q.D === nothing ? nothing :
+        Diagonal(_rowsFromWeights(RealT, layout, q.D.diag))
+    offsets = q.offsets === nothing ? nothing :
+              [OffsetDiagonal(_rowsFromWeights(RealT, layout, part.d),
+                              _rowsFromCoordinates(RealT, layout, part.o,
+                                                   "an offset"),
+                              part.support)
+               for part in q.offsets]
+    groups = q.lowRank === nothing ? nothing :
+             [LowRank{T}(_GivenParts(), copy(group.U), copy(group.β),
+                         copy(group.C), copy(group.support))
+              for group in q.lowRank]
+    # The coordinates' global indices are q's: the blocks start at the same
+    # coordinates.
+    couplings = q.couplings === nothing ? nothing :
+                [_coupling(x.k, x.l, x.rows, x.cols, copy(x.ξ), x.globalRows,
+                           x.globalCols, x.ports) for x in q.couplings]
+    pointwise = _mixedStructure(layout, groups, couplings)
+    return Quadratic{RealT}(_GivenParts(), layout, copy(q.labels), q.c, b, D,
+                            offsets, groups, couplings, pointwise, nothing,
+                            nothing)
+end
+
+# =============================================================================
+# Construction
+# =============================================================================
+
+# The parts of a new mixed quadratic (`Quadratic{T}(n; fields, …)`,
+# src/types.jl), checked against each other and stored in their fields, on
+# one device, as `_quadraticParts` stores those of a quadratic of one field:
+# a vector or diagonal part given per coordinate or on the realified rows,
+# which its length tells apart (they coincide only without complex blocks,
+# where the two readings agree); factor groups and couplings in the fields
+# of their data and blocks (`_mixedGroups`, `_mixedCouplings`).
+function _mixedParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes, fields,
+                     couplings, labels, rules)::NamedTuple where {T}
+    T <: Real || throw(ArgumentError(
+        "a mixed quadratic has a real element type, its vectors being " *
+        "realified; got $T (give $(real(T)))"))
+    rules === nothing || throw(ArgumentError(
+        "rule parts on a mixed quadratic are not supported yet"))
+    n >= 0 || throw(ArgumentError("the dimension n must be nonnegative"))
+    layout = _mixedLayout(n, blockSizes, fields)
+    labels = _checkLabels(labels, blockCount(layout))
+    like = _meetingArray("Quadratic", b, D, lowRank, couplings)
+    b === nothing || (b = _rowsVector(T, layout, b, like, "b"))
+    D, offsets = _mixedDiagonal(T, layout, D, like)
+    lowRank = _mixedGroups(T, layout, lowRank, like)
+    couplings = _mixedCouplings(T, layout, couplings, like)
+    pointwise = _mixedStructure(layout, lowRank, couplings)
+    return (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
+            rules = nothing, ruleStructure = nothing)
+end
+
+# =============================================================================
+# The realification
+# =============================================================================
+
+# The realification of a mixed quadratic: the plain real quadratic of the
+# same form on its realified rows, whose layout has the same blocks without
+# fields. Its b, D and parts with offsets are the quadratic's own (shared);
+# a complex factor group becomes its 2r realified columns, and the groups
+# on one support merge, as a constructor merges them; a coupling becomes
+# the real couplings between the rows it joins, their values made from ξ
+# and their patterns and the pointwise structure those of the quadratic's
+# `_MixedStructure`. Any other quadratic is its own.
+function _realification(q::Quadratic{T})::Quadratic{T} where {T}
+    isMixed(q) || return q
+    couplings, pointwise = _realifiedCouplings(q)
+    return Quadratic{T}(_GivenParts(), _rowsLayout(q.layout), q.labels, q.c,
+                        q.b, q.D, q.offsets, _realifiedGroups(q), couplings,
+                        pointwise, nothing, nothing)
+end
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# The layout and the vector and diagonal parts
+# -----------------------------------------------------------------------------
+
+# The layout of a mixed quadratic: the blocks' coordinates and fields, their
+# rows summing to n; without block sizes, one block of n rows (n even for a
+# complex one), or none for n = 0.
+function _mixedLayout(n::Integer, blockSizes, fields)::BlockLayout
+    if blockSizes === nothing
+        fields = _checkFields(fields, n == 0 ? 0 : 1)
+        complexBlock = n > 0 && only(fields) === :complex
+        complexBlock && isodd(n) && throw(DimensionMismatch(
+            "one complex block of n = $n rows: n must be even, two rows " *
+            "per coordinate"))
+        blockSizes = n == 0 ? Int[] : [complexBlock ? n ÷ 2 : Int(n)]
+    end
+    layout = BlockLayout(blockSizes; fields)
+    _dimension(layout) == n || throw(DimensionMismatch(
+        "the blocks occupy $(_dimension(layout)) rows " *
+        "($(_coordinateCount(layout)) coordinates, two rows each on a " *
+        "complex block); expected n = $n, the length of the realified " *
+        "vectors"))
+    return layout
+end
+
+# A vector part (b, or an offset's centre) on the realified rows, as T on the
+# device of `like`: given per coordinate, complex values on complex blocks and
+# real ones on real blocks, or on the realified rows, real.
+function _rowsVector(::Type{T}, layout::BlockLayout, v::AbstractVector, like,
+                     name::String)::AbstractVector where {T}
+    v = _movedTo(like, v)
+    n, count = _dimension(layout), _coordinateCount(layout)
+    length(v) == count && return _rowsFromCoordinates(T, layout, v, name)
+    length(v) == n || throw(DimensionMismatch(
+        "$name has length $(length(v)); expected $count, one entry per " *
+        "coordinate, or n = $n on the realified rows"))
+    eltype(v) <: Real || throw(ArgumentError(
+        "$name is given on the realified rows (length n = $n) but is " *
+        "complex; give it per coordinate ($count entries), complex on " *
+        "complex blocks"))
+    return _copyAs(T, v)
+end
+
+# Diagonal weights on the realified rows, as T on the device of `like`: given
+# per coordinate, each the weight of |zᵢ|² and so on both rows of a complex
+# coordinate, or on the realified rows (unequal entries on the rows of a
+# coordinate are an improper part, developer notes §3).
+function _rowsWeights(::Type{T}, layout::BlockLayout, d::AbstractVector, like,
+                      name::String)::AbstractVector where {T}
+    all(isreal, d) || throw(ArgumentError(
+        "$name must be real (the form is Hermitian)"))
+    d = _movedTo(like, d)
+    n, count = _dimension(layout), _coordinateCount(layout)
+    length(d) == count && return _rowsFromWeights(T, layout, d)
+    length(d) == n || throw(DimensionMismatch(
+        "$name has $(length(d)) entries; expected $count, one per " *
+        "coordinate, or n = $n on the realified rows"))
+    return _copyAs(T, real.(d))
+end
+
+# The diagonal part of a mixed quadratic, as (D, offsets) are stored for one
+# field: a real vector or Diagonal, or OffsetDiagonals, whose entries and
+# offsets are each given per coordinate (offsets complex on complex blocks)
+# or on the realified rows, then checked and merged as for one field.
+function _mixedDiagonal(::Type{T}, layout::BlockLayout, D,
+                        like)::Tuple where {T}
+    D === nothing && return nothing, nothing
+    D isa AbstractVector{<:OffsetDiagonal} && isempty(D) &&
+        return nothing, nothing
+    if D isa OffsetDiagonal || D isa AbstractVector{<:OffsetDiagonal}
+        parts = [OffsetDiagonal(
+                     _rowsWeights(T, layout, part.d, like,
+                                  "an OffsetDiagonal's entries"),
+                     _rowsVector(T, layout, part.o, like,
+                                 "an OffsetDiagonal's offsets"),
+                     part.support)
+                 for part in (D isa OffsetDiagonal ? [D] : D)]
+        return _diagonalParts(T, layout, parts, like)
+    end
+    d = D isa Diagonal ? D.diag : D
+    d isa AbstractVector || throw(ArgumentError(
+        "D must be the vector of the diagonal entries, a Diagonal, or " *
+        "OffsetDiagonals; got a $(typeof(D))"))
+    return Diagonal(_rowsWeights(T, layout, d, like, "D")), nothing
+end
+
+# -----------------------------------------------------------------------------
+# Factor groups and couplings in their fields
+# -----------------------------------------------------------------------------
+
+# The factor groups of a mixed quadratic, each in a field: complex data are a
+# complex group on the coordinates of their support, and so are real data
+# given there when the support has a complex block (a proper group with real
+# coefficients); real data on the realified rows of their support are a real
+# group there (improper on its complex blocks). Converted (copies, on the
+# device of `like`), groups without columns dropped, and groups with one
+# support and one field merged, in order of first appearance.
+function _mixedGroups(::Type{T}, layout::BlockLayout, lowRank, like
+                      )::Union{Nothing, Vector{<:LowRank}} where {T}
+    lowRank === nothing && return nothing
+    _eltype(lowRank, LowRank, "lowRank")           # checks the argument
+    terms = lowRank isa LowRank ? [lowRank] : lowRank
+    K = blockCount(layout)
+    groups = map(terms) do group
+        support = group.support === nothing ? collect(1:K) : group.support
+        isempty(support) || last(support) <= K || throw(ArgumentError(
+            "a factor group has the support $support, but there are only " *
+            "$K blocks"))
+        S = _groupField(T, layout, group, support)
+        LowRank{S}(_movedTo(like, group.U), _movedTo(like, group.β),
+                   _movedTo(like, group.C); support)
+    end
+    filter!(group -> _rank(group) > 0, groups)
+    isempty(groups) && return nothing
+    keys = unique((group.support, eltype(group)) for group in groups)
+    length(keys) == length(groups) && return _groupVector(groups)
+    return _groupVector([_concatenateGroups(
+                             filter(g -> (g.support, eltype(g)) == key,
+                                    groups))
+                         for key in keys])
+end
+
+# The element type of a mixed quadratic's factor group: Complex{T} on the
+# coordinates of its support, for complex data or a support with a complex
+# block, and T on its realified rows; the rows of U tell them apart.
+function _groupField(::Type{T}, layout::BlockLayout, group::LowRank,
+                     support::Vector{Int})::Type where {T}
+    m = size(group.U, 1)
+    coordinates = sum(k -> blockSize(layout, k), support; init = 0)
+    rows = _supportSize(layout, support)
+    complexData = eltype(group) <: Complex
+    m == coordinates && (complexData || rows != coordinates) &&
+        return Complex{T}
+    m == rows || throw(DimensionMismatch(
+        "a factor group on blocks $support has $m rows; expected " *
+        "$coordinates, one per coordinate of its blocks, or $rows on their " *
+        "realified rows"))
+    complexData && throw(ArgumentError(
+        "a factor group on blocks $support is given on the realified rows " *
+        "($rows) but is complex; give it per coordinate ($coordinates " *
+        "rows), complex on complex blocks"))
+    return T
+end
+
+# Groups as a vector whose element type is their one type, or the union of
+# their types (two, a mixed quadratic's real and complex groups), so that a
+# loop over them splits on the union rather than dispatching at each group.
+function _groupVector(groups::Vector)::Vector{<:LowRank}
+    types = unique(map(typeof, groups))
+    return length(types) == 1 ? Vector{only(types)}(groups) :
+                                Vector{Union{types...}}(groups)
+end
+
+# The couplings of a mixed quadratic, placed on its coordinates: each joins
+# coordinates of its blocks, is complex when either block is complex (real
+# values converted) and real between real blocks (where an imaginary part is
+# refused); equal patterns merged, as for one field.
+function _mixedCouplings(::Type{T}, layout::BlockLayout, couplings, like
+                         )::Union{Nothing, Vector} where {T}
+    couplings === nothing && return nothing
+    _eltype(couplings, PointwiseCoupling, "couplings")  # checks the argument
+    terms = couplings isa PointwiseCoupling ? [couplings] : couplings
+    isempty(terms) && return nothing
+    placed = [_placeMixedCoupling(T, layout, _couplingOnDeviceOf(like, x))
+              for x in terms]
+    return _mergeCouplings(placed)
+end
+
+# A coupling placed in a mixed quadratic: checked against the coordinates of
+# its blocks, ξ copied in its field, and the global indices those of the
+# coordinates, on the device of ξ.
+function _placeMixedCoupling(::Type{T}, layout::BlockLayout,
+                             x::PointwiseCoupling)::PointwiseCoupling where {T}
+    (x.k < x.l) || throw(ArgumentError(
+        "a stored coupling has k < l; got ($(x.k), $(x.l))"))
+    _isPlain(x) || throw(ArgumentError(
+        "couplings to a rule's ports need rule parts, which a mixed " *
+        "quadratic does not support yet"))
+    _checkCouplingMaps(x.rows, x.cols, length(x.ξ))
+    K = blockCount(layout)
+    x.l <= K || throw(ArgumentError(
+        "a coupling joins blocks $(x.k) and $(x.l), but there are only " *
+        "$K blocks"))
+    for (indices, block, side) in ((x.rows, x.k, "rows"),
+                                   (x.cols, x.l, "columns"))
+        all(<=(blockSize(layout, block)), indices) || throw(ArgumentError(
+            "the $side of a coupling go up to $(maximum(indices)), beyond " *
+            "block $block of $(blockSize(layout, block)) coordinates"))
+    end
+    complexCoupling = _isComplexBlock(layout, x.k) ||
+                      _isComplexBlock(layout, x.l)
+    complexCoupling || all(isreal, x.ξ) || throw(ArgumentError(
+        "a coupling between the real blocks $(x.k) and $(x.l) must be real"))
+    S = complexCoupling ? Complex{T} : T
+    ξ = _copyAs(S, complexCoupling ? x.ξ : real.(x.ξ))
+    return _coupling(x.k, x.l, copy(x.rows), copy(x.cols), ξ,
+                     _globalIndices(_coordinateStarts(layout), x.k, x.l,
+                                    x.rows, x.cols, ξ)...,
+                     x.ports)
+end
+
+# -----------------------------------------------------------------------------
+# The realification's structure
+# -----------------------------------------------------------------------------
+
+# The structure of the realification of a mixed quadratic with couplings
+# (nothing without): the patterns of the realified couplings, each from the
+# coupling it comes from, and the pointwise structure of the realification,
+# for its couplings and the supports of its factor groups (one group per
+# support, `_realifiedSupports`). Built from patterns alone.
+function _mixedStructure(layout::BlockLayout, groups, couplings
+                         )::Union{Nothing, _MixedStructure}
+    couplings === nothing && return nothing
+    rowsLayout = _rowsLayout(layout)
+    like = first(couplings).ξ
+    patterns = _RealifiedCoupling[]
+    for (source, x) in enumerate(couplings)
+        for (r, c, part) in _realifiedPatterns(layout, x)
+            push!(patterns,
+                  _RealifiedCoupling(source, part, x.k, x.l, r, c,
+                                     _globalIndices(rowsLayout, x.k, x.l, r,
+                                                    c, like)...))
+        end
+    end
+    supports = [(; support) for support in _realifiedSupports(groups)]
+    return _MixedStructure(patterns,
+                           _pointwiseStructure(rowsLayout, patterns, supports,
+                                               like))
+end
+
+# The real couplings that a coupling of a mixed quadratic becomes on the
+# rows (plan §1): ξ = a + ib between coordinate i of block k and j of block l
+# enters as −2 Re(conj(xᵢ) ξ xⱼ), which on the rows of complex coordinates,
+# Re and Im, is
+#
+# - between complex blocks, a on (Re i, Re j) and (Im i, Im j), −b on
+#   (Re i, Im j) and b on (Im i, Re j): two one-to-one couplings, the parts
+#   that pair real with real and imaginary with imaginary (:reRe) and the
+#   twist (:twist);
+# - from a real block to a complex one, a on (i, Re j) and −b on (i, Im j);
+# - from a complex block to a real one, a on (Re i, j) and b on (Im i, j);
+# - between real blocks, the coupling itself (:same).
+#
+# Each as (rows, columns, part) within the blocks' rows.
+function _realifiedPatterns(layout::BlockLayout, x::PointwiseCoupling
+                            )::Vector{Tuple{Vector{Int}, Vector{Int}, Symbol}}
+    re(i)::Vector{Int} = 2 .* i .- 1
+    im(i)::Vector{Int} = 2 .* i
+    r, c = x.rows, x.cols
+    complexK, complexL = _isComplexBlock(layout, x.k),
+                         _isComplexBlock(layout, x.l)
+    complexK && complexL &&
+        return [(vcat(re(r), im(r)), vcat(re(c), im(c)), :reRe),
+                (vcat(re(r), im(r)), vcat(im(c), re(c)), :twist)]
+    complexL && return [(r, re(c), :re), (r, im(c), :negIm)]
+    complexK && return [(re(r), c, :re), (im(r), c, :im)]
+    return [(r, c, :same)]
+end
+
+# The values of a realified coupling, from the ξ of the coupling it comes
+# from (`_realifiedPatterns`): ξ itself for :same (shared, as the
+# realification shares the quadratic's arrays), and otherwise a new real
+# vector on ξ's device.
+function _realifiedValues(ξ::AbstractVector, part::Symbol)::AbstractVector
+    part === :same && return ξ
+    part === :re && return real.(ξ)
+    part === :im && return imag.(ξ)
+    part === :negIm && return .-imag.(ξ)
+    m = length(ξ)
+    values = similar(ξ, real(eltype(ξ)), 2m)
+    if part === :reRe
+        view(values, 1:m) .= real.(ξ)
+        view(values, m+1:2m) .= real.(ξ)
+    else                                                           # :twist
+        view(values, 1:m) .= .-imag.(ξ)
+        view(values, m+1:2m) .= imag.(ξ)
+    end
+    return values
+end
+
+# The supports of the realification's factor groups: one group per support,
+# in order of first appearance among the quadratic's.
+_realifiedSupports(::Nothing)::Vector{Vector{Int}} = Vector{Int}[]
+_realifiedSupports(groups::AbstractVector)::Vector{Vector{Int}} =
+    unique(group.support for group in groups)
+
+# -----------------------------------------------------------------------------
+# The realification's parts
+# -----------------------------------------------------------------------------
+
+# The factor groups of the realification: each complex group realified,
+# each real one as it is, and the groups of one support merged (columns
+# concatenated, cores joined block-diagonally), in the order of
+# `_realifiedSupports`.
+function _realifiedGroups(q::Quadratic{T}
+                          )::Union{Nothing, Vector{<:LowRank{T}}} where {T}
+    q.lowRank === nothing && return nothing
+    groups = [_realifiedGroup(q.layout, group) for group in q.lowRank]
+    supports = _realifiedSupports(groups)
+    length(supports) == length(groups) && return _groupVector(groups)
+    return _groupVector([_concatenateGroups(filter(g -> g.support == support,
+                                                   groups))
+                         for support in supports])
+end
+
+# A factor group of a mixed quadratic on the realified rows of its support:
+# a real group as it is; a complex one, −(Uᴴx + β)ᴴC(Uᴴx + β), with its 2r
+# realified columns [Π(U) Π(iU)], the real and imaginary parts of Uᴴx, the
+# offsets (Re β, Im β), and the real symmetric core
+# [Re C  −Im C; Im C  Re C], so that the form is the same on V.
+function _realifiedGroup(layout::BlockLayout, group::LowRank)::LowRank
+    T = real(eltype(group))
+    eltype(group) <: Real && return group
+    U, β, C = group.U, group.β, group.C
+    r = size(U, 2)
+    stacking = _supportLayout(layout, group.support)
+    W = similar(U, eltype(U), size(U, 1), 2r)            # [U  iU]
+    view(W, :, 1:r) .= U
+    view(W, :, r+1:2r) .= im .* U
+    UR = fill!(similar(U, T, _dimension(stacking), 2r), 0)
+    _addRealified!(UR, stacking, nothing, W, one(T))
+    βR = similar(β, T, 2r)
+    view(βR, 1:r) .= real.(β)
+    view(βR, r+1:2r) .= imag.(β)
+    CR = similar(C, T, 2r, 2r)
+    view(CR, 1:r, 1:r) .= real.(C)
+    view(CR, 1:r, r+1:2r) .= .-imag.(C)
+    view(CR, r+1:2r, 1:r) .= imag.(C)
+    view(CR, r+1:2r, r+1:2r) .= real.(C)
+    return LowRank{T}(_GivenParts(), UR, βR, CR, group.support)
+end
+
+# The couplings of the realification, their values made from the
+# quadratic's, and its pointwise structure: (nothing, nothing) without
+# couplings.
+function _realifiedCouplings(q::Quadratic)::Tuple
+    q.couplings === nothing && return nothing, nothing
+    structure = q.pointwise::_MixedStructure
+    couplings = [_coupling(t.k, t.l, t.rows, t.cols,
+                           _realifiedValues(q.couplings[t.source].ξ, t.part),
+                           t.globalRows, t.globalCols, (1, 1))
+                 for t in structure.couplings]
+    return couplings, structure.pointwise
+end
+
+# The border of a block plan (`blockPlan(q; border)`) as the realification's
+# groups: each of q's groups is part of the realification's group on its
+# support.
+_realifiedBorder(q::Quadratic, border::Symbol)::Symbol = border
+function _realifiedBorder(q::Quadratic,
+                          border::AbstractVector{<:Integer})::Vector{Int}
+    groups = something(q.lowRank, LowRank[])
+    all(g -> 1 <= g <= length(groups), border) ||
+        throw(ArgumentError("the border names factor groups that q lacks"))
+    supports = _realifiedSupports(groups)
+    return unique(Int[findfirst(==(groups[g].support), supports)
+                      for g in border])
+end
+
+# -----------------------------------------------------------------------------
+# Products on complex coordinates
+# -----------------------------------------------------------------------------
+#
+# The pairings and products of a mixed quadratic act on its parts as they are
+# stored (src/quadratic.jl): its real parts on the rows, as for one field,
+# and a complex group or the couplings on the coordinates of their blocks,
+# gathered from the rows and written back with Π, the real part alone on real
+# blocks and on the homogeneous row. These helpers are the coordinate side.
+# They act on every block: a method that works on some blocks reads the
+# structure, and runs on the realification.
+
+# Whether a factor group lives on the coordinates of its support: a complex
+# group of a mixed quadratic.
+_onCoordinates(layout::BlockLayout, group)::Bool =
+    isMixed(layout) && eltype(group) <: Complex
+
+# U_gᴴZ for the coordinates Z of the group's support, gathered from the rows
+# X of every block: r × m, or r for a vector.
+function _measureCoordinates(layout::BlockLayout, group, X::AbstractVecOrMat,
+                             support)::AbstractVecOrMat
+    support == _allBlocks(layout) || _restrictedMixed("_measure")
+    return multiply(group.U', _gatherCoordinates(X, layout, group.support))
+end
+
+# out += α Π(U_g W) on the rows of every block.
+function _addCoordinateProduct!(out::AbstractVecOrMat, layout::BlockLayout,
+                                group, W::AbstractVecOrMat, α::Real,
+                                support)::AbstractVecOrMat
+    support == _allBlocks(layout) || _restrictedMixed("_addFactorProduct!")
+    _addRealified!(out, layout, group.support, multiply(group.U, W), α)
+    return out
+end
+
+# out += α Π(ΞV) for the couplings of a mixed quadratic: V's coordinates
+# gathered, the couplings applied to them as for one field, and the result
+# written back to the rows.
+function _applyMixedCouplings!(out::AbstractVecOrMat, q::Quadratic,
+                               V::AbstractVecOrMat,
+                               α::Real)::AbstractVecOrMat
+    Z = _gatherCoordinates(V, q.layout, nothing)
+    W = fill!(similar(Z), 0)
+    _applyCouplings!(W, _couplingsOn(q), Z, α)
+    _addRealified!(out, q.layout, nothing, W, true)
+    return out
+end
+
+# The error of an internal call that would act on some blocks of a mixed
+# quadratic, whose methods on blocks run on its realification.
+_restrictedMixed(operation::String)::Nothing = throw(ArgumentError(
+    "$operation on some blocks of a mixed quadratic: the methods that read " *
+    "its structure run on its realification"))
+
+# -----------------------------------------------------------------------------
+# Devices and printing
+# -----------------------------------------------------------------------------
+
+# The pointwise structure of a quadratic's couplings: its own, or for a mixed
+# quadratic its realification's.
+_pointwiseOf(q::Quadratic)::Union{Nothing, PointwiseStructure} =
+    _pointwiseOf(q.pointwise)
+_pointwiseOf(structure::Union{Nothing, PointwiseStructure}
+             )::Union{Nothing, PointwiseStructure} = structure
+_pointwiseOf(structure::_MixedStructure)::PointwiseStructure =
+    structure.pointwise
+
+# Index sets move to the device of the values, as a PointwiseStructure's do.
+Adapt.adapt_structure(to, t::_RealifiedCoupling)::_RealifiedCoupling =
+    _RealifiedCoupling(t.source, t.part, t.k, t.l, t.rows, t.cols,
+                       adapt(to, t.globalRows), adapt(to, t.globalCols))
+Adapt.adapt_structure(to, structure::_MixedStructure)::_MixedStructure =
+    _MixedStructure(_RealifiedCoupling[adapt(to, t)
+                                       for t in structure.couplings],
+                    adapt(to, structure.pointwise))

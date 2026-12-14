@@ -473,8 +473,34 @@ A support's stacking places its blocks one after another: `_supportSize` is its 
 `_supportRows` gives the rows of $\mathbf{X}$ that a support stacks: $\mathbf{X}$ itself for every block, a view for one run, a gather otherwise.
 `_rowView` and `_gather` take rows of a vector or matrix alike, and `_denseRows` gathers scattered rows that will be read more than once, since every read through an index view is a scattered load (the pairs' eigendecompositions read $\mathbf{D}$'s rows twice: 3.3 ms through views, 1.9 ms gathered, on 43116 scattered pairs).
 
+**Mixed real and complex blocks (2026-12-14).**
+Stage 1 of the plan `docs/plans/mixedFields.md` (the lens, rules on complex views and mixed Lagrangians remain there), in `src/mixed.jl`, with the layout's helpers in `src/blocks.jl`.
+
+- **The variable and its vectors.** `BlockLayout(sizes; fields)` gives each block a field, and $`\mathbf{x}\in\mathcal{V} = \bigoplus_{k}\mathbb{F}_{k}^{n_{k}}`$.
+  The vectors are real: a complex block of $n_{k}$ coordinates holds them interleaved in $2n_{k}$ rows, so $`\mathbf{A}_{\mathcal{V}}`$ is a real symmetric matrix of order $`n_{\mathbb{R}} = n_{r} + 2n_{z}`$, and every statement about definiteness, counts and the dual is about it (plan §1).
+  The layout keeps the rows of each block as its `sizes`, so `blockRange`, the stackings of supports and every row helper are the realified layout's unchanged; `blockSize` gives coordinates.
+  A mixed quadratic's element type is real and its `n` is $`n_{\mathbb{R}}`$.
+- **The parts in their fields.** $\mathbf{b}$, $\mathbf{D}$ and the diagonal's parts are real, on the rows; a complex factor group stays complex on the coordinates of its support, and a real one is real on its rows; a coupling joins coordinates, complex where either block is, its global indices those of the coordinates.
+  Parts are given per coordinate or, for a vector or a diagonal, on the rows, which their lengths tell apart (they coincide only without complex blocks, where the two readings agree).
+  A group's field is its data's: real data on the coordinates of a support with a complex block become a proper complex group, and real data on the rows a real group there, improper on its complex blocks.
+  Completed squares (§2) apply to the real groups only, whose rows are $\mathbf{b}$'s.
+- **Products on the parts as stored, with $\boldsymbol{\Pi}$ on the way back.** The pairings and products (`evaluate`, `pair`, `hPair`, `hMul!`, `applyA!`) run as for one field on the rows.
+  A complex group gathers the coordinates of its support from the interleaved rows, one broadcast per run of blocks of one field (`_fieldRuns`), multiplies, and adds back the real part to real blocks and to the homogeneous row, both parts to complex blocks ($\boldsymbol{\Pi}$, plan §1.1); the couplings gather the coordinates of every block once and apply as for one field.
+  On 40 random instances of the reference with every kind of part (below), they agreed with it to $1.5\times 10^{-16}$ of their terms' magnitudes, on the CPU and on JLArrays.
+- **Everything that reads the structure runs on the realification**, the plain real quadratic of the same form on the rows, made at each call (`_realification`): the direct and iterative solves, the definite checks of every method, block plans (a border names q's groups, mapped to the realification's one group per support), `normBound`, `spectrumBounds`, `traceInner` and `homogeneousMatrix`.
+  A complex group becomes its $2r$ realified columns $`[\boldsymbol{\Pi}\mathbf{U}\ \boldsymbol{\Pi}(i\mathbf{U})]`$, the real and imaginary parts of $`\mathbf{U}^{\dagger}\mathbf{x}`$, with the offsets $`(\mathrm{Re}\,\boldsymbol{\beta}, \mathrm{Im}\,\boldsymbol{\beta})`$ and the core $`[\mathrm{Re}\,\mathbf{C}\ \ {-\mathrm{Im}\,\mathbf{C}};\ \mathrm{Im}\,\mathbf{C}\ \ \mathrm{Re}\,\mathbf{C}]`$, and the groups on one support merge.
+  A coupling $\xi = a + ib$ becomes one-to-one real couplings between the rows it joins: between complex blocks $a$ on (Re, Re) and (Im, Im), and the twist, $-b$ on (Re, Im) and $b$ on (Im, Re); from a real block to a complex one $a$ and $-b$; from a complex block to a real one $a$ and $b$.
+  Their patterns and the pointwise structure of the realification are built with the quadratic and kept as its `pointwise`, a `_MixedStructure`, so that a call makes only values.
+  The realification is exact (copies and signs): it agreed with the reference entry for entry, but for the rounding of couplings that merge.
+  The results are in the mixed quadratic's own vectors, with counts in real dimensions (R3). On the reference, solves at definite points agreed with its solution to $1.3\times 10^{-14}$ and minimum eigenvalues to $1.3\times 10^{-15}$ of $\lVert\mathbf{A}\rVert$; on the complex-path oracle, a pure complex quadratic against `realified(q)`, values, solves and eigenvalues agreed to $7\times 10^{-15}$ and every negative count doubled.
+- **Why a real core.** Every coefficient of a projected method is then real by type (plan §1.3), so Rayleigh–Ritz over vectors of $\mathcal{V}$ cannot return the complex embedding's eigenvalue. The battery's case, a complex group on a real block, has $\lambda_{\min} = 0.4$ on $`\mathbb{R}^{2}\oplus\mathbb{C}`$ where the embedding has $-0.2$, and every method finds 0.4.
+- **The cost** is one realification per call: a complex group's $2r$ real columns hold twice its complex storage for the call, and a complex pair becomes a component of four coordinates that takes the sparse path (§5), until the phases of plan §1.5 normalize it (stage 2b there).
+- **Sums** keep the fields: a mixed term goes into a container with fields (`weightedSum(…; blockSizes, fields)`, `embed(…; fields)`), each block onto a block of its field, a real term onto real blocks, and a pure complex one as `realified(q)`, every block complex. Groups merge by support and field (a complex and a real group on one support stay apart, and merge in the realification), and the couplings of a sum are placed on coordinates.
+- **The reference.** `test/mixedReference.jl` builds the realified homogeneous matrix of mixed data from the mathematics alone, by polarization of the value and by the parts' realified entries one by one, checked against each other at 256 bits, with the magnitudes of each entry's terms (§9, "The test suites' references"); `test_mixed.jl` checks the storage, the kernels and the realification against it.
+- **Not yet.** Rule parts, constraint families and Lagrangians of mixed quadratics (plan stage 3) are refused with an error that says so.
+
 **Postponed.**
-Mixed real and complex blocks; many-to-one (Kronecker) couplings, as rules (§11); block names for placement by name; extracting a sub-quadratic, and fixing or Schur-eliminating a block of auxiliaries.
+Many-to-one (Kronecker) couplings, as rules (§11); block names for placement by name; extracting a sub-quadratic, and fixing or Schur-eliminating a block of auxiliaries.
 
 ## 4. Placement and weighted sums
 

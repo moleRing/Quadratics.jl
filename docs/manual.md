@@ -120,6 +120,7 @@ Quad.gradient!(zeros(2), L, best)             # ∂D̆/∂(λ, ν), for the next
 - **Devices.** An argument on another device than the quadratic's is copied over on every call, with a warning the first time (§2.7).
 - **Scales.** The solvers multiply entries by entries (Gram matrices, energies, squared norms). The direct methods on a quadratic (`DirectSolve`, `DirectEigen`, `InertiaCount`) rescale it by powers of two, exactly, where such products would leave about $2^{\pm 960}$ in Float64 ($2^{\pm 120}$ in Float32), as they do for parts beyond about $2^{\pm 480}$ ($2^{\pm 60}$), so they hold nearly the whole exponent range; a Lagrangian's evaluation slots refuse such a quadratic with an `ArgumentError`. For the iterative methods keep the parts' magnitudes well inside the type's range, in Float64 between about $10^{-100}$ and $10^{100}$, so that such products neither overflow nor underflow: a solve that overflowed is `:singular` (§3.2).
 - **Rules.** Terms on one block must share their rule, and a new rule should pass `checkRule` before it enters a quadratic (§7).
+- **Mixed quadratics** have real vectors, complex blocks realified, and `n` counts their rows (§4.6).
 
 ## 2. Quadratics
 
@@ -555,6 +556,48 @@ Quad.definiteCheck(qs; plan = split).λ ≈
 
 - **!** A plan is made for one structure (the layout, the groups' supports, the couplings' patterns): pass it to quadratics of that structure only, whatever their values; another structure is refused.
 - **!** The iterative methods ignore the plan. A Lagrangian holds one for all its evaluation slots, made when it is constructed (§6.2).
+
+### 4.6 Mixed real and complex quadratics: `fields`, `realified`, `complexView`
+
+A quadratic may give each block a field of its own, `fields = [:real, :complex, …]`, with `blockSizes` the coordinates of each block: $`\mathbf{x}\in\mathcal{V} = \bigoplus_{k}\mathbb{F}_{k}^{n_{k}}`$, as for a real density beside a complex field.
+Its vectors are real, each complex block *realified*: its $n_{k}$ coordinates interleaved, real and imaginary part side by side, in $2n_{k}$ rows.
+$n$ is their length, the element type is real, and every count is in real dimensions.
+`isMixed(q)` tells such a quadratic, `blockField` and `blockSize` give a block's field and coordinates, `realified(q, z)` and `coordinates(q, x)` convert between coordinates and rows, and `complexView(x, q, k)` is a complex view of block $k$ that writes through.
+
+```julia
+qm = Quad.Quadratic(4; blockSizes = [2, 1], fields = [:real, :complex],
+                    b = [1.0, 0.0, 0.5 + 0.5im], D = [1.0, 1.0, 2.0])
+qm.n, Quad.blockSize(qm, 2)                   # (4, 1): rows, and coordinates
+xm = Quad.solve(qm).x                         # [1.0, 0.0, 0.25, 0.25]
+Quad.coordinates(qm, xm)                      # [1.0, 0.0, 0.25 + 0.25im]
+Quad.complexView(xm, qm, 2)                   # [0.25 + 0.25im], a view of xm
+Quad.evaluate(qm, xm)                         # 1 + |0.5 + 0.5i|²/2 = 1.25
+```
+
+The parts are given per coordinate, complex values on complex blocks and real ones on real blocks, or, for `b` and the diagonal, on the rows, which their lengths tell apart; a diagonal entry per coordinate weights $|z_{i}|^{2}$.
+A factor group is complex, on the coordinates of its support, when its data are complex, and so are real data given there when the support has a complex block; real data on the rows of its support are a real group there.
+A coupling joins coordinates, and is complex where either block is.
+Every operation applies: the pairings and products act on the parts as stored, and the solvers and checks run on the realification, the real quadratic of the same form on the rows, so their results are in the mixed quadratic's own vectors (developer notes §3).
+A block plan is the realification's too: its factor groups are one per support, the groups of each support merged, and `border` still names `q`'s.
+On $\mathcal{V}$ a form can be definite where its complex embedding is not:
+
+```julia
+u = Quad.LowRank(reshape([1.0, 1.0im], 2, 1), [0.0im], fill(-0.6, 1, 1);
+                 support = [1])
+onV = Quad.Quadratic(4; D = [1.0, 1.0, 2.0], lowRank = u,
+                     blockSizes = [2, 1], fields = [:real, :complex])
+Quad.definiteCheck(onV).λ                     # 0.4: |r|² − 0.6|r₁ − ir₂|² = 0.4|r|²
+embedded = Quad.ComplexQuadratic(3; D = [1.0, 1.0, 2.0], lowRank = u,
+                                 blockSizes = [2, 1])
+Quad.definiteCheck(embedded).λ                # -0.2: complex r reaches 1 − 1.2
+```
+
+`realified(q)` of a pure complex quadratic is the mixed one with every block complex, the form in which a complex term enters a mixed sum.
+`weightedSum`, `sumPlan` and `embed` take the container's `fields` with its `blockSizes`, and each term's blocks go onto blocks of their field (§4.4).
+
+- **!** A mixed quadratic's vectors are real: pass `realified(q, z)`, not the coordinates `z`, and read a solution with `coordinates` or `complexView`.
+- **!** `n` counts rows, two per complex coordinate; `blockSizes` and a coupling's indices count coordinates.
+- **!** Rule parts and Lagrangians of mixed quadratics are not supported yet.
 
 ## 5. What a dual step needs
 
@@ -1265,6 +1308,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `SplitLanczos`, `CarriedSplit`, `InertiaCount` | §3.3 |
 | `LinearAlgebraBackend`, `FaerBackend`, `LapackBackend`, `DeviceBackend`, `JuliaBackend`, `linearAlgebraBackend`, `setCPUBackend!`, `cpuBackend`, `multiply`, `multiply!`, `innerProduct`, `solveLU`, `factorLU`, `LUFactorization`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianEigenvalues`, `hermitianInertia`, `Double64` | §3.5 |
 | `BlockLayout`, `blockCount`, `blockRange`, `blockView` | §4.1 |
+| `isMixed`, `blockField`, `blockSize`, `realified`, `coordinates`, `complexView` | §4.6 |
 | `PointwiseCoupling`, `PointwiseStructure`, `PointwiseFactorization` | §4.2 |
 | `RuleUndefinedError` | §4.3, §8 |
 | `place`, `PlacedQuadratic`, `embed` | §4.4 |

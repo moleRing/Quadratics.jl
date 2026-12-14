@@ -499,6 +499,8 @@ function _newFamily(representative::Quadratic, update!, combine!, errors!,
                     crossPairings = nothing)::ConstraintFamily
     label in (:equality, :inequality) || throw(ArgumentError(
         "a family's label is :equality or :inequality; got :$label"))
+    isMixed(representative) && throw(ArgumentError(
+        "a constraint family of mixed quadratics is not supported yet"))
     count >= 1 || throw(ArgumentError(
         "a family holds at least one constraint; got count = $count"))
     if into !== nothing

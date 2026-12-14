@@ -47,6 +47,7 @@ include("linalg/arrays.jl")          # array helpers: copies and lazy sums
 include("workspace.jl")
 include("blocks.jl")
 include("quadratic.jl")
+include("mixed.jl")                  # mixed real and complex quadratics
 include("rules/interface.jl")       # rule parts: the interface,
 include("rules/structure.jl")       # how they meet the other parts,
 include("rules/products.jl")        # their products in the operations,

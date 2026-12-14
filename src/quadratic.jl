@@ -271,12 +271,15 @@ with a warning the first time in a session. Only `c` can be reassigned; `b`,
 """
 function Quadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
                    lowRank = nothing, couplings = nothing, rules = nothing,
-                   kwargs...)::Quadratic
+                   fields = nothing, kwargs...)::Quadratic
     T = float(promote_type(typeof(c), _eltype(b), _eltype(D),
                            _eltype(lowRank, LowRank, "lowRank"),
                            _eltype(couplings, PointwiseCoupling, "couplings"),
                            _eltype(rules, RuleTerm, "rules")))
-    return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
+    # A mixed quadratic is real, whatever the fields of its parts.
+    fields === nothing || (T = real(T))
+    return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, fields,
+                        kwargs...)
 end
 
 """
@@ -361,7 +364,8 @@ function Base.copy(q::Quadratic{T})::Quadratic{T} where {T}
     b = q.b === nothing ? nothing : copy(q.b)
     D = q.D === nothing ? nothing : Diagonal(copy(q.D.diag))
     groups = q.lowRank === nothing ? nothing :
-             [LowRank{T}(group.U, group.β, group.C; support = group.support)
+             [LowRank{eltype(group)}(group.U, group.β, group.C;
+                                     support = group.support)
               for group in q.lowRank]
     couplings = q.couplings === nothing ? nothing :
                 [_coupling(x.k, x.l, x.rows, x.cols, copy(x.ξ), x.globalRows,
@@ -404,8 +408,10 @@ function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
                                init = Bool),
                      _eltype(rules))
     T = T === Bool ? eltype(q) : float(T)                 # nothing adapted
-    T = eltype(q) <: Complex ? complex(T) : T
+    # A mixed quadratic stays real, with its complex parts in Complex{T}.
+    T = eltype(q) <: Complex ? complex(T) : isMixed(q) ? real(T) : T
     RealT = real(T)
+    fieldOf(part)::Type = eltype(part) <: Complex ? complex(T) : T
     like = _meetingArray("Quadratic", b, D, groups, ξs, rules)
     own(S, X, given)::AbstractArray =
         (eltype(X) === S && _sameDevice(like, X) &&
@@ -418,12 +424,13 @@ function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
         D = Diagonal(own(RealT, D.diag, q.D.diag))
     end
     lowRank = groups === nothing ? nothing :
-              [LowRank{T}(_GivenParts(), own(T, U, group.U),
-                          own(T, β, group.β), own(T, C, group.C),
-                          group.support)
+              [(S = fieldOf(group);
+                LowRank{S}(_GivenParts(), own(S, U, group.U),
+                           own(S, β, group.β), own(S, C, group.C),
+                           group.support))
                for ((U, β, C), group) in zip(groups, q.lowRank)]
     couplings = ξs === nothing ? nothing :
-                [(ξ = own(T, ξ, x.ξ); indices = _adaptorOf(ξ);
+                [(ξ = own(fieldOf(x), ξ, x.ξ); indices = _adaptorOf(ξ);
                   _coupling(x.k, x.l, x.rows, x.cols, ξ,
                             adapt(indices, x.globalRows),
                             adapt(indices, x.globalCols), x.ports))
@@ -453,16 +460,27 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
     end
     if q.couplings !== nothing
         count = length(q.couplings)
+        structure = _pointwiseOf(q)
         push!(parts, "$count pointwise coupling$(count == 1 ? "" : "s")" *
-                     (q.pointwise === nothing ? "" :
-                      " (largest component $(q.pointwise.largest))"))
+                     (structure === nothing ? "" :
+                      " (largest component $(structure.largest))"))
     end
     for term in something(q.rules, ())
         push!(parts, "$(nameof(typeof(term.rule))) on block $(term.block)")
     end
     print(io, "Quadratic{$T}(n = $(q.n)")
-    blockCount(q) > 1 &&
+    if isMixed(q)                 # coordinates by field, and the blocks'
+        fields = q.layout.fields
+        count(field) = sum(k -> fields[k] === field ? blockSize(q, k) : 0,
+                           1:blockCount(q); init = 0)
+        print(io, ", mixed: ", count(:real), " real and ", count(:complex),
+              " complex coordinates")
+        blockCount(q) > 1 &&
+            print(io, " in ", blockCount(q), " blocks of sizes ",
+                  _coordinateSizes(q.layout), " and fields ", fields)
+    elseif blockCount(q) > 1
         print(io, " in ", blockCount(q), " blocks of sizes ", q.layout.sizes)
+    end
     print(io, ": ", join(parts, " + "))
     rule = q.undefinedRule
     rule === nothing || print(io, "; :rule label without a rule term at ", rule)
@@ -523,6 +541,7 @@ function pair(q::Quadratic, x::AbstractVector, Y::AbstractMatrix)::Real
     _checkLength(q, x)
     size(Y, 1) == q.n || throw(DimensionMismatch(
         "Y has $(size(Y, 1)) rows; expected n = $(q.n)"))
+    _checkRealified(q, Y)
     like = _deviceArray(q)
     x = _matchDevice(like, x, "pair", "x")
     Y = _matchDevice(like, Y, "pair", "Y")
@@ -629,6 +648,7 @@ function hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted)::Lifted
     _checkRules(q, "hMul!")
     (Base.mightalias(Ĝ.top, F̂.top) || Base.mightalias(Ĝ.body, F̂.body)) &&
         throw(ArgumentError("Ĝ must not alias F̂"))
+    _checkRealified(q, F̂)
     like = _deviceArray(q)
     F̂ = _matchDevice(like, F̂, "hMul!", "F̂")
     if like !== nothing && !_sameDevice(like, Ĝ.body)  # formed there, copied
@@ -677,6 +697,7 @@ function applyA!(out::AbstractVecOrMat, q::Quadratic,
     size(out) == size(V) || throw(DimensionMismatch(
         "out has size $(size(out)); V has size $(size(V))"))
     Base.mightalias(out, V) && throw(ArgumentError("out must not alias V"))
+    _checkRealified(q, V)
     like = _deviceArray(q)
     V = _matchDevice(like, V, "applyA!", "V")
     if like !== nothing && !_sameDevice(like, out)     # formed there, copied
@@ -715,7 +736,9 @@ each rule part [`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupli
 on its port j. The solvers use it as the scale ‖A‖ of their tolerances and
 residuals.
 """
-normBound(q::Quadratic)::Real = _normBound(q, _pointwiseNorm(q))
+normBound(q::Quadratic)::Real =
+    isMixed(q) ? normBound(_realification(q)) :
+                 _normBound(q, _pointwiseNorm(q))
 
 # normBound(q) from the bound on its pointwise part, `_pointwiseNorm(q)`, for
 # the callers that need that bound too; and from its rule terms' norms
@@ -755,6 +778,7 @@ notes §7, "The carried split").
 """
 function spectrumBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     _checkRules(q, "spectrumBounds")
+    isMixed(q) && return spectrumBounds(_realification(q))
     lower, upper = _pointwiseBounds(q)
     factorLower, factorUpper = _factorBounds(q)
     rules = q.rules === nothing ? zero(real(T)) : _rulesNormBound(q)
@@ -858,6 +882,9 @@ function traceInner(q1::Quadratic, q2::Quadratic)::Real
         RuleUnsupportedError("traceInner",
             "the trace inner product of a quadratic with rule parts needs " *
             "entries of the rules' operators, which rules do not provide"))
+    # Mixed quadratics: that of their homogeneous matrices on the rows.
+    (isMixed(q1) || isMixed(q2)) &&
+        return traceInner(_realification(q1), _realification(q2))
     q1.n == q2.n || throw(DimensionMismatch(
         "the quadratics have dimensions $(q1.n) and $(q2.n)"))
     q1.layout == q2.layout || throw(DimensionMismatch(
@@ -911,6 +938,7 @@ precision that the factored storage keeps.
 """
 function homogeneousMatrix(q::Quadratic{T})::AbstractMatrix{T} where {T}
     _checkRules(q, "homogeneousMatrix")
+    isMixed(q) && return homogeneousMatrix(_realification(q))   # on the rows
     n = q.n
     Q = similar(_prototype(q), T, n + 1, n + 1)
     fill!(Q, 0)
@@ -1114,6 +1142,10 @@ end
 # touch rule blocks out.
 function _quadraticStructures(layout::BlockLayout, labels::Matrix{Symbol},
                               lowRank, couplings, rules, like)::NamedTuple
+    # A mixed quadratic's: its realification's (src/mixed.jl).
+    isMixed(layout) &&
+        return (; pointwise = _mixedStructure(layout, lowRank, couplings),
+                ruleStructure = nothing)
     _checkPorts(layout, couplings, rules)
     if rules === nothing
         pointwise = couplings === nothing ? nothing :
@@ -1324,6 +1356,12 @@ function _resolveCouplings(::Type{T}, layout::BlockLayout, couplings,
     isempty(terms) && return nothing
     placed = [_placeCoupling(T, layout, _couplingOnDeviceOf(like, x))
               for x in terms]
+    return _mergeCouplings(placed)
+end
+
+# Placed couplings (the quadratic's own) with equal patterns merged into the
+# first of them, their values added in order.
+function _mergeCouplings(placed::Vector)::Vector
     patterns = unique(_pattern(x) for x in placed)
     length(patterns) == length(placed) && return placed
     return map(patterns) do pattern
@@ -1556,14 +1594,24 @@ function _firstUndefinedRule(labels::AbstractMatrix{Symbol},
     return nothing
 end
 
-_checkLength(q::Quadratic, x)::Bool = length(x) == q.n ||
-    throw(DimensionMismatch(
+function _checkLength(q::Quadratic, x)::Bool
+    length(x) == q.n || throw(DimensionMismatch(
         "expected a vector of length n = $(q.n), got $(length(x))"))
+    return _checkRealified(q, x)
+end
 
-_checkLifted(q::Quadratic, F̂::Lifted)::Bool = size(F̂.body, 1) == q.n ||
-    throw(DimensionMismatch(
+function _checkLifted(q::Quadratic, F̂::Lifted)::Bool
+    size(F̂.body, 1) == q.n || throw(DimensionMismatch(
         "expected a lifted array over n = $(q.n) variables, got " *
         "$(size(F̂.body, 1))"))
+    return _checkRealified(q, F̂)
+end
+
+# The vectors of a mixed quadratic are real, its complex blocks realified.
+_checkRealified(q::Quadratic, X)::Bool =
+    !isMixed(q) || eltype(X) <: Real || throw(ArgumentError(
+        "the vectors of a mixed quadratic are real, each complex block " *
+        "realified (see realified(q, z)); got element type $(eltype(X))"))
 
 # An array of the quadratic's, which says where it lives, or nothing when it
 # holds none (it then works with arrays on any device): a rule parameter's
@@ -1598,6 +1646,9 @@ function _completeSquares(c::RealT, b::AbstractVector{T},
                                    AbstractVector} where {RealT<:Real, T}
     groups = copy(groups)
     for (k, group) in enumerate(groups)
+        # A complex group of a mixed quadratic keeps its terms: its rows are
+        # coordinates, and b is on the realified rows.
+        isMixed(layout) && eltype(group) <: Complex && continue
         t = _squareShift(layout, group, b)
         t === nothing && continue
         tW, CW, βW = big.(t), big.(Array(group.C)), big.(Array(group.β))
@@ -1700,6 +1751,9 @@ end
 # stack `support`), r × m, or r for a vector.
 function _measure(layout::BlockLayout, group, X::AbstractVecOrMat,
                   support = _allBlocks(layout))::AbstractVecOrMat
+    # A complex group of a mixed quadratic, on coordinates (src/mixed.jl).
+    _onCoordinates(layout, group) &&
+        return _measureCoordinates(layout, group, X, support)
     U = group.U
     runs = _sharedRuns(layout, group.support, support)
     _coversAll(runs, axes(U, 1), axes(X, 1)) && return multiply(U', X)
@@ -1723,6 +1777,8 @@ _measurements(layout::BlockLayout, group, F̂::Lifted,
 function _addFactorProduct!(out::AbstractVecOrMat, layout::BlockLayout, group,
                             W::AbstractVecOrMat, α::Real,
                             support = _allBlocks(layout))::AbstractVecOrMat
+    _onCoordinates(layout, group) &&                       # (src/mixed.jl)
+        return _addCoordinateProduct!(out, layout, group, W, α, support)
     U = group.U
     runs = _sharedRuns(layout, group.support, support)
     _coversAll(runs, axes(U, 1), axes(out, 1)) &&
@@ -1736,6 +1792,9 @@ end
 # U_aᴴU_b over the rows two groups share (r_a × r_b, on the device), zero
 # when their supports are disjoint.
 function _crossGram(layout::BlockLayout, a, b)::AbstractMatrix
+    # A mixed quadratic's structure is its realification's.
+    (_onCoordinates(layout, a) || _onCoordinates(layout, b)) &&
+        _restrictedMixed("_crossGram")
     runs = _sharedRuns(layout, a.support, b.support)
     _coversAll(runs, axes(a.U, 1), axes(b.U, 1)) && return multiply(a.U', b.U)
     G = fill!(similar(a.U, promote_type(eltype(a.U), eltype(b.U)),
@@ -1810,6 +1869,8 @@ function _couplingsOn(q::Quadratic, support = _allBlocks(q.layout)
     support == _allBlocks(q.layout) &&
         return ((x.ξ, x.globalRows, x.globalCols) for x in q.couplings
                 if _isPlain(x))
+    # A mixed quadratic's indices are coordinates, of every block.
+    isMixed(q) && _restrictedMixed("_couplingsOn")
     start, _ = _stackingStarts(q.layout.sizes, support)
     return [(x.ξ, _indexSet(x.ξ, start[x.k] .+ x.rows),
              _indexSet(x.ξ, start[x.l] .+ x.cols))
@@ -1830,12 +1891,15 @@ end
 
 _applyCouplings!(out::AbstractVecOrMat, q::Quadratic, V::AbstractVecOrMat,
                  α::Real = true)::AbstractVecOrMat =
-    _applyCouplings!(out, _couplingsOn(q), V, α)
+    isMixed(q) ? _applyMixedCouplings!(out, q, V, α) :   # (src/mixed.jl)
+                 _applyCouplings!(out, _couplingsOn(q), V, α)
 
 # Σⱼ fⱼᴴΞfⱼ = 2 Re Σⱼ Σ conj(fⱼ[r]) ξ fⱼ[c] over the columns fⱼ of F (or a
 # vector).
 function _couplingEnergy(q::Quadratic, F::AbstractVecOrMat,
                          couplings = _couplingsOn(q))::Real
+    # A mixed quadratic's couplings join coordinates, gathered from F's rows.
+    isMixed(q) && (F = _gatherCoordinates(F, q.layout, nothing))
     energy = zero(real(promote_type(eltype(q), eltype(F))))
     for (ξ, rows, cols) in couplings
         energy += 2 * real(_sumOf(_couplingTerm, _rowView(F, rows), ξ,
@@ -1917,6 +1981,8 @@ function _hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted, includeLowRank::Bool,
         "Ĝ has $(size(Ĝ.body, 2)) columns; F̂ has $(size(F̂.body, 2))"))
     (Base.mightalias(Ĝ.top, F̂.top) || Base.mightalias(Ĝ.body, F̂.body)) &&
         throw(ArgumentError("Ĝ must not alias F̂"))
+    # A mixed quadratic's structure is its realification's.
+    isMixed(q) && support != _allBlocks(q.layout) && _restrictedMixed("_hMul!")
     t, B = F̂.top, F̂.body
     Ĝ.top .= q.c .* t
     fill!(Ĝ.body, 0)
@@ -1947,15 +2013,21 @@ function _hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted, includeLowRank::Bool,
     elseif q.D !== nothing
         Ĝ.body .-= _supportRows(q.D.diag, q.layout, support) .* B
     end
-    q.couplings === nothing ||
-        _applyCouplings!(Ĝ.body, _couplingsOn(q, support), B, -1)
+    if q.couplings !== nothing
+        isMixed(q) ? _applyCouplings!(Ĝ.body, q, B, -1) :
+                     _applyCouplings!(Ĝ.body, _couplingsOn(q, support), B, -1)
+    end
     if includeLowRank && q.lowRank !== nothing
         for group in q.lowRank
             # C Ûᴴf̂ⱼ, then βᴴ C Ûᴴf̂ⱼ into the top row and U C Ûᴴf̂ⱼ into
             # the body.
             W = multiply(group.C,
                          _measurements(q.layout, group, F̂, support))
-            Ĝ.top .-= conj.(multiply(W', group.β))
+            if _onCoordinates(q.layout, group)    # Π: the real part on top
+                Ĝ.top .-= real.(multiply(W', group.β))
+            else
+                Ĝ.top .-= conj.(multiply(W', group.β))
+            end
             _addFactorProduct!(Ĝ.body, q.layout, group, W, -1, support)
         end
     end

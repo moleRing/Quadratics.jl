@@ -136,6 +136,10 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     all(family -> family isa ConstraintFamily, families) || throw(ArgumentError(
         "every family must be a ConstraintFamily (see DiagonalFamily, " *
         "ProductFamily, ScalarConstraint)"))
+    (isMixed(objective) ||
+     any(family -> isMixed(family.representative), families)) &&
+        throw(ArgumentError(
+            "a Lagrangian of mixed quadratics is not supported yet"))
     F = length(families)
     length(multipliers) == F || throw(DimensionMismatch(
         "multipliers holds $(length(multipliers)) values for $F families " *
@@ -1025,9 +1029,14 @@ end
 # it), its rule terms' parameters converted with it (the rules shared).
 (_asEltype(::Type{T}, q::Quadratic{T})::Quadratic{T}) where {T} = copy(q)
 function _asEltype(::Type{T}, q::Quadratic)::Quadratic{T} where {T}
+    # A mixed quadratic keeps its fields, its parts read as they are stored
+    # (src/mixed.jl).
+    blockSizes, fields = isMixed(q) ?
+        (_coordinateSizes(q.layout), q.layout.fields) :
+        (q.layout.sizes, nothing)
     return Quadratic{T}(q.n; c = q.c, b = q.b,
                         D = q.offsets === nothing ? q.D : q.offsets,
-                        lowRank = q.lowRank, blockSizes = q.layout.sizes,
+                        lowRank = q.lowRank, blockSizes, fields,
                         couplings = q.couplings, labels = q.labels,
                         rules = q.rules, completeSquares = false)
 end

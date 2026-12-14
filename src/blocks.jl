@@ -129,22 +129,10 @@ either way. `realified` refuses imaginary parts on a real block.
 """
 function realified(q::Quadratic, Z::AbstractVecOrMat)::AbstractVecOrMat
     layout = _fieldLayout(q)
-    count = sum(_coordinateSizes(layout); init = 0)
+    count = _coordinateCount(layout)
     size(Z, 1) == count || throw(DimensionMismatch(
         "Z has $(size(Z, 1)) rows; expected one per coordinate, $count"))
-    X = _similarRows(Z, real(float(eltype(Z))), _dimension(layout))
-    for (coords, rows, isComplex) in _fieldRuns(layout, nothing)
-        z = _rowView(Z, coords)
-        if isComplex
-            _rowView(X, rows[1:2:end]) .= real.(z)
-            _rowView(X, rows[2:2:end]) .= imag.(z)
-        else
-            _isRealValued(z) ||
-                _imaginaryOnRealBlock("Z", layout, coords, Z)
-            _rowView(X, rows) .= real.(z)
-        end
-    end
-    return X
+    return _rowsFromCoordinates(real(float(eltype(Z))), layout, Z, "Z")
 end
 
 function coordinates(q::Quadratic, X::AbstractVecOrMat)::AbstractVecOrMat
@@ -329,9 +317,29 @@ end
 _isComplexBlock(layout::BlockLayout, k::Integer)::Bool =
     layout.fields !== nothing && layout.fields[k] === :complex
 
-# The coordinates of each block, nₖ.
+# The coordinates of each block, nₖ, their number, and where each block's
+# start among them (the offsets of the coordinates).
 _coordinateSizes(layout::BlockLayout)::Vector{Int} =
     [blockSize(layout, k) for k in _allBlocks(layout)]
+_coordinateCount(layout::BlockLayout)::Int =
+    sum(k -> blockSize(layout, k), _allBlocks(layout); init = 0)
+function _coordinateStarts(layout::BlockLayout)::Vector{Int}
+    sizes = _coordinateSizes(layout)
+    return isempty(sizes) ? Int[] : vcat(0, cumsum(sizes)[1:end-1])
+end
+
+# The layout of a support's stacking, its blocks with their fields; and the
+# plain layout of a layout's rows, without fields (a realification's).
+_supportLayout(layout::BlockLayout, support)::BlockLayout =
+    BlockLayout(_Rows(), layout.sizes[support],
+                layout.fields === nothing ? nothing : layout.fields[support])
+_rowsLayout(layout::BlockLayout)::BlockLayout =
+    BlockLayout(_Rows(), copy(layout.sizes), nothing)
+
+# The plain layout of a layout's coordinates, each block of nₖ (where a
+# complex factor group of a mixed quadratic stacks its rows).
+_coordinateLayout(layout::BlockLayout)::BlockLayout =
+    BlockLayout(_Rows(), _coordinateSizes(layout), nothing)
 
 # The layout of q's realified arrays, with a field for every block: q's own
 # for a mixed quadratic, and otherwise its element type's, so that every
@@ -552,6 +560,46 @@ function _addRealified!(out::AbstractVecOrMat, layout::BlockLayout, support,
     return nothing
 end
 
+# The realified rows of an array of coordinates Z (all of the layout's), a
+# new real array of element type T on Z's device: the real and imaginary
+# parts of complex blocks interleaved, and real blocks as they are, which
+# refuse imaginary parts, naming the array (`name`) and the block.
+function _rowsFromCoordinates(::Type{T}, layout::BlockLayout,
+                              Z::AbstractVecOrMat,
+                              name::String)::AbstractVecOrMat where {T}
+    X = _similarRows(Z, T, _dimension(layout))
+    for (coords, rows, isComplex) in _fieldRuns(layout, nothing)
+        z = _rowView(Z, coords)
+        if isComplex
+            _rowView(X, rows[1:2:end]) .= real.(z)
+            _rowView(X, rows[2:2:end]) .= imag.(z)
+        else
+            _isRealValued(z) ||
+                _imaginaryOnRealBlock(name, layout, coords, Z)
+            _rowView(X, rows) .= real.(z)
+        end
+    end
+    return X
+end
+
+# Real weights given per coordinate (of |zᵢ|² on a complex block) on the
+# realified rows, a new vector of element type T on d's device: each on both
+# rows of a complex coordinate.
+function _rowsFromWeights(::Type{T}, layout::BlockLayout,
+                          d::AbstractVector)::AbstractVector where {T}
+    X = similar(d, T, _dimension(layout))
+    for (coords, rows, isComplex) in _fieldRuns(layout, nothing)
+        w = view(d, coords)
+        if isComplex
+            view(X, rows[1:2:end]) .= real.(w)
+            view(X, rows[2:2:end]) .= real.(w)
+        else
+            view(X, rows) .= real.(w)
+        end
+    end
+    return X
+end
+
 # A new array of element type T with `rows` rows and X's columns, on X's
 # device.
 (_similarRows(X::AbstractVector, ::Type{T},
@@ -655,13 +703,20 @@ function _placeCoupling(::Type{T}, layout::BlockLayout,
                      x.ports)
 end
 
-# The global indices of a coupling's gathers on `layout`, on the device of ξ:
+# The global indices of a coupling's gathers on `layout`, or from the blocks'
+# offsets (those of a mixed layout's coordinates), on the device of ξ:
 # ranges where they are contiguous, and device vectors otherwise (both when
 # only one side is contiguous, so that the two have one type).
 function _globalIndices(layout::BlockLayout, k::Integer, l::Integer,
                         rows::AbstractVector{Int}, cols::AbstractVector{Int},
                         ξ::AbstractVector)::Tuple
-    rows, cols = layout.offsets[k] .+ rows, layout.offsets[l] .+ cols
+    return _globalIndices(layout.offsets, k, l, rows, cols, ξ)
+end
+
+function _globalIndices(offsets::Vector{Int}, k::Integer, l::Integer,
+                        rows::AbstractVector{Int}, cols::AbstractVector{Int},
+                        ξ::AbstractVector)::Tuple
+    rows, cols = offsets[k] .+ rows, offsets[l] .+ cols
     globalRows, globalCols = _indexSet(ξ, rows), _indexSet(ξ, cols)
     typeof(globalRows) == typeof(globalCols) && return globalRows, globalCols
     return _onDeviceOf(ξ, rows), _onDeviceOf(ξ, cols)
