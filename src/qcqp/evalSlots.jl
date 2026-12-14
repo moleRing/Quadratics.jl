@@ -428,7 +428,7 @@ tests, developer notes §10); fields on another device are copied over, with
 a warning. `point`, a vector of length n, takes the place of the slot's
 x⊛ the same way: with both, `E` holds the point errors of any moment
 xxᴴ + YYᴴ whose factor the caller gives, such as one moved within the
-fields' span at fixed multipliers (developer notes §1, "the lock-in").
+fields' span at fixed multipliers (developer notes §1, "Lock-in").
 """
 function errors!(E::AbstractMatrix, L::Lagrangian, evalSlot::Integer,
                  f::Integer; workspace::Integer = 1,

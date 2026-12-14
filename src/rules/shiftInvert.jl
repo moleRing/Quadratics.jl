@@ -29,18 +29,18 @@ Experimental: kept until its use case, the factored regime on a real
 problem, decides (developer notes §11, "The group's call").
 
 The minimum eigenvalue of A and its eigenvector by shift-and-invert
-Davidson (developer notes §11, "Shift-and-invert Davidson"): Davidson on
-full vectors, with Rayleigh–Ritz on A, whose new direction at each step
-solves (A − σ)t = r for the residual r = Au − θu of the lowest Ritz pair
-(θ, u) at a shift σ below θ. The solve is the elimination of the direct
-methods: the other blocks are eliminated exactly into each rule's reduced
-parameter ϑ_eff(σ), once per shift with the border of the coupled system,
-and the rule block is solved with the rule's factorization when it has one,
-and otherwise by `innerIterations` of MINRES preconditioned with
-[`rulePreconditioner`](@ref) at (ϑ_eff, σ), the preconditioner of
-[`TwoPathDavidson`](@ref)'s path `:reduced`. A quadratic without rule parts
-is solved exactly at each shift, by the bordered systems of
-[`DirectEigen`](@ref).
+Davidson (developer notes §11, "The minimum eigenvalue by shift-and-invert
+Davidson"): Davidson on full vectors, with Rayleigh–Ritz on A, whose new
+direction at each step solves (A − σ)t = r for the residual r = Au − θu of
+the lowest Ritz pair (θ, u) at a shift σ below θ. The solve is the
+elimination of the direct methods: the other blocks are eliminated exactly
+into each rule's reduced parameter ϑ_eff(σ), once per shift with the border
+of the coupled system, and the rule block is solved with the rule's
+factorization when it has one, and otherwise by `innerIterations` of MINRES
+preconditioned with [`rulePreconditioner`](@ref) at (ϑ_eff, σ), the
+preconditioner of [`TwoPathDavidson`](@ref)'s path `:reduced`. A quadratic
+without rule parts is solved exactly at each shift, by the bordered systems
+of [`DirectEigen`](@ref).
 
 `startMethod` finds the neighbourhood of λ_min first: its vector alone
 starts the basis, and the shifts and solves then lock in. By default it is
