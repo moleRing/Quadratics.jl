@@ -417,7 +417,7 @@ end
 # (whether its factorization perturbed pivots is known only once built).
 _countable(systems::_ShiftedSystems)::Bool =
     systems.rules === nothing ||
-    all(term -> hasRuleFactorization(term.rule), systems.q.rules)
+    all(r -> _factorsEverywhere(systems.q, r), eachindex(systems.q.rules))
 
 # The rules' factorizations one count takes: one per rule with rule parts,
 # none without (a count is then a bordered system, or a factorization of the
@@ -541,9 +541,12 @@ function _innerSystem(system::_CoupledSystem,
 end
 
 # The port products of the elimination per column of a solve or of the
-# border: one per coupling column on a port j ≥ 2.
+# border: one per port j ≥ 2 that carries coupling columns (one per column,
+# but for a realified rule's two channels of a port).
 _portColumns(system::_CoupledSystem)::Int =
-    sum(block -> count(>=(2), block.ports), system.rules; init = 0)
+    sum(block -> count(>=(2), unique(_portOf.(block.ports,
+                                              _ruleChannels(block.rule)))),
+        system.rules; init = 0)
 
 # t ≈ (A − σ)⁻¹r through the shift's systems (exact where they are), its
 # cost counted; nothing when the system is singular at σ.

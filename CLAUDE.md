@@ -192,14 +192,18 @@ before changing any solver, and keep both documents in step with the code.
   whatever `rtol` asks (developer notes §9). Arrays compare norms and may
   use `≈`.
 - `test/test_stress.jl` runs randomized campaigns (random quadratics with the
-  hard features at once, subset-sum Lagrangians tuned to the wall, quadratics
-  with rule parts) against the dense homogeneous matrix built from the stored
-  parts by loops, in BigFloat: a dozen instances of each in the default
-  tier, hundreds in the extended one (on Julia 1.11 and later: Julia 1.10
-  takes three times as long to compile them). A finding prints the seed that
-  reproduces it (`stressProbe(seed, T; …)`); a new feature of a quadratic
-  belongs in its generator (`stressQuadratic`) and its reference
-  (`denseHomogeneous`).
+  hard features at once, the same on mixed real and complex quadratics with
+  and without rules, subset-sum Lagrangians tuned to the wall, quadratics
+  with rule parts)
+  against the dense homogeneous matrix built from the stored parts by loops,
+  in BigFloat (for a mixed quadratic the realified one built from its data,
+  `denseMixed` in `test/mixedReference.jl`): a dozen instances of each in the
+  default tier, hundreds in the extended one (on Julia 1.11 and later: Julia
+  1.10 takes three times as long to compile them). A finding prints the seed
+  that reproduces it (`stressProbe(seed, T; …)`); a new feature of a
+  quadratic belongs in its generator (`stressQuadratic`, or
+  `randomMixedData` with `hardMixedData` for mixed quadratics) and its
+  reference (`denseHomogeneous`, or `denseMixed`).
 - `test/test_manual.jl` runs every example of `docs/manual.md`, so an example
   that stops running fails the tests, and checks the inline math of the manual
   and the developer notes with `docs/checkMath.jl`; the values its comments

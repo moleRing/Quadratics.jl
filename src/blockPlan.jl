@@ -58,7 +58,9 @@ share one.
 reach three blocks or more, and those that join to other blocks a block that
 more than two such groups meet) or the factor groups to set aside, by their
 indices in q's groups, used as given wherever they split the structure (an
-empty vector: no border).
+empty vector: no border). A mixed quadratic's plan is its realification's
+(developer notes §3): `border` names q's groups, and the plan's are the
+realification's, one per support.
 
 Pass the plan to [`solve`](@ref), [`solve!`](@ref) and
 [`definiteCheck`](@ref) as `plan`; a call without one makes one with
@@ -71,6 +73,10 @@ function blockPlan(q::Quadratic; path::Symbol = :auto,
                    )::BlockPlan
     path in (:auto, :whole, :blocks, :grouped) || throw(ArgumentError(
         "path must be :auto, :whole, :blocks or :grouped; got :$path"))
+    # A mixed quadratic's plan is its realification's, whose groups are one
+    # per support (src/mixed.jl).
+    isMixed(q) && return blockPlan(_realification(q); path,
+                                   border = _realifiedBorder(q, border))
     path in (:blocks, :grouped) && q.rules !== nothing && throw(ArgumentError(
         "a quadratic with rule parts cannot take the block path: its " *
         "chunks would need the rule's couplings across them; use :whole"))

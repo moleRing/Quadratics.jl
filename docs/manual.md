@@ -120,6 +120,7 @@ Quad.gradient!(zeros(2), L, best)             # ∂D̆/∂(λ, ν), for the next
 - **Devices.** An argument on another device than the quadratic's is copied over on every call, with a warning the first time (§2.7).
 - **Scales.** The solvers multiply entries by entries (Gram matrices, energies, squared norms). The direct methods on a quadratic (`DirectSolve`, `DirectEigen`, `InertiaCount`) rescale it by powers of two, exactly, where such products would leave about $2^{\pm 960}$ in Float64 ($2^{\pm 120}$ in Float32), as they do for parts beyond about $2^{\pm 480}$ ($2^{\pm 60}$), so they hold nearly the whole exponent range; a Lagrangian's evaluation slots refuse such a quadratic with an `ArgumentError`. For the iterative methods keep the parts' magnitudes well inside the type's range, in Float64 between about $10^{-100}$ and $10^{100}$, so that such products neither overflow nor underflow: a solve that overflowed is `:singular` (§3.2).
 - **Rules.** Terms on one block must share their rule, and a new rule should pass `checkRule` before it enters a quadratic (§7).
+- **Mixed quadratics** have real vectors, complex blocks realified, and `n` counts their rows (§4.6).
 
 ## 2. Quadratics
 
@@ -372,7 +373,7 @@ Quad.solve(Quad.Quadratic(2)).status          # :singular: A = 0
 `definiteCheck(q; method, warmStart, rng, workspace, plan)` is the minimum eigenvalue of $\mathbf{A}$ and its eigenvector: $q$ is concave exactly when $\mathbf{A}\succeq 0$, and the eigenvector at the wall is the wall direction, a candidate wall source. `rng` draws the iterative methods' random starts (`Xoshiro(0)` by default, so that a check repeats exactly).
 It returns an `EigenResult`: `λ`, `w` (a unit eigenvector), `residual` ($\lVert\mathbf{A}\mathbf{w} - \lambda\mathbf{w}\rVert/\lVert\mathbf{A}\rVert$), `status` (`:converged`, `:stagnated` or `:maxIterations`; `InertiaCount`'s below), `iterations`, `products`, `negativeCount`, `factorizationError`, `coreRank` and `bracket`, the bounds on $\lambda_{\min}$ that the method certifies, and `details`, a method's counts of its own work (empty for most).
 
-- `DirectEigen(T; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default, except where a rule is known only by its products (`CertifiedDavidson`, §7.3).
+- `DirectEigen(T; tolerance, maxBisections, inverseIterations, smallDiagonal, coreTolerance, pointwise)`: bisection on exact eigenvalue counts, then inverse iteration; $\lambda_{\min}$ to relative accuracy even on graded problems (developer notes §6). The default, except where a rule's counts fail, a rule known only by its products or, on a mixed quadratic, one that factors proper parameters only where its parameter is improper (`CertifiedDavidson`, §7.3, §7.6).
 - `PreconditionedLanczos(T; blockSize, tolerance, krylovDimension, maxIterations, innerTolerance, preconditioner, smallDiagonal, pointwise, signCounts, singularTolerance)`: products only, with a congruence built from the structure and a confirming run that certifies nothing lies below; `warmStart` (a vector or a block) starts it (developer notes §7). Where its certified bracket meets the window $\pm\mathtt{singularTolerance}\cdot d_{\max}$, which products cannot resolve when $d_{\max}\ll\lVert\mathbf{A}\rVert$ (its upper end, a Rayleigh quotient, to within a product's rounding, $100\varepsilon\lVert\mathbf{A}\rVert$), the direct method's structured counts decide the sign (`signCounts = true`), as `InertiaCount` would, and set `negativeCount` and `coreRank`.
 - `SplitLanczos(T; lanczos, clusterRatio, augmentations, tightness, roundingUnits)`: products only, with a lower end tight relative to $\lambda_{\min}$, where Lanczos's is resolved only relative to $\lVert\mathbf{A}\rVert$: a cluster of directions at the bottom (Lanczos's eigenvector and the soft directions of `warmStart`, such as a dual loop's fields, and the directions they miss) is lifted out of the way, a Lanczos run on the lifted operator bounds the rest of the spectrum below by $\gamma$, and $`\lambda_{\min}\geq\ell\approx\theta_{1} - \lVert\mathbf{b}_{1}\rVert^{2}/(\gamma - \theta_{1})`$ (developer notes §7). At about twice Lanczos's products it certifies $\lambda_{\min}$ to a few hundred $\varepsilon\lVert\mathbf{A}\rVert$; its `details.split` carries the split, which `certificates` uses for the dual's correction (§6.3).
 - `CarriedSplit(fresh, from, moved; share, foldLoss)`: the split's certificate carried from a nearby operator, for a loop that checks one point after another (developer notes §7, "The carried split"). `from` is the result of a check whose split certified an operator $\mathbf{A}'$ (a `SplitLanczos` check's, or a carried one's), and `moved` bounds the largest decrease since, $\mathbf{A} - \mathbf{A}'\succeq -\mathtt{moved}\cdot\mathbf{I}$, rounding included: for a change with a structure, `-spectrumBounds(change)[1]`, a bound where `hasNormBound(change)` (§2.5). The certified cluster's products (one per vector), and where they do not decide the warm start's directions and a few residuals, bracket $\lambda_{\min}$ on either side of zero with no Lanczos run: a check stands where the bracket is within $1 - \mathtt{share}$ (a half) of $\lvert\lambda\rvert$, beyond the wall as inside it. Where the carried bound is spent, one lifted run refreshes it; where that decides nothing either, the check is `fresh`'s, a `SplitLanczos`. `details.split.start` says which (`:carried`, `:refreshed`, or the fresh split's label), and the result's split is the certificate for the next check.
@@ -556,6 +557,50 @@ Quad.definiteCheck(qs; plan = split).λ ≈
 - **!** A plan is made for one structure (the layout, the groups' supports, the couplings' patterns): pass it to quadratics of that structure only, whatever their values; another structure is refused.
 - **!** The iterative methods ignore the plan. A Lagrangian holds one for all its evaluation slots, made when it is constructed (§6.2).
 
+### 4.6 Mixed real and complex quadratics: `fields`, `realified`, `complexView`
+
+A quadratic may give each block a field of its own, `fields = [:real, :complex, …]`, with `blockSizes` the coordinates of each block: $`\mathbf{x}\in\mathcal{V} = \bigoplus_{k}\mathbb{F}_{k}^{n_{k}}`$, as for a real density beside a complex field.
+Its vectors are real, each complex block *realified*: its $n_{k}$ coordinates interleaved, real and imaginary part side by side, in $2n_{k}$ rows.
+$n$ is their length, the element type is real, and every count is in real dimensions.
+`isMixed(q)` tells such a quadratic, `blockField` and `blockSize` give a block's field and coordinates, `realified(q, z)` and `coordinates(q, x)` convert between coordinates and rows, and `complexView(x, q, k)` is a complex view of block $k$ that writes through.
+
+```julia
+qm = Quad.Quadratic(4; blockSizes = [2, 1], fields = [:real, :complex],
+                    b = [1.0, 0.0, 0.5 + 0.5im], D = [1.0, 1.0, 2.0])
+qm.n, Quad.blockSize(qm, 2)                   # (4, 1): rows, and coordinates
+xm = Quad.solve(qm).x                         # [1.0, 0.0, 0.25, 0.25]
+Quad.coordinates(qm, xm)                      # [1.0, 0.0, 0.25 + 0.25im]
+Quad.complexView(xm, qm, 2)                   # [0.25 + 0.25im], a view of xm
+Quad.evaluate(qm, xm)                         # 1 + |0.5 + 0.5i|²/2 = 1.25
+```
+
+The parts are given per coordinate, complex values on complex blocks and real ones on real blocks, or, for `b` and the diagonal, on the rows, which their lengths tell apart; a diagonal entry per coordinate weights $|z_{i}|^{2}$.
+A factor group is complex, on the coordinates of its support, when its data are complex, and so are real data given there when the support has a complex block; real data on the rows of its support are a real group there.
+A coupling joins coordinates, and is complex where either block is.
+Every operation applies: the pairings and products act on the parts as stored, and the solvers and checks run on the realification, the real quadratic of the same form on the rows, so their results are in the mixed quadratic's own vectors (developer notes §3).
+A block plan is the realification's too: its factor groups are one per support, the groups of each support merged, and `border` still names `q`'s.
+Two coordinates that a coupling pairs, one of them or both complex, factor there in closed form as real pairs under a phase, as a pair of one field does, when the diagonal is equal on the two rows of every such complex coordinate (developer notes §5, "Phase-normalized pairs").
+On $\mathcal{V}$ a form can be definite where its complex embedding is not:
+
+```julia
+u = Quad.LowRank(reshape([1.0, 1.0im], 2, 1), [0.0im], fill(-0.6, 1, 1);
+                 support = [1])
+onV = Quad.Quadratic(4; D = [1.0, 1.0, 2.0], lowRank = u,
+                     blockSizes = [2, 1], fields = [:real, :complex])
+Quad.definiteCheck(onV).λ                     # 0.4: |r|² − 0.6|r₁ − ir₂|² = 0.4|r|²
+embedded = Quad.ComplexQuadratic(3; D = [1.0, 1.0, 2.0], lowRank = u,
+                                 blockSizes = [2, 1])
+Quad.definiteCheck(embedded).λ                # -0.2: complex r reaches 1 − 1.2
+```
+
+`realified(q)` of a pure complex quadratic is the mixed one with every block complex.
+`weightedSum`, `sumPlan` and `embed` take the container's `fields` with its `blockSizes`, and each term's blocks go onto blocks of their field (§4.4): a pure complex term onto complex blocks, where it adds what `realified(q)` would.
+A Lagrangian of a mixed objective takes constraint families of every field, complex ones reading the complex coordinates of their blocks (§6.2).
+
+- **!** A mixed quadratic's vectors are real: pass `realified(q, z)`, not the coordinates `z`, and read a solution with `coordinates` or `complexView`.
+- **!** `n` counts rows, two per complex coordinate; `blockSizes` and a coupling's indices count coordinates.
+- **!** Rule parts go on mixed quadratics too, a complex rule on a complex block with couplings to its ports from real blocks: §7.6.
+
 ## 5. What a dual step needs
 
 ### 5.1 Workspaces
@@ -642,8 +687,9 @@ The multipliers are laid out family by family and instance by instance, $\lambda
 - `DiagonalFamily(c₀, b₀, d₀; label, into, weights)`: $n$ pointwise constraints $q_{i}(\mathbf{x}) = c_{0i} + 2\mathrm{Re}(\overline{b_{0i}}x_{i}) - d_{0i}\lvert x_{i}\rvert^{2}$ on one block; the representative for a real vector $\mathbf{r}$ is $\sum_{i}r_{i}q_{i}$ (`weights` sets the first $\mathbf{r}$, ones by default).
 - `ProductFamily(s, t, a, α; label, into, weights, blockSizes, written)`: $q_{i}(\mathbf{x}) = \mathrm{Re}[\overline{(s_{i}x_{i} + t_{i})}(\mathbf{a}^{\dagger}\mathbf{x} + \alpha)]$, each coordinate's affine form times one fixed affine form; the representative is a rank-2 outer product. With `blockSizes` the variable has several blocks, the coordinates $x_{i}$ are those of the `written` blocks (consecutive ones) and $\mathbf{a}$ spans them all: level two's pivots $`y^{i}_{j}(y^{i}_{k} - x_{k}) = 0`$ are written on $`\mathbf{y}^{i}`$ with the fixed side on $\mathbf{x}$ and $`\mathbf{y}^{i}`$.
 - `DifferenceFamily(blockSizes, pairs; label = :equality, into, weights)`: the squared differences $`q_{m}(\mathbf{x}) = -\lvert x_{k}[i] - x_{l}[j]\rvert^{2}`$, one for each pair `((k, i), (l, j))` of coordinates on different blocks $k\neq l$, the moment consistency of a lifting; the representative is a diagonal at both ends of each pair and a pointwise coupling between them (§4.2).
+- `PointwiseFamily(n; fields, c, b, d, couplings, label, into, weights)`: $n$ pointwise constraints on blocks of $n$ coordinates each, constraint $i$ joining the $i$-th coordinates of every block, $q_{i}(\mathbf{x}) = c_{i} + 2\sum_{k}\mathrm{Re}(\overline{b_{ki}}x_{ki}) - \sum_{k}d_{ki}\lvert x_{ki}\rvert^{2} - 2\sum_{(k,l)}\mathrm{Re}(\overline{x_{ki}}\xi_{kl,i}x_{li})$ with $c_{i}$ and $d_{ki}$ real: `fields` gives the blocks' fields, `c` is a vector or one number, `b` and `d` hold one entry per block (a vector or one number, zero by default), and `couplings` the pairs `(k, l) => ξ` of coupled blocks; the representative is $\sum_{i}r_{i}q_{i}$, a diagonal on each block and a pointwise coupling for each pair. Blocks of different fields make the family mixed (§4.6), such as the envelope $M^{2}\rho_{i} - \lvert p_{i}\rvert^{2} \geq 0$ of a real density $\boldsymbol{\rho}$ beside a complex field $\mathbf{p}$, `PointwiseFamily(n; fields = [:real, :complex], b = [M^2 / 2, 0], d = [0, 1], label = :inequality)`; a field of several components takes a block for each.
 - `ScalarConstraint(q; label, into)`: one constraint as a family of one, with no compressed constraint.
-- `ConstraintFamily(representative, update!, combine!, errors!; count, label, into, fixedColumns, crossPairings)`: any other structure, from its three functions (§7.5 has an example), and optionally a fourth, `crossPairings!(P, x, Y)`, the largest cross pairing $`\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert`$ of the fields with the underlying constraints, which the barrier model packs by (§6.6); without it the pairings come from `errors!`, and the built-in structures have closed forms.
+- `ConstraintFamily(representative, update!, combine!, errors!; count, label, into, fixedColumns, crossPairings, pairings)`: any other structure, from its three functions (§7.5 has an example), and optionally a fourth, `crossPairings!(P, x, Y)`, the largest cross pairing $`\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert`$ of the fields with the underlying constraints, which the barrier model packs by (§6.6), and a fifth, `pairings!(P, x, Y)`, the pairings $`\mathrm{Re}(\hat{\mathbf{z}}_{k}^{\dagger}\hat{\mathbf{Q}}_{f,i}\hat{\mathbf{z}}_{l})`$ of the moment's columns with each underlying constraint (§6.3), both given the rows of $\mathbf{x}$ and of the fields on the family's blocks, as `errors!` is; without them the pairings come from `errors!` (the cross pairings from the family's `pairings!` where it has one), and the built-in structures have closed forms.
 
 `label` is `:equality` or `:inequality`, and `into` places the family's blocks into the Lagrangian's (as `place` does).
 
@@ -658,8 +704,12 @@ duplicates = Quad.DifferenceFamily([n, n], [((1, i), (2, i)) for i in 1:n])
 between = Quad.ScalarConstraint(Quad.Quadratic(n; lowRank = Quad.LowRank(
     [((ones(n), -1.0), (-ones(n), 2.0))]; weights = [-1]));
     label = :inequality)                             # (1ᵀx − 1)(2 − 1ᵀx) ≥ 0
+envelope = Quad.PointwiseFamily(n; fields = [:real, :complex], b = [2.0, 0],
+                                d = [0, 1], label = :inequality)
+                                                     # 4ρᵢ − |pᵢ|² ≥ 0
 binary isa Quad.DiagonalFamily, binary.count         # (true, 3)
 duplicates.representative.couplings[1].ξ             # [-1.0, -1.0, -1.0]
+Quad.blockField(envelope.representative, 2)          # :complex
 ```
 
 - **!** A `DiagonalFamily`'s constraint is $c_{0i} + 2b_{0i}x_{i} - d_{0i}x_{i}^{2}$, with the same doubled linear term as a quadratic: $x_{i}(1 - x_{i})$ is $b_{0i} = \tfrac{1}{2}$, $d_{0i} = 1$.
@@ -667,8 +717,9 @@ duplicates.representative.couplings[1].ξ             # [-1.0, -1.0, -1.0]
 ### 6.2 `Lagrangian` and its accessors
 
 `Lagrangian(objective, families; multipliers, instances = 1, stores = 1, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod = DirectSolve(T; statusCounts = false), eigenMethod, blockPath = :auto, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
-`solveMethod` and `eigenMethod` are the defaults of `solve!` and `definiteCheck!` on a slot (§6.3); `eigenMethod` follows the structure, as `definiteCheck(q)`'s default does: `DirectEigen(T)`, or `CertifiedDavidson(T)` where a rule of the objective or of a family is known only by its products (§7.5).
+`solveMethod` and `eigenMethod` are the defaults of `solve!` and `definiteCheck!` on a slot (§6.3); `eigenMethod` follows the structure, as `definiteCheck(q)`'s default does: `DirectEigen(T)`, or `CertifiedDavidson(T)` where a rule of the objective or of a family is known only by its products, or factors proper parameters only on a complex block of a mixed layout (§7.5, §7.6).
 The element type and device are the objective's: the families are converted and moved to them.
+A mixed objective (§4.6) takes families of every field, each onto blocks of its fields: a real family onto real blocks, a mixed one by its fields, and a complex one onto complex blocks, where its functions read, and its terms act on, the complex coordinates of its blocks, as in a complex Lagrangian; the slots' vectors, the wall sources and every result are the objective's rows, and the slots solve and check on their quadratics' realification (developer notes §3).
 The direct methods of every slot follow one block plan (§4.5), made here from the slots' structure with the path `blockPath` and valid at every multiplier point: on the block path (`:blocks`, `:grouped`, or `:auto` where its cost model finds the split cheaper) the chunks (the components of the blocks that the factor groups and couplings join, the families' terms included) are solved, differentiated and checked as quadratics of their own, in concurrent tasks, and a border's groups compose with them; `:whole` keeps the whole quadratic.
 
 `instances` and `stores` give each family's numbers of representatives and compressed constraints, $m_{f}$ and $s_{f}$: one number for every family that is not a scalar constraint, or one per family (a scalar constraint has one of each, and its store is never active).
@@ -704,10 +755,11 @@ When the method starts from the wall direction alone (`blockSize = 1`), the star
 `warmStart = nothing` starts any method from its own start, and a vector or a block with $n$ rows on the quadratic's device starts it there, as in `definiteCheck` (§3.3).
 A solved slot gives:
 
-- `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$ (within `energyError`), the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label and `definitenessFailureProbability` beside it, whether the multipliers are in the cone, `certified` (a bound only then, and with a positive `definitenessFailureProbability` a bound except with that probability; `dual` is the same value), and the solve's, the refinement's (`refine = true`) and the check's certificates;
+- `certificates(L, k)`, a `DualCertificates`: the certified bound `dual` on $\mathtt{D}(\boldsymbol{\lambda})$, the raw dual `rawDual` $= q_{\boldsymbol{\lambda}}(\tilde{\mathbf{x}})$ at the computed point and the `dualCorrection` and `dualRounding` between them, the `dualScale` of the dual's terms, the wall-source energy `energy` $= \mathbf{R}$ (within `energyError`), the penalized dual, the Shor value, the gap term `gap` $= \boldsymbol{\lambda}^{\intercal}\mathbf{e}$, the point errors `pointErrors` $= \lVert\mathbf{e}\rVert_{\infty}$, the `defect` of the identity that ties them, bounds on how far the computed point and fields can be from the exact ones of the slot's quadratic as assembled (`displacement`, `fieldDisplacement`) and on the errors of the gradient and of $\mathbf{R}$ (`gradientError`, `energyError`), the label and `definitenessFailureProbability` beside it, whether the multipliers are in the cone, `certified` (a bound only then, and with a positive `definitenessFailureProbability` a bound except with that probability; `dual` is the same value), and the solve's, the refinement's (`refine = true`) and the check's certificates;
 - `gradient!(g, L, k)`: the gradient of the penalized dual in the multipliers, in their layout ($M + M_{\nu}$ entries, $2F$ with one instance and one store per family);
 - `errors!(E, L, k, f)`: the point errors of family $f$'s underlying constraints, $n_{f}\times(1 + K)$; with `fields = Y′` ($n\times K'$), those of other fields in place of the slot's $\mathbf{Y}$, such as a recombination of the sources would give;
 - `crossPairings!(P, L, k, f)`: the $K\times K$ largest cross pairings $`\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert`$ of the fields with family $f$'s underlying constraints, half of what superposing sources $k$ and $l$ would move its point errors by;
+- `pairings!(P, L, k, f)`: the pairings of the moment's columns $`\hat{\mathbf{z}}_{0} = (1, \mathbf{x})`$ and $`\hat{\mathbf{z}}_{k} = (0, \mathbf{y}_{k})`$ with each of family $f$'s underlying constraints, $`P_{i,1+k,1+l} = \mathrm{Re}(\hat{\mathbf{z}}_{k}^{\dagger}\hat{\mathbf{Q}}_{f,i}\hat{\mathbf{z}}_{l})`$ for $k, l = 0, \dots, K$, into `P` ($n_{f}\times(1 + K)\times(1 + K)$, real, on the Lagrangian's device): symmetric in its last two indices, with the point errors of `errors!` on its diagonal, the point–wall pairings $`\mathrm{Re}((\mathbf{b}_{f,i} - \mathbf{A}_{f,i}\mathbf{x})^{\dagger}\mathbf{y}_{l})`$ in its first row and the wall–wall pairings $`-\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})`$ below it. The point errors of a moment $`\hat{\mathbf{V}}\hat{\mathbf{M}}\hat{\mathbf{V}}^{\dagger}`$ in the span of the factor $`\hat{\mathbf{V}} = [\hat{\mathbf{z}}_{0}\ \cdots\ \hat{\mathbf{z}}_{K}]`$, for a real symmetric $\hat{\mathbf{M}}$ with $`\hat{M}_{00} = 1`$, are then $`\sum_{k,l}P_{i,1+k,1+l}\hat{M}_{kl}`$, as a lock-in needs them; `fields` and `point` give the pairings at any factor, as for `errors!`. The built-in structures have closed forms, each pairing to rounding relative to its terms; other families polarize `errors!`, which resolves a pairing only to $\varepsilon$ times the constraints' terms at the points it evaluates, unless the family gives its own `pairings!` (developer notes §10, "Pairings per constraint");
 - `hessian!(H, L, k)` and `hessianTimes!(Hv, L, k, v)`: the Hessian, and its product with a vector, matrix-free.
   A direct method forms the Hessian by the energy split of its bordered system.
   Conjugate gradients (`method = ConjugateGradient()`) solve for its columns only as far as it needs and bracket it by Gauss quadrature to the relative `tolerance` (by default the method's own), $`\lvert H_{ij} - H^{\star}_{ij}\rvert\leq\mathtt{tolerance}\cdot\sqrt{H_{ii}H_{jj}}`$ for the exact $\mathbf{H}^{\star}$; the bounds rest on a lower bound on the smallest eigenvalue of the preconditioned $`\mathbf{A}_{\boldsymbol{\lambda}}`$, which an inertia count with the options of a direct `eigenMethod` (by default the Lagrangian's) certifies.
@@ -771,7 +823,7 @@ try Quad.setMultipliers!(L, 1, ones(6)) catch err; err isa ArgumentError end   #
 Before you report a dual value, take three steps:
 
 1. Run a definite check that bounds $\lambda_{\min}$ below as tightly as you can afford: `DirectEigen` (its bracket), `SplitLanczos` from products (its lower end, tight relative to $\lambda_{\min}$, and its bound of $\mathbf{r}^{\dagger}\mathbf{A}^{-1}\mathbf{r}$), or `ShiftInvertDavidson` where every rule has a factorization (its counted bracket); not `InertiaCount` (its window only), nor `TwoPathDavidson`, which bounds $\lambda_{\min}$ only above, so that `dual` stays `Inf`.
-2. Call `certificates(L, k; refine = true)`. It computes the residual again in twice the working precision (Double64 for Float64), solves once more for $\mathbf{A}^{-1}\mathbf{r}$ with `refineMethod` (by default the Lagrangian's solve method), and bounds $\mathbf{r}^{\dagger}\mathbf{A}^{-1}\mathbf{r}$ from that solve's own residual; `dualCorrection` and `displacement` become the smaller of that bound and the plain one, and the energy takes, for each source, the first- or second-order form whose bound is the smaller (`refined` says so). It certifies to about $\varepsilon\sqrt{\kappa}$ of the correction where $\varepsilon\kappa \lt 1$, and costs one solve and, in the extended precision on the host, two products and one more per wall source. With conjugate gradients, where that solve's own residual sets the bound (a $\lambda_{\text{lower}}$ far below the rounding of the solve's products, as at a wall's corner), the residual left is solved again in the extended precision, at most `refineRounds` times (3 by default; 0 never) and while the bound falls: each round costs a solve's iterations in that precision, and `refinement` counts the iterations and products of all.
+2. Call `certificates(L, k; refine = true)`. It computes the residual again in twice the working precision (Double64 for Float64, BigFloat at twice its precision for BigFloat), solves once more for $\mathbf{A}^{-1}\mathbf{r}$ with `refineMethod` (by default the Lagrangian's solve method), and bounds $\mathbf{r}^{\dagger}\mathbf{A}^{-1}\mathbf{r}$ from that solve's own residual; `dualCorrection` and `displacement` become the smaller of that bound and the plain one, rounded up into the working type, and the energy takes, for each source, the first- or second-order form whose bound is the smaller (`refined` says so). It certifies to about $\varepsilon\sqrt{\kappa}$ of the correction where $\varepsilon\kappa \lt 1$, and costs one solve and, in the extended precision on the host, two products and one more per wall source. With conjugate gradients, where that solve's own residual sets the bound (a $\lambda_{\text{lower}}$ far below the rounding of the solve's products, as at a wall's corner), the residual left is solved again in the extended precision, at most `refineRounds` times (3 by default; 0 never) and while the bound falls: each round costs a solve's iterations in that precision, and `refinement` counts the iterations and products of all.
 3. Report `dual` with `certified`, and `dualScale/abs(rawDual)` beside it: the cancellation that limits any evaluation of the dual in this precision.
 
 ```julia
@@ -795,7 +847,7 @@ The wall sources change only right-hand sides, never $`\mathbf{A}_{\boldsymbol{\
 - `recombineWallSources!(L, T)`: the sources $\mathbf{W} = \hat{\mathbf{W}}\mathrm{diag}(\boldsymbol{\mu})$ become $\mathbf{W}\mathbf{T}$ ($K\times K'$), and every solved slot's fields follow without a solve, since $`\mathbf{A}_{\boldsymbol{\lambda}}(\hat{\mathbf{Y}}\mathbf{T}) = \hat{\mathbf{W}}\mathbf{T}`$: the slots keep their stages and labels, a unitary $\mathbf{T}$ changes no certificate beyond rounding, and a general one gives what a solve with $\mathbf{W}\mathbf{T}$ gives (a field whose residual the recombination raised above `refineFactor` $= 16$ times the fields' before, where a column of $\mathbf{W}\mathbf{T}$ cancels, refined by one solve);
 - `setBarrier!(L, options)`: give the Lagrangian a barrier model, or remove it (`nothing`), §6.6;
 - `accept!(L, k)`: make slot $k$ current (only an index changes);
-- `embed(L, blockSizes, into; objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables.
+- `embed(L, blockSizes, into; fields, objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables; with `fields` a mixed layout, each block of `L` onto a block of its field (a complex `L`'s onto complex blocks, its wall directions realified).
 
 ```julia
 before = Quad.certificates(L, 1).rawDual
@@ -810,6 +862,9 @@ vec(Ŵ), μ                                      # ([0.7071067811865475, -0.7071
 Quad.setMultipliers!(L, 1, [10.0, 0.5, 1.0, 1.0, 1.0, 0.0])
 Quad.assemble!(L, 1); Quad.solve!(L, 1)
 Quad.certificates(L, 1).energy > 0             # true: R of the wall source
+P = Quad.pairings!(zeros(n, 2, 2), L, 1, 1)    # [x y₁] with each xᵢ(1 − xᵢ)
+P[:, 2, 2] == Quad.errors!(zeros(n, 2), L, 1, 1)[:, 2]   # true: the errors
+P[:, 1, 2] == P[:, 2, 1]                       # true: symmetric
 Quad.setWallMagnitudes!(L, [0.01])             # no new solve needed
 Quad.accept!(L, 2); Quad.currentEvalSlot(L)    # 2
 bigger = Quad.embed(L, [3, 2], [1])            # an auxiliary block of 2
@@ -1048,7 +1103,7 @@ Quad.evaluate(qp, ones(5)) ≈ 10 - sum(Ap)     # true
 
 - `solve(q)` with `DirectSolve` eliminates the other blocks exactly into the rule's parameter and solves the rule block with its factorization when it has one: exact solves, and exact eigenvalue counts for the status and `negativeCount`.
   A rule without a factorization is solved instead by MINRES preconditioned with its `rulePreconditioner`, to `ruleTolerance` ($\sqrt{\varepsilon}$) within `ruleIterations` (1000), inside up to `ruleRefinementSteps` (10) steps of refinement on the true residual; such a solve has no counts (`negativeCount === nothing`).
-- `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations (a `RuleUnsupportedError` names the route that works otherwise), so `definiteCheck(q)`'s default follows the structure: `DirectEigen` where every rule has a factorization (or there are none), and `CertifiedDavidson` where a rule is known only by its products (below). `solve(q)`'s default stays `DirectSolve`.
+- `definiteCheck(q)` with `DirectEigen`, and `InertiaCount`, need the rules' factorizations (a `RuleUnsupportedError` names the route that works otherwise), so `definiteCheck(q)`'s default follows the structure: `DirectEigen` where every rule has a factorization (or there are none), and `CertifiedDavidson` where a rule is known only by its products (below), or where a mixed quadratic's rule factors proper parameters only and its parameter is improper (§7.6). `solve(q)`'s default stays `DirectSolve`.
   `TwoPathDavidson(T; tolerance, maxIterations, blockSize, basisSize, restartSize, paths, couplingCorrection, newtonTolerance, newtonSteps, deflatedNewtonSteps, packageTolerance, poleMargin, ownWeight, marginResolution, smallDiagonal, coreTolerance, pointwise)` needs only the rules' products and preconditioners: generalized Davidson on the rule blocks, with the other blocks eliminated exactly, its directions from the rule's preconditioner at its reduced parameter (`:reduced`, the default), at its own (`:blockwise`) or both (`:both`, about 1.6 times the solves on the photonic toy, developer notes §11).
   Its bracket is $(-\infty, \lambda)$: from products it certifies a negative eigenvalue, never definiteness. It needs rule parts (an `ArgumentError` otherwise).
   The options after `couplingCorrection` steer the search for the Rayleigh functional's root near the other blocks' spectrum (developer notes §11): `newtonSteps` (200) and `deflatedNewtonSteps` (100) cap its steps, and `packageTolerance` ($10^{-8}$) and `poleMargin` ($10^{-6}$) set the lower bound on the other blocks' $\lambda_{\min}$ that Newton starts from; `poleMargin` also sets the window within which the other blocks' lowest eigenvalues count as a cluster (equal blocks, a symmetry) and are deflated together, where the root sits at their pole.
@@ -1099,6 +1154,7 @@ try Quad.definiteCheck(productsOnly; method = Quad.DirectEigen()) catch err; err
 ### 7.4 Writing a rule: `checkRule`
 
 A new rule is a subtype and its products; `checkRule(rule, ϑ; σ)` then checks it against references built from its own products and returns a `RuleReport`, printed as a table: Hermitian products, linearity in $\boldsymbol{\vartheta}$, the updates `absorb!` makes, the ports' adjoints, the preconditioner (Hermitian, positive definite, a fixed linear map), the norm bound, the factorization's residual and inertia, and the rule in a small coupled quadratic, solved, counted and checked by the methods above against the dense quadratic.
+A complex rule is also checked as a mixed quadratic takes it (§7.6): realified at an improper parameter, against its dense realification, with its improper factorization and preconditioner where it has them, and beside a real block coupled to its ports in a small mixed quadratic.
 Run it on every new rule, on the device it will run on, before the rule enters a quadratic.
 Each optional method then opens more: a preconditioner speeds MINRES and `TwoPathDavidson`, and a factorization (a sparse direct solver's, through `ldiv!`) brings exact solves, counts and `DirectEigen`.
 
@@ -1233,6 +1289,57 @@ warm.λ ≈ cold.λ, warm.products <= cold.products  # (true, true): no more
 
 - **!** A family's three functions see the family's own blocks: `update!(R, r)` writes the representative from the vector `r`, `combine!(T, λ, R, ν, Q)` writes $\lambda R + \nu Q$ into `T` within the structure, and `errors!(E, x, Y)` writes the point errors of the underlying constraints at `x` and the fields `Y` (column $k + 1$ for field $k$), the entrywise version of `pair`.
 
+### 7.6 Rules on mixed layouts: `ImproperParameter`, `hasImproperFactorization`
+
+A mixed quadratic (§4.6) takes rule terms as any other: a complex rule on a complex block, a real rule on a block of either field, and on a complex block the parameter stored in `Complex{T}` (a real rule there takes complex parameters, as the eliminations of complex couplings into its ports make them).
+Couplings attach to a complex rule's ports from blocks of either field, as a real density $\boldsymbol{\rho}$ couples to its field's $`\mathbf{G}_{0}\mathbf{p}`$; products, pairings, sums and placement act on the rule's complex coordinates, and the solvers and checks run on the realification, where the rule acts on its block's interleaved rows (developer notes §11).
+
+Eliminating a real coordinate into a complex rule leaves what no complex-linear operator holds: $`(\mathrm{Re}\,\bar{z}a)^{2} = \tfrac{1}{2}\lvert a\rvert^{2}\lvert z\rvert^{2} + \tfrac{1}{2}\mathrm{Re}(\bar{a}^{2}z^{2})`$.
+The rule block's operator is then real-linear, $`\mathbf{x}\mapsto\mathbf{R}(\boldsymbol{\vartheta})\mathbf{x} + \sum_{jl}\mathbf{L}_{j}^{\dagger}(\overline{\mathbf{K}_{jl}}\circ\overline{\mathbf{L}_{l}\mathbf{x}})`$, the form $`\mathbf{x}^{\dagger}\mathbf{R}(\boldsymbol{\vartheta})\mathbf{x} + \mathrm{Re}\sum_{ijl}(\mathbf{L}_{j}\mathbf{x})_{i}K_{ijl}(\mathbf{L}_{l}\mathbf{x})_{i}`$, with an *improper part* $\mathbf{K}$, $m\times r\times r$ and symmetric at each pixel.
+`ImproperParameter(ϑ, K)` is such a parameter, with the fields `proper` and `K` (`ImproperParameter(ϑ)` has none), and a rule term on a complex block of a mixed quadratic may hold one from the start, for a form of real-valued data: $`\lvert\mathrm{Re}\,p_{i}\rvert^{2}`$ is $`\Theta_{i11} = K_{i11} = \tfrac{1}{2}`$.
+Where the eliminations are proper, complex coordinates whose two rows pivot as a pair, $\mathbf{K}$ stays exactly zero.
+What the direct methods do with the rule block then follows what the rule provides:
+
+- a factorization of the improper form too, `hasImproperFactorization(rule) = true`, its `ruleFactorization(rule, ϑ::ImproperParameter, σ)` solving the realified system for complex vectors and counting in real dimensions (as FDFD's system can, realified; the reference rules do): every method, exact solves and counts included;
+- a factorization of the complex form only: exact solves and counts (doubled) where the reduced parameter is proper, and elsewhere MINRES in its place, where the counting methods refuse with a `RuleUnsupportedError` naming the methods that work, and the default check is `CertifiedDavidson`;
+- products only, as a volume integral's operator: MINRES with the rule's preconditioner, and the checks from products (§7.3).
+
+MINRES preconditions the rule's block at the improper parameter itself where `hasImproperPreconditioner(rule)` (`false` by default, apart from `hasImproperFactorization`; the reference rules' is `true`) says that `rulePreconditioner(rule, ϑ::ImproperParameter, σ)` takes one, and at `ϑ.proper` otherwise, which ignores $\mathbf{K}$: a strong preconditioner of your own may then take many more iterations near the wall (developer notes §11), so give it a method for an `ImproperParameter` and set the trait. `checkRule` runs a complex rule through all of this (§7.4), and fails one whose trait is set without such a method (`:improperPreconditioner`: the package's identity in its place).
+
+```julia
+Gc = [0.0 0.2im 0.0; 0.2im 0.0 0.2im; 0.0 0.2im 0.0]   # complex symmetric
+field = Quad.DensePortRule(Gc)                # factors improper parameters
+θ = zeros(ComplexF64, 3, 2, 2)
+θ[:, 1, 1] .= 2.0                             # 2|pᵢ|²
+θ[:, 2, 2] .= 0.5                             # + ½|(Gc p)ᵢ|²
+density = Quad.PointwiseCoupling(1, 2, 1:3, 1:3, fill(0.3 + 0.1im, 3);
+                                 ports = (2, 1))   # (Gc p)ᵢ ↔ ρᵢ
+photonic(rule, ϑ) = Quad.Quadratic(9; b = ones(9), D = [0, 0, 0, 1, 1, 1.0],
+                                   blockSizes = [3, 3],
+                                   fields = [:complex, :real],
+                                   couplings = density,
+                                   rules = Quad.RuleTerm(1, rule, ϑ))
+qf = photonic(field, Quad.PortParameter(θ))
+qf.n, Quad.hasImproperFactorization(field)    # (9, true): 6 rows for p
+Af = Matrix(Quad.applyA(qf, Matrix(1.0I, 9, 9)))   # the realified A
+Quad.solve(qf).x ≈ Af \ ones(9)               # true: factored
+Quad.definiteCheck(qf).λ ≈ eigmin(Symmetric(Af))   # true: counted
+vie = Quad.DensePortRule(Gc; factorization = false)   # products only
+Quad.hasImproperPreconditioner(vie)           # true: MINRES sees K
+qv = photonic(vie, Quad.PortParameter(θ))
+rv = Quad.solve(qv)
+rv.x ≈ Af \ ones(9), rv.negativeCount         # (true, nothing): MINRES
+Quad.definiteCheck(qv).λ ≈ eigmin(Symmetric(Af))   # true: CertifiedDavidson
+K = zeros(ComplexF64, 3, 2, 2)
+K[:, 1, 1] .= 1.0                             # + Re(pᵢ²): 3Re(pᵢ)² + Im(pᵢ)²
+qk = photonic(field, Quad.ImproperParameter(Quad.PortParameter(θ), K))
+Ak = Matrix(Quad.applyA(qk, Matrix(1.0I, 9, 9)))
+diag(Ak - Af)                                 # [1, -1, 1, -1, 1, -1, 0, 0, 0]
+```
+
+- **!** An improper part belongs to a complex block of a mixed quadratic: a pure complex quadratic's operators are complex-linear, and refuse one.
+- **!** A rule of your own that factors only its complex form leaves `hasImproperFactorization` false: a mixed quadratic then solves its block by MINRES wherever a real coordinate is eliminated into it, and the counting methods refuse; give the improper factorization (FDFD's realified augmented system) for counts there.
+
 ## 8. Errors
 
 | exception | when | what to do |
@@ -1265,6 +1372,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `SplitLanczos`, `CarriedSplit`, `InertiaCount` | §3.3 |
 | `LinearAlgebraBackend`, `FaerBackend`, `LapackBackend`, `DeviceBackend`, `JuliaBackend`, `linearAlgebraBackend`, `setCPUBackend!`, `cpuBackend`, `multiply`, `multiply!`, `innerProduct`, `solveLU`, `factorLU`, `LUFactorization`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianEigenvalues`, `hermitianInertia`, `Double64` | §3.5 |
 | `BlockLayout`, `blockCount`, `blockRange`, `blockView` | §4.1 |
+| `isMixed`, `blockField`, `blockSize`, `realified`, `coordinates`, `complexView` | §4.6 |
 | `PointwiseCoupling`, `PointwiseStructure`, `PointwiseFactorization` | §4.2 |
 | `RuleUndefinedError` | §4.3, §8 |
 | `place`, `PlacedQuadratic`, `embed` | §4.4 |
@@ -1272,12 +1380,13 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `Workspace`, `workspaceArray` | §5.1 |
 | `solve!`, `definiteCheck!` | §5.2 |
 | `sumPlan`, `SumPlan` | §5.3 |
-| `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `DifferenceFamily`, `ScalarConstraint` | §6.1 |
+| `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `DifferenceFamily`, `PointwiseFamily`, `ScalarConstraint` | §6.1 |
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `definitenessFailureProbability`, `wallDirection`, `wallSources`, `wallCapacity`, `wallGrams`, `slotCrossGram` | §6.2 |
-| `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `solve!` for a slot's right-hand sides, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
+| `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `pairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `solve!` for a slot's right-hand sides, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `growWalls!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |
 | `BarrierOptions`, `BarrierModel`, `BarrierReport`, `setBarrier!`, `barrierModel`, `updateBarrier!`, `recentreWalls!`, `refreshWalls!`, `shrinkWalls!`, `barrierBudget`, `setBarrierBudget!`, `observeWall!`, `consolidateWalls!`, `truncateWalls!`, `packWalls!`, `consolidateMemory!`, `deflationReport`, `packingReport`, `observeStep!`, `barrierReport`, `wallRitz`, `wallRitzVectors` | §6.6 |
 | `RulePart`, `OperatorRule`, `PortRule`, `RuleParameter`, `DiagonalParameter`, `PortParameter`, `applyRule!`, `applyOperator!`, `portCount`, `applyPort!`, `applyPortAdjoint!`, `ruleNormBound`, `operatorNormBound`, `portNormBound`, `operatorDiagonal`, `portDiagonal`, `portColumnNorms`, `rulePreconditioner`, `hasRuleFactorization`, `ruleFactorization`, `ruleInertia`, `perturbedPivots`, `backwardError`, `ruleWitnesses`, `parameterSize`, `absorbsPorts`, `absorb!`, `combineParameters!`, `parameterArrays`, `DenseRule`, `DensePortRule` | §7.1 |
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
 | `TwoPathDavidson`, `ShiftInvertDavidson`, `CertifiedDavidson`, `FilteredCertificate`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
 | `checkRule`, `RuleReport` | §7.4 |
+| `ImproperParameter`, `hasImproperFactorization`, `hasImproperPreconditioner` | §7.6 |

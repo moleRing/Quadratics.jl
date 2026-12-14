@@ -47,9 +47,11 @@ include("linalg/arrays.jl")          # array helpers: copies and lazy sums
 include("workspace.jl")
 include("blocks.jl")
 include("quadratic.jl")
+include("mixed.jl")                  # mixed real and complex quadratics
 include("rules/interface.jl")       # rule parts: the interface,
 include("rules/structure.jl")       # how they meet the other parts,
 include("rules/products.jl")        # their products in the operations,
+include("rules/realified.jl")       # complex rules on mixed quadratics,
 include("rules/reference.jl")       # the reference rules
 include("placement.jl")
 include("pointwise.jl")
@@ -92,8 +94,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal  src/quadratic.jl
 #   PointwiseCoupling                                     src/blocks.jl
 #   RuleTerm and the built-in rules' parameters           src/rules/interface.jl
+#   ImproperParameter                                     src/rules/realified.jl
 @compat public Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal,
-               PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter
+               PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter,
+               ImproperParameter
 
 # Rule parts: operators known only through their own code, and what a rule
 # provides (required: applyRule!, or applyOperator! for an OperatorRule, or
@@ -101,15 +105,19 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 # traits: rulePreconditioner, ruleFactorization with ruleInertia and
 # perturbedPivots, the norm bounds), the parameter's protocol (parameterSize,
 # absorbsPorts, absorb!, combineParameters!; optional: parameterArrays), the
-# reference rules, and the structured errors.
+# reference rules, and the structured errors; for complex rules on mixed
+# quadratics, the traits of rules that factor and precondition improper
+# parameters.
 #   the interface                                         src/rules/interface.jl
+#   hasImproperFactorization, hasImproperPreconditioner   src/rules/realified.jl
 #   DenseRule, DensePortRule                              src/rules/reference.jl
 @compat public RulePart, OperatorRule, PortRule, RuleParameter
 @compat public applyRule!, applyOperator!, portCount, applyPort!,
                applyPortAdjoint!, rulePreconditioner, hasRuleFactorization,
                ruleFactorization, ruleInertia, perturbedPivots, backwardError,
                operatorNormBound, operatorDiagonal, portNormBound,
-               ruleNormBound, ruleWitnesses, portDiagonal, portColumnNorms
+               ruleNormBound, ruleWitnesses, portDiagonal, portColumnNorms,
+               hasImproperFactorization, hasImproperPreconditioner
 @compat public parameterSize, absorbsPorts, absorb!, combineParameters!,
                parameterArrays
 @compat public DenseRule, DensePortRule, RuleCouplingError,
@@ -119,8 +127,11 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   filteredCertificate, CertificateReport              src/certificate.jl
 @compat public filteredCertificate, CertificateReport
 
-# The blocks of the variable.                              src/blocks.jl
-@compat public blockCount, blockRange, blockView
+# The blocks of the variable, their fields (mixed real and complex
+# quadratics), and an array over them as coordinates or realified rows.
+#                                                          src/blocks.jl
+@compat public blockCount, blockRange, blockView, blockSize, blockField,
+               isMixed, realified, coordinates, complexView
 
 # Evaluation: the value q(x), the pairing with the moment matrix of a point and
 # its fields, and the constant and linear coefficient of q as a polynomial,
@@ -164,7 +175,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   solve! and definiteCheck! (public above) for a slot, with
 #   solve!(Z, L, k, G) for a caller's right-hand sides    src/qcqp/evalSlots.jl
 @compat public ConstraintFamily, DiagonalFamily, ProductFamily,
-               DifferenceFamily, ScalarConstraint
+               DifferenceFamily, ScalarConstraint, PointwiseFamily
 @compat public Lagrangian, StaleEvalSlotError
 @compat public currentEvalSlot, quadratic, moments, multipliers,
                multiplierIndices, activeMultipliers, labels, definiteness,
@@ -176,10 +187,11 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                gradient!, errors!, hessian!, hessianTimes!, HessianReport,
                hessianColumns!, directionQuadratic!
 #   the wall sources recombined without a solve, their Grams and Ritz pairs,
-#   and the fields' cross pairings with the underlying constraints
+#   the fields' cross pairings with the underlying constraints, and the
+#   moment's columns paired with each of them
 #                                                         src/qcqp/walls.jl
 @compat public recombineWallSources!, wallGrams, wallRitz, wallRitzVectors,
-               slotCrossGram, crossPairings!
+               slotCrossGram, crossPairings!, pairings!
 #   the barrier model, an option of the Lagrangian: a memory of wall
 #   directions on the host, the sources as combinations of it, its response
 #   to a wall, and the operations that keep the barrier accurate and of low

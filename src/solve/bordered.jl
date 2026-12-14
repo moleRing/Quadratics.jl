@@ -202,10 +202,13 @@ end
 # small as it was, and the elimination then loses it to U_S's rounding,
 # although with more columns than S has coordinates that core is all that
 # makes B nonsingular (developer notes §6). Without S the two scalings are
-# the same.
+# the same. A row of S whose entries are all subnormal (a zero dᵢ − σ beside
+# a subnormal row of U_S) takes the largest power of two, where its own
+# reciprocal would overflow to Inf.
 function _equilibration(B::AbstractMatrix{T},
                         m::Integer)::Vector{real(T)} where {T}
     RealT = real(T)
+    largestExponent = exponent(floatmax(RealT))
     n = size(B, 1)
     scaling = ones(RealT, n)
     core = m+1:n
@@ -228,7 +231,7 @@ function _equilibration(B::AbstractMatrix{T},
             largest = max(largest, abs(B[i, j]) * scaling[j])
         end
         if largest > 0 && isfinite(largest)
-            scaling[i] = RealT(2)^(-exponent(largest))
+            scaling[i] = RealT(2)^min(-exponent(largest), largestExponent)
         end
     end
     return scaling

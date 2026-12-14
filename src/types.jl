@@ -137,25 +137,50 @@ end
 # 3. Blocks and couplings (src/blocks.jl)
 # =============================================================================
 
+# The marker of BlockLayout's internal constructor from rows.
+struct _Rows end
+
 """
-    BlockLayout(sizes)
+    BlockLayout(sizes; fields = nothing)
 
 The split of x ∈ 𝔽ⁿ into K blocks, x = (x₁, …, x_K): the block sizes nₖ (all
 positive) and their offsets oₖ = n₁ + … + nₖ₋₁, so that block k is
 `x[oₖ+1 : oₖ+nₖ]`. Held on the host. A quadratic with n = 0 has no blocks.
 Use [`blockCount`](@ref), [`blockRange`](@ref) and [`blockView`](@ref) rather
 than the fields.
+
+With `fields`, one of `:real` and `:complex` per block, the layout is mixed
+(developer notes §3): x lies in V = ⊕ₖ 𝔽ₖ^{nₖ}, and its vectors are real,
+each complex block interleaved, the real and imaginary parts of each of its
+nₖ coordinates side by side in 2nₖ entries. `sizes` gives the coordinates;
+the layout keeps the rows each block occupies in a vector, its realified
+size, so that `blockRange(layout, k)` is the range of block k in the real
+vectors. [`blockSize`](@ref) gives the coordinates, [`blockField`](@ref) the
+field. Without `fields` every block has the field of the quadratic's
+element type.
 """
 struct BlockLayout
-    sizes::Vector{Int}
-    offsets::Vector{Int}
-    function BlockLayout(sizes::AbstractVector{<:Integer})::BlockLayout
+    sizes::Vector{Int}      # rows in a vector: 2nₖ for a complex block of
+    offsets::Vector{Int}    # a mixed layout, nₖ otherwise
+    fields::Union{Nothing, Vector{Symbol}}
+    function BlockLayout(sizes::AbstractVector{<:Integer};
+                         fields = nothing)::BlockLayout
         all(>(0), sizes) || throw(ArgumentError(
             "block sizes must be positive; got $(collect(sizes))"))
-        sizesCopy = collect(Int, sizes)
-        offsets = isempty(sizesCopy) ? Int[] :
-                  vcat(0, cumsum(sizesCopy)[1:end-1])
-        return new(sizesCopy, offsets)
+        fields === nothing &&
+            return BlockLayout(_Rows(), collect(Int, sizes), nothing)
+        fields = _checkFields(fields, length(sizes))
+        rows = [field === :complex ? 2 * Int(n) : Int(n)
+                for (n, field) in zip(sizes, fields)]
+        return BlockLayout(_Rows(), rows, fields)
+    end
+    # Internal: from the rows of each block (the realified sizes of a mixed
+    # layout), whose fields are checked.
+    function BlockLayout(::_Rows, rows::Vector{Int},
+                         fields::Union{Nothing, Vector{Symbol}}
+                         )::BlockLayout
+        offsets = isempty(rows) ? Int[] : vcat(0, cumsum(rows)[1:end-1])
+        return new(rows, offsets, fields)
     end
 end
 
@@ -320,6 +345,36 @@ struct PortParameter{T<:Number, TA<:AbstractArray{T, 3}} <: RuleParameter
 end
 
 """
+    ImproperParameter(ϑ, K)
+    ImproperParameter(ϑ)                  # no improper part
+
+A rule parameter with an improper part (developer notes §11): the rule's own
+parameter ϑ, its proper part, and per pixel i a complex symmetric r × r block
+Kᵢ over the rule's r ports, `K` an m × r × r array with K[i, :, :] = Kᵢ
+(empty for none), so that the rule's form gains Re Σⱼₗ (Lⱼx)ᵀ Kⱼₗ (Lₗx)
+and its operator Σⱼₗ Lⱼᴴ (conj(Kⱼₗ) ∘ conj(Lₗx)), with Kⱼₗ = K[:, j, l] as
+a diagonal and L₁ = I: an operator that is real-linear, not complex-linear, and
+self-adjoint for the real inner product Re⟨x, y⟩. It arises where the direct
+methods eliminate a mixed quadratic's real coordinates into a complex rule
+(a real density coupled to the Green function's port; developer notes §3),
+and it reaches a rule only if the rule asks for it,
+[`hasImproperFactorization`](@ref): its [`ruleFactorization`](@ref) and
+[`rulePreconditioner`](@ref) then receive it, as FDFD's augmented system,
+realified, can factor it. Fields: `proper` and `K`.
+"""
+mutable struct ImproperParameter{P, TK<:AbstractArray{<:Complex, 3}} <:
+               RuleParameter
+    const proper::P
+    K::TK
+    # Internal: the fields as given, K possibly empty (none written yet).
+    # `ImproperParameter(ϑ, K)` (src/rules/realified.jl) checks and copies.
+    function ImproperParameter{P, TK}(proper, K)::ImproperParameter{P, TK} where
+                                     {P, TK<:AbstractArray{<:Complex, 3}}
+        return new{P, TK}(proper, K)
+    end
+end
+
+"""
     RuleTerm(block, rule, ϑ)
 
 A rule part of a quadratic: the rule `rule` (a [`RulePart`](@ref)) with its
@@ -372,26 +427,32 @@ end
 # (one side on a rule, as (coupling, rule, port, the package side is block k)),
 # and those between two rules; for each of the rules' couplings, `indices`
 # holds its package side's coordinates in the flat x and its rule side's
-# pixels, as index sets on the device. For each rule: `pixelOf`, the pixel of
-# the rule
-# that each coordinate's package component touches (a device vector over the
-# flat x, the sentinel m + 1 where none), `touching`, the coordinates of the
-# components that touch each pixel (a device m × w index matrix, padded with
-# the sentinel n + 1), and `portPairs`, the pairs (j, l), j ≤ l, of ports that
-# one component touches at one pixel: the entries of ϑ that eliminations
-# update. `portGroups` holds the rules' couplings on ports j ≥ 2 grouped by
-# (rule, port), in that order: (rule, port, their positions in
-# `ruleCouplings`), which the products read. `problem` is empty when the
-# parts compose for the direct methods (developer notes §11), and otherwise
-# says why not.
-struct _RuleStructure{TI, TM}
+# rows, as index sets on the device, and `channelOf` the channel of its rule
+# side's rows (1 but for a realified rule, whose pixel is a complex
+# coordinate on two rows, the channels 1 and 2: developer notes §11). For each
+# rule: `pixelOf`, the pixel of the rule that each coordinate's package
+# component touches (a device vector over the flat x, the sentinel m + 1 where
+# none), `touching`, the coordinates of the components that touch each pixel (a
+# device m × w index matrix, padded with the sentinel n + 1), `portPairs`, the
+# pairs (J, L), J ≤ L, of port-channels (the ports themselves for a rule of one
+# channel) that one component touches at one pixel: the entries of ϑ that
+# eliminations update, and for a realified rule `properPixels`, where every
+# component that touches the pixel is proper (complex, with its pivots paired; a
+# device Bool vector over the pixels), nothing otherwise. `portGroups` holds the
+# rules' couplings on ports j ≥ 2 grouped by (rule, port), in that order: (rule,
+# port, their positions in `ruleCouplings`), which the products read. `problem`
+# is empty when the parts compose for the direct methods (developer notes §11),
+# and otherwise says why not.
+struct _RuleStructure{TI, TM, TB}
     ruleOf::Vector{Int}
     packageCouplings::Vector{Int}
     ruleCouplings::Vector{NTuple{4, Int}}
     indices::Vector{Tuple{_Indices{TI}, _Indices{TI}}}
+    channelOf::Vector{Int}
     pixelOf::Vector{TI}
     touching::Vector{TM}
     portPairs::Vector{Vector{Tuple{Int, Int}}}
+    properPixels::Vector{Union{Nothing, TB}}
     portGroups::Vector{Tuple{Int, Int, Vector{Int}}}
     problem::String
 end
@@ -472,6 +533,48 @@ struct _DiagonalPreconditioner{TV<:AbstractVector}
 end
 
 struct _IdentityPreconditioner end
+
+# Internal: a complex rule on a complex block of a mixed quadratic, as the
+# real rule of the quadratic's realification on the block's 2m interleaved
+# rows (src/rules/realified.jl; developer notes §11): its products gather the
+# complex coordinates of the rows, apply the rule (with the improper part of an
+# ImproperParameter, its parameter there), and write back real and
+# imaginary parts; its ports are the rule's, realified, and its norms,
+# preconditioner, factorization and witnesses the rule's, through the same
+# views. A pixel is a complex coordinate, its two rows the channels of the
+# closure (src/rules/structure.jl).
+struct _RealifiedRule{R<:RulePart} <: RulePart
+    rule::R
+end
+
+# Internal: what a realified rule's preconditioner and factorization return,
+# the rule's own applied through the complex coordinates of the rows; a
+# factorization at a proper parameter counts in complex dimensions, which
+# `doubled` converts (R3: a proper piece counts twice), and one at an
+# improper parameter (`hasImproperFactorization`) in real dimensions.
+struct _RealifiedPreconditioner{M}
+    inner::M
+end
+
+struct _RealifiedFactorization{F}
+    inner::F
+    doubled::Bool
+end
+
+# Internal: the reference rules' factorization and preconditioners at an
+# ImproperParameter (src/rules/reference.jl), from the dense realified
+# matrix on the interleaved rows, applied to complex vectors through their
+# realified rows: a real-linear solve. `inner` is a _DenseFactorization or a
+# _SpectralPreconditioner of the realified matrix; the diagonal one scales
+# real and imaginary parts apart.
+struct _WidelyLinear{F}
+    inner::F
+end
+
+struct _WidelyLinearDiagonal{TV<:AbstractVector}
+    inverseRe::TV
+    inverseIm::TV
+end
 
 """
     RuleReport
@@ -609,8 +712,8 @@ end
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
-                         TL<:Union{Nothing, Vector{<:LowRank{T}}},
-                         TX<:Union{Nothing, Vector{<:PointwiseCoupling{T}}},
+                         TL<:Union{Nothing, Vector{<:LowRank}},
+                         TX<:Union{Nothing, Vector{<:PointwiseCoupling}},
                          TP,
                          TO<:Union{Nothing, Vector{<:OffsetDiagonal}},
                          TR<:Union{Nothing, Vector{<:RuleTerm}},
@@ -623,7 +726,9 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     const layout::BlockLayout
     const couplings::TX
     const labels::Matrix{Symbol}
-    const pointwise::TP   # nothing, or the couplings' PointwiseStructure
+    # nothing, or the couplings' PointwiseStructure (for a mixed quadratic
+    # its realification's, a _MixedStructure)
+    const pointwise::TP
     const offsets::TO     # nothing, or the diagonal's parts (their d sum to D)
     const rules::TR       # nothing, or the rule terms (one per rule block)
     const ruleStructure::TS   # nothing, or their _RuleStructure
@@ -632,8 +737,9 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     const undefinedRule::Union{Nothing, Tuple{Int, Int}}
     function Quadratic{T}(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, blockSizes = nothing,
-                          couplings = nothing, labels = nothing,
-                          rules = nothing, completeSquares::Bool = true
+                          fields = nothing, couplings = nothing,
+                          labels = nothing, rules = nothing,
+                          completeSquares::Bool = true
                           )::Quadratic{T} where {T<:Number}
         # The work is the next constructor's, called through an inference
         # barrier, so that it is compiled for the arguments that arrive and
@@ -641,19 +747,22 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
         # known to the compiler, Julia 1.10 took 70 s to infer the type built
         # there, for every such caller (developer notes §9, "Compile time").
         build = Base.inferencebarrier(Quadratic{T})
-        return build(_GivenParts(), n, c, b, D, lowRank, blockSizes,
+        return build(_GivenParts(), n, c, b, D, lowRank, blockSizes, fields,
                      couplings, labels, rules, completeSquares)
     end
     function Quadratic{T}(::_GivenParts, n::Integer, c::Real, b, D, lowRank,
-                          blockSizes, couplings, labels, rules,
+                          blockSizes, fields, couplings, labels, rules,
                           completeSquares::Bool
                           )::Quadratic{T} where {T<:Number}
         RealT = real(T)
-        # Checked and copied as T, on one device (src/quadratic.jl).
+        # Checked and copied as T, on one device (src/quadratic.jl), or in
+        # their fields for a mixed quadratic (src/mixed.jl).
         (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
-         rules, ruleStructure) =
+         rules, ruleStructure) = fields === nothing ?
             _quadraticParts(T, n, b, D, lowRank, blockSizes, couplings,
-                            labels, rules)
+                            labels, rules) :
+            _mixedParts(T, n, b, D, lowRank, blockSizes, fields, couplings,
+                        labels, rules)
         c = RealT(c)
         # The offsets of an expanded square (src/quadratic.jl).
         if completeSquares && b !== nothing && lowRank !== nothing
@@ -696,6 +805,44 @@ end
 # A quadratic of a complex variable: the same type, with element type
 # Complex{RealT}. Constructor and documentation: src/quadratic.jl.
 const ComplexQuadratic{RealT} = Quadratic{Complex{RealT}, RealT}
+
+# A real coupling of a mixed quadratic's realification, between the rows of
+# blocks k < l (a one-to-one map, as a PointwiseCoupling's): its rows and
+# columns in the blocks and on the rows layout (index sets on the device of
+# the values), where its values come from, the coupling `source` of the
+# quadratic and the `part` of its ξ (`_realifiedValues`), and the source's
+# ports (a coupling to a rule's port j). Built with the quadratic, as its
+# coupling patterns are; src/mixed.jl.
+struct _RealifiedCoupling{TG}
+    source::Int
+    part::Symbol
+    k::Int
+    l::Int
+    rows::Vector{Int}
+    cols::Vector{Int}
+    globalRows::TG
+    globalCols::TG
+    ports::Tuple{Int, Int}
+end
+
+# The structure of a mixed quadratic's realification with couplings or rule
+# parts, held as the quadratic's `pointwise`: the realified couplings'
+# patterns; the pointwise structure of the realification's package side
+# (nothing without package couplings), its pairs phase-normalized (its
+# `phases`, developer notes §5); the plain structure of the package side,
+# without phases, for the calls whose diagonal the phases do not fit
+# (`_realifiedPointwise`): the same structure where there are no
+# phase-normalized pairs, and otherwise built when first needed and kept;
+# and the rule structure of the realification (nothing without rule parts),
+# whose rules are the realified ones (src/rules/realified.jl). Built with
+# the quadratic from its coupling patterns, the supports of its factor
+# groups and its rule terms. Holds no numbers; src/mixed.jl.
+struct _MixedStructure{TP, TR}
+    couplings::Vector{_RealifiedCoupling}
+    pointwise::TP
+    plain::Base.RefValue{Union{Nothing, TP}}
+    rules::TR
+end
 
 # =============================================================================
 # 6. Placement (src/placement.jl)
@@ -832,7 +979,10 @@ end
 # and the rows of their first and second coordinates in the closure's
 # stacking) and on the sparse components it touches (their local variables,
 # on the host, and their rows in the stacking). `trivial` when it touches no
-# coupled coordinate.
+# coupled coordinate. With phase-normalized pairs (`_Phases`), the phases of
+# the coordinates in the pairs it touches (indices into the phases), and the
+# rows Re z and Im z of those coordinates in the stacking, which T⁻¹ rotates
+# before the pairs (empty without).
 struct _GroupClosure{TI}
     support::Vector{Int}
     copies::_RangePairs
@@ -842,6 +992,42 @@ struct _GroupClosure{TI}
     sparseVariables::Vector{Int}
     sparseRows::_Indices{TI}
     trivial::Bool
+    phaseColumns::_Indices{TI}
+    phaseReRows::_Indices{TI}
+    phaseImRows::_Indices{TI}
+end
+
+# The phase-normalized pairs of a mixed quadratic's realification (developer
+# notes §5; the plan's §1.5): two coordinates joined by its couplings and by
+# nothing else, at least one of them complex. With a and β the realified
+# couplings' values from the other coordinate's first row to the rows Re z
+# and Im z of the complex coordinate z that takes the phase, the coupling is
+# |ξ| = |a − iβ| to Re z' alone, z' = ωz with ω = (a − iβ)/|ξ|: a
+# complex–complex pair becomes the real pairs (Re zᵢ, Re zⱼ') and
+# (Im zᵢ, Im zⱼ'), z = zⱼ, of one closed form, so that their pivots pair
+# bitwise, and a pair of a real r and a complex z the real pair of r and
+# Re z', with the free row Im z'. Then P − σ = T D_T Tᴴ with T = ΦᴴQ, Φ the
+# phases' rotations of the rows (Re z, Im z) and Q the pairs'. Index sets on
+# the device: the rows of each phase's coordinate (`re`, `im`); for each
+# coupling of the realification, the entries that hold a and β and the
+# phases they go to; the pairs whose coupling is a phase's |ξ|, with those
+# phases, and the pair of each phase's row Re z'; and the rows (Re, Im) of
+# every complex coordinate of the pairs, on which D must agree for the
+# phases to hold (`_realifiedPointwise`). On the host, the rows Re z of the
+# complex coordinates in complex–complex pairs, whose pivots the
+# factorization pairs: what tells a rule's proper pixels (developer
+# notes §11).
+struct _Phases{TI}
+    re::_Indices{TI}
+    im::_Indices{TI}
+    a::Vector{Tuple{TI, TI}}
+    β::Vector{Tuple{TI, TI}}
+    pairColumns::_Indices{TI}
+    pairPhases::_Indices{TI}
+    rePairs::_Indices{TI}
+    checkRe::_Indices{TI}
+    checkIm::_Indices{TI}
+    paired::Vector{Int}
 end
 
 """
@@ -857,7 +1043,11 @@ quadratic from the coupling patterns and the factor groups' supports:
   degree) and the fronts, in chunks of whole components that the
   factorization and its maps work through on Julia's threads;
 - for each factor group, its closure: the blocks that share a component with
-  its support, where T⁻¹E_gU_g lives.
+  its support, where T⁻¹E_gU_g lives;
+- in the realification of a mixed quadratic, its phase-normalized pairs
+  (`nothing` otherwise): pairs of a real and a complex coordinate, or of two
+  complex ones, that a phase of a complex coordinate makes real pairs, so
+  that they factor in closed form too.
 
 It holds no numbers. The solvers factor P − σ = T D_T Tᴴ at each shift they
 need, as [`PointwiseFactorization`](@ref) describes (developer notes §5).
@@ -868,6 +1058,7 @@ struct PointwiseStructure{TI}
     pairs::_Pairs{TI}
     sparse::Union{Nothing, _SparseStructure{TI}}
     closures::Vector{_GroupClosure{TI}}
+    phases::Union{Nothing, _Phases{TI}}
 end
 
 # How the solvers factor the pointwise part, P − σ = T D_T Tᴴ: the pivot
@@ -886,14 +1077,16 @@ end
 # Internal: the factorization of P − σ at one shift.
 
 # The eigendecompositions of all pairs, as device vectors along the pairs: the
-# eigenvalues of P on each (unshifted), the rotations (cs, sn, φ), and the
-# largest backward error.
-struct _PairEigen{TR, TV}
+# eigenvalues of P on each (unshifted), the rotations (cs, sn, φ), the phases
+# ω of phase-normalized pairs (a device vector along the phases, `_Phases`;
+# nothing without), and the largest backward error.
+struct _PairEigen{TR, TV, TW}
     μ₁::TR
     μ₂::TR
     cs::TR
     sn::TR
     φ::TV
+    ω::TW
     backwardError::Float64
 end
 
@@ -1773,12 +1966,13 @@ end
 # (errors!), their number n_f (which sizes the point errors E_f,
 # n_f × (1 + K)), the placement of the family's blocks, its label, the
 # columns that no function writes, and optionally the cross pairings of the
-# fields with the underlying constraints (crossPairings!, nothing for the
-# built-in closed forms or the polarization of errors!). A family without a
+# fields with the underlying constraints (crossPairings!) and the pairings
+# of the moment's columns with each of them (pairings!), nothing for the
+# built-in closed forms or the polarization of errors!. A family without a
 # combine function (FC = Nothing) is a scalar constraint: one constraint,
 # entering as λR, with no compressed constraint. Constructors and
 # documentation: src/qcqp/families.jl.
-struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP}
+struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP, FQ}
     representative::Q
     update!::FU
     combine!::FC
@@ -1788,6 +1982,7 @@ struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP}
     label::Symbol                        # :equality or :inequality
     fixedColumns::FX                     # an entry of sumPlan's fixedColumns
     crossPairings!::FP                   # nothing: closed form or polarization
+    pairings!::FQ                        # nothing: closed form or polarization
 end
 
 # The functions of the built-in structures, as callable structs that hold the
@@ -1838,6 +2033,32 @@ struct _DifferenceErrors{I}
     bEnds::I                      # b_m
 end
 
+# PointwiseFamily: on m blocks of n coordinates each, of any fields, the
+# constraints qᵢ = cᵢ + 2Σₖ Re(conj(bₖᵢ)xₖᵢ) − Σₖ dₖᵢ|xₖᵢ|²
+# − 2Σ₍ₖ,ₗ₎ Re(conj(xₖᵢ)ξₖₗᵢ xₗᵢ): the data as columns, one per block (B, D)
+# or per pair of blocks (Ξ, the pairs on the host, k < l, in the order of
+# the representative's couplings). The update writes r into the constant,
+# each block's linear part and diagonal (through the representative's rows,
+# `layout`) and the couplings' values; the errors read each block's
+# coordinates, gathered from the rows where the representative is mixed.
+struct _PointwiseUpdate{C, TB, TD, TΞ}
+    c::C
+    B::TB                         # n × m, complex where any block is
+    D::TD                         # n × m, real
+    pairs::Vector{Tuple{Int, Int}}
+    Ξ::TΞ                         # n × (number of pairs)
+    layout::BlockLayout
+end
+struct _PointwiseCombine end
+struct _PointwiseErrors{C, TB, TD, TΞ}
+    c::C
+    B::TB
+    D::TD
+    pairs::Vector{Tuple{Int, Int}}
+    Ξ::TΞ
+    layout::BlockLayout
+end
+
 # ScalarConstraint: one constraint q, whose point errors pair q with each
 # column.
 struct _ScalarUpdate end
@@ -1860,6 +2081,10 @@ const DifferenceFamily{T} = ConstraintFamily{<:Quadratic{T},
                                              <:_DifferenceErrors}
 const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
                                              Nothing, <:_ScalarErrors}
+const PointwiseFamily{T} = ConstraintFamily{<:Quadratic{T},
+                                            <:_PointwiseUpdate,
+                                            _PointwiseCombine,
+                                            <:_PointwiseErrors}
 
 # =============================================================================
 # 11. The barrier model (src/qcqp/barrierModel.jl)
@@ -2178,6 +2403,10 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     # Valid while its copies match the quadratic's groups, whatever happens
     # to the slot in between: no reset drops it.
     keptGram::Union{Nothing, _KeptGram}
+    # A mixed slot's quadratic realified at its last assembly, on which its
+    # solves, checks and kept setup run (`_structural`, src/qcqp/
+    # evalSlots.jl); nothing for a slot of one field.
+    realification::Union{Nothing, Quadratic}
 end
 
 # What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:
@@ -2292,7 +2521,9 @@ The certificates of a solved evaluation slot of a [`Lagrangian`](@ref)
 - `defect`: |D̆ − P̆ − λᵀe − 2R|, the defect of the identity
   D̆ − P̆ = λᵀe + 2R, zero to the accuracy of the solve: a check for free.
 - `displacement`: ‖r‖/λ_lower ≥ ‖x⊛ − x̃‖, how far the computed point can be
-  from the stationary point (`Inf` as for `dual`).
+  from the stationary point of the slot's quadratic as assembled, not of the
+  exact sum of its terms (developer notes §1, "Rounding"); `Inf` as for
+  `dual`.
 - `fieldDisplacement`: maxₖ μₖ‖rₖ‖/λ_lower ≥ maxₖ ‖yₖ − ỹₖ‖, the same for
   the fields Y = Ŷ diag(μ), with rₖ = ŵₖ − A_λŷₖ (0 without wall sources).
 - `gradientError`: a bound on the error of every entry of the gradient

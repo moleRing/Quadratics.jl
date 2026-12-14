@@ -49,6 +49,34 @@ bit-identity harness (developer notes §11). The checks:
   reduced parameter and take MINRES with the rule's preconditioner there
   (and with a factorization, exact solves and a bracket that must hold the
   dense λ_min).
+- `:realifiedHermitian`, `:realifiedProducts`, `:realifiedLinear`,
+  `:realifiedNormBound` (a complex rule): the rule as a complex block of a
+  mixed quadratic takes it, realified (real-linear on 2m interleaved rows),
+  at an [`ImproperParameter`](@ref) with a random symmetric improper part K
+  on the port pairs ϑ absorbs (or `ϑ`'s own, given as one): symmetric for
+  the real inner product, its products against the dense realification of
+  R(ϑ)x + Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)) from the rule's dense products and
+  ports (m ≤ `denseLimit`), linear in (ϑ, K), and its norm bound.
+- `:improperPreconditioner` (with [`hasImproperPreconditioner`](@ref)): the
+  preconditioner at the improper parameter, symmetric, positive definite and
+  a fixed linear map on realified vectors, and not the package's identity
+  where the rule's own preconditioner is not (a method for the rule's own
+  parameter alone, which the trait misreports).
+- `:improperFactorization`, `:improperInertia`, `:improperPerturbedPivots`
+  (with [`hasImproperFactorization`](@ref)): the factorization at the
+  improper parameter: the residual of its solves, its inertia in real
+  dimensions against the dense count, and no perturbed pivots.
+- `:mixedProducts`, `:mixedSolve`, `:mixedCounts`, `:mixedEigen`,
+  `:mixedShiftInvert` (a complex rule, m ≤ `denseLimit`): the rule at the
+  improper parameter on the complex block of a mixed quadratic, beside a
+  real block coupled to it on every port ϑ absorbs (whose eliminations make
+  the reduced parameter improper), with a complex factor group across both,
+  against its dense form (the complex form's realification restricted to
+  the real coordinates, the improper part added): its products, the direct
+  solve (factored where the rule factors improper parameters, and by
+  MINRES), the counts at shifts across the spectrum (with an improper
+  factorization), and the minimal eigenvalue by TwoPathDavidson and by
+  ShiftInvertDavidson.
 
 The checks run on the device of `like`, an array there, by default that of
 the parameter's arrays ([`parameterArrays`](@ref)), and on the host for a
@@ -65,6 +93,13 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
                    rng::AbstractRNG = Xoshiro(0), tolerance = nothing,
                    denseLimit::Integer = 300, ϑ₂ = nothing,
                    like = nothing)::RuleReport
+    # An improper parameter: its improper part is the mixed checks' (else a
+    # random one), its proper part the parameter of the rest.
+    K = nothing
+    if ϑ isa ImproperParameter
+        isempty(ϑ.K) || (K = ϑ.K)
+        ϑ = ϑ.proper
+    end
     # The device: `like`'s, or the parameter's, or the host.
     like = something(like, _parameterArray(ϑ), Some(nothing))
     T = something(T, float(promote_type(_ruleEltype(rule),
@@ -86,6 +121,13 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
                        threshold = Float64(threshold),
                        passed = isfinite(value) && value <= threshold,
                        detail = detail))
+    # A check that throws is a failed check, with the error as its detail.
+    guarded(name, threshold, check) =
+        try
+            check()
+        catch err
+            record(name, Inf, threshold, "threw: " * sprint(showerror, err))
+        end
     apply(parameter, X) = _applied(applyRule!, similar(X), rule, parameter, X)
     random(k) = _randomBlock(rng, like, T, m, k)
     bound = RealT(_ruleNormBound(rule, ϑ, probe))
@@ -213,19 +255,15 @@ function checkRule(rule::RulePart, ϑ; σ::Real = 0, T = nothing,
         record(:perturbedPivots, perturbedPivots(F), 0)
     end
 
-    # The rule in a coupled quadratic, against the dense quadratic. A check
-    # that throws is a failed check, with the error as its detail.
-    if dense !== nothing
-        guarded(name, threshold, check) =
-            try
-                check()
-            catch err
-                record(name, Inf, threshold, "threw: " * sprint(showerror,
-                                                                err))
-            end
+    # The rule in a coupled quadratic, against the dense quadratic.
+    dense === nothing ||
         _checkCoupled!(record, guarded, rule, ϑ, T, dense, rng, tolerance,
                        like)
-    end
+    # A complex rule on mixed layouts: realified at an improper parameter,
+    # and on the complex block of a mixed quadratic.
+    T <: Complex &&
+        _checkRealified!(record, guarded, rule, ϑ, K, ϑ₂, T, dense, σ, rng,
+                         tolerance, like, scale)
     return RuleReport(checks, all(check -> check.passed, checks))
 end
 
@@ -364,6 +402,247 @@ function _checkCoupled!(record, guarded, rule::RulePart, ϑ, ::Type{T}, dense,
     return nothing
 end
 
+# The checks of a complex rule on mixed layouts: the rule as a complex block
+# of a mixed quadratic's realification takes it (`_RealifiedRule`), at an
+# improper parameter, against the dense realified operator built from the
+# rule's own products and ports; its preconditioner there with
+# `hasImproperPreconditioner`, and its factorization with
+# `hasImproperFactorization`; and the rule on the complex block
+# of a mixed quadratic (`_checkMixedCoupled!`). K is the improper part, a
+# random one on the port pairs ϑ absorbs when nothing.
+function _checkRealified!(record, guarded, rule::RulePart, ϑ, K, ϑ₂,
+                          ::Type{T}, dense, σ, rng, tolerance, like,
+                          scale)::Nothing where {T}
+    RealT = real(T)
+    m = parameterSize(ϑ)
+    r = portCount(rule)
+    probe = similar(like, T, 0)
+    realLike = similar(like, RealT, 0)
+    absorbed = [(j, l) for j in 1:r for l in j:r
+                if absorbsPorts(ϑ, Tuple(unique([j, l])))]
+    ports² = one(RealT) + sum(j -> RealT(_portNorm(rule, ϑ, j, probe))^2,
+                              2:r; init = zero(RealT))
+    magnitude = scale / (2 * ports²)
+    K === nothing &&
+        (K = _randomImproper(rng, like, RealT, m, r, absorbed, magnitude))
+    ρ = _RealifiedRule(rule)
+    improper = ImproperParameter(ϑ, K)
+    apply(parameter, X) = _applied(applyRule!, similar(X), ρ, parameter, X)
+    random(k) = _randomBlock(rng, realLike, RealT, 2m, k)
+    bound = RealT(_ruleNormBound(ρ, improper, realLike))
+    X, Y = random(3), random(3)
+    record(:realifiedHermitian,
+           abs(sum(X .* apply(improper, Y)) - sum(apply(improper, X) .* Y)) /
+           (bound * norm(X) * norm(Y)), tolerance)
+    if ϑ₂ === nothing
+        record(:realifiedLinear, 0, tolerance,
+               "skipped: give ϑ₂, a second parameter of this kind")
+    else
+        improper₂ = ImproperParameter(ϑ₂, _randomImproper(
+            rng, like, RealT, m, r, absorbed, magnitude))
+        α, β = RealT(0.7), RealT(-1.3)
+        combined = combineParameters!(copy(improper), [α, β],
+                                      [improper, improper₂])
+        expected = α .* apply(improper, X) .+ β .* apply(improper₂, X)
+        bound₂ = RealT(_ruleNormBound(ρ, improper₂, realLike))
+        record(:realifiedLinear, norm(apply(combined, X) .- expected) /
+                                 (max(bound, bound₂) * norm(X) *
+                                  (abs(α) + abs(β))), tolerance)
+    end
+    # The dense realified operator: R(ϑ) and the improper part's matrix B,
+    # x ↦ Bx̄ = Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)), from the dense ports.
+    if dense !== nothing
+        Ls = [_denseOperator(X -> _portProduct(rule, j, X, false), like, T,
+                             m) for j in 1:r]
+        Kh = Array(K)
+        B = zeros(T, m, m)
+        for j in 1:r, l in 1:r
+            B .+= Ls[j]' * Diagonal(conj.(Kh[:, j, l])) * conj.(Ls[l])
+        end
+        reference = _realifiedDense(dense, B)
+        realified = _denseOperator(X -> apply(improper, X), realLike, RealT,
+                                   2m)
+        record(:realifiedProducts,
+               norm(realified - reference) / norm(reference), tolerance,
+               "against R(ϑ)x + Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)), dense")
+        symmetric = Symmetric((reference + reference') / 2)
+        normR̃ = RealT(opnorm(symmetric))
+        estimated = !_ruleBounded(rule, improper)
+        record(:realifiedNormBound, normR̃ > bound * (1 + 10 * eps(RealT)) ?
+                                    (normR̃ - bound) / normR̃ : zero(RealT),
+               estimated ? RealT(Inf) : tolerance,
+               estimated ? "an estimate (the rule gives no bounds)" : "")
+    end
+    if hasImproperPreconditioner(rule)
+        M = rulePreconditioner(ρ, improper, σ)
+        precondition(Z) = (out = similar(Z); ldiv!(out, M, Z); out)
+        P = random(8)
+        MP = precondition(P)
+        positivity = minimum(_columnDots(P, MP) ./
+                             (_columnNorms(P) .* _columnNorms(MP)))
+        MX, MY = precondition(X), precondition(Y)
+        symmetry = abs(sum(X .* MY) - sum(MX .* Y)) /
+                   (norm(MX) * norm(Y) + norm(X) * norm(MY))
+        linearity = norm(precondition(X .+ 2 .* Y) .- MX .- 2 .* MY) /
+                    (3 * norm(MX) + 3 * norm(MY))
+        fixed = norm(precondition(X) .- MX) / norm(MX)
+        # A method for the rule's own parameter alone leaves an improper one
+        # to the package's fallback, the identity, where the rule's own
+        # preconditioner is not: the trait claims what the rule lacks.
+        fellBack = M.inner isa _IdentityPreconditioner &&
+                   !(rulePreconditioner(rule, ϑ, σ) isa
+                     _IdentityPreconditioner)
+        record(:improperPreconditioner,
+               positivity > 0 && fixed == 0 && !fellBack ?
+                   max(symmetry, linearity) : RealT(Inf), tolerance,
+               (fellBack ? "the identity at the improper parameter, where " *
+                           "the rule's own is not: no method for an " *
+                           "ImproperParameter; " : "") *
+               "smallest ⟨x, M⁻¹x⟩/(‖x‖‖M⁻¹x‖) = $(positivity); " *
+               "symmetry $(symmetry), linearity $(linearity), the same " *
+               "twice to $(fixed)")
+    end
+    if hasImproperFactorization(rule)
+        F = ruleFactorization(ρ, improper, σ)
+        Z = similar(X)
+        ldiv!(Z, F, X)
+        record(:improperFactorization,
+               norm(apply(improper, Z) .- σ .* Z .- X) /
+               (bound * norm(Z) + norm(X)), tolerance)
+        if dense !== nothing
+            counts = hermitianInertia(Matrix(symmetric) - σ * I)
+            record(:improperInertia, ruleInertia(F) == counts ? 0 : Inf, 0,
+                   "the factorization's $(ruleInertia(F)), the dense " *
+                   "count's $counts (real dimensions)")
+        end
+        record(:improperPerturbedPivots, perturbedPivots(F), 0)
+    end
+    dense === nothing ||
+        _checkMixedCoupled!(record, guarded, rule, ϑ, K, T, dense, Ls, B,
+                            rng, tolerance, like)
+    return nothing
+end
+
+# The mixed checks: the rule on the complex block of a mixed quadratic (m
+# coordinates, at the improper parameter (ϑ, K)) beside a real block of
+# auxiliary coordinates, one per pixel and port that ϑ absorbs, coupled to
+# the rule's port at their pixel (their eliminations leave the reduced
+# parameter improper), with a diagonal and a complex factor group across
+# both blocks; against its dense form, the complex form's realification
+# restricted to the real coordinates, with the improper part B (from the
+# dense ports `Ls`) on the rule's rows.
+function _checkMixedCoupled!(record, guarded, rule::RulePart, ϑ, K,
+                             ::Type{T}, dense, Ls, B, rng, tolerance,
+                             like)::Nothing where {T}
+    RealT = real(T)
+    m = parameterSize(ϑ)
+    r = portCount(rule)
+    ports = [j for j in 1:r if absorbsPorts(ϑ, (j,))]
+    scale = max(RealT(opnorm(Hermitian((dense + dense') / 2))), one(RealT))
+    k = length(ports)
+    auxiliary = max(k, 1) * m
+    nc, n = m + auxiliary, 2m + auxiliary          # coordinates, rows
+    realLike = similar(like, RealT, 0)
+    ξs = [(scale / 2) .* _hostRandom(rng, T, m) for _ in ports]
+    couplings = k == 0 ? nothing :
+        [PointwiseCoupling(1, 2, 1:m, (g - 1) * m .+ (1:m),
+                           _onDeviceOf(like, ξs[g]); ports = (port, 1))
+         for (g, port) in enumerate(ports)]
+    D = vcat(zeros(RealT, m),
+             RealT(scale) .* (2 .+ rand(rng, RealT, auxiliary)))
+    U = _hostRandom(rng, T, nc, 2)
+    β = _hostRandom(rng, T, 2)
+    C = Matrix{T}([1 0; 0 -1] .* scale / nc)
+    b = _hostRandom(rng, RealT, n)
+    build(route) = Quadratic{RealT}(n; b = _onDeviceOf(realLike, b),
+                                    D = _onDeviceOf(realLike, D),
+                                    lowRank = LowRank(_onDeviceOf(like, U),
+                                                      _onDeviceOf(like, β),
+                                                      _onDeviceOf(like, C)),
+                                    couplings, blockSizes = [m, auxiliary],
+                                    fields = [:complex, :real],
+                                    rules = RuleTerm(1, route,
+                                                     ImproperParameter(ϑ, K)),
+                                    completeSquares = false)
+    q = build(rule)
+    withheld = build(_WithoutFactorization(rule))
+    # The complex form on the coordinates, as `_checkCoupled!` builds it,
+    # realified on interleaved rows and restricted to the auxiliaries' real
+    # parts, with the improper part on the rule's rows.
+    Ac = zeros(T, nc, nc)
+    Ac[1:m, 1:m] .= (dense + dense') / 2
+    for i in 1:nc
+        Ac[i, i] += D[i]
+    end
+    Ac .+= U * C * U'
+    for (g, port) in enumerate(ports), i in 1:m
+        column = conj.(Ls[port][i, :]) .* ξs[g][i]
+        Ac[1:m, m + (g - 1) * m + i] .+= column
+        Ac[m + (g - 1) * m + i, 1:m] .+= conj.(column)
+    end
+    keep = vcat(1:2m, 2m .+ 2 .* (1:auxiliary) .- 1)
+    A = _realifiedDense(Ac, zeros(T, nc, nc))[keep, keep]
+    A[1:2m, 1:2m] .+= _realifiedDense(zeros(T, m, m), B)
+    product = Array(applyA(q, _identityOn(realLike, RealT, n)))
+    record(:mixedProducts, norm(product - A) / norm(A), tolerance,
+           "the mixed quadratic's products against its dense form")
+    v = U * (C * β)
+    reference = A \ (b .- vcat(_realifiedDense(v[1:m]), real.(v[m+1:end])))
+    values = sort(eigvals(Symmetric(Matrix{Float64}(A))))
+    factored = hasImproperFactorization(rule)
+    guarded(:mixedSolve, tolerance * cond(Matrix{Float64}(A)), () -> begin
+        worst = zero(RealT)
+        for route in (factored ? (q, withheld) : (withheld,))
+            x = Array(solve(route).x)
+            worst = max(worst, norm(x - reference) / norm(reference))
+        end
+        record(:mixedSolve, worst, tolerance * cond(Matrix{Float64}(A)),
+               "the direct solve" * (factored ? " (factored and by MINRES)" :
+                                                " (by MINRES)") *
+               " against the dense one; threshold scaled by cond(A)")
+    end)
+    factored && guarded(:mixedCounts, 0, () -> begin
+        systems = _ShiftedSystems(_realification(q), DirectEigen(RealT),
+                                  Workspace())
+        spread = maximum(abs, values) + 1
+        shifts = vcat(values[1] - spread,
+                      (values[1:end-1] .+ values[2:end]) ./ 2)
+        wrong = count(σ -> _countBelow(systems, RealT(σ)) !=
+                           count(<(σ), values), shifts)
+        record(:mixedCounts, wrong, 0,
+               "shifts with a count other than the dense one, of " *
+               "$(length(shifts)) (real dimensions)")
+    end)
+    eigen = _eigenCheckTolerances(RealT)
+    guarded(:mixedEigen, eigen.threshold, () -> begin
+        check = definiteCheck(withheld; method = TwoPathDavidson(
+            RealT; tolerance = eigen.tolerance))
+        record(:mixedEigen, abs(check.λ - values[1]) /
+                            max(abs(values[1]), scale), eigen.threshold,
+               "TwoPathDavidson against the dense λ_min")
+    end)
+    guarded(:mixedShiftInvert, eigen.threshold, () -> begin
+        method = ShiftInvertDavidson(RealT; tolerance = eigen.tolerance)
+        worst = zero(RealT)
+        detail = "ShiftInvertDavidson against the dense λ_min"
+        for route in (factored ? (withheld, q) : (withheld,))
+            check = definiteCheck(route; method)
+            worst = max(worst, abs(check.λ - values[1]) /
+                               max(abs(values[1]), scale))
+            lower, upper = check.bracket
+            slack = 1e3 * max(eps(RealT), eps(Float64)) * scale
+            isfinite(lower) &&
+                !(lower <= values[1] + slack && upper >= values[1] - slack) &&
+                (worst = RealT(Inf);
+                 detail *= "; the counted bracket misses it")
+        end
+        record(:mixedShiftInvert, worst, eigen.threshold,
+               detail * (factored ? " (by MINRES and factored)" :
+                                    " (by MINRES)"))
+    end)
+    return nothing
+end
+
 # The eigenvalue checks' precision constants: the methods' tolerance (on
 # ‖Aw − λw‖/‖A‖) and the threshold on |λ − λ_min|/max(|λ_min|, ‖R‖), 10⁻⁹
 # and 10⁻⁷ where the working type resolves them, and otherwise (Float32) the
@@ -387,6 +666,8 @@ applyPortAdjoint!(Y, wrapper::_WithoutFactorization, j,
     applyPortAdjoint!(Y, wrapper.rule, j, X)
 rulePreconditioner(wrapper::_WithoutFactorization, ϑ, σ)::Any =
     rulePreconditioner(wrapper.rule, ϑ, σ)
+hasImproperPreconditioner(wrapper::_WithoutFactorization)::Bool =
+    hasImproperPreconditioner(wrapper.rule)
 ruleNormBound(wrapper::_WithoutFactorization, ϑ)::Real =
     ruleNormBound(wrapper.rule, ϑ)
 _ruleNormBound(wrapper::_WithoutFactorization, ϑ, like,
@@ -458,3 +739,38 @@ function _randomParameterLike(ϑ::PortParameter, rng)::PortParameter
 end
 
 _randomParameterLike(ϑ, rng)::Nothing = nothing
+
+# A random improper part on the device of `like`, m × r × r in
+# Complex{RealT} and symmetric at each pixel: entries of size `magnitude` on
+# the port pairs `pairs` (j ≤ l), zero elsewhere.
+function _randomImproper(rng, like, ::Type{RealT}, m::Integer, r::Integer,
+                         pairs, magnitude)::AbstractArray where {RealT}
+    K = zeros(Complex{RealT}, m, r, r)
+    for (j, l) in pairs
+        v = magnitude .* _hostRandom(rng, Complex{RealT}, m)
+        K[:, j, l] .= v
+        K[:, l, j] .= v
+    end
+    return _onDeviceOf(like, K)
+end
+
+# The dense realification of x ↦ Ax + B conj(x) on interleaved rows (the
+# real and imaginary parts of each coordinate side by side), on the host:
+# the 2 × 2 blocks [Re A + Re B  −Im A + Im B; Im A + Im B  Re A − Re B];
+# of a vector, its interleaved parts.
+function _realifiedDense(A::AbstractMatrix, B::AbstractMatrix)::Matrix
+    m₁, m₂ = size(A)
+    R = zeros(real(eltype(A)), 2m₁, 2m₂)
+    R[1:2:end, 1:2:end] .= real.(A) .+ real.(B)
+    R[1:2:end, 2:2:end] .= .-imag.(A) .+ imag.(B)
+    R[2:2:end, 1:2:end] .= imag.(A) .+ imag.(B)
+    R[2:2:end, 2:2:end] .= real.(A) .- real.(B)
+    return R
+end
+
+function _realifiedDense(v::AbstractVector)::Vector
+    R = zeros(real(eltype(v)), 2length(v))
+    R[1:2:end] .= real.(v)
+    R[2:2:end] .= imag.(v)
+    return R
+end

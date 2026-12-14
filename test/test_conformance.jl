@@ -28,7 +28,16 @@ failed(report) = Set(check.name for check in report.checks if !check.passed)
         @test report.passed
         report.passed ||
             @info "DensePortRule" factorization preconditioner report
-        @test :ports in Set(check.name for check in report.checks)
+        names = Set(check.name for check in report.checks)
+        @test :ports in names
+        # A complex rule runs the mixed checks too: realified at an improper
+        # parameter, and beside a real block in a mixed quadratic.
+        if T <: Complex
+            @test :realifiedProducts in names && :mixedSolve in names
+            @test :improperPreconditioner in names
+            @test (:improperFactorization in names) == factorization
+            @test (:mixedCounts in names) == factorization
+        end
     end
 end
 
@@ -131,6 +140,60 @@ Quadratics.ruleInertia(F::WrongInertia) =
     (i = Quadratics.ruleInertia(F.inner); (i[1] + 1, i[2] - 1, i[3]))
 Quadratics.perturbedPivots(::WrongInertia) = 0
 
+# An improper factorization that factors the proper part alone, ignoring
+# the improper part it claims to take.
+struct IgnoresImproperRule{TR} <: PortRule
+    inner::TR
+end
+Quadratics.portCount(rule::IgnoresImproperRule) = portCount(rule.inner)
+Quadratics.applyPort!(Y, rule::IgnoresImproperRule, j, X) =
+    Quadratics.applyPort!(Y, rule.inner, j, X)
+Quadratics.applyPortAdjoint!(Y, rule::IgnoresImproperRule, j, X) =
+    Quadratics.applyPortAdjoint!(Y, rule.inner, j, X)
+Quadratics.hasRuleFactorization(::IgnoresImproperRule) = true
+Quadratics.hasImproperFactorization(::IgnoresImproperRule) = true
+Quadratics.ruleFactorization(rule::IgnoresImproperRule, ϑ, σ) =
+    ruleFactorization(rule.inner, Quadratics._properPart(ϑ), σ)
+Quadratics.rulePreconditioner(rule::IgnoresImproperRule, ϑ, σ) =
+    rulePreconditioner(rule.inner, Quadratics._properPart(ϑ), σ)
+
+# A rule known by its products whose preconditioner at improper parameters
+# is negative definite.
+struct NegativeImproperRule{TR} <: PortRule
+    inner::TR
+end
+Quadratics.portCount(rule::NegativeImproperRule) = portCount(rule.inner)
+Quadratics.applyPort!(Y, rule::NegativeImproperRule, j, X) =
+    Quadratics.applyPort!(Y, rule.inner, j, X)
+Quadratics.applyPortAdjoint!(Y, rule::NegativeImproperRule, j, X) =
+    Quadratics.applyPortAdjoint!(Y, rule.inner, j, X)
+Quadratics.hasImproperPreconditioner(::NegativeImproperRule) = true
+struct NegatedPreconditioner{TM}
+    inner::TM
+end
+LinearAlgebra.ldiv!(Y, M::NegatedPreconditioner, X) =
+    (ldiv!(Y, M.inner, X); Y .*= -1)
+Quadratics.rulePreconditioner(rule::NegativeImproperRule, ϑ, σ) =
+    ϑ isa ImproperParameter ?
+    NegatedPreconditioner(rulePreconditioner(rule.inner, ϑ, σ)) :
+    rulePreconditioner(rule.inner, ϑ, σ)
+
+# A rule that claims a preconditioner at improper parameters but has a
+# method for its own parameter alone: an improper one falls to the
+# package's default, the identity.
+struct ClaimsImproperRule{TR} <: PortRule
+    inner::TR
+end
+Quadratics.portCount(rule::ClaimsImproperRule) = portCount(rule.inner)
+Quadratics.applyPort!(Y, rule::ClaimsImproperRule, j, X) =
+    Quadratics.applyPort!(Y, rule.inner, j, X)
+Quadratics.applyPortAdjoint!(Y, rule::ClaimsImproperRule, j, X) =
+    Quadratics.applyPortAdjoint!(Y, rule.inner, j, X)
+Quadratics.hasImproperPreconditioner(::ClaimsImproperRule) = true
+Quadratics.rulePreconditioner(rule::ClaimsImproperRule, ϑ::PortParameter,
+                              σ) =
+    rulePreconditioner(rule.inner, ϑ, σ)
+
 # A norm bound below the norm.
 struct SmallBoundRule{TM} <: OperatorRule
     R₀::TM
@@ -159,6 +222,23 @@ EXTENDED && @testset "conformance kit: broken rules fail their checks" begin
     @test :perturbedPivots in failed(checkRule(PerturbingRule(DenseRule(R₀)),
                                                ϑ))
     @test :normBound in failed(checkRule(SmallBoundRule(R₀), ϑ))
+    # A complex rule whose improper factorization ignores the improper part
+    # fails the mixed checks' factorization (its solves, and its counts,
+    # which are the complex form's, not in real dimensions); one that
+    # factors proper parameters only passes, its mixed checks by MINRES.
+    cϑ = PortParameter(randomPortBlocks(rng, ComplexF64, m, 2))
+    port = DensePortRule(randn(rng, ComplexF64, m, m))
+    @test [:improperFactorization, :improperInertia] ⊆
+          failed(checkRule(IgnoresImproperRule(port), cϑ))
+    @test checkRule(ProperOnlyRule(port), cϑ).passed
+    # A rule known by its products may precondition improper parameters
+    # (hasImproperPreconditioner), and the kit checks that preconditioner,
+    # and that it is the rule's own: one with a method for its own
+    # parameter alone gets the identity there, and fails.
+    @test :improperPreconditioner in
+          failed(checkRule(NegativeImproperRule(port), cϑ))
+    @test failed(checkRule(ClaimsImproperRule(port), cϑ)) ==
+          Set([:improperPreconditioner])
     # The minimal interface (products only) passes, with an estimated norm.
     report = checkRule(ProductsOnlyRule(R₀), ϑ)
     @test report.passed
@@ -173,9 +253,10 @@ end
           methods" begin
     # The kit withholds a rule's factorization by a wrapper, which must
     # forward everything else: the witnesses that start the Davidson
-    # methods, the ports' diagonals and column norms, and whether the norm
-    # is a bound (an estimate stays one through the wrapper's own
-    # ruleNormBound).
+    # methods, the ports' diagonals and column norms, whether the norm is a
+    # bound (an estimate stays one through the wrapper's own ruleNormBound),
+    # and whether the preconditioner takes improper parameters (so that the
+    # kit's MINRES runs precondition as the rule does in a quadratic).
     rng = Xoshiro(602)
     m = 7
     withheld(rule) = Quadratics._WithoutFactorization(rule)
@@ -191,4 +272,7 @@ end
     estimated, bounded = ProductsOnlyRule(R₀), DenseRule(R₀)
     @test !Quadratics._ruleBounded(withheld(estimated), ϑ)
     @test Quadratics._ruleBounded(withheld(bounded), ϑ)
+    @test Quadratics.hasImproperPreconditioner(withheld(bounded)) &&
+          !Quadratics.hasImproperPreconditioner(withheld(port)) &&
+          !Quadratics.hasImproperFactorization(withheld(bounded))
 end

@@ -594,6 +594,7 @@ end
 # the package's bounds read them where they hold them: the same value bit for
 # bit, without the products of an estimate.
 function _ruleNormBound(rule::RulePart, ϑ, like, norms = nothing)::Real
+    ϑ isa ImproperParameter && return _improperNormBound(rule, ϑ, like, norms)
     _genericNormBound(rule, ϑ) || return ruleNormBound(rule, ϑ)
     return _packageNormBound(rule, ϑ, like, norms)
 end
@@ -637,6 +638,8 @@ end
 # rule (those that carry couplings).
 function _RuleNorms(rule::RulePart, ϑ, like, ports = Int[];
                     everyWeight::Bool = false)::_RuleNorms
+    ϑ isa ImproperParameter &&
+        return _RuleNorms(rule, ϑ.proper, like, ports; everyWeight)
     package = _genericNormBound(rule, ϑ)
     operator = package && rule isa OperatorRule && ϑ isa DiagonalParameter &&
                (everyWeight || !iszero(ϑ.weight)) ?

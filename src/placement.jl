@@ -16,8 +16,9 @@
 
 The term `q` placed into a container with more (or reordered) blocks: block k
 of `q` becomes block `into[k]` of the container. `into` is injective and may
-reorder blocks; every target block must have the size of its source block,
-which [`weightedSum`](@ref) checks. Placement is lazy: nothing is copied until
+reorder blocks; every target block must have the size (and in a mixed
+container the field) of its source block, which [`weightedSum`](@ref)
+checks. Placement is lazy: nothing is copied until
 `weightedSum` (or [`embed`](@ref)) forms the sum, where a factor group's
 support maps through `into` and its row blocks are re-sorted by copying, and a
 coupling between blocks (k, l) moves to (into[k], into[l]), its maps swapped
@@ -39,28 +40,33 @@ Base.show(io::IO, term::PlacedQuadratic)::Nothing =
     print(io, "place(", term.q, ", ", term.into, ")")
 
 """
-    embed(q, blockSizes, into)
+    embed(q, blockSizes, into; fields = nothing)
 
-`q` as a quadratic on the layout `blockSizes`, with block k of `q` as block
-`into[k]`: `weightedSum([1], [place(q, into)]; blockSizes)`. Exact (copies
+`q` as a quadratic on the layout `blockSizes` (with `fields`, a mixed one's,
+[`BlockLayout`](@ref)), with block k of `q` as block `into[k]`:
+`weightedSum([1], [place(q, into)]; blockSizes, fields)`. Exact (copies
 only).
 """
 embed(q::Quadratic, blockSizes::AbstractVector{<:Integer},
-      into::AbstractVector{<:Integer})::Quadratic =
-    weightedSum([1], [place(q, into)]; blockSizes)
+      into::AbstractVector{<:Integer}; fields = nothing)::Quadratic =
+    weightedSum([1], [place(q, into)]; blockSizes, fields)
 
 # -----------------------------------------------------------------------------
 # Weighted sums
 # -----------------------------------------------------------------------------
 
 """
-    weightedSum(α, terms; blockSizes = nothing)
+    weightedSum(α, terms; blockSizes = nothing, fields = nothing)
 
 A new quadratic `Σₜ αₜ qₜ`, formed in one pass. `α` holds one real scalar per
 term (on the host), so the result stays Hermitian. A term is a `Quadratic` on
 the container's layout or a placed one, [`place`](@ref)`(q, into)`; the
-container is `blockSizes` if given, and otherwise the common layout of the
-terms that are not placed (required when every term is placed). The parts
+container is `blockSizes` if given (with `fields`, a mixed layout,
+[`BlockLayout`](@ref)), and otherwise the common layout of the terms that
+are not placed (required when every term is placed). In a mixed container
+each term's blocks go onto blocks of their fields: a mixed term's by its
+fields, a real term's onto real blocks and a pure complex term's onto
+complex blocks, where it adds what [`realified`](@ref)`(q)` would. The parts
 combine as follows:
 
 - c: Σₜ αₜcₜ.
@@ -73,7 +79,9 @@ combine as follows:
       U = [U₁ U₂ …],   β = [β₁; β₂; …],   C = blockdiag(α₁C₁, α₂C₂, …),
 
   so ranks add and the weights touch only the cores: U and β are copied, never
-  rounded, and a term on one auxiliary block costs only that block's rows.
+  rounded, and a term on one auxiliary block costs only that block's rows. In
+  a mixed sum groups merge by support and field: a complex group, on the
+  coordinates of its support, and a real one, on its rows, stay apart.
 - Couplings: a coupling between (k, l) moves to (into[k], into[l]), its maps
   swapped and ξ conjugated if that reverses their order. Couplings with equal
   patterns merge, ξ = Σₜ αₜξₜ, so a Lagrangian over many constraints that
@@ -92,10 +100,11 @@ sum lives where the terms do; terms on different devices meet on the GPU,
 with a warning.
 """
 function weightedSum(α::AbstractVector{<:Real}, terms;
-                     blockSizes = nothing)::Quadratic
+                     blockSizes = nothing, fields = nothing)::Quadratic
     # On a GPU if any term is there.
     terms = _termsOnDeviceOf(_meetingArray("weightedSum", terms), terms)
-    return _weightedSum(α, _sumPlan(α, terms, blockSizes, "weightedSum"))
+    return _weightedSum(α, _sumPlan(α, terms, blockSizes, "weightedSum";
+                                    fields))
 end
 
 """
@@ -113,16 +122,18 @@ end
     weightedSum!(dest, α, terms)
 
 Overwrite `dest` with `Σₜ αₜ qₜ`, reusing its storage: the in-place version of
-[`weightedSum`](@ref), for reassembling a Lagrangian at new multipliers.
-`dest` provides the container layout and must have the structure that
-`weightedSum` produces: a linear part if any term has one, a diagonal if any
-has one, the same factor groups (supports and ranks, in order) and the same
-coupling patterns in order; parts that no term has are zero-filled. `dest`
-may be one of the terms. Every check runs before anything is written, so a
-failed call leaves `dest` unchanged. The result is `weightedSum`'s rounded
-once to `dest`'s element type: a part that `dest` holds in another type, or
-in storage a term shares, is summed in fresh storage first. Terms on another
-device than `dest` are copied to its device, with a warning.
+[`weightedSum`](@ref), for reassembling a Lagrangian at new multipliers. `dest`
+provides the container layout and must have the structure that `weightedSum`
+produces: a linear part if any term has one, a diagonal if any has one, the same
+factor groups (supports and ranks, in order), the same coupling patterns in
+order, and the same rule terms (blocks and rules), with a parameter that has an
+improper part ([`ImproperParameter`](@ref)) wherever a term's on that block has
+one; parts that no term has are zero-filled. `dest` may be one of the terms.
+Every check runs before anything is written, so a failed call leaves `dest`
+unchanged. The result is `weightedSum`'s rounded once to `dest`'s element type:
+a part that `dest` holds in another type, or in storage a term shares, is summed
+in fresh storage first. Terms on another device than `dest` are copied to its
+device, with a warning.
 """
 function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
                       terms)::Quadratic
@@ -134,7 +145,7 @@ function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
         _deviceName(like))
     terms = _termsOnDeviceOf(like, terms)
     return _weightedSum!(dest, α,
-                         _sumPlan(α, terms, dest.layout.sizes, "weightedSum!"))
+                         _sumPlan(α, terms, dest.layout, "weightedSum!"))
 end
 
 """
@@ -166,16 +177,18 @@ function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
 end
 
 """
-    sumPlan(terms; blockSizes = nothing, fixedColumns = nothing)
+    sumPlan(terms; blockSizes = nothing, fields = nothing,
+            fixedColumns = nothing)
 
 The structure of the weighted sums of `terms` (quadratics, or placed ones,
 [`place`](@ref)), worked out once: [`weightedSum!`](@ref)`(dest, α, plan)` then
 reassembles at any weights without rebuilding it, and
 [`weightedSum`](@ref)`(α, plan)` builds the destination. The container is
-`blockSizes` if given, and otherwise the common layout of the terms that are
-not placed. The plan refers to the terms themselves, so the sums read the
-values the terms hold when the sums are formed; terms on different devices
-meet on the GPU, with a warning, and the plan then refers to the copies.
+`blockSizes` (with `fields`) if given, and otherwise the common layout of the
+terms that are not placed. The plan refers to the terms themselves, so the
+sums read the values the terms hold when the sums are formed; terms on
+different devices meet on the GPU, with a warning, and the plan then refers
+to the copies.
 
 `fixedColumns`, one entry per term, names the columns of the term's factor
 groups that its owner promises never to write: `nothing` for none, `:all` for
@@ -204,10 +217,10 @@ entries, weighted and added, and their offsets, copied: nothing is divided,
 as merging two different offsets would need Σαₜdₜoₜ/Σαₜdₜ. As with fixed
 columns, the offsets are compared once, here, and must not change afterwards.
 """
-function sumPlan(terms; blockSizes = nothing,
+function sumPlan(terms; blockSizes = nothing, fields = nothing,
                  fixedColumns = nothing)::SumPlan
     terms = _termsOnDeviceOf(_meetingArray("sumPlan", terms), terms)
-    plan = _sumPlan(nothing, terms, blockSizes, "sumPlan")
+    plan = _sumPlan(nothing, terms, blockSizes, "sumPlan"; fields)
     fixedColumns === nothing && return plan
     length(fixedColumns) == length(plan.terms) || throw(DimensionMismatch(
         "fixedColumns has $(length(fixedColumns)) entries for " *
@@ -311,7 +324,8 @@ _termQuadratic(term::PlacedQuadratic)::Quadratic = term.q
 
 # The plan of a sum, without merged columns; α, when given, only for the
 # check that there is one weight per term.
-function _sumPlan(α, terms, blockSizes, operation::String)::SumPlan
+function _sumPlan(α, terms, blockSizes, operation::String;
+                  fields = nothing)::SumPlan
     terms = collect(terms)        # a tuple or a generator of terms, too
     isempty(terms) && throw(ArgumentError("need at least one quadratic"))
     α === nothing || length(α) == length(terms) || throw(DimensionMismatch(
@@ -321,7 +335,8 @@ function _sumPlan(α, terms, blockSizes, operation::String)::SumPlan
             "every term must be a Quadratic or a placed one (see place)"))
     quadratics = Quadratic[_termQuadratic(term) for term in terms]
     foreach(q -> _checkRules(q, operation), quadratics)
-    layout = _containerLayout(terms, blockSizes)
+    layout = _containerLayout(terms, blockSizes, fields)
+    foreach(q -> _checkTermKind(q, layout), quadratics)
     K = blockCount(layout)
     maps = map(terms) do term
         term isa Quadratic && return collect(1:K)
@@ -329,27 +344,38 @@ function _sumPlan(α, terms, blockSizes, operation::String)::SumPlan
             target <= K || throw(ArgumentError(
                 "block $k of a placed term goes to block $target, but the " *
                 "container has $K blocks"))
-            term.q.layout.sizes[k] == layout.sizes[target] ||
+            # Coordinates: a pure complex term's block fills twice its
+            # size in rows of a mixed container (the fields are checked
+            # below).
+            blockSize(term.q, k) == blockSize(layout, target) ||
                 throw(DimensionMismatch(
                     "block $k of a placed term has size " *
-                    "$(term.q.layout.sizes[k]), but container block " *
-                    "$target has size $(layout.sizes[target])"))
+                    "$(blockSize(term.q, k)), but container block " *
+                    "$target has size $(blockSize(layout, target))"))
         end
         return term.into
     end
+    foreach(((q, map),) -> _checkTermFields(q, map, layout),
+            zip(quadratics, maps))
     onContainer = [q.layout == layout && maps[t] == 1:K
                    for (t, q) in enumerate(quadratics)]
 
     groups = Tuple{Vector{Int}, Vector{_GroupMember}}[]
     couplings = Tuple{_CouplingPattern, Vector{Tuple{Int, Int, Bool}}}[]
-    # Positions in the lists, by support and by pattern.
-    groupOf = Dict{Vector{Int}, Int}()
+    # Positions in the lists, by support (and, in a mixed sum, by whether
+    # the group is complex, on coordinates) and by pattern.
+    groupOf = Dict{Tuple{Vector{Int}, Bool}, Int}()
     couplingOf = Dict{_CouplingPattern, Int}()
     for (t, q) in enumerate(quadratics)
         for (g, group) in enumerate(something(q.lowRank, ()))
-            support, copies = _placedRows(q.layout, layout, group.support,
+            onCoordinates = _onCoordinates(layout, group)
+            # A complex group's rows are coordinates.
+            source, target = onCoordinates ?
+                (_coordinateLayout(q.layout), _coordinateLayout(layout)) :
+                (q.layout, layout)
+            support, copies = _placedRows(source, target, group.support,
                                           maps[t])
-            i = get!(groupOf, support) do
+            i = get!(groupOf, (support, onCoordinates)) do
                 push!(groups, (support, _GroupMember[]))
                 length(groups)
             end
@@ -463,7 +489,7 @@ end
 # Compared once, on the device of the terms (the offsets on the host).
 function _columnMerge(plan::SumPlan, support, members,
                       fixed)::Union{Nothing, _ColumnMerge}
-    rows = _supportSize(plan.layout, support)
+    rows = _groupRows(plan, support, members)
     # (merged column, offset, values) of the fixed columns.
     candidates = Tuple{Int, Number, AbstractVector}[]
     columns = Vector{Int}[]
@@ -508,26 +534,115 @@ function _containerColumn(group, j::Integer, copies,
     return column
 end
 
-# The container: blockSizes if given, and otherwise the common layout of the
+# The container: blockSizes (with fields) if given, or a layout given as
+# such (an in-place sum's dest's), and otherwise the common layout of the
 # terms that are not placed. Unplaced terms must be on the container.
-function _containerLayout(terms, blockSizes)::BlockLayout
+function _containerLayout(terms, blockSizes, fields = nothing)::BlockLayout
     plain = [term.layout for term in terms if term isa Quadratic]
-    if blockSizes !== nothing
-        layout = BlockLayout(blockSizes)
+    if blockSizes isa BlockLayout
+        layout = blockSizes
+    elseif blockSizes !== nothing
+        layout = BlockLayout(blockSizes; fields)
     else
         isempty(plain) && throw(ArgumentError(
             "every term is placed, so the container is unknown; pass " *
             "blockSizes"))
+        fields === nothing || throw(ArgumentError(
+            "fields come with blockSizes, the container they describe"))
         layout = first(plain)
     end
     all(==(layout), plain) || throw(DimensionMismatch(
         "the quadratics have different block layouts (" *
-        join(unique(l.sizes for l in plain), ", ") *
-        (blockSizes === nothing ? "" :
-                                  ", and the container $(layout.sizes)") *
+        join(unique(string(l) for l in plain), ", ") *
+        (blockSizes === nothing ? "" : ", and the container $layout") *
         "); place them into one container with place and weightedSum"))
     return layout
 end
+
+# The fields of a term against the container's: a mixed term goes into a
+# mixed container (`_checkTermKind`), each block onto a block of its field; a
+# real term onto real blocks, and a pure complex one onto complex blocks,
+# where it adds what its realification would (`_complexTerm`).
+function _checkTermKind(q::Quadratic, layout::BlockLayout)::Nothing
+    isMixed(q) && !isMixed(layout) && throw(ArgumentError(
+        "a mixed quadratic is summed into a container without fields; give " *
+        "the container's fields"))
+    return nothing
+end
+
+function _checkTermFields(q::Quadratic, map, layout::BlockLayout)::Nothing
+    isMixed(layout) || return nothing
+    for (k, target) in enumerate(map)
+        blockField(q, k) === blockField(layout, target) ||
+            throw(ArgumentError(
+                "block $k of a term is $(blockField(q, k)), but container " *
+                "block $target is $(blockField(layout, target))"))
+    end
+    return nothing
+end
+
+# Whether q is a pure complex term of a mixed sum: its vectors are complex
+# coordinates, each on two rows of the container, so its parts over x go
+# there realified (`_addPlaced!`), its groups and couplings as they are,
+# complex on coordinates as the container keeps them.
+_complexTerm(layout::BlockLayout, q::Quadratic)::Bool =
+    isMixed(layout) && !isMixed(q) && eltype(q) <: Complex
+
+# The element type of a sum: the terms' promoted, real for a mixed one.
+function _sumEltype(plan::SumPlan)::Type
+    T = mapreduce(eltype, promote_type, plan.terms)
+    return isMixed(plan.layout) ? real(T) : T
+end
+
+# α times term t's part v over x (b, D's entries, an offset part's weights
+# or centres), on its blocks `blocks`, added into the container's rows (or
+# copied, `add = false`), run by run. A pure complex term of a mixed sum puts
+# each coordinate on its two rows: a complex value as its real and
+# imaginary parts, a real weight on both.
+function _addPlaced!(out::AbstractVector, α::Real, v::AbstractVector,
+                     plan::SumPlan, t::Integer, blocks;
+                     add::Bool = true)::AbstractVector
+    q = plan.terms[t]
+    if !_complexTerm(plan.layout, q)
+        for (from, to) in _placedRuns(q.layout, plan.layout, plan.maps[t],
+                                      blocks)
+            add ? (view(out, to) .+= α .* view(v, from)) :
+                  copyto!(view(out, to), view(v, from))
+        end
+        return out
+    end
+    rows = BlockLayout(_Rows(), 2 .* q.layout.sizes, nothing)
+    for (from, to) in _placedRuns(rows, plan.layout, plan.maps[t], blocks)
+        w = view(v, (first(from) + 1) ÷ 2 : last(from) ÷ 2)
+        reRows, imRows = view(out, to[1:2:end]), view(out, to[2:2:end])
+        if eltype(v) <: Complex && add
+            reRows .+= α .* real.(w)
+            imRows .+= α .* imag.(w)
+        elseif eltype(v) <: Complex
+            reRows .= real.(w)
+            imRows .= imag.(w)
+        elseif add
+            reRows .+= α .* w
+            imRows .+= α .* w
+        else
+            reRows .= w
+            imRows .= w
+        end
+    end
+    return out
+end
+
+# Whether the members of a group of the sum are complex groups of a mixed
+# sum, on coordinates, and the rows of the group: the coordinates of its
+# support then, and otherwise its rows.
+function _onCoordinates(plan::SumPlan, members)::Bool
+    t, g, _ = first(members)
+    return _onCoordinates(plan.layout, plan.terms[t].lowRank[g])
+end
+_groupRows(plan::SumPlan, support, members)::Int =
+    _onCoordinates(plan, members) ?
+        sum(k -> blockSize(plan.layout, k), support; init = 0) :
+        _supportSize(plan.layout, support)
 
 # A group's support in the container, sorted, and the row copies that
 # re-sort its row blocks: pairs (rows of U_g, rows of the stacked target
@@ -589,7 +704,7 @@ end
 # the keyword constructor, which copied each again (developer notes §4).
 function _weightedSum(α, plan::SumPlan)::Quadratic
     α = collect(α)
-    T = mapreduce(eltype, promote_type, plan.terms)
+    T = _sumEltype(plan)
     RealT = real(T)
     c = _sumConstant(α, plan)
     b = _sumVectors(α, plan, _linearPart)
@@ -627,7 +742,7 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     # directly into dest where dest has that type and shares no storage
     # with a term, and otherwise in fresh storage copied over (`_freshSum`):
     # the result is then weightedSum's, rounded once to dest's type.
-    T = mapreduce(eltype, promote_type, plan.terms)
+    T = _sumEltype(plan)
     aliased = any(q -> q === dest, plan.terms)
     c = _sumConstant(α, plan)
     _sumVectors!(dest.b, α, plan, _linearPart)
@@ -649,12 +764,16 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     _sumGroups!(dest.lowRank, α, plan, aliased)
     _sumCouplings!(dest.couplings, α, plan)
     for (term, (_, members)) in zip(something(dest.rules, ()), plan.rules)
-        if _freshParameter(term.ϑ, T)
-            ϑ = _parameterAs(T, _ruleTerm(plan.terms, first(members)).ϑ,
+        # A complex block of a mixed sum keeps its parameter in Complex{T}.
+        Tb = _isComplexBlock(dest.layout, term.block) ? complex(T) : T
+        if _freshParameter(term.ϑ, Tb)
+            ϑ = _parameterAs(Tb, _ruleTerm(plan.terms, first(members)).ϑ,
                              nothing)
             _copyParameter!(term.ϑ, _combineMembers!(ϑ, α, plan, members))
         else
-            _combineMembers!(term.ϑ, α, plan, members)
+            _combineMembers!(term.ϑ, α, plan, members) === term.ϑ ||
+                error("internal: the sum's parameter on block " *
+                      "$(term.block) is not dest's")
         end
     end
     dest.c = c
@@ -686,6 +805,11 @@ function _checkDestination(dest::Quadratic, plan::SumPlan)::Nothing
     groups == sumGroups || throw(ArgumentError(
         "dest's factor groups (support => rank) are $groups; the sum has " *
         "$sumGroups"))
+    [_onCoordinates(dest.layout, group)
+     for group in something(dest.lowRank, ())] ==
+        [_onCoordinates(plan, members) for (_, members) in plan.groups] ||
+        throw(ArgumentError(
+            "dest's factor groups have other fields than the sum's"))
     patterns = [_pattern(x) for x in something(dest.couplings, ())]
     sumPatterns = [pattern for (pattern, _) in plan.couplings]
     patterns == sumPatterns || throw(ArgumentError(
@@ -698,8 +822,18 @@ function _checkDestination(dest::Quadratic, plan::SumPlan)::Nothing
      all(((a, b),) -> a[1] == b[1] && _sameRule(a[2], b[2]),
          zip(destRules, sumRules))) || throw(ArgumentError(
         "dest's rule terms (blocks and rules) differ from the sum's"))
-    eltype(dest) <: Real &&
-        mapreduce(eltype, promote_type, plan.terms) <: Complex &&
+    # A parameter without an improper part cannot hold a sum with one.
+    for (term, (block, members)) in zip(something(dest.rules, ()),
+                                        plan.rules)
+        term.ϑ isa ImproperParameter && continue
+        any(member -> _ruleTerm(plan.terms, member).ϑ isa ImproperParameter,
+            members) && throw(ArgumentError(
+            "dest's rule parameter on block $block has no improper part, " *
+            "but a term's has one (a K stored on a complex rule block); " *
+            "use a dest whose parameter there has one, such as a new sum " *
+            "of these terms (weightedSum)"))
+    end
+    eltype(dest) <: Real && _sumEltype(plan) <: Complex &&
         throw(ArgumentError(
             "dest is real, but the sum is complex; use a complex dest"))
     return nothing
@@ -722,6 +856,7 @@ function _sumVectors(α, plan::SumPlan, part)::Union{Nothing, AbstractVector}
     present = [t for (t, q) in enumerate(plan.terms) if part(q) !== nothing]
     isempty(present) && return nothing
     T = mapreduce(t -> eltype(part(plan.terms[t])), promote_type, present)
+    isMixed(plan.layout) && (T = real(T))         # a mixed sum's rows
     out = similar(part(plan.terms[first(present)]), T,
                   _dimension(plan.layout))
     return _accumulate!(out, α, plan, part)
@@ -732,7 +867,9 @@ function _accumulate!(out, α, plan::SumPlan, part)::AbstractVector
     for (t, q) in enumerate(plan.terms)
         v = part(q)
         v === nothing && continue
-        if plan.onContainer[t]
+        if _complexTerm(plan.layout, q)
+            _addPlaced!(out, α[t], v, plan, t, _allBlocks(q.layout))
+        elseif plan.onContainer[t]
             out .+= α[t] .* v
         else
             for (from, to) in _placedRuns(q.layout, plan.layout,
@@ -752,6 +889,7 @@ function _sumVectors!(dst, α, plan::SumPlan,
     dst === nothing && return nothing
     parts = [v for v in (part(q) for q in plan.terms) if v !== nothing]
     T = mapreduce(eltype, promote_type, parts; init = Bool)
+    isMixed(plan.layout) && (T = real(T))         # a mixed sum's rows
     _freshSum(dst, T, parts) || return _accumulate!(dst, α, plan, part)
     total = _sumVectors(α, plan, part)
     total === nothing ? fill!(dst, 0) : copyto!(dst, total)
@@ -778,11 +916,18 @@ function _offsetPlan(quadratics, layout::BlockLayout,
                                                   enumerate(q.offsets))
             blocks = _partBlocks(q, part)
             support = sort(maps[t][blocks])
-            o = fill!(similar(_prototype(q), eltype(q), _dimension(layout)), 0)
-            if part !== nothing
-                foreach(k -> copyto!(view(o, blockRange(layout, maps[t][k])),
-                                     view(part.o, blockRange(q.layout, k))),
-                        blocks)
+            # A mixed sum's centres are rows, a pure complex term's realified.
+            S = isMixed(layout) ? real(eltype(q)) : eltype(q)
+            o = fill!(similar(_prototype(q), S, _dimension(layout)), 0)
+            for k in (part === nothing ? () : blocks)
+                target = blockRange(layout, maps[t][k])
+                centre = view(part.o, blockRange(q.layout, k))
+                if _complexTerm(layout, q)
+                    view(o, target[1:2:end]) .= real.(centre)
+                    view(o, target[2:2:end]) .= imag.(centre)
+                else
+                    copyto!(view(o, target), centre)
+                end
             end
             agree(j)::Bool =
                 all(k -> view(placed[j], blockRange(layout, k)) ==
@@ -828,6 +973,13 @@ function _sumOffsetPart!(d::AbstractVector, o::AbstractVector, α,
         q = plan.terms[t]
         part = p == 0 ? nothing : q.offsets[p]
         entries = part === nothing ? q.D.diag : part.d
+        if _complexTerm(plan.layout, q)
+            blocks = _partBlocks(q, part)
+            _addPlaced!(d, α[t], entries, plan, t, blocks)
+            part === nothing ||
+                _addPlaced!(o, α[t], part.o, plan, t, blocks; add = false)
+            continue
+        end
         for (source, target) in _placedRuns(q.layout, plan.layout,
                                             plan.maps[t], _partBlocks(q, part))
             view(d, target) .+= α[t] .* view(entries, source)
@@ -848,14 +1000,16 @@ function _sumGroups(α, plan::SumPlan,
         S = mapreduce(eltype, promote_type, factors)
         r = _planRank(plan, i)
         lead = first(factors)
-        rows = _supportSize(plan.layout, support)
+        rows = _groupRows(plan, support, members)
         U = similar(lead.U, S, rows, r)
         β = similar(lead.β, S, r)
         C = similar(lead.C, S, r, r)
         _fillGroup!(U, β, C, α, plan, members, plan.merges[i])
-        S === T && return LowRank{T}(_GivenParts(), U, β, C, copy(support))
-        LowRank{T}(_GivenParts(), _copyAs(T, U), _copyAs(T, β),
-                   _copyAs(T, C), copy(support))
+        # A complex group of a mixed sum stays complex.
+        R = _onCoordinates(plan, members) ? complex(T) : T
+        S === R && return LowRank{R}(_GivenParts(), U, β, C, copy(support))
+        LowRank{R}(_GivenParts(), _copyAs(R, U), _copyAs(R, β),
+                   _copyAs(R, C), copy(support))
     end
 end
 
@@ -977,6 +1131,12 @@ _addCouplingValues!(ξ, α, ξₜ, reversed::Bool)::AbstractVector =
 # common type when they share one, read from the terms once (a sum at level
 # two has thousands of patterns).
 function _patternTypes(plan::SumPlan)::Vector{Type}
+    # In a mixed sum, each pattern's values in their field.
+    isMixed(plan.layout) &&
+        return Type[mapreduce(((t, j, _),) -> eltype(
+                                  plan.terms[t].couplings[j].ξ),
+                              promote_type, members)
+                    for (_, members) in plan.couplings]
     types = Type[eltype(q) for q in plan.terms]
     allequal(types) && return Type[first(types) for _ in plan.couplings]
     return Type[mapreduce(((t, _, _),) -> types[t], promote_type, members)
@@ -992,11 +1152,14 @@ function _sumCouplings(α, plan::SumPlan, ::Type{T}
                                 Vector{<:PointwiseCoupling}} where {T}
     isempty(plan.couplings) && return nothing
     types = _patternTypes(plan)
+    # The blocks' starts: rows, or a mixed sum's coordinates.
+    starts = isMixed(plan.layout) ? _coordinateStarts(plan.layout) :
+                                    plan.layout.offsets
     return map(eachindex(plan.couplings)) do i
         pattern, members = plan.couplings[i]
         t, j, _ = first(members)
         _sumCoupling(α, plan, pattern, members, types[i], T,
-                     plan.terms[t].couplings[j].ξ)
+                     plan.terms[t].couplings[j].ξ, starts)
     end
 end
 
@@ -1004,14 +1167,17 @@ end
 # member's values (`like`), which a plan's abstractly typed terms do not
 # give: at level two a sum has thousands.
 function _sumCoupling(α, plan::SumPlan, pattern::_CouplingPattern, members,
-                      ::Type{S}, ::Type{T},
-                      like::AbstractVector)::PointwiseCoupling where {S, T}
+                      ::Type{S}, ::Type{T}, like::AbstractVector,
+                      starts::Vector{Int})::PointwiseCoupling where {S, T}
     k, l, rows, cols, ports = pattern
     ξ = _sumCouplingValues!(similar(like, S), α, plan, members)
-    S === T || (ξ = _copyAs(T, ξ))
+    # A mixed sum's coupling is complex where a block is complex.
+    R = isMixed(plan.layout) && (_isComplexBlock(plan.layout, k) ||
+                                 _isComplexBlock(plan.layout, l)) ?
+        complex(T) : T
+    S === R || (ξ = _copyAs(R, ξ))
     return _coupling(k, l, rows, cols, ξ,
-                     _globalIndices(plan.layout, k, l, rows, cols, ξ)...,
-                     ports)
+                     _globalIndices(starts, k, l, rows, cols, ξ)..., ports)
 end
 
 # Whether an in-place sum forms a built-in parameter in fresh storage of the
@@ -1023,6 +1189,8 @@ end
     typeof(ϑ.weight) != real(T)
 (_freshParameter(ϑ::PortParameter, ::Type{T})::Bool) where {T} =
     eltype(ϑ.blocks) != T
+(_freshParameter(ϑ::ImproperParameter, ::Type{T})::Bool) where {T} =
+    _freshParameter(ϑ.proper, T)
 _freshParameter(ϑ, ::Type)::Bool = false
 
 # A built-in parameter's values copied into one of its kind (another element
@@ -1035,6 +1203,19 @@ function _copyParameter!(dest::DiagonalParameter,
 end
 _copyParameter!(dest::PortParameter, ϑ::PortParameter)::PortParameter =
     (copyto!(dest.blocks, ϑ.blocks); dest)
+function _copyParameter!(dest::ImproperParameter,
+                         ϑ::ImproperParameter)::ImproperParameter
+    _copyParameter!(dest.proper, ϑ.proper)
+    dest.K = size(dest.K) == size(ϑ.K) ? copyto!(dest.K, ϑ.K) :
+                                         _copyAs(eltype(dest.K), ϑ.K, dest.K)
+    return dest
+end
+# A sum without an improper part into a parameter with one, emptied.
+function _copyParameter!(dest::ImproperParameter, ϑ)::ImproperParameter
+    _copyParameter!(dest.proper, ϑ)
+    isempty(dest.K) || (dest.K = similar(dest.K, 0, 0, 0))
+    return dest
+end
 
 # The rule terms of the sum: on each block the shared rule with the
 # parameter Σₜ αₜϑₜ, formed in the sum's element type T.
@@ -1043,16 +1224,29 @@ function _sumRules(α, plan::SumPlan,
     isempty(plan.rules) && return nothing
     return map(plan.rules) do (block, members)
         lead = _ruleTerm(plan.terms, first(members))
-        ϑ = _parameterAs(T, lead.ϑ, nothing)
+        # A complex block of a mixed sum keeps its parameter in Complex{T}.
+        ϑ = _parameterAs(_isComplexBlock(plan.layout, block) ? complex(T) : T,
+                         lead.ϑ, nothing)
         RuleTerm(block, lead.rule, _combineMembers!(ϑ, α, plan, members))
     end
 end
 
 # ϑ = Σₜ αₜϑₜ over the members (term, rule term) of a rule part of the sum,
-# by the parameter's own combineParameters!; returns ϑ.
+# by the parameter's own combineParameters!; returns ϑ. Where ϑ or a
+# member's parameter is improper (a complex block of a mixed sum), all are
+# combined as improper ones, those without an improper part with an empty
+# one, and ϑ returned as one (a new one where ϑ was proper, which an
+# in-place sum's dest never is: `_checkDestination`).
 function _combineMembers!(ϑ, α, plan::SumPlan, members)::Any
-    combineParameters!(ϑ, [α[t] for (t, _) in members],
-                       [_ruleTerm(plan.terms, member).ϑ for member in members])
+    sources = [_ruleTerm(plan.terms, member).ϑ for member in members]
+    if ϑ isa ImproperParameter ||
+       any(source -> source isa ImproperParameter, sources)
+        ϑ isa ImproperParameter ||
+            (ϑ = _withoutImproper(ϑ, _complexArrayLike(ϑ, nothing)))
+        sources = [source isa ImproperParameter ? source :
+                   _withoutImproper(source, ϑ.K) for source in sources]
+    end
+    combineParameters!(ϑ, [α[t] for (t, _) in members], sources)
     return ϑ
 end
 
