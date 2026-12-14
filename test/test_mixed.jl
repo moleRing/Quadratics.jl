@@ -175,7 +175,10 @@ end
     # Their global indices are coordinates: block 2 starts at coordinate 3.
     @test collect(q.couplings[1].globalCols) == [5, 3]
     @test q.pointwise isa Quadratics._MixedStructure
-    @test Quadratics._pointwiseOf(q).largest == 4
+    # Its pairs, real–complex and complex–complex, are phase-normalized: real
+    # pairs, where the plain realification has a component of four rows.
+    @test Quadratics._pointwiseOf(q).largest == 2
+    @test Quadratics._realification(q; phases = false).pointwise.largest == 4
 
     # Completed squares on real groups only: −4 + 4sᵀr − (sᵀr)² is
     # −(sᵀr − 2)², and a complex group keeps its terms.

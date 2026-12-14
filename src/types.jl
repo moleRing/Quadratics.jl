@@ -748,11 +748,16 @@ end
 # The structure of a mixed quadratic's realification with couplings, held as
 # the quadratic's `pointwise`: the realified couplings' patterns and the
 # pointwise structure of the realification, built with the quadratic from
-# its coupling patterns and the supports of its factor groups. Holds no
-# numbers; src/mixed.jl.
+# its coupling patterns and the supports of its factor groups, its pairs
+# phase-normalized (its `phases`, developer notes §5); and the plain
+# structure of the realified couplings, without phases, for the calls whose
+# diagonal the phases do not fit (`_realifiedPointwise`): the same structure
+# where there are no phase-normalized pairs, and otherwise built when first
+# needed and kept. Holds no numbers; src/mixed.jl.
 struct _MixedStructure{TP}
     couplings::Vector{_RealifiedCoupling}
     pointwise::TP
+    plain::Base.RefValue{Union{Nothing, TP}}
 end
 
 # =============================================================================
@@ -890,7 +895,10 @@ end
 # and the rows of their first and second coordinates in the closure's
 # stacking) and on the sparse components it touches (their local variables,
 # on the host, and their rows in the stacking). `trivial` when it touches no
-# coupled coordinate.
+# coupled coordinate. With phase-normalized pairs (`_Phases`), the phases of
+# the coordinates in the pairs it touches (indices into the phases), and the
+# rows Re z and Im z of those coordinates in the stacking, which T⁻¹ rotates
+# before the pairs (empty without).
 struct _GroupClosure{TI}
     support::Vector{Int}
     copies::_RangePairs
@@ -900,6 +908,41 @@ struct _GroupClosure{TI}
     sparseVariables::Vector{Int}
     sparseRows::_Indices{TI}
     trivial::Bool
+    phaseColumns::_Indices{TI}
+    phaseReRows::_Indices{TI}
+    phaseImRows::_Indices{TI}
+end
+
+# The phase-normalized pairs of a mixed quadratic's realification (developer
+# notes §5; the plan's §1.5): two coordinates joined by its couplings and by
+# nothing else, at least one of them complex. With a and β the realified
+# couplings' values from the other coordinate's first row to the rows Re z
+# and Im z of the complex coordinate z that takes the phase, the coupling is
+# |ξ| = |a − iβ| to Re z' alone, z' = ωz with ω = (a − iβ)/|ξ|: a
+# complex–complex pair becomes the real pairs (Re zᵢ, Re zⱼ') and
+# (Im zᵢ, Im zⱼ'), z = zⱼ, of one closed form, so that their pivots pair
+# bitwise, and a pair of a real r and a complex z the real pair of r and
+# Re z', with the free row Im z'. Then P − σ = T D_T Tᴴ with T = ΦᴴQ, Φ the
+# phases' rotations of the rows (Re z, Im z) and Q the pairs'. Index sets on
+# the device: the rows of each phase's coordinate (`re`, `im`); for each
+# coupling of the realification, the entries that hold a and β and the
+# phases they go to; the pairs whose coupling is a phase's |ξ|, with those
+# phases, and the pair of each phase's row Re z'; and the rows (Re, Im) of
+# every complex coordinate of the pairs, on which D must agree for the
+# phases to hold (`_realifiedPointwise`). On the host, the rows Re z of the
+# complex coordinates in complex–complex pairs, whose pivots the
+# factorization pairs: what tells a rule's proper pixels (the plan's §14.3).
+struct _Phases{TI}
+    re::_Indices{TI}
+    im::_Indices{TI}
+    a::Vector{Tuple{TI, TI}}
+    β::Vector{Tuple{TI, TI}}
+    pairColumns::_Indices{TI}
+    pairPhases::_Indices{TI}
+    rePairs::_Indices{TI}
+    checkRe::_Indices{TI}
+    checkIm::_Indices{TI}
+    paired::Vector{Int}
 end
 
 """
@@ -915,7 +958,11 @@ quadratic from the coupling patterns and the factor groups' supports:
   degree) and the fronts, in chunks of whole components that the
   factorization and its maps work through on Julia's threads;
 - for each factor group, its closure: the blocks that share a component with
-  its support, where T⁻¹E_gU_g lives.
+  its support, where T⁻¹E_gU_g lives;
+- in the realification of a mixed quadratic, its phase-normalized pairs
+  (`nothing` otherwise): pairs of a real and a complex coordinate, or of two
+  complex ones, that a phase of a complex coordinate makes real pairs, so
+  that they factor in closed form too.
 
 It holds no numbers. The solvers factor P − σ = T D_T Tᴴ at each shift they
 need, as [`PointwiseFactorization`](@ref) describes (developer notes §5).
@@ -926,6 +973,7 @@ struct PointwiseStructure{TI}
     pairs::_Pairs{TI}
     sparse::Union{Nothing, _SparseStructure{TI}}
     closures::Vector{_GroupClosure{TI}}
+    phases::Union{Nothing, _Phases{TI}}
 end
 
 # How the solvers factor the pointwise part, P − σ = T D_T Tᴴ: the pivot
@@ -944,14 +992,16 @@ end
 # Internal: the factorization of P − σ at one shift.
 
 # The eigendecompositions of all pairs, as device vectors along the pairs: the
-# eigenvalues of P on each (unshifted), the rotations (cs, sn, φ), and the
-# largest backward error.
-struct _PairEigen{TR, TV}
+# eigenvalues of P on each (unshifted), the rotations (cs, sn, φ), the phases
+# ω of phase-normalized pairs (a device vector along the phases, `_Phases`;
+# nothing without), and the largest backward error.
+struct _PairEigen{TR, TV, TW}
     μ₁::TR
     μ₂::TR
     cs::TR
     sn::TR
     φ::TV
+    ω::TW
     backwardError::Float64
 end
 

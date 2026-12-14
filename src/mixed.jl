@@ -20,7 +20,9 @@
 # values: a complex group becomes its 2r realified columns, a coupling the
 # real couplings between the rows it joins. The patterns of those couplings
 # and the pointwise structure of the realification are built with the
-# quadratic (`_MixedStructure`, its `pointwise`).
+# quadratic (`_MixedStructure`, its `pointwise`), the pairs with a complex
+# coordinate phase-normalized, so that they factor in closed form
+# (`_phasePairs`, the plan's §1.5), where the diagonal allows it at a call.
 
 # =============================================================================
 # The complex-path oracle: a pure complex quadratic as a mixed one
@@ -112,14 +114,17 @@ end
 # on one support merge, as a constructor merges them; a coupling becomes
 # the real couplings between the rows it joins, their values made from ξ
 # and their patterns and the pointwise structure those of the quadratic's
-# `_MixedStructure`. Any other quadratic is its own. A mixed quadratic has
-# no rule parts (refused where they could enter, and here again, since the
-# realification would drop them).
-function _realification(q::Quadratic{T})::Quadratic{T} where {T}
+# `_MixedStructure`, its pairs phase-normalized where D allows
+# (`_realifiedPointwise`; with `phases = false` the plain structure, which
+# the tests and measurements compare with). Any other quadratic is its own.
+# A mixed quadratic has no rule parts (refused where they could enter, and
+# here again, since the realification would drop them).
+function _realification(q::Quadratic{T}; phases::Bool = true
+                        )::Quadratic{T} where {T}
     isMixed(q) || return q
     q.rules === nothing || throw(ArgumentError(
         "rule parts of a mixed quadratic are not supported yet"))
-    couplings, pointwise = _realifiedCouplings(q)
+    couplings, pointwise = _realifiedCouplings(q; phases)
     return Quadratic{T}(_GivenParts(), _rowsLayout(q.layout), q.labels, q.c,
                         q.b, q.D, q.offsets, _realifiedGroups(q), couplings,
                         pointwise, nothing, nothing)
@@ -338,14 +343,18 @@ end
 # (nothing without): the patterns of the realified couplings, each from the
 # coupling it comes from, and the pointwise structure of the realification,
 # for its couplings and the supports of its factor groups (one group per
-# support, `_realifiedSupports`). Built from patterns alone.
+# support, `_realifiedSupports`), its pairs with a complex coordinate
+# phase-normalized (`_phasePairs`); without such pairs, that is also the
+# plain structure. Built from patterns alone.
 function _mixedStructure(layout::BlockLayout, groups, couplings
                          )::Union{Nothing, _MixedStructure}
     couplings === nothing && return nothing
     rowsLayout = _rowsLayout(layout)
     like = first(couplings).ξ
     patterns = _RealifiedCoupling[]
+    firstPatterns = Int[]          # each coupling's first realified pattern
     for (source, x) in enumerate(couplings)
+        push!(firstPatterns, length(patterns) + 1)
         for (r, c, part) in _realifiedPatterns(layout, x)
             push!(patterns,
                   _RealifiedCoupling(source, part, x.k, x.l, r, c,
@@ -354,9 +363,102 @@ function _mixedStructure(layout::BlockLayout, groups, couplings
         end
     end
     supports = [(; support) for support in _realifiedSupports(groups)]
-    return _MixedStructure(patterns,
-                           _pointwiseStructure(rowsLayout, patterns, supports,
-                                               like))
+    phases = _phasePairs(layout, couplings, firstPatterns, length(patterns))
+    pointwise = _pointwiseStructure(rowsLayout, patterns, supports, like;
+                                    phases)
+    plain = Ref{Union{Nothing, typeof(pointwise)}}(
+        phases === nothing ? pointwise : nothing)
+    return _MixedStructure(patterns, pointwise, plain)
+end
+
+# The phase-normalized pairs of a mixed quadratic's realification (the
+# plan's §1.5, developer notes §5), as `_pointwiseStructure` takes them, or
+# nothing when there are none: the pairs of coordinates (two coordinates
+# joined by the couplings and by nothing else, so a component of two) with
+# a complex coordinate. The phase goes to the coordinate z of block l when
+# block l is complex, and to that of block k otherwise (k < l, as couplings
+# are stored); on the rows, ξ joins the other coordinate's first row to
+# Re z and Im z by its coupling's first and second realified patterns at
+# the same entry (`_realifiedPatterns`), whose values are a and β (a, −b
+# between complex blocks and from a real block, a, b to a real one). The
+# description: for each realified pattern the entries that join the pairs
+# (`excluded`, all of them between complex blocks: both halves of :reRe and
+# :twist) and those that hold a and β, with their phases; the real pairs
+# the pairs become, as rows (Re zᵢ, Re zⱼ) and (Im zᵢ, Im zⱼ) between complex
+# coordinates, and (r, Re z) or (Re z, r) with a real r; each phase's rows
+# Re z and Im z; the rows Re of the complex coordinates of the pairs, which
+# the realification checks (`_realifiedPointwise`); and those of the
+# complex–complex pairs, whose pivots pair (`paired`). Phases are numbered
+# in the order of their pairs' first coordinates.
+function _phasePairs(layout::BlockLayout, couplings, firstPatterns,
+                     patternCount::Integer)::Union{Nothing, NamedTuple}
+    starts = _coordinateStarts(layout)
+    N = _coordinateCount(layout)
+    entryRows = [starts[x.k] .+ x.rows for x in couplings]
+    entryCols = [starts[x.l] .+ x.cols for x in couplings]
+    root = _componentRoots(N, entryRows, entryCols)
+    sizes = zeros(Int, N)                  # of each component, at its root
+    for r in root
+        r > 0 && (sizes[r] += 1)
+    end
+    # Whether each coupling joins a complex block: only its pairs take phases.
+    complexCoupling = [_isComplexBlock(layout, x.k) ||
+                       _isComplexBlock(layout, x.l) for x in couplings]
+    # The phase of each such pair, at its root (its first coordinate, the
+    # row of its entries), numbered in their order.
+    phaseOf = zeros(Int, N)
+    for (s, rows) in enumerate(entryRows), r in rows
+        complexCoupling[s] && sizes[root[r]] == 2 && (phaseOf[r] = 1)
+    end
+    P = 0
+    for r in 1:N
+        phaseOf[r] > 0 && (phaseOf[r] = (P += 1))
+    end
+    P == 0 && return nothing
+    # A complex coordinate's row Re (Im follows it); a real one's row.
+    reRow(k, i)::Int = layout.offsets[k] + 2i - 1
+    row(k, i)::Int = _isComplexBlock(layout, k) ? reRow(k, i) :
+                                                  layout.offsets[k] + i
+    excluded = [Int[] for _ in 1:patternCount]
+    aEntries = [(Int[], Int[]) for _ in 1:patternCount]
+    βEntries = [(Int[], Int[]) for _ in 1:patternCount]
+    re, pairs = zeros(Int, P), Tuple{Int, Int}[]
+    check, paired = Int[], Int[]
+    for (s, x) in enumerate(couplings)
+        complexCoupling[s] || continue
+        complexK = _isComplexBlock(layout, x.k)
+        complexL = _isComplexBlock(layout, x.l)
+        tₐ, t_β, m = firstPatterns[s], firstPatterns[s] + 1, length(x.rows)
+        for e in eachindex(x.rows)
+            p = phaseOf[entryRows[s][e]]
+            p == 0 && continue
+            # Its realified entries, both halves between complex blocks.
+            for t in (tₐ, t_β)
+                push!(excluded[t], e)
+                complexK && complexL && push!(excluded[t], m + e)
+            end
+            push!(aEntries[tₐ][1], e)
+            push!(aEntries[tₐ][2], p)
+            push!(βEntries[t_β][1], e)
+            push!(βEntries[t_β][2], p)
+            re[p] == 0 || continue                # a pair met before
+            i, j = x.rows[e], x.cols[e]
+            z, other = complexL ? ((x.l, j), (x.k, i)) : ((x.k, i), (x.l, j))
+            re[p] = reRow(z...)
+            push!(check, re[p])
+            if complexK && complexL
+                push!(pairs, (reRow(other...), re[p]),
+                      (reRow(other...) + 1, re[p] + 1))
+                push!(check, reRow(other...))
+                push!(paired, reRow(other...), re[p])
+            else
+                push!(pairs, minmax(row(other...), re[p]))
+            end
+        end
+    end
+    return (; excluded = map(sort!, excluded), a = aEntries, β = βEntries,
+            pairs, re, im = re .+ 1, check = sort!(check),
+            paired = sort!(paired))
 end
 
 # The real couplings that a coupling of a mixed quadratic becomes on the
@@ -462,17 +564,56 @@ function _realifiedGroup(layout::BlockLayout, group::LowRank)::LowRank
 end
 
 # The couplings of the realification, their values made from the
-# quadratic's, and its pointwise structure: (nothing, nothing) without
-# couplings.
-function _realifiedCouplings(q::Quadratic)::Tuple
+# quadratic's, and its pointwise structure at this call
+# (`_realifiedPointwise`): (nothing, nothing) without couplings.
+function _realifiedCouplings(q::Quadratic; phases::Bool = true)::Tuple
     q.couplings === nothing && return nothing, nothing
     structure = q.pointwise::_MixedStructure
     couplings = [_coupling(t.k, t.l, t.rows, t.cols,
                            _realifiedValues(q.couplings[t.source].ξ, t.part),
                            t.globalRows, t.globalCols, (1, 1))
                  for t in structure.couplings]
-    return couplings, structure.pointwise
+    return couplings, _realifiedPointwise(q, structure; phases)
 end
+
+# The pointwise structure of a call's realification: the one with
+# phase-normalized pairs, unless D differs on the two rows of a complex
+# coordinate of those pairs (improper data, which the phases would get
+# wrong: D's entry there weights |z|², and a phase keeps it only when it is
+# the same on both rows), checked here, once per realification, or unless
+# `phases` is false. Then the plain structure of the realified couplings,
+# built when first needed and kept (developer notes §5).
+function _realifiedPointwise(q::Quadratic, structure::_MixedStructure;
+                             phases::Bool = true)::PointwiseStructure
+    phased = structure.pointwise
+    (phased.phases === nothing ||
+     (phases && _phasesHold(phased.phases, q.D))) && return phased
+    plain = structure.plain[]
+    plain === nothing || return plain
+    plain = _pointwiseStructure(_rowsLayout(q.layout), structure.couplings,
+                                [(; support)
+                                 for support in _realifiedSupports(q.lowRank)],
+                                first(q.couplings).ξ)
+    structure.plain[] = plain
+    return plain
+end
+
+# Whether the phases hold for the diagonal D: equal entries on the rows Re
+# and Im of every complex coordinate of the phase-normalized pairs (a
+# broadcast and a reduction).
+_phasesHold(phases::_Phases, D::Nothing)::Bool = true
+_phasesHold(phases::_Phases, D::Diagonal)::Bool =
+    isempty(phases.checkRe) ||
+    all(view(D.diag, phases.checkRe) .== view(D.diag, phases.checkIm))
+
+# Whether the realification R of a mixed quadratic factors its pointwise part
+# with phase-normalized pairs at its call: false without such pairs, and
+# where D made it take the plain structure (`_realifiedPointwise`). With it,
+# R.pointwise.phases.paired gives the complex coordinates (their rows Re)
+# whose pivots the factorization pairs, which stage 3 of the plan reads for
+# a rule's proper pixels (its §14.3).
+_phaseNormalized(R::Quadratic)::Bool =
+    R.pointwise isa PointwiseStructure && R.pointwise.phases !== nothing
 
 # The border of a block plan (`blockPlan(q; border)`) as the realification's
 # groups: each of q's groups is part of the realification's group on its
@@ -558,7 +699,14 @@ _pointwiseOf(structure::_MixedStructure)::PointwiseStructure =
 Adapt.adapt_structure(to, t::_RealifiedCoupling)::_RealifiedCoupling =
     _RealifiedCoupling(t.source, t.part, t.k, t.l, t.rows, t.cols,
                        adapt(to, t.globalRows), adapt(to, t.globalCols))
-Adapt.adapt_structure(to, structure::_MixedStructure)::_MixedStructure =
-    _MixedStructure(_RealifiedCoupling[adapt(to, t)
-                                       for t in structure.couplings],
-                    adapt(to, structure.pointwise))
+function Adapt.adapt_structure(to, structure::_MixedStructure
+                               )::_MixedStructure
+    pointwise = adapt(to, structure.pointwise)
+    plain = structure.plain[]
+    plain = plain === structure.pointwise ? pointwise :
+            plain === nothing ? nothing : adapt(to, plain)
+    return _MixedStructure(_RealifiedCoupling[adapt(to, t)
+                                              for t in structure.couplings],
+                           pointwise,
+                           Ref{Union{Nothing, typeof(pointwise)}}(plain))
+end
