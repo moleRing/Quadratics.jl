@@ -254,13 +254,14 @@ From the family's own `pairings!` when it has one. In closed form for the
 built-in structures: a `DiagonalFamily` from b₀ᵢ − d₀ᵢxᵢ and the
 coordinates, a `ProductFamily` from the 1 + K inner products aᴴx + α and
 aᴴyₖ and entrywise products, a `DifferenceFamily` from the differences of
-the columns at each pair, a `ScalarConstraint` from one product with Q̂;
-each pairing to rounding relative to the terms it sums, the diagonal from
-`errors!` to the bit. Otherwise by the polarization of the family's point
-errors: the point–wall pairings from the errors at x ± tₗyₗ, tₗ =
-max(1, ‖x‖/‖yₗ‖), and the wall–wall ones from those of the unit fields and
-their sums, rounding at ε times the constraints' terms at those points (a
-family that needs small pairings resolved gives its own function).
+the columns at each pair, a `PointwiseFamily` from the coordinates of its
+blocks, a `ScalarConstraint` from one product with Q̂; each pairing to
+rounding relative to the terms it sums, the diagonal from `errors!` to the
+bit. Otherwise by the polarization of the family's point errors: the
+point–wall pairings from the errors at x ± tₗyₗ, tₗ = max(1, ‖x‖/‖yₗ‖), and
+the wall–wall ones from those of the unit fields and their sums, rounding at
+ε times the constraints' terms at those points (a family that needs small
+pairings resolved gives its own function).
 
 `fields` (n × K′) and `point` (length n) take the place of the slot's
 scaled fields and its x⊛, as for `errors!` (`P` is then

@@ -342,12 +342,13 @@ each pair a pointwise coupling with values r ∘ ξₖₗ; `weights` sets the
 first r (ones by default). The combine rule forms λR + νQ part by part.
 Its point errors are E[i, 1] = qᵢ(x) and, for the field yⱼ, E[i, 1 + j]
 = −Σₖ dₖᵢ|yⱼₖᵢ|² − 2Σ₍ₖ,ₗ₎ Re(conj(yⱼₖᵢ)ξₖₗᵢ yⱼₗᵢ); its cross pairings have
-a closed form.
+closed forms, as have its pairings (`pairings!`).
 
-The representative's element type is T: real for a mixed family, complex
-when every block is; without `{T}`, the floating-point promotion of the
-data's (and the weights') element types, made so. `family isa
-PointwiseFamily` tests for the structure.
+The representative's element type is T, made real for a mixed family and
+complex for one on complex blocks (one on real blocks refuses a complex T);
+without `{T}`, the floating-point promotion of the data's (and the
+weights') element types, real on real blocks. `family isa PointwiseFamily`
+tests for the structure.
 """
 PointwiseFamily
 
@@ -364,7 +365,7 @@ function (::Type{PointwiseFamily{T}})(n::Integer; fields, c = 0, b = 0, d = 0,
     S <: Complex && !any(onComplex) && throw(ArgumentError(
         "a family on real blocks has a real element type; got $T"))
     RealT = real(S)
-    like = _pointwiseLike(c, b, d, couplings)
+    like = _pointwiseLike(c, b, d, couplings, m)
     # The data as columns, in their fields; then the checks of what real
     # blocks would not see.
     c = _pointwiseColumns(like, c, n, 1, "c")
@@ -403,12 +404,16 @@ function (::Type{PointwiseFamily{T}})(n::Integer; fields, c = 0, b = 0, d = 0,
                       into, nothing)
 end
 
-function (::Type{PointwiseFamily})(n::Integer; c = 0, b = 0, d = 0,
+function (::Type{PointwiseFamily})(n::Integer; fields, c = 0, b = 0, d = 0,
                                    couplings = (), weights = nothing,
                                    options...)::ConstraintFamily
     T = float(promote_type(_pointwiseEltype((c, b, d, couplings)),
                            weights === nothing ? Bool : eltype(weights)))
-    return PointwiseFamily{T}(n; c, b, d, couplings, weights, options...)
+    # On real blocks alone the data are real, whatever their type: checked
+    # by value, as on a mixed family's real blocks.
+    any(==(:complex), _pointwiseFields(fields)) || (T = real(T))
+    return PointwiseFamily{T}(n; fields, c, b, d, couplings, weights,
+                              options...)
 end
 
 """
@@ -768,12 +773,17 @@ _pointwiseEltype(v)::Type = mapreduce(_pointwiseEltype, promote_type, v;
 
 # The array a pointwise family's data are made like, for their device: the
 # first vector of n entries among them (c, an entry of b or d, a coupling's
-# values), or a Vector.
-function _pointwiseLike(c, b, d, couplings)::AbstractArray
+# values; on one block, b or d itself, as `_pointwiseColumns` reads it), or
+# a Vector.
+function _pointwiseLike(c, b, d, couplings, m::Integer)::AbstractArray
     c isa AbstractArray && return c
     for entries in (b, d, (x isa Pair ? x.second : 0 for x in couplings))
-        (entries isa Number || entries isa AbstractArray{<:Number}) &&
+        entries isa Number && continue
+        if entries isa AbstractArray{<:Number}
+            m == 1 && entries isa AbstractVector && length(entries) != 1 &&
+                return entries
             continue
+        end
         for x in entries
             x isa AbstractArray && return x
         end

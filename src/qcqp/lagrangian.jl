@@ -726,6 +726,11 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                    _carriedBarrier(L)
                )::Lagrangian where {T, RealT}
     old, layout = L.objective.layout, BlockLayout(blockSizes; fields)
+    # A mixed L has blocks of both fields, which no layout of one field
+    # holds (the sums refuse its objective there, `_checkTermKind`).
+    isMixed(old) && !isMixed(layout) && throw(ArgumentError(
+        "a mixed Lagrangian is embedded into a layout without fields; give " *
+        "the layout's fields"))
     F, Fnew = length(L.families), length(families)
     # By coordinates, and in a mixed layout by field too (`blockField` of L's
     # objective: a complex L's blocks are complex).

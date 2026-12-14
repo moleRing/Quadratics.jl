@@ -979,6 +979,15 @@ end
     @test_throws DimensionMismatch Lagrangian(
         q, DiagonalFamily(zeros(4), zeros(4), ones(4); label = :equality,
                           into = [2]); multipliers = [1.0])
+    # A mixed Lagrangian into a layout without fields, whose blocks are of
+    # one field: refused, its objective given or not.
+    L = Lagrangian(q, DiagonalFamily(zeros(2), zeros(2), ones(2);
+                                     label = :equality, into = [1]);
+                   multipliers = [1.0])
+    @test_throws ArgumentError embed(L, [2, 2], [1, 2])
+    @test_throws ArgumentError embed(
+        L, [2, 2], [1, 2]; objective = Quadratic(4; D = ones(4),
+                                                 blockSizes = [2, 2]))
 end
 
 # =============================================================================
@@ -1131,4 +1140,18 @@ end
     @test_throws DimensionMismatch PointwiseFamily(n; fields = two,
                                                    d = [1, 2, 3],
                                                    label = :equality)
+    # On real blocks alone, data of a complex type are real by value, as on
+    # a mixed family's real blocks.
+    realTyped = PointwiseFamily(n; fields = [:real, :real],
+                                b = [Complex{T}(1), 0], label = :equality)
+    @test eltype(realTyped.representative) == T
+    @test_throws ArgumentError PointwiseFamily(n; fields = [:real, :real],
+                                               b = [1im, 0],
+                                               label = :equality)
+    # One block: a vector b is the block's column, on its device.
+    bOne = B.to(rnd(rng, C, n))
+    single = PointwiseFamily(n; fields = [:complex], b = bOne, d = T(1),
+                             label = :equality)
+    @test Array(single.representative.b) == Array(bOne) &&
+          (B.name == "CPU" || single.representative.b isa B.array)
 end
