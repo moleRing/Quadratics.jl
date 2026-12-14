@@ -56,6 +56,12 @@ singleTypes(B) = map(T -> T <: Complex ? ComplexF32 : Float32, machineTypes(B))
 precisionTypes(B) = B.name == "CPU" && !EXTENDED ? (B.eltypes..., Double64) :
                                                    B.eltypes
 
+# The element types of the batteries on mixed quadratics, whose element type
+# is real and whose complex parts are of its complex type: the real types of
+# a backend's element types, so that the default tier runs them in Float64
+# on the CPU and on JLArrays alike.
+mixedTypes(B) = Tuple(unique(map(real, B.eltypes)))
+
 # The backends of a testset written in one real element type. On JLArrays it
 # is a specialization that no battery of the default tier shares, so there
 # it runs on the CPU; and the backend of the testsets about Float32, for the

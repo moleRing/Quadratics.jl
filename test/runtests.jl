@@ -55,6 +55,7 @@ CUDA_TESTS && @info "CuArray backend on $(CUDA.name(CUDA.device()))"
 const TEST_FILES = [
     "test_quadratic.jl",       # quadratics: every operation, the devices
     "test_blocks.jl",          # blocks, factor groups, couplings, placement
+    "test_mixed.jl",           # mixed real and complex quadratics
     "test_pointwise.jl",       # the pointwise part and its factorization
     "test_linalg.jl",          # the linear algebra backends
     "test_solve.jl",           # solve and definiteCheck

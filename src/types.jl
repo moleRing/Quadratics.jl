@@ -137,25 +137,50 @@ end
 # 3. Blocks and couplings (src/blocks.jl)
 # =============================================================================
 
+# The marker of BlockLayout's internal constructor from rows.
+struct _Rows end
+
 """
-    BlockLayout(sizes)
+    BlockLayout(sizes; fields = nothing)
 
 The split of x ∈ 𝔽ⁿ into K blocks, x = (x₁, …, x_K): the block sizes nₖ (all
 positive) and their offsets oₖ = n₁ + … + nₖ₋₁, so that block k is
 `x[oₖ+1 : oₖ+nₖ]`. Held on the host. A quadratic with n = 0 has no blocks.
 Use [`blockCount`](@ref), [`blockRange`](@ref) and [`blockView`](@ref) rather
 than the fields.
+
+With `fields`, one of `:real` and `:complex` per block, the layout is mixed
+(developer notes §3): x lies in V = ⊕ₖ 𝔽ₖ^{nₖ}, and its vectors are real,
+each complex block interleaved, the real and imaginary parts of each of its
+nₖ coordinates side by side in 2nₖ entries. `sizes` gives the coordinates;
+the layout keeps the rows each block occupies in a vector, its realified
+size, so that `blockRange(layout, k)` is the range of block k in the real
+vectors. [`blockSize`](@ref) gives the coordinates, [`blockField`](@ref) the
+field. Without `fields` every block has the field of the quadratic's
+element type.
 """
 struct BlockLayout
-    sizes::Vector{Int}
-    offsets::Vector{Int}
-    function BlockLayout(sizes::AbstractVector{<:Integer})::BlockLayout
+    sizes::Vector{Int}      # rows in a vector: 2nₖ for a complex block of
+    offsets::Vector{Int}    # a mixed layout, nₖ otherwise
+    fields::Union{Nothing, Vector{Symbol}}
+    function BlockLayout(sizes::AbstractVector{<:Integer};
+                         fields = nothing)::BlockLayout
         all(>(0), sizes) || throw(ArgumentError(
             "block sizes must be positive; got $(collect(sizes))"))
-        sizesCopy = collect(Int, sizes)
-        offsets = isempty(sizesCopy) ? Int[] :
-                  vcat(0, cumsum(sizesCopy)[1:end-1])
-        return new(sizesCopy, offsets)
+        fields === nothing &&
+            return BlockLayout(_Rows(), collect(Int, sizes), nothing)
+        fields = _checkFields(fields, length(sizes))
+        rows = [field === :complex ? 2 * Int(n) : Int(n)
+                for (n, field) in zip(sizes, fields)]
+        return BlockLayout(_Rows(), rows, fields)
+    end
+    # Internal: from the rows of each block (the realified sizes of a mixed
+    # layout), whose fields are checked.
+    function BlockLayout(::_Rows, rows::Vector{Int},
+                         fields::Union{Nothing, Vector{Symbol}}
+                         )::BlockLayout
+        offsets = isempty(rows) ? Int[] : vcat(0, cumsum(rows)[1:end-1])
+        return new(rows, offsets, fields)
     end
 end
 

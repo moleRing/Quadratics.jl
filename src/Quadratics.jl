@@ -119,8 +119,11 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   filteredCertificate, CertificateReport              src/certificate.jl
 @compat public filteredCertificate, CertificateReport
 
-# The blocks of the variable.                              src/blocks.jl
-@compat public blockCount, blockRange, blockView
+# The blocks of the variable, their fields (mixed real and complex
+# quadratics), and an array over them as coordinates or realified rows.
+#                                                          src/blocks.jl
+@compat public blockCount, blockRange, blockView, blockSize, blockField,
+               isMixed, realified, coordinates, complexView
 
 # Evaluation: the value q(x), the pairing with the moment matrix of a point and
 # its fields, and the constant and linear coefficient of q as a polynomial,
