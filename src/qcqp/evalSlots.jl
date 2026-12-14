@@ -68,6 +68,9 @@ do.
 function assemble!(L::Lagrangian, evalSlot::Integer)::Lagrangian
     s = _evalSlot(L, evalSlot)
     _assembleInto!(s.quadratic, s.plan, s.copies, L, s.multipliers, true)
+    # A mixed slot's solves and checks run on its realification, made here
+    # once per assembly (developer notes §3).
+    isMixed(s.quadratic) && (s.realification = _realification(s.quadratic))
     s.stage = :assembled
     s.setup = nothing                # kept only while the slot is solved
     return L
@@ -112,7 +115,7 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
     ws = _workspace(L, workspace)
     _needStage(L, evalSlot, :assembled, "solve!")
     K = length(L.μ)
-    q = s.quadratic
+    q = _structural(s)
     s.setup = nothing                  # until the solve has succeeded
     if method isa DirectSolve
         Ŷ, Ŵ = K == 0 ? (nothing, nothing) :
@@ -284,9 +287,10 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
     keptGram = systems === nothing &&
                method isa Union{DirectEigen, InertiaCount} ?
                _slotGram(s) : nothing
-    result = _definiteCheckInto!(s.wall, s.quadratic, method, warmStart, rng,
-                                 ws, systems; plan = s.blockPlan,
-                                 norms = _keptNorms(L, s.quadratic), keptGram)
+    q = _structural(s)
+    result = _definiteCheckInto!(s.wall, q, method, warmStart, rng, ws,
+                                 systems; plan = s.blockPlan,
+                                 norms = _keptNorms(L, q), keptGram)
     s.hasWall = result.w !== nothing
     s.hasLastWall |= s.hasWall
     s.hasWall && _keepRuleVector!(s, result)
@@ -541,14 +545,13 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                                         n, m * (1 + K)), L, s, terms, ws)
     # With rule parts the direct method takes the solve-based form (the
     # energy split of its coupled systems is not built; developer notes §11).
-    Hm, report = method isa DirectSolve && s.quadratic.rules === nothing ?
-                 _energyHessian(_slotSetup(s, method, ws), s.quadratic, G, m,
-                                K, ws) :
+    q = _structural(s)
+    Hm, report = method isa DirectSolve && q.rules === nothing ?
+                 _energyHessian(_slotSetup(s, method, ws), q, G, m, K, ws) :
                  method isa DirectSolve ?
-                 _solvedHessian(s.quadratic, G, m, K, method, ws;
-                                norms = _keptNorms(L, s.quadratic)) :
-                 _quadratureHessian(s.quadratic, G, m, K, indices, layout,
-                                    method,
+                 _solvedHessian(q, G, m, K, method, ws;
+                                norms = _keptNorms(L, q)) :
+                 _quadratureHessian(q, G, m, K, indices, layout, method,
                                     something(tolerance, method.tolerance),
                                     eigenMethod, ws)
     fill!(H, 0)
@@ -595,32 +598,36 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T},
                      workspaceArray(ws, (:lagrangian, :direction), s.x, T, n,
                                     1 + K)), Q, lifted)
     Z = workspaceArray(ws, (:lagrangian, :hessianTimesZ), s.x, T, n, 1 + K)
-    if method isa DirectSolve && s.quadratic.rules === nothing
+    q = _structural(s)
+    if method isa DirectSolve && q.rules === nothing
         try
-            _splitSolve!(Z, _slotSetup(s, method, ws), s.quadratic, Ĝ.body,
-                         ws; overwrite = true)
+            _splitSolve!(Z, _slotSetup(s, method, ws), q, Ĝ.body, ws;
+                         overwrite = true)
         catch err
             err isa SingularException || rethrow()
             fill!(Z, NaN)            # A_λ is singular: so is the solve's Z
         end
     elseif method isa DirectSolve        # with the rules' kept norms
-        _solve!(method, s.quadratic, Z, Ĝ.body, ws;
-                norms = _keptNorms(L, s.quadratic))
+        _solve!(method, q, Z, Ĝ.body, ws; norms = _keptNorms(L, q))
     else
-        solve!(Z, s.quadratic, Ĝ.body; method, workspace = ws)
+        solve!(Z, q, Ĝ.body; method, workspace = ws)
     end
     # (Hv)ᵢ = 2 Re Σₖ ĝ_{i,k}ᴴzₖ, each family's rows of [x Y] read once and
     # each term's columns formed in the workspace, summed without forming
     # their products with Z.
     fill!(Hv, 0)
     terms = _activeTerms(L)
-    top = workspaceArray(ws, (:lagrangian, :productTop), s.x, T, 1 + K)
     for f in unique(first.(terms))
         F̂ = _familyLift(L, f, lifted, ws)
+        # A family on coordinates pairs complex coordinates: 2 Re(ĝᴴz) is
+        # the pairing of their realified rows.
+        onCoordinates = _familyOnCoordinates(L, f)
+        S = onCoordinates ? complex(T) : T
         rows = _blockRowRange(L.objective.layout, L.into[f])
-        Zf = rows === nothing ? _familyRows(L, f, Z, ws, :hessianTimesZ) :
-                                view(Z, rows, :)
-        columns = workspaceArray(ws, (:lagrangian, :termProduct), s.x, T,
+        Zf = rows === nothing || onCoordinates ?
+             _familyRows(L, f, Z, ws, :hessianTimesZ) : view(Z, rows, :)
+        top = workspaceArray(ws, (:lagrangian, :productTop), s.x, S, 1 + K)
+        columns = workspaceArray(ws, (:lagrangian, :termProduct), s.x, S,
                                  size(F̂.body)...)
         for (g, term, index) in terms
             g == f || continue
@@ -842,7 +849,10 @@ end
 
 # The rows of x and of the fields (or of any block X) on family f's blocks,
 # in the family's block order: views for a family on one block, and otherwise
-# a gather into the workspace.
+# a gather into the workspace. A pure complex family of a mixed Lagrangian
+# reads its blocks' complex coordinates instead (`_familyOnCoordinates`),
+# gathered from their rows: its functions and its terms see the vectors of
+# a complex quadratic, as in a complex Lagrangian (developer notes §3).
 function _familyRows(L::Lagrangian, f::Integer, x::AbstractVector,
                      Y::AbstractMatrix, workspace::Workspace
                      )::Tuple{AbstractVector, AbstractMatrix}
@@ -853,26 +863,50 @@ end
 function _familyRows(L::Lagrangian, f::Integer, X::AbstractVecOrMat,
                      workspace::Workspace, role::Symbol)::AbstractVecOrMat
     blocks, layout = L.into[f], L.objective.layout
-    length(blocks) == 1 && return _rowView(X, blockRange(layout, only(blocks)))
+    onCoordinates = _familyOnCoordinates(L, f)
+    onCoordinates || length(blocks) != 1 ||
+        return _rowView(X, blockRange(layout, only(blocks)))
     R = _representative(L, f)
-    gathered = workspaceArray(workspace, (:lagrangian, role, f), X, eltype(X),
-                              R.n, size(X)[2:end]...)
+    S = onCoordinates ? complex(eltype(X)) : eltype(X)
+    gathered = workspaceArray(workspace, (:lagrangian, role, f), X, S, R.n,
+                              size(X)[2:end]...)
     for (k, target) in enumerate(blocks)
-        _rowView(gathered, blockRange(R.layout, k)) .=
-            _rowView(X, blockRange(layout, target))
+        rows, into = blockRange(layout, target), blockRange(R.layout, k)
+        if onCoordinates
+            _rowView(gathered, into) .= complex.(_rowView(X, rows[1:2:end]),
+                                                 _rowView(X, rows[2:2:end]))
+        else
+            _rowView(gathered, into) .= _rowView(X, rows)
+        end
     end
     return gathered
 end
 
-# G[rows of family f, columns] .= the family's rows, block by block.
+# G[rows of family f, columns] .= the family's rows, block by block (a pure
+# complex family's coordinates realified).
 function _scatterRows!(G::AbstractMatrix, L::Lagrangian, f::Integer,
                        rows::AbstractMatrix, columns)::AbstractMatrix
     blocks, layout, R = L.into[f], L.objective.layout, _representative(L, f)
+    onCoordinates = _familyOnCoordinates(L, f)
     for (k, target) in enumerate(blocks)
-        view(G, blockRange(layout, target), columns) .=
-            view(rows, blockRange(R.layout, k), :)
+        source, into = view(rows, blockRange(R.layout, k), :),
+                       blockRange(layout, target)
+        if onCoordinates
+            view(G, into[1:2:end], columns) .= real.(source)
+            view(G, into[2:2:end], columns) .= imag.(source)
+        else
+            view(G, into, columns) .= source
+        end
     end
     return G
+end
+
+# Whether family f's vectors are the complex coordinates of its blocks: a
+# pure complex family of a mixed Lagrangian, its representative a complex
+# quadratic on complex blocks (`_familyRows`).
+function _familyOnCoordinates(L::Lagrangian, f::Integer)::Bool
+    R = _representative(L, f)
+    return isMixed(L.objective) && !isMixed(R) && eltype(R) <: Complex
 end
 
 # The Hessian's columns into G (n × m(1 + K)): column k·m + j holds the body
@@ -889,11 +923,15 @@ function _hessianColumns!(G::AbstractMatrix, L::Lagrangian{T}, s::_EvalSlot,
     every = 1:blockCount(L.objective.layout)
     all(((f, _, _),) -> sort(L.into[f]) == every, terms) || fill!(G, 0)
     top = workspaceArray(workspace, (:lagrangian, :productTop), s.x, T, 1 + K)
-    for blocks in unique(L.into[f] for (f, _, _) in terms)
+    onRows(f)::Bool = !_familyOnCoordinates(L, f)
+    for blocks in unique(L.into[f] for (f, _, _) in terms if onRows(f))
         F̂ = _liftedMoments!(L, s, blocks, workspace)
-        rows = _blockRowRange(L.objective.layout, blocks)
+        # On a device through the workspace: a coupling's rows, an index
+        # vector there, cannot index a view of G's columns.
+        rows = G isa Array ? _blockRowRange(L.objective.layout, blocks) :
+                             nothing
         for (j, (f, term, _)) in enumerate(terms)
-            L.into[f] == blocks || continue
+            (L.into[f] == blocks && onRows(f)) || continue
             columns = j:m:j+K*m
             if rows === nothing
                 product = workspaceArray(workspace, (:lagrangian, :termProduct),
@@ -903,6 +941,23 @@ function _hessianColumns!(G::AbstractMatrix, L::Lagrangian{T}, s::_EvalSlot,
             else
                 hMul!(Lifted(top, view(G, rows, columns)), term, F̂)
             end
+        end
+    end
+    # The families on coordinates: their products on the complex coordinates
+    # of their blocks, realified into G.
+    families = unique(f for (f, _, _) in terms if !onRows(f))
+    isempty(families) && return G
+    lifted = _liftedMoments!(L, s, workspace)
+    top = workspaceArray(workspace, (:lagrangian, :productTop), s.x,
+                         complex(T), 1 + K)
+    for f in families
+        F̂ = _familyLift(L, f, lifted, workspace)
+        product = workspaceArray(workspace, (:lagrangian, :termProduct), s.x,
+                                 complex(T), size(F̂.body)...)
+        for (j, (g, term, _)) in enumerate(terms)
+            g == f || continue
+            hMul!(Lifted(top, product), term, F̂)
+            _scatterRows!(G, L, f, product, j:m:j+K*m)
         end
     end
     return G
@@ -942,10 +997,22 @@ end
 
 # The rows of the lifted moments on family f's blocks, in the family's order:
 # a view when its blocks are consecutive and in order (`_blockRowRange`),
-# otherwise a gather into the workspace.
+# otherwise a gather into the workspace; for a family on coordinates, those
+# with the top row made complex.
 function _familyLift(L::Lagrangian, f::Integer, lifted::Lifted,
                      workspace::Workspace)::Lifted
-    rows = _blockRowRange(L.objective.layout, L.into[f])
+    if _familyOnCoordinates(L, f)
+        top = workspaceArray(workspace, (:lagrangian, :familyLiftTop),
+                             lifted.top, complex(eltype(lifted.top)),
+                             length(lifted.top))
+        top .= lifted.top
+        return Lifted(top, _familyRows(L, f, lifted.body, workspace,
+                                       :familyLift))
+    end
+    # On a device gathered: a coupling's rows, an index vector there, cannot
+    # index a view of the moments' rows.
+    rows = lifted.body isa Array ?
+           _blockRowRange(L.objective.layout, L.into[f]) : nothing
     body = rows === nothing ?
            _familyRows(L, f, lifted.body, workspace, :familyLift) :
            view(lifted.body, rows, :)
@@ -1337,7 +1404,8 @@ end
 # a compressed constraint or an evaluation slot's sum), its rules' norms read
 # from the Lagrangian's kept ones: the same value bit for bit.
 _keptNormBound(L::Lagrangian, q::Quadratic)::Real =
-    _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q))
+    isMixed(q) ? normBound(q) :      # no rule parts, through its realification
+                 _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q))
 
 # normBound of an evaluation slot's quadratic likewise, its factored term
 # from the Gram matrix the slot keeps where it keeps one (`_slotGram`): the
@@ -1348,7 +1416,7 @@ _keptNormBound(L::Lagrangian, q::Quadratic)::Real =
 # with a border plus the border's term, at most twice it): its kept setup's,
 # or formed from the chunks.
 function _slotNormBound(L::Lagrangian, s::_EvalSlot)::Real
-    q = s.quadratic
+    q = _structural(s)
     if _isChunked(s.blockPlan)
         s.setup isa _ChunkedSetup && return _setupNormA(s.setup)
         return last(_chunkQuadratics(q, s.blockPlan)).normA
@@ -1390,7 +1458,7 @@ function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
                      method::SolveMethod, ws::Workspace,
                      deflation)::SolveResult
     T = eltype(s.quadratic)
-    q = s.quadratic
+    q = _structural(s)
     (method isa DirectSolve && q.rules === nothing &&
      _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
         return solve!(Z, q, G; method, workspace = ws, deflation,
@@ -1422,9 +1490,13 @@ function _slotSetup(s::_EvalSlot, method::DirectSolve, workspace::Workspace
                     )::Union{_DirectSetup, _ChunkedSetup}
     kept = s.setup
     kept !== nothing && _sameSetup(_setupMethod(kept), method) && return kept
-    return _directSetup(_withoutStatusCounts(method), s.quadratic, workspace,
-                        s.blockPlan; keptGram = _slotGram(s))
+    return _directSetup(_withoutStatusCounts(method), _structural(s),
+                        workspace, s.blockPlan; keptGram = _slotGram(s))
 end
+
+# The quadratic an evaluation slot's solves, checks and setups run on: its
+# own, or a mixed one's realification, made at its assembly (assemble!).
+_structural(s::_EvalSlot)::Quadratic = something(s.realification, s.quadratic)
 
 
 # The columns from which an evaluation slot keeps its factor groups' Gram
@@ -1451,7 +1523,7 @@ const _KEPT_GRAM_COLUMNS = 64
 # the factor basis, and the block path the chunks') and below
 # `_KEPT_GRAM_COLUMNS` columns.
 function _slotGram(s::_EvalSlot)::Union{Nothing, _KeptGram}
-    q, plan = s.quadratic, s.blockPlan
+    q, plan = _structural(s), s.blockPlan
     groups = q.lowRank
     (_keepsGram(q) && !_isChunked(plan)) || return nothing
     kept = s.keptGram
@@ -1695,7 +1767,11 @@ function _termStructure!(store::Vector, L::Lagrangian{T},
     _workspace(L, k)
     scratch = store[k]
     scratch === nothing || return scratch
-    empty = Quadratic{T}(L.objective.n; blockSizes = L.objective.layout.sizes)
+    layout = L.objective.layout
+    empty = isMixed(layout) ?
+            Quadratic{T}(L.objective.n; blockSizes = _coordinateSizes(layout),
+                         fields = layout.fields) :
+            Quadratic{T}(L.objective.n; blockSizes = layout.sizes)
     firsts = [_representative(L, f) for f in eachindex(L.families)]
     copies, plan, quadratic =
         _evalSlotStructure(empty, L.families, firsts, L.into,

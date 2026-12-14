@@ -65,8 +65,9 @@ container is `blockSizes` if given (with `fields`, a mixed layout,
 [`BlockLayout`](@ref)), and otherwise the common layout of the terms that
 are not placed (required when every term is placed). In a mixed container
 each term's blocks go onto blocks of their fields: a mixed term's by its
-fields and a real term's onto real blocks; a pure complex term is given as
-[`realified`](@ref)`(q)`, every block complex. The parts combine as follows:
+fields, a real term's onto real blocks and a pure complex term's onto
+complex blocks, where it adds what [`realified`](@ref)`(q)` would. The parts
+combine as follows:
 
 - c: Σₜ αₜcₜ.
 - b and D: each term's blocks are added into their target ranges. A part is
@@ -341,11 +342,14 @@ function _sumPlan(α, terms, blockSizes, operation::String;
             target <= K || throw(ArgumentError(
                 "block $k of a placed term goes to block $target, but the " *
                 "container has $K blocks"))
-            term.q.layout.sizes[k] == layout.sizes[target] ||
+            # Coordinates: a pure complex term's block fills twice its
+            # size in rows of a mixed container (the fields are checked
+            # below).
+            blockSize(term.q, k) == blockSize(layout, target) ||
                 throw(DimensionMismatch(
                     "block $k of a placed term has size " *
-                    "$(term.q.layout.sizes[k]), but container block " *
-                    "$target has size $(layout.sizes[target])"))
+                    "$(blockSize(term.q, k)), but container block " *
+                    "$target has size $(blockSize(layout, target))"))
         end
         return term.into
     end
@@ -547,25 +551,22 @@ function _containerLayout(terms, blockSizes, fields = nothing)::BlockLayout
     end
     all(==(layout), plain) || throw(DimensionMismatch(
         "the quadratics have different block layouts (" *
-        join(unique(l.sizes for l in plain), ", ") *
-        (blockSizes === nothing ? "" :
-                                  ", and the container $(layout.sizes)") *
+        join(unique(string(l) for l in plain), ", ") *
+        (blockSizes === nothing ? "" : ", and the container $layout") *
         "); place them into one container with place and weightedSum"))
     return layout
 end
 
 # The fields of a term against the container's: a mixed term goes into a
 # mixed container (`_checkTermKind`), each block onto a block of its field; a
-# real term onto real blocks; a pure complex term enters a mixed sum as
-# `realified(q)`, the mixed quadratic with every block complex
-# (src/mixed.jl).
+# real term onto real blocks, and a pure complex one onto complex blocks,
+# where it adds what its realification would (`_complexTerm`).
 function _checkTermKind(q::Quadratic, layout::BlockLayout)::Nothing
     isMixed(q) && !isMixed(layout) && throw(ArgumentError(
         "a mixed quadratic is summed into a container without fields; give " *
         "the container's fields"))
-    isMixed(layout) && eltype(q) <: Complex && throw(ArgumentError(
-        "a pure complex quadratic enters a mixed sum as realified(q), the " *
-        "mixed quadratic with every block complex"))
+    isMixed(layout) && q.rules !== nothing && throw(ArgumentError(
+        "rule parts in a mixed sum are not supported yet"))
     return nothing
 end
 
@@ -578,6 +579,57 @@ function _checkTermFields(q::Quadratic, map, layout::BlockLayout)::Nothing
                 "block $target is $(blockField(layout, target))"))
     end
     return nothing
+end
+
+# Whether q is a pure complex term of a mixed sum: its vectors are complex
+# coordinates, each on two rows of the container, so its parts over x go
+# there realified (`_addPlaced!`), its groups and couplings as they are,
+# complex on coordinates as the container keeps them.
+_complexTerm(layout::BlockLayout, q::Quadratic)::Bool =
+    isMixed(layout) && !isMixed(q) && eltype(q) <: Complex
+
+# The element type of a sum: the terms' promoted, real for a mixed one.
+function _sumEltype(plan::SumPlan)::Type
+    T = mapreduce(eltype, promote_type, plan.terms)
+    return isMixed(plan.layout) ? real(T) : T
+end
+
+# α times term t's part v over x (b, D's entries, an offset part's weights
+# or centres), on its blocks `blocks`, added into the container's rows (or
+# copied, `add = false`), run by run. A pure complex term of a mixed sum puts
+# each coordinate on its two rows: a complex value as its real and
+# imaginary parts, a real weight on both.
+function _addPlaced!(out::AbstractVector, α::Real, v::AbstractVector,
+                     plan::SumPlan, t::Integer, blocks;
+                     add::Bool = true)::AbstractVector
+    q = plan.terms[t]
+    if !_complexTerm(plan.layout, q)
+        for (from, to) in _placedRuns(q.layout, plan.layout, plan.maps[t],
+                                      blocks)
+            add ? (view(out, to) .+= α .* view(v, from)) :
+                  copyto!(view(out, to), view(v, from))
+        end
+        return out
+    end
+    rows = BlockLayout(_Rows(), 2 .* q.layout.sizes, nothing)
+    for (from, to) in _placedRuns(rows, plan.layout, plan.maps[t], blocks)
+        w = view(v, (first(from) + 1) ÷ 2 : last(from) ÷ 2)
+        reRows, imRows = view(out, to[1:2:end]), view(out, to[2:2:end])
+        if eltype(v) <: Complex && add
+            reRows .+= α .* real.(w)
+            imRows .+= α .* imag.(w)
+        elseif eltype(v) <: Complex
+            reRows .= real.(w)
+            imRows .= imag.(w)
+        elseif add
+            reRows .+= α .* w
+            imRows .+= α .* w
+        else
+            reRows .= w
+            imRows .= w
+        end
+    end
+    return out
 end
 
 # Whether the members of a group of the sum are complex groups of a mixed
@@ -652,7 +704,7 @@ end
 # the keyword constructor, which copied each again (developer notes §4).
 function _weightedSum(α, plan::SumPlan)::Quadratic
     α = collect(α)
-    T = mapreduce(eltype, promote_type, plan.terms)
+    T = _sumEltype(plan)
     RealT = real(T)
     c = _sumConstant(α, plan)
     b = _sumVectors(α, plan, _linearPart)
@@ -690,7 +742,7 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     # directly into dest where dest has that type and shares no storage
     # with a term, and otherwise in fresh storage copied over (`_freshSum`):
     # the result is then weightedSum's, rounded once to dest's type.
-    T = mapreduce(eltype, promote_type, plan.terms)
+    T = _sumEltype(plan)
     aliased = any(q -> q === dest, plan.terms)
     c = _sumConstant(α, plan)
     _sumVectors!(dest.b, α, plan, _linearPart)
@@ -766,8 +818,7 @@ function _checkDestination(dest::Quadratic, plan::SumPlan)::Nothing
      all(((a, b),) -> a[1] == b[1] && _sameRule(a[2], b[2]),
          zip(destRules, sumRules))) || throw(ArgumentError(
         "dest's rule terms (blocks and rules) differ from the sum's"))
-    eltype(dest) <: Real &&
-        mapreduce(eltype, promote_type, plan.terms) <: Complex &&
+    eltype(dest) <: Real && _sumEltype(plan) <: Complex &&
         throw(ArgumentError(
             "dest is real, but the sum is complex; use a complex dest"))
     return nothing
@@ -790,6 +841,7 @@ function _sumVectors(α, plan::SumPlan, part)::Union{Nothing, AbstractVector}
     present = [t for (t, q) in enumerate(plan.terms) if part(q) !== nothing]
     isempty(present) && return nothing
     T = mapreduce(t -> eltype(part(plan.terms[t])), promote_type, present)
+    isMixed(plan.layout) && (T = real(T))         # a mixed sum's rows
     out = similar(part(plan.terms[first(present)]), T,
                   _dimension(plan.layout))
     return _accumulate!(out, α, plan, part)
@@ -800,7 +852,9 @@ function _accumulate!(out, α, plan::SumPlan, part)::AbstractVector
     for (t, q) in enumerate(plan.terms)
         v = part(q)
         v === nothing && continue
-        if plan.onContainer[t]
+        if _complexTerm(plan.layout, q)
+            _addPlaced!(out, α[t], v, plan, t, _allBlocks(q.layout))
+        elseif plan.onContainer[t]
             out .+= α[t] .* v
         else
             for (from, to) in _placedRuns(q.layout, plan.layout,
@@ -820,6 +874,7 @@ function _sumVectors!(dst, α, plan::SumPlan,
     dst === nothing && return nothing
     parts = [v for v in (part(q) for q in plan.terms) if v !== nothing]
     T = mapreduce(eltype, promote_type, parts; init = Bool)
+    isMixed(plan.layout) && (T = real(T))         # a mixed sum's rows
     _freshSum(dst, T, parts) || return _accumulate!(dst, α, plan, part)
     total = _sumVectors(α, plan, part)
     total === nothing ? fill!(dst, 0) : copyto!(dst, total)
@@ -846,11 +901,18 @@ function _offsetPlan(quadratics, layout::BlockLayout,
                                                   enumerate(q.offsets))
             blocks = _partBlocks(q, part)
             support = sort(maps[t][blocks])
-            o = fill!(similar(_prototype(q), eltype(q), _dimension(layout)), 0)
-            if part !== nothing
-                foreach(k -> copyto!(view(o, blockRange(layout, maps[t][k])),
-                                     view(part.o, blockRange(q.layout, k))),
-                        blocks)
+            # A mixed sum's centres are rows, a pure complex term's realified.
+            S = isMixed(layout) ? real(eltype(q)) : eltype(q)
+            o = fill!(similar(_prototype(q), S, _dimension(layout)), 0)
+            for k in (part === nothing ? () : blocks)
+                target = blockRange(layout, maps[t][k])
+                centre = view(part.o, blockRange(q.layout, k))
+                if _complexTerm(layout, q)
+                    view(o, target[1:2:end]) .= real.(centre)
+                    view(o, target[2:2:end]) .= imag.(centre)
+                else
+                    copyto!(view(o, target), centre)
+                end
             end
             agree(j)::Bool =
                 all(k -> view(placed[j], blockRange(layout, k)) ==
@@ -896,6 +958,13 @@ function _sumOffsetPart!(d::AbstractVector, o::AbstractVector, α,
         q = plan.terms[t]
         part = p == 0 ? nothing : q.offsets[p]
         entries = part === nothing ? q.D.diag : part.d
+        if _complexTerm(plan.layout, q)
+            blocks = _partBlocks(q, part)
+            _addPlaced!(d, α[t], entries, plan, t, blocks)
+            part === nothing ||
+                _addPlaced!(o, α[t], part.o, plan, t, blocks; add = false)
+            continue
+        end
         for (source, target) in _placedRuns(q.layout, plan.layout,
                                             plan.maps[t], _partBlocks(q, part))
             view(d, target) .+= α[t] .* view(entries, source)

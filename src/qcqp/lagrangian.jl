@@ -136,10 +136,6 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     all(family -> family isa ConstraintFamily, families) || throw(ArgumentError(
         "every family must be a ConstraintFamily (see DiagonalFamily, " *
         "ProductFamily, ScalarConstraint)"))
-    (isMixed(objective) ||
-     any(family -> isMixed(family.representative), families)) &&
-        throw(ArgumentError(
-            "a Lagrangian of mixed quadratics is not supported yet"))
     F = length(families)
     length(multipliers) == F || throw(DimensionMismatch(
         "multipliers holds $(length(multipliers)) values for $F families " *
@@ -169,14 +165,13 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
         R = family.representative
         placement = something(family.into, collect(1:blockCount(R)))
         all(k -> 1 <= placement[k] <= blockCount(layout) &&
-                 R.layout.sizes[k] == layout.sizes[placement[k]],
+                 blockSize(R, k) == blockSize(layout, placement[k]),
             eachindex(placement)) || throw(DimensionMismatch(
-            "family $f has blocks of sizes $(R.layout.sizes), placed into " *
-            "blocks $placement of the objective's layout $(layout.sizes)"))
-        T <: Real && eltype(R) <: Complex && throw(ArgumentError(
-            "family $f is complex, but the objective is real; use a complex " *
-            "objective"))
-        families[f] = _familyInEltype(T, family)
+            "family $f has blocks of sizes $(_coordinateSizes(R.layout)), " *
+            "placed into blocks $placement of the objective's layout " *
+            "$(_coordinateSizes(layout))"))
+        _checkFamilyFields(T, R, placement, layout, f)
+        families[f] = _familyInEltype(_familyEltype(T, layout, R), family)
         push!(into, placement)
         push!(firsts, families[f].representative)
     end
@@ -674,13 +669,14 @@ function accept!(L::Lagrangian, evalSlot::Integer)::Lagrangian
 end
 
 """
-    embed(L, blockSizes, into; objective, families = [], multipliers = [],
-          instances = 1, stores = 1, evalSlots = all, wallSources = all,
-          wallCapacity, workspaces, solveMethod, eigenMethod, blockPath,
-          barrier)
+    embed(L, blockSizes, into; fields = nothing, objective, families = [],
+          multipliers = [], instances = 1, stores = 1, evalSlots = all,
+          wallSources = all, wallCapacity, workspaces, solveMethod,
+          eigenMethod, blockPath, barrier)
 
 The Lagrangian `L` in a larger layout, as when new moments enter as auxiliary
-variables: block k of L becomes block `into[k]` of the layout `blockSizes`, as
+variables: block k of L becomes block `into[k]` of the layout `blockSizes`
+(with `fields`, a mixed one, each block of L onto a block of its field), as
 for a quadratic ([`embed`](@ref)`(q, blockSizes, into)`). Carried over:
 
 - the objective, placed; or `objective`, a quadratic on the new layout, in
@@ -712,8 +708,9 @@ carried (the representatives, the stores, the wall directions) is converted
 and moved to them, the directions rounded once in a narrower type.
 """
 function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
-               into::AbstractVector{<:Integer};
-               objective::Quadratic = embed(L.objective, blockSizes, into),
+               into::AbstractVector{<:Integer}; fields = nothing,
+               objective::Quadratic = embed(L.objective, blockSizes, into;
+                                            fields),
                families::AbstractVector = ConstraintFamily[],
                multipliers::AbstractVector{<:Real} = RealT[],
                instances::Union{Integer, AbstractVector{<:Integer}} = 1,
@@ -728,14 +725,21 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                barrier::Union{Nothing, BarrierOptions} =
                    _carriedBarrier(L)
                )::Lagrangian where {T, RealT}
-    old, layout = L.objective.layout, BlockLayout(blockSizes)
+    old, layout = L.objective.layout, BlockLayout(blockSizes; fields)
     F, Fnew = length(L.families), length(families)
+    # By coordinates, and in a mixed layout by field too (`blockField` of L's
+    # objective: a complex L's blocks are complex).
+    fits(k)::Bool = 1 <= into[k] <= blockCount(layout) &&
+        blockSize(layout, into[k]) == blockSize(old, k) &&
+        (!isMixed(layout) ||
+         blockField(layout, into[k]) === blockField(L.objective, k))
     placed = length(into) == blockCount(old) && allunique(into) &&
-             all(k -> 1 <= into[k] <= blockCount(layout) &&
-                      layout.sizes[into[k]] == old.sizes[k], eachindex(into))
+             all(fits, eachindex(into))
     placed || throw(DimensionMismatch(
-        "into = $into does not place the blocks of sizes $(old.sizes) into " *
-        "distinct blocks of sizes $(layout.sizes)"))
+        "into = $into does not place the blocks of sizes " *
+        "$(_coordinateSizes(old)) into distinct blocks of sizes " *
+        "$(_coordinateSizes(layout))" *
+        (isMixed(layout) ? " and the same fields" : "")))
     objective.layout == layout || throw(DimensionMismatch(
         "the objective has block sizes $(objective.layout.sizes); the new " *
         "layout has $(layout.sizes)"))
@@ -777,7 +781,8 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
     # positions. Each is a copy in E's element type, on its device, as the
     # constructor makes the families' own.
     TE, like = eltype(objective), _deviceArray(objective)
-    carry(q::Quadratic)::Quadratic = _asEltype(TE, _movedTo(like, q))
+    carry(q::Quadratic)::Quadratic =
+        _asEltype(_familyEltype(TE, layout, q), _movedTo(like, q))
     for f in 1:F, i in 2:L.instances[f]
         j = L.offsets[f] + i
         E.representatives[j] = carry(L.representatives[j])
@@ -801,8 +806,15 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
     # element type.
     for (j, k) in enumerate(wallSources)
         for b in eachindex(into)
-            view(E.Ŵ, blockRange(layout, into[b]), j) .=
-                _movedTo(E.Ŵ, view(L.Ŵ, blockRange(old, b), k))
+            source = _movedTo(E.Ŵ, view(L.Ŵ, blockRange(old, b), k))
+            rows = blockRange(layout, into[b])
+            if eltype(L.Ŵ) <: Complex && !(eltype(E.Ŵ) <: Complex)
+                # A complex L in a mixed layout: its directions realified.
+                view(E.Ŵ, rows[1:2:end], j) .= real.(source)
+                view(E.Ŵ, rows[2:2:end], j) .= imag.(source)
+            else
+                view(E.Ŵ, rows, j) .= source
+            end
         end
         push!(E.μ, L.μ[k])
     end
@@ -975,7 +987,7 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      _zerosLike(like, T, q₀.n), false, false, nothing,
                      false, nothing, nothing, nothing, :unverified, 0.0,
                      :multipliers, Workspace(), nothing, nothing, 0, -1,
-                     nothing)
+                     nothing, nothing)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'
@@ -994,7 +1006,7 @@ function _evalSlotStructure(q₀::Quadratic, families, representatives, into,
         push!(terms, place(something(copies[f], representatives[f]), into[f]))
         push!(fixedColumns, _isScalar(family) ? :all : family.fixedColumns)
     end
-    plan = sumPlan(terms; blockSizes = layout.sizes, fixedColumns)
+    plan = sumPlan(terms; blockSizes = layout, fixedColumns)
     return copies, plan, weightedSum(ones(length(terms)), plan)
 end
 
@@ -1023,6 +1035,42 @@ function _familyInEltype(::Type{T},
                             family.combine!, errors!, family.count,
                             family.into, family.label, family.fixedColumns,
                             family.crossPairings!)
+end
+
+# The element type of family f's quadratics in a Lagrangian of element type
+# T: T, but complex(T) for a pure complex family of a mixed Lagrangian, whose
+# vectors are the complex coordinates of its blocks (`_familyRows`).
+function _familyEltype(::Type{T}, layout::BlockLayout,
+                       R::Quadratic)::Type where {T}
+    return isMixed(layout) && !isMixed(R) && eltype(R) <: Complex ?
+           complex(T) : T
+end
+
+# The fields of family f's blocks against the blocks they are placed into,
+# in a Lagrangian of element type T: in a mixed one each block onto a block
+# of its field (a family without fields is of its element type's); in one
+# without fields, a complex family needs a complex objective, and a mixed one
+# a mixed objective.
+function _checkFamilyFields(::Type{T}, R::Quadratic, placement,
+                            layout::BlockLayout,
+                            f::Integer)::Nothing where {T}
+    if !isMixed(layout)
+        isMixed(R) && throw(ArgumentError(
+            "family $f is mixed, but the objective is not; give the " *
+            "objective the fields of its blocks"))
+        T <: Real && eltype(R) <: Complex && throw(ArgumentError(
+            "family $f is complex, but the objective is real; use a " *
+            "complex objective"))
+        return nothing
+    end
+    for (k, target) in enumerate(placement)
+        blockField(R, k) === blockField(layout, target) ||
+            throw(ArgumentError(
+                "block $k of family $f is $(blockField(R, k)), but it is " *
+                "placed into block $target, which is " *
+                "$(blockField(layout, target))"))
+    end
+    return nothing
 end
 
 # A quadratic converted to the element type T (a copy; itself when it has

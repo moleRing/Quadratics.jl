@@ -34,9 +34,9 @@ complex ([`isMixed`](@ref)): its vectors are q's realified (`realified(q, x)`
 of q's vector x, [`coordinates`](@ref) back), and its parts are q's, the
 linear part interleaved, the diagonal on both rows of each coordinate, the
 factor groups and couplings as they are (copies). For a quadratic whose
-vectors are real already, a real or a mixed one, q itself. The form in which
-a complex quadratic enters a mixed sum, and the tests' oracle for the mixed
-path.
+vectors are real already, a real or a mixed one, q itself. What a complex
+quadratic adds to a mixed sum, placed onto complex blocks, and the tests'
+oracle for the mixed path.
 """
 function realified(q::Quadratic{T})::Quadratic where {T}
     (T <: Real || isMixed(q)) && return q
@@ -112,9 +112,13 @@ end
 # on one support merge, as a constructor merges them; a coupling becomes
 # the real couplings between the rows it joins, their values made from ξ
 # and their patterns and the pointwise structure those of the quadratic's
-# `_MixedStructure`. Any other quadratic is its own.
+# `_MixedStructure`. Any other quadratic is its own. A mixed quadratic has
+# no rule parts (refused where they could enter, and here again, since the
+# realification would drop them).
 function _realification(q::Quadratic{T})::Quadratic{T} where {T}
     isMixed(q) || return q
+    q.rules === nothing || throw(ArgumentError(
+        "rule parts of a mixed quadratic are not supported yet"))
     couplings, pointwise = _realifiedCouplings(q)
     return Quadratic{T}(_GivenParts(), _rowsLayout(q.layout), q.labels, q.c,
                         q.b, q.D, q.offsets, _realifiedGroups(q), couplings,

@@ -696,3 +696,57 @@ Quadratics.applyPortAdjoint!(Y, rule::DiagonalKnowingPortRule, j, X) =
 Quadratics.portDiagonal(rule::DiagonalKnowingPortRule, j) = diag(rule.L)
 Quadratics.portColumnNorms(rule::DiagonalKnowingPortRule, j) =
     vec(sum(abs2, rule.L; dims = 1))
+
+# =============================================================================
+# Mixed real and complex quadratics
+# =============================================================================
+
+# The independent dense reference of mixed quadratics (mixedReference.jl,
+# which uses nothing of the package) and the package's quadratic of its
+# data, for test_mixed.jl and the stress campaigns.
+include(joinpath(@__DIR__, "mixedReference.jl"))
+
+# The package's quadratic of the reference's data (mixedReference.jl), of
+# element type T: b per coordinate, or on the rows where the data have
+# parts there too (b's rows from the reference's layout, summed in
+# BigFloat); the diagonal's parts as OffsetDiagonals, per coordinate or on
+# the rows (D and DRows with zero offsets); the groups and couplings as they
+# are. Without completed squares unless asked, so that the stored parts are
+# the data's.
+function mixedQuadratic(data, ::Type{T} = Float64;
+                        completeSquares = false) where {T}
+    L = mixedLayout(data)
+    b, bRows = mixedPart(data, :b), mixedPart(data, :bRows)
+    if b !== nothing && bRows !== nothing
+        rowsB = big.(bRows)
+        for (p, rows) in enumerate(L.rows)
+            rowsB[rows[1]] += real(big(b[p]))
+            length(rows) == 2 && (rowsB[rows[2]] += imag(big(b[p])))
+        end
+        b = T.(rowsB)
+    elseif b === nothing
+        b = bRows
+    end
+    parts = OffsetDiagonal[]
+    for (d, count) in ((mixedPart(data, :D), L.N),
+                       (mixedPart(data, :DRows), L.nR))
+        d === nothing || push!(parts, OffsetDiagonal(d, zeros(count)))
+    end
+    for part in vcat(something(mixedPart(data, :offsets), []),
+                     something(mixedPart(data, :offsetsRows), []))
+        push!(parts, OffsetDiagonal(part.d, part.o))
+    end
+    groups = [LowRank(g.U, something(get(g, :β, nothing),
+                                     zeros(eltype(g.U), size(g.U, 2))),
+                      g.C; support = g.support)
+              for g in vcat(something(mixedPart(data, :groups), []),
+                            something(mixedPart(data, :groupsRows), []))]
+    couplings = [PointwiseCoupling(x.k, x.l, x.rows, x.cols, x.ξ)
+                 for x in something(mixedPart(data, :couplings), [])]
+    return Quadratic{T}(L.nR; c = data.c, b,
+                        D = isempty(parts) ? nothing : parts,
+                        lowRank = isempty(groups) ? nothing : groups,
+                        couplings = isempty(couplings) ? nothing : couplings,
+                        blockSizes = data.sizes, fields = data.fields,
+                        completeSquares)
+end

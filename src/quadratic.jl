@@ -159,8 +159,9 @@ Adapt.adapt_structure(to, F̂::Lifted)::Lifted =
 
 Homogeneous lifts: `lift(x)` is x̂ = (1, x) as a one-column
 [`Lifted`](@ref), sharing memory with `x`; `lift(x, Y)` is the factor F̂ of
-the moment matrix `X̂ = F̂F̂ᴴ = x̂x̂ᴴ + Σₖ ŷₖŷₖᴴ`, where the fields `ŷₖ = (0, yₖ)`
-of the wall sources are the columns of `Y`, with no homogeneous component.
+the moment matrix `X̂ = F̂F̂ᴴ = x̂x̂ᴴ + Σₖ ŷₖŷₖᴴ`, where the fields
+`ŷₖ = (0, yₖ)` of the wall sources are the columns of `Y`, with no
+homogeneous component.
 """
 function lift(x::AbstractVector)::Lifted
     top = similar(x, eltype(x), 1)
@@ -186,8 +187,8 @@ end
 
 """
     Quadratic{T}(n; c = 0, b = nothing, D = nothing, lowRank = nothing,
-                 blockSizes = [n], couplings = nothing, labels = nothing,
-                 rules = nothing, completeSquares = true)
+                 blockSizes = [n], fields = nothing, couplings = nothing,
+                 labels = nothing, rules = nothing, completeSquares = true)
     Quadratic(n; …)
 
 A real-valued quadratic function of x ∈ 𝔽ⁿ, with 𝔽 = ℝ or ℂ set by the
@@ -237,6 +238,13 @@ optimization variable (the design variable and its auxiliaries):
 - `blockSizes`: the sizes nₖ, positive and summing to n; one block by default.
   The blocks are index ranges into the flat x, b and D (see
   [`BlockLayout`](@ref), [`blockRange`](@ref), [`blockView`](@ref)).
+- `fields`: a field for each block, `:real` or `:complex`, for a mixed
+  quadratic (manual §4.6, developer notes §3): `blockSizes` then counts each
+  block's coordinates nₖ, a complex one occupying 2nₖ entries of the real
+  vectors (n = Σ_{real k} nₖ + 2 Σ_{complex k} nₖ), the element type is
+  real, and the parts are given in their fields (per coordinate, or a
+  vector or a diagonal on the rows). Without it every block has the field
+  of T. Rule parts are not supported on mixed quadratics yet.
 - `couplings`: pointwise entries of A between two blocks, a
   [`PointwiseCoupling`](@ref) or a vector of them. The pointwise part of A is
   then P = D + Ξ, and q gains −xᴴΞx = −2 Re Σ conj(x_r) ξ x_c over the coupled
@@ -882,9 +890,18 @@ function traceInner(q1::Quadratic, q2::Quadratic)::Real
         RuleUnsupportedError("traceInner",
             "the trace inner product of a quadratic with rule parts needs " *
             "entries of the rules' operators, which rules do not provide"))
-    # Mixed quadratics: that of their homogeneous matrices on the rows.
-    (isMixed(q1) || isMixed(q2)) &&
+    # Mixed quadratics: that of their homogeneous matrices on the rows, for
+    # two of the same fields (a pure complex quadratic pairs with a mixed one
+    # as realified(q)).
+    if isMixed(q1) || isMixed(q2)
+        (isMixed(q1) && isMixed(q2) && q1.layout == q2.layout) ||
+            throw(DimensionMismatch(
+                "the quadratics have the layouts $(_fieldLayout(q1)) and " *
+                "$(_fieldLayout(q2)); the trace inner product of a mixed " *
+                "quadratic is with one of the same blocks and fields (a " *
+                "pure complex one as realified(q))"))
         return traceInner(_realification(q1), _realification(q2))
+    end
     q1.n == q2.n || throw(DimensionMismatch(
         "the quadratics have dimensions $(q1.n) and $(q2.n)"))
     q1.layout == q2.layout || throw(DimensionMismatch(
@@ -1049,6 +1066,9 @@ _absCouplingTerm(a::Number, ξ::Number, b::Number)::Real =
 # themselves (developer notes §1, "Rounding and residuals").
 function _evaluationScale(q::Quadratic{T}, x::AbstractVector,
                           rulesBound = nothing)::real(T) where {T}
+    # A mixed quadratic's terms read on its realification, whose magnitudes
+    # bound those of its own (|Re z| + |Im z| ≥ |z|).
+    isMixed(q) && return _evaluationScale(_realification(q), x, rulesBound)
     RealT = real(T)
     scale = RealT(abs(q.c))
     q.b === nothing || (scale += 2 * RealT(_sumOf(_absTerm, q.b, x)))
@@ -1911,6 +1931,9 @@ end
 # A bound on ‖D + Ξ‖₂ by row sums: maxᵢ (|dᵢ| + Σ |ξ| over the couplings at
 # i), which is max|dᵢ| without couplings.
 function _pointwiseNorm(q::Quadratic{T})::real(T) where {T}
+    # A mixed quadratic's couplings join coordinates: its realification's
+    # join rows.
+    isMixed(q) && return _pointwiseNorm(_realification(q))
     RealT = real(T)
     q.couplings === nothing &&
         return q.D === nothing ? zero(RealT) : _maxAbs(q.D.diag)
@@ -2051,6 +2074,8 @@ end
 # The factored part's term of normBound(q), ‖U|C|Uᴴ‖ of its stacked groups
 # (`_factoredScale`); zero when the part is absent.
 function _factoredNorm(q::Quadratic{T})::real(T) where {T}
+    # A mixed quadratic's groups on its realification, where Π acts.
+    isMixed(q) && return _factoredNorm(_realification(q))
     RealT = real(T)
     (q.lowRank === nothing || _rank(q.lowRank) == 0) && return zero(RealT)
     return RealT(_factoredScale(q.lowRank,

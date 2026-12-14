@@ -116,9 +116,9 @@ coordinate (Σₖ nₖ rows, [`blockSize`](@ref)), complex values on complex
 blocks and real values on real ones; `X` is realified, the real and
 imaginary parts of each coordinate of a complex block side by side
 (interleaved), and each real block as it is. `realified(q, Z)` gives the
-real array, and `coordinates(q, X)` the complex one, new arrays on the
-device of their argument; each is the other's inverse. A vector or a matrix
-of columns.
+real array, and `coordinates(q, X)` the complex one (real where q has no
+complex block), new arrays on the device of their argument; each is the
+other's inverse. A vector or a matrix of columns.
 
 For a mixed quadratic ([`isMixed`](@ref)) the realified arrays are its
 vectors: `coordinates(q, solve(q).x)` gives the solution's coordinates. A
@@ -142,6 +142,8 @@ function coordinates(q::Quadratic, X::AbstractVecOrMat)::AbstractVecOrMat
         "the realified layout's"))
     eltype(X) <: Real || throw(ArgumentError(
         "a realified array is real; got element type $(eltype(X))"))
+    # Without complex blocks the coordinates are the rows themselves.
+    all(==(:real), layout.fields) && return copy(X)
     return _gatherCoordinates(X, layout, nothing)
 end
 
@@ -156,7 +158,10 @@ that reads the interleaved rows of the block as complex numbers
 (`reinterpret`), so that writing it writes `X`, and for a pure complex
 quadratic the block itself, `blockView(X, q, k)`. Rules, families and a
 user's own code read and write the complex blocks of a mixed quadratic's
-vectors through it (developer notes §3).
+vectors through it (developer notes §3). On a device, a view of a matrix's
+rows reinterpreted is beyond GPUArrays' kernels: there read a matrix's
+coordinates with [`coordinates`](@ref), a copy, as the package's own code
+does.
 """
 function complexView(X::AbstractVecOrMat, q::Quadratic,
                      k::Integer)::AbstractVecOrMat

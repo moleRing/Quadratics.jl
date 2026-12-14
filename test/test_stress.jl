@@ -3,10 +3,12 @@
 # at once (graded and zero diagonals, diagonal parts with offsets, parallel,
 # opposite, graded and partly zero factor columns, cores that are singular,
 # indefinite, graded or products, couplings between blocks, scales from
-# 10⁻¹⁰⁰ to 10¹⁰⁰), subset-sum Lagrangians tuned to the wall, and quadratics
-# with rule parts. The references are independent of the package: the dense
-# homogeneous matrix built from the stored parts by loops, in BigFloat, and
-# its exact eigenvalues and solves.
+# 10⁻¹⁰⁰ to 10¹⁰⁰), the same on mixed real and complex quadratics,
+# subset-sum Lagrangians tuned to the wall, and quadratics with rule parts.
+# The references are independent of the package: the dense homogeneous
+# matrix built from the stored parts by loops, in BigFloat (for mixed
+# quadratics the realified one built from their data, denseMixed), and its
+# exact eigenvalues and solves.
 #
 # Each campaign collects findings, and must find none: a failure prints them
 # with their seeds, so that `stressProbe(seed, T; …)` reproduces one. The
@@ -189,31 +191,7 @@ function foundationProbe!(findings, seed, rng, q, T)
     n, sizes = q.n, q.layout.sizes
     Q, M = denseHomogeneous(q)
     x, Y = rnd(rng, T, n), rnd(rng, T, n, 2)
-    F̂ = vcat(transpose(T[1, 0, 0]), hcat(x, Y))         # [x̂ ŷ₁ ŷ₂]
-    Fb, Fa = big.(F̂), abs.(big.(F̂))
-    column(k) = (real(Fb[:, k]' * Q * Fb[:, k]), Fa[:, k]' * M * Fa[:, k])
-    value, magnitude = column(1)
-    paired = value + column(2)[1] + column(3)[1]
-    pairedMagnitude = magnitude + column(2)[2] + column(3)[2]
-    devices = seed <= STRESS_DEVICE_COUNT ?
-              (("the host", identity), ("JLArrays", z -> adapt(JLArray, z))) :
-              (("the host", identity),)
-    for (name, device) in devices
-        qd, xd, Yd = device(q), device(x), device(Y)
-        stressClose(evaluate(qd, xd), value, magnitude, ε) ||
-            report("evaluate on $name")
-        stressClose(pair(qd, xd, Yd), paired, pairedMagnitude, ε) ||
-            report("pair on $name")
-        stressClose(hPair(qd, lift(xd, Yd)), paired, pairedMagnitude, ε) ||
-            report("hPair on $name")
-        stressClose(applyA(qd, hcat(xd, Yd)), -Q[2:end, 2:end] * Fb[2:end, :],
-                    M[2:end, 2:end] * Fa[2:end, :], ε) ||
-            report("applyA on $name")
-        Ĝ = hMul(qd, lift(xd, Yd))
-        (stressClose(Ĝ.top, (Q*Fb)[1, :], (M*Fa)[1, :], ε) &&
-         stressClose(Ĝ.body, (Q*Fb)[2:end, :], (M*Fa)[2:end, :], ε)) ||
-            report("hMul on $name")
-    end
+    productsProbe!(report, seed, q, Q, M, x, Y)
     stressClose(constantTerm(q), real(Q[1, 1]), M[1, 1], ε) ||
         report("constantTerm")
     stressClose(linearTerm(q), Q[2:end, 1], M[2:end, 1], ε) ||
@@ -247,6 +225,40 @@ function foundationProbe!(findings, seed, rng, q, T)
     return findings
 end
 
+# The pairings and products of q at the point x and the fields Y against its
+# dense homogeneous matrix Q̂ with the magnitudes M: on the host, and for the
+# first seeds on JLArrays too.
+function productsProbe!(report, seed, q, Q, M, x, Y)
+    T = eltype(x)
+    ε = eps(real(T))
+    F̂ = vcat(transpose(T[1, 0, 0]), hcat(x, Y))         # [x̂ ŷ₁ ŷ₂]
+    Fb, Fa = big.(F̂), abs.(big.(F̂))
+    column(k) = (real(Fb[:, k]' * Q * Fb[:, k]), Fa[:, k]' * M * Fa[:, k])
+    value, magnitude = column(1)
+    paired = value + column(2)[1] + column(3)[1]
+    pairedMagnitude = magnitude + column(2)[2] + column(3)[2]
+    devices = seed <= STRESS_DEVICE_COUNT ?
+              (("the host", identity), ("JLArrays", z -> adapt(JLArray, z))) :
+              (("the host", identity),)
+    for (name, device) in devices
+        qd, xd, Yd = device(q), device(x), device(Y)
+        stressClose(evaluate(qd, xd), value, magnitude, ε) ||
+            report("evaluate on $name")
+        stressClose(pair(qd, xd, Yd), paired, pairedMagnitude, ε) ||
+            report("pair on $name")
+        stressClose(hPair(qd, lift(xd, Yd)), paired, pairedMagnitude, ε) ||
+            report("hPair on $name")
+        stressClose(applyA(qd, hcat(xd, Yd)), -Q[2:end, 2:end] * Fb[2:end, :],
+                    M[2:end, 2:end] * Fa[2:end, :], ε) ||
+            report("applyA on $name")
+        Ĝ = hMul(qd, lift(xd, Yd))
+        (stressClose(Ĝ.top, (Q*Fb)[1, :], (M*Fa)[1, :], ε) &&
+         stressClose(Ĝ.body, (Q*Fb)[2:end, :], (M*Fa)[2:end, :], ε)) ||
+            report("hMul on $name")
+    end
+    return nothing
+end
+
 # A quadratic's exact system and spectrum, in BigFloat from its dense
 # reference: A and the right-hand side, the eigenvalues of A with its norm,
 # the window τ = 10³ε‖A‖ within which an eigenvalue's sign is rounding, and
@@ -254,8 +266,10 @@ end
 # right to that resolution when it lies in negatives:negatives + ambiguous
 # (`counted`): an eigenvalue within τ of zero, such as the exactly zero
 # ones of a singular A, may be counted either way.
-function exactSpectrum(q, T)
-    Q, _ = denseHomogeneous(q)
+exactSpectrum(q, T) = exactSpectrum(denseHomogeneous(q)[1], T)
+
+# The same from a dense homogeneous matrix Q̂ (a matrix: the reference's).
+function exactSpectrum(Q::AbstractMatrix, T)
     A, rhs = -Q[2:end, 2:end], Q[2:end, 1]
     λ = real.(hermitianEigen(JuliaBackend(), (A + A') / 2)[1])
     normA = maximum(abs, λ)
@@ -390,6 +404,94 @@ end
     findings = stressCampaign(seed -> stressProbe(seed, T; options...),
                               1:count)
     printFindings(findings, label)
+    @test isempty(findings)
+end
+
+# =============================================================================
+# Mixed real and complex quadratics
+# =============================================================================
+
+# The mixed reference's random data (mixedReference.jl: every part in both
+# fields, on coordinates and on rows) with the hard features of
+# stressQuadratic: the diagonals graded over 16 decades, partly zero, of one
+# value or definite; a group's columns parallel, opposite, graded or with a
+# zero row, its core singular, graded, or indefinite with a zero diagonal;
+# and every part that enters A linearly multiplied by `scale`.
+function hardMixedData(rng, data, scale)
+    mode = rand(rng, 1:5)
+    hard(d) = mode == 1 ? 10.0 .^ (rand(rng, length(d)) .* 16 .- 8) .*
+                          rand(rng, [-1, 1, 1, 1], length(d)) :
+              mode == 2 ? [rand(rng) < 0.3 ? 0.0 : v for v in d] :
+              mode == 3 ? fill(d[1], length(d)) :
+              mode == 4 ? abs.(d) .+ 0.1 : d
+    function hardGroup(g)
+        U, C, r = copy(g.U), copy(g.C), size(g.U, 2)
+        kind = rand(rng, 1:6)
+        kind == 2 && r >= 2 && (U[:, 2] .= U[:, 1])
+        kind == 3 && r >= 2 && (U[:, 2] .= .-U[:, 1])
+        kind == 4 && (U .*= 10.0 .^ (rand(rng, 1, r) .* 12 .- 6))
+        kind == 5 && (U[rand(rng, 1:size(U, 1)), :] .= 0)
+        core = rand(rng, 1:5)
+        core == 2 && (v = C[:, 1]; C = v * v')
+        core == 3 && (C = C .* 10.0^(rand(rng) * 16 - 8))
+        if core == 4 && r >= 2
+            C = zero(C)
+            C[1, 2] = C[2, 1] = 0.5
+        end
+        return merge(g, (U = U, C = scale .* C))
+    end
+    scaled(parts) = parts === nothing ? nothing :
+                    [merge(p, (d = scale .* hard(p.d),)) for p in parts]
+    return merge(data, (
+        D = scale .* hard(data.D),
+        DRows = data.DRows === nothing ? nothing : scale .* hard(data.DRows),
+        offsets = scaled(data.offsets), offsetsRows = scaled(data.offsetsRows),
+        groups = [hardGroup(g) for g in data.groups],
+        groupsRows = [hardGroup(g) for g in data.groupsRows],
+        couplings = [merge(x, (ξ = scale .* x.ξ,)) for x in data.couplings]))
+end
+
+# The operations and the solvers of a mixed quadratic against the
+# reference's realified homogeneous matrix (denseMixed), which is built from
+# the data alone, and its exact spectrum: as for one field, with a second
+# quadratic on the same blocks for the sum and the trace inner product.
+function mixedStressProbe(seed; scale = 1.0)
+    rng = Xoshiro(seed)
+    data = hardMixedData(rng, randomMixedData(rng; rows = isodd(seed)), scale)
+    q = mixedQuadratic(data)
+    Q, M = denseMixed(data)
+    findings = StressFinding[]
+    report(kind, detail = "") = push!(findings,
+                                      StressFinding(kind, seed, detail))
+    ε = eps(Float64)
+    x, Y = randn(rng, q.n), randn(rng, q.n, 2)
+    productsProbe!(report, seed, q, Q, M, x, Y)
+    stressClose(constantTerm(q), Q[1, 1], M[1, 1], ε) ||
+        report("constantTerm")
+    stressClose(linearTerm(q), Q[2:end, 1], M[2:end, 1], ε) ||
+        report("linearTerm")
+    stressClose(homogeneousMatrix(q), Q, M, ε) || report("homogeneousMatrix")
+    data₂ = hardMixedData(rng, randomMixedData(rng; sizes = data.sizes,
+                                               fields = data.fields,
+                                               rows = iseven(seed)), 1.0)
+    q₂ = mixedQuadratic(data₂)
+    Q₂, M₂ = denseMixed(data₂)
+    α, β = randn(rng), randn(rng)
+    stressClose(homogeneousMatrix(weightedSum([α, β], [q, q₂])),
+                α .* Q .+ β .* Q₂, abs(α) .* M .+ abs(β) .* M₂, ε) ||
+        report("weightedSum")
+    stressClose(traceInner(q, q₂), sum(Q .* Q₂), sum(M .* M₂), ε) ||
+        report("traceInner")
+    solverProbe!(findings, seed, q, Float64; exact = exactSpectrum(Q, Float64))
+    return findings
+end
+
+@testset "stress: mixed quadratics, $label" for (label, scale) in (
+        ("unscaled", 1.0), ("scaled by 10¹⁰⁰", 1e100),
+        ("scaled by 10⁻¹⁰⁰", 1e-100))
+    findings = stressCampaign(seed -> mixedStressProbe(seed; scale),
+                              1:STRESS_COUNT)
+    printFindings(findings, "mixed quadratics, $label")
     @test isempty(findings)
 end
 

@@ -7,7 +7,8 @@
 # fields, at a realified point (mixedValue), and its realified homogeneous
 # matrix in BigFloat with the magnitudes of each entry's terms (denseMixed),
 # by two routes checked against each other: polarization of the value, and
-# the parts' realified entries assembled one by one (directMixed).
+# the parts' realified entries assembled one by one (directMixed), whose
+# matrix it returns.
 # checkMixedReference() runs the self-check, as `julia mixedReference.jl`
 # does.
 #
@@ -420,11 +421,15 @@ function directMixed(data)::Tuple{Matrix{BigFloat}, Matrix{BigFloat}}
 end
 
 # The realified homogeneous matrix Q̂ of the data in BigFloat, order
-# 1 + n_R with the homogeneous row and column first, by polarization of
-# the value (polarize of mixedValueAt), and the magnitudes M of each
-# entry's terms from the direct route (directMixed). The direct route's
-# matrix must agree with Q̂ to rtol times the largest magnitude, or the call
-# fails. Returns (Q̂, M).
+# 1 + n_R with the homogeneous row and column first, by the direct route
+# (directMixed), with the magnitudes M of each entry's terms, checked
+# against the polarization of the value (polarize of mixedValueAt): the two
+# must agree to rtol times the largest magnitude, or the call fails. The
+# direct route's entries are returned (made exactly symmetric), each
+# rounded on the scale of its own terms, where the polarization of a value
+# rounds on the scale of the largest (an entry of 10⁻¹⁰⁰ beside a linear
+# part of one, as the stress campaigns scale them, is lost in it). Returns
+# (Q̂, M).
 function denseMixed(data; rtol::Real = sqrt(eps(BigFloat)))::Tuple
     checkMixedData(data)
     L = mixedLayout(data)
@@ -434,7 +439,7 @@ function denseMixed(data; rtol::Real = sqrt(eps(BigFloat)))::Tuple
     gap ≤ rtol * maximum(M; init = zero(BigFloat)) ||
         error("denseMixed: polarization and the direct route differ by " *
               "$(Float64(gap))")
-    return Q, M
+    return (Q₂ + transpose(Q₂)) / 2, M
 end
 
 # =============================================================================
@@ -656,7 +661,7 @@ function couplingEntriesError()::BigFloat
         expected = zeros(BigFloat, 7, 7)
         expected[3, 4] = expected[4, 3] = reEntry
         expected[3, 5] = expected[5, 3] = imEntry
-        Q, _ = denseMixed(data)
+        Q = polarize(y -> mixedValueAt(data, mixedLayout(data), y), 6)
         Q₂, _ = directMixed(data)
         worst = max(worst, maximum(abs, Q - expected),
                     maximum(abs, Q₂ - expected))
@@ -708,8 +713,10 @@ function checkMixedReference(; seeds = 1:20, verbose::Bool = true)
             for (name, data) in cases
                 label = "seed $seed, $name"
                 instances += 1
-                Q, M = denseMixed(data)
-                Q₂, _ = directMixed(data)
+                Q = polarize(y -> mixedValueAt(data, mixedLayout(data), y),
+                             mixedLayout(data).nR)
+                Q₂, M = directMixed(data)
+                denseMixed(data)                # whose check must pass
                 scale = maximum(M)
                 record!(name == "wide" ? :aWide : :a,
                         maximum(abs, Q - Q₂) / scale, label)

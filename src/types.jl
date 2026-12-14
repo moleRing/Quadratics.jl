@@ -1896,6 +1896,32 @@ struct _DifferenceErrors{I}
     bEnds::I                      # b_m
 end
 
+# PointwiseFamily: on m blocks of n coordinates each, of any fields, the
+# constraints qᵢ = cᵢ + 2Σₖ Re(conj(bₖᵢ)xₖᵢ) − Σₖ dₖᵢ|xₖᵢ|²
+# − 2Σ₍ₖ,ₗ₎ Re(conj(xₖᵢ)ξₖₗᵢ xₗᵢ): the data as columns, one per block (B, D)
+# or per pair of blocks (Ξ, the pairs on the host, k < l, in the order of
+# the representative's couplings). The update writes r into the constant,
+# each block's linear part and diagonal (through the representative's rows,
+# `layout`) and the couplings' values; the errors read each block's
+# coordinates, gathered from the rows where the representative is mixed.
+struct _PointwiseUpdate{C, TB, TD, TΞ}
+    c::C
+    B::TB                         # n × m, complex where any block is
+    D::TD                         # n × m, real
+    pairs::Vector{Tuple{Int, Int}}
+    Ξ::TΞ                         # n × (number of pairs)
+    layout::BlockLayout
+end
+struct _PointwiseCombine end
+struct _PointwiseErrors{C, TB, TD, TΞ}
+    c::C
+    B::TB
+    D::TD
+    pairs::Vector{Tuple{Int, Int}}
+    Ξ::TΞ
+    layout::BlockLayout
+end
+
 # ScalarConstraint: one constraint q, whose point errors pair q with each
 # column.
 struct _ScalarUpdate end
@@ -1918,6 +1944,10 @@ const DifferenceFamily{T} = ConstraintFamily{<:Quadratic{T},
                                              <:_DifferenceErrors}
 const ScalarConstraint{T} = ConstraintFamily{<:Quadratic{T}, _ScalarUpdate,
                                              Nothing, <:_ScalarErrors}
+const PointwiseFamily{T} = ConstraintFamily{<:Quadratic{T},
+                                            <:_PointwiseUpdate,
+                                            _PointwiseCombine,
+                                            <:_PointwiseErrors}
 
 # =============================================================================
 # 11. The barrier model (src/qcqp/barrierModel.jl)
@@ -2236,6 +2266,10 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     # Valid while its copies match the quadratic's groups, whatever happens
     # to the slot in between: no reset drops it.
     keptGram::Union{Nothing, _KeptGram}
+    # A mixed slot's quadratic realified at its last assembly, on which its
+    # solves, checks and kept setup run (`_structural`, src/qcqp/
+    # evalSlots.jl); nothing for a slot of one field.
+    realification::Union{Nothing, Quadratic}
 end
 
 # What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:

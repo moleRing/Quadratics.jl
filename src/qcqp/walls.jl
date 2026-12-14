@@ -182,6 +182,7 @@ maxᵢ |yₖᴴA_{f,i}yₖ|. From the family's own `crossPairings!` when it has 
 in closed form for the built-in structures (a `DiagonalFamily` from
 d₀ᵢRe(ȳₖᵢyₗᵢ), a `ProductFamily` from the inner products aᴴyₖ, a
 `DifferenceFamily` from the differences of the fields at each pair, a
+`PointwiseFamily` from the coordinates of its two blocks, a
 `ScalarConstraint` from one pairing); otherwise by the polarization of the
 family's point errors, (eₖ + eₗ − e_{k+l})/2, K(K − 1)/2 more columns of
 `errors!`, which rounds at ε times the fields' own pairings.
@@ -563,6 +564,41 @@ function _crossPairings!(P::AbstractMatrix, errors::_DifferenceErrors, family,
     return P
 end
 
+# PointwiseFamily: with constraint i, the fields y = yₖ and y′ = yₗ pair to
+# −Re(Σ_b d_{b,i} conj(y_{b,i})y′_{b,i}
+#     + Σ_{(a,b)} [conj(y_{a,i})ξ_{ab,i}y′_{b,i}
+#                  + conj(y_{b,i})conj(ξ_{ab,i})y′_{a,i}])
+# over the blocks b and the coupled pairs (a, b), summed from the blocks'
+# coordinates (gathered from the rows for a mixed family) into the columns
+# l ≥ k of a workspace.
+function _crossPairings!(P::AbstractMatrix, errors::_PointwiseErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    K = size(Y, 2)
+    (; D, pairs, Ξ) = errors
+    Z = _pointwiseCoordinates(errors, Y)
+    block(j::Integer)::AbstractMatrix = _pointwiseBlock(Z, errors, j)
+    sums = workspaceArray(workspace, (:walls, :pointwiseCross), Y,
+                          promote_type(eltype(Z), eltype(Ξ)), family.count, K)
+    for k in 1:K
+        W = fill!(view(sums, :, k:K), 0)
+        for b in axes(D, 2)
+            W .+= view(D, :, b) .* conj.(view(block(b), :, k)) .*
+                  view(block(b), :, k:K)
+        end
+        for (p, (a, b)) in enumerate(pairs)
+            ξ = view(Ξ, :, p)
+            W .+= conj.(view(block(a), :, k)) .* ξ .* view(block(b), :, k:K) .+
+                  conj.(view(block(b), :, k)) .* conj.(ξ) .*
+                  view(block(a), :, k:K)
+        end
+        maxima = vec(Array(_columnMaxima(_absReal, W)))
+        P[k, k:K] .= maxima
+        P[k:K, k] .= maxima
+    end
+    return P
+end
+
 # ScalarConstraint: one constraint, |Re(YᴴAY)|.
 function _crossPairings!(P::AbstractMatrix, errors::_ScalarErrors, family,
                          x::AbstractVector, Y::AbstractMatrix,
@@ -611,3 +647,4 @@ _productCross(s::Number, yₖ::Number, hₖ::Number, yₗ::Number,
               hₗ::Number)::Real =
     abs(real(conj(s * yₖ) * hₗ + conj(s * yₗ) * hₖ)) / 2
 _polarized(eₖ::Real, eₗ::Real, eₖₗ::Real)::Real = abs(eₖ + eₗ - eₖₗ) / 2
+_absReal(z::Number)::Real = abs(real(z))

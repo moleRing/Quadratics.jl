@@ -592,12 +592,13 @@ embedded = Quad.ComplexQuadratic(3; D = [1.0, 1.0, 2.0], lowRank = u,
 Quad.definiteCheck(embedded).λ                # -0.2: complex r reaches 1 − 1.2
 ```
 
-`realified(q)` of a pure complex quadratic is the mixed one with every block complex, the form in which a complex term enters a mixed sum.
-`weightedSum`, `sumPlan` and `embed` take the container's `fields` with its `blockSizes`, and each term's blocks go onto blocks of their field (§4.4).
+`realified(q)` of a pure complex quadratic is the mixed one with every block complex.
+`weightedSum`, `sumPlan` and `embed` take the container's `fields` with its `blockSizes`, and each term's blocks go onto blocks of their field (§4.4): a pure complex term onto complex blocks, where it adds what `realified(q)` would.
+A Lagrangian of a mixed objective takes constraint families of every field, complex ones reading the complex coordinates of their blocks (§6.2).
 
 - **!** A mixed quadratic's vectors are real: pass `realified(q, z)`, not the coordinates `z`, and read a solution with `coordinates` or `complexView`.
 - **!** `n` counts rows, two per complex coordinate; `blockSizes` and a coupling's indices count coordinates.
-- **!** Rule parts and Lagrangians of mixed quadratics are not supported yet.
+- **!** Rule parts on mixed quadratics are not supported yet.
 
 ## 5. What a dual step needs
 
@@ -685,6 +686,7 @@ The multipliers are laid out family by family and instance by instance, $\lambda
 - `DiagonalFamily(c₀, b₀, d₀; label, into, weights)`: $n$ pointwise constraints $q_{i}(\mathbf{x}) = c_{0i} + 2\mathrm{Re}(\overline{b_{0i}}x_{i}) - d_{0i}\lvert x_{i}\rvert^{2}$ on one block; the representative for a real vector $\mathbf{r}$ is $\sum_{i}r_{i}q_{i}$ (`weights` sets the first $\mathbf{r}$, ones by default).
 - `ProductFamily(s, t, a, α; label, into, weights, blockSizes, written)`: $q_{i}(\mathbf{x}) = \mathrm{Re}[\overline{(s_{i}x_{i} + t_{i})}(\mathbf{a}^{\dagger}\mathbf{x} + \alpha)]$, each coordinate's affine form times one fixed affine form; the representative is a rank-2 outer product. With `blockSizes` the variable has several blocks, the coordinates $x_{i}$ are those of the `written` blocks (consecutive ones) and $\mathbf{a}$ spans them all: level two's pivots $`y^{i}_{j}(y^{i}_{k} - x_{k}) = 0`$ are written on $`\mathbf{y}^{i}`$ with the fixed side on $\mathbf{x}$ and $`\mathbf{y}^{i}`$.
 - `DifferenceFamily(blockSizes, pairs; label = :equality, into, weights)`: the squared differences $`q_{m}(\mathbf{x}) = -\lvert x_{k}[i] - x_{l}[j]\rvert^{2}`$, one for each pair `((k, i), (l, j))` of coordinates on different blocks $k\neq l$, the moment consistency of a lifting; the representative is a diagonal at both ends of each pair and a pointwise coupling between them (§4.2).
+- `PointwiseFamily(n; fields, c, b, d, couplings, label, into, weights)`: $n$ pointwise constraints on blocks of $n$ coordinates each, constraint $i$ joining the $i$-th coordinates of every block, $q_{i}(\mathbf{x}) = c_{i} + 2\sum_{k}\mathrm{Re}(\overline{b_{ki}}x_{ki}) - \sum_{k}d_{ki}\lvert x_{ki}\rvert^{2} - 2\sum_{(k,l)}\mathrm{Re}(\overline{x_{ki}}\xi_{kl,i}x_{li})$ with $c_{i}$ and $d_{ki}$ real: `fields` gives the blocks' fields, `c` is a vector or one number, `b` and `d` hold one entry per block (a vector or one number, zero by default), and `couplings` the pairs `(k, l) => ξ` of coupled blocks; the representative is $\sum_{i}r_{i}q_{i}$, a diagonal on each block and a pointwise coupling for each pair. Blocks of different fields make the family mixed (§4.6), such as the envelope $M^{2}\rho_{i} - \lvert p_{i}\rvert^{2} \geq 0$ of a real density $\boldsymbol{\rho}$ beside a complex field $\mathbf{p}$, `PointwiseFamily(n; fields = [:real, :complex], b = [M^2 / 2, 0], d = [0, 1], label = :inequality)`; a field of several components takes a block for each.
 - `ScalarConstraint(q; label, into)`: one constraint as a family of one, with no compressed constraint.
 - `ConstraintFamily(representative, update!, combine!, errors!; count, label, into, fixedColumns, crossPairings)`: any other structure, from its three functions (§7.5 has an example), and optionally a fourth, `crossPairings!(P, x, Y)`, the largest cross pairing $`\max_{i}\lvert\mathrm{Re}(\mathbf{y}_{k}^{\dagger}\mathbf{A}_{f,i}\mathbf{y}_{l})\rvert`$ of the fields with the underlying constraints, which the barrier model packs by (§6.6); without it the pairings come from `errors!`, and the built-in structures have closed forms.
 
@@ -701,8 +703,12 @@ duplicates = Quad.DifferenceFamily([n, n], [((1, i), (2, i)) for i in 1:n])
 between = Quad.ScalarConstraint(Quad.Quadratic(n; lowRank = Quad.LowRank(
     [((ones(n), -1.0), (-ones(n), 2.0))]; weights = [-1]));
     label = :inequality)                             # (1ᵀx − 1)(2 − 1ᵀx) ≥ 0
+envelope = Quad.PointwiseFamily(n; fields = [:real, :complex], b = [2.0, 0],
+                                d = [0, 1], label = :inequality)
+                                                     # 4ρᵢ − |pᵢ|² ≥ 0
 binary isa Quad.DiagonalFamily, binary.count         # (true, 3)
 duplicates.representative.couplings[1].ξ             # [-1.0, -1.0, -1.0]
+Quad.blockField(envelope.representative, 2)          # :complex
 ```
 
 - **!** A `DiagonalFamily`'s constraint is $c_{0i} + 2b_{0i}x_{i} - d_{0i}x_{i}^{2}$, with the same doubled linear term as a quadratic: $x_{i}(1 - x_{i})$ is $b_{0i} = \tfrac{1}{2}$, $d_{0i} = 1$.
@@ -712,6 +718,7 @@ duplicates.representative.couplings[1].ξ             # [-1.0, -1.0, -1.0]
 `Lagrangian(objective, families; multipliers, instances = 1, stores = 1, evalSlots = 2, workspaces = 1, wallCapacity = 0, solveMethod = DirectSolve(T; statusCounts = false), eigenMethod, blockPath = :auto, barrier = nothing)` holds `evalSlots` evaluation slots (each its own multipliers, copies of the families' structures and assembled quadratic), `workspaces` workspaces for the operations on slots, room for `wallCapacity` wall sources, and with `barrier = BarrierOptions(…)` a barrier model that manages them (§6.6); `multipliers` are the initial $\lambda_{f}$, and the $\nu_{f}$ start at zero (inactive until a fold).
 `solveMethod` and `eigenMethod` are the defaults of `solve!` and `definiteCheck!` on a slot (§6.3); `eigenMethod` follows the structure, as `definiteCheck(q)`'s default does: `DirectEigen(T)`, or `CertifiedDavidson(T)` where a rule of the objective or of a family is known only by its products (§7.5).
 The element type and device are the objective's: the families are converted and moved to them.
+A mixed objective (§4.6) takes families of every field, each onto blocks of its fields: a real family onto real blocks, a mixed one by its fields, and a complex one onto complex blocks, where its functions read, and its terms act on, the complex coordinates of its blocks, as in a complex Lagrangian; the slots' vectors, the wall sources and every result are the objective's rows, and the slots solve and check on their quadratics' realification (developer notes §3).
 The direct methods of every slot follow one block plan (§4.5), made here from the slots' structure with the path `blockPath` and valid at every multiplier point: on the block path (`:blocks`, `:grouped`, or `:auto` where its cost model finds the split cheaper) the chunks (the components of the blocks that the factor groups and couplings join, the families' terms included) are solved, differentiated and checked as quadratics of their own, in concurrent tasks, and a border's groups compose with them; `:whole` keeps the whole quadratic.
 
 `instances` and `stores` give each family's numbers of representatives and compressed constraints, $m_{f}$ and $s_{f}$: one number for every family that is not a scalar constraint, or one per family (a scalar constraint has one of each, and its store is never active).
@@ -838,7 +845,7 @@ The wall sources change only right-hand sides, never $`\mathbf{A}_{\boldsymbol{\
 - `recombineWallSources!(L, T)`: the sources $\mathbf{W} = \hat{\mathbf{W}}\mathrm{diag}(\boldsymbol{\mu})$ become $\mathbf{W}\mathbf{T}$ ($K\times K'$), and every solved slot's fields follow without a solve, since $`\mathbf{A}_{\boldsymbol{\lambda}}(\hat{\mathbf{Y}}\mathbf{T}) = \hat{\mathbf{W}}\mathbf{T}`$: the slots keep their stages and labels, a unitary $\mathbf{T}$ changes no certificate beyond rounding, and a general one gives what a solve with $\mathbf{W}\mathbf{T}$ gives (a field whose residual the recombination raised above `refineFactor` $= 16$ times the fields' before, where a column of $\mathbf{W}\mathbf{T}$ cancels, refined by one solve);
 - `setBarrier!(L, options)`: give the Lagrangian a barrier model, or remove it (`nothing`), §6.6;
 - `accept!(L, k)`: make slot $k$ current (only an index changes);
-- `embed(L, blockSizes, into; objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables.
+- `embed(L, blockSizes, into; fields, objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables; with `fields` a mixed layout, each block of `L` onto a block of its field (a complex `L`'s onto complex blocks, its wall directions realified).
 
 ```julia
 before = Quad.certificates(L, 1).rawDual
@@ -1316,7 +1323,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `Workspace`, `workspaceArray` | §5.1 |
 | `solve!`, `definiteCheck!` | §5.2 |
 | `sumPlan`, `SumPlan` | §5.3 |
-| `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `DifferenceFamily`, `ScalarConstraint` | §6.1 |
+| `ConstraintFamily`, `DiagonalFamily`, `ProductFamily`, `DifferenceFamily`, `PointwiseFamily`, `ScalarConstraint` | §6.1 |
 | `Lagrangian`, `currentEvalSlot`, `quadratic`, `moments`, `multipliers`, `multiplierIndices`, `activeMultipliers`, `labels`, `definiteness`, `definitenessFailureProbability`, `wallDirection`, `wallSources`, `wallCapacity`, `wallGrams`, `slotCrossGram` | §6.2 |
 | `setMultipliers!`, `assemble!`, `certificates`, `DualCertificates`, `gradient!`, `errors!`, `crossPairings!`, `hessian!`, `hessianTimes!`, `hessianColumns!`, `solve!` for a slot's right-hand sides, `directionQuadratic!`, `hessianReport`, `HessianReport`, `StaleEvalSlotError` | §6.3 |
 | `updateRepresentative!`, `compress!`, `addWallSource!`, `removeWallSource!`, `growWalls!`, `setWallMagnitudes!`, `recombineWallSources!`, `accept!` | §6.5 |

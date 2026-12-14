@@ -6,8 +6,8 @@
 # (`mixedTypes`).
 
 using Quadratics: blockField, blockSize, complexView, coordinates, isMixed,
-    realified, DenseRule, DiagonalParameter, Lagrangian, RuleTerm,
-    ScalarConstraint
+    realified, DenseRule, DiagonalParameter, RuleTerm, crossPairings!,
+    PointwiseFamily, BarrierOptions, updateBarrier!
 
 # =============================================================================
 # Layouts with fields
@@ -111,7 +111,8 @@ end
     q = Quadratic(4; blockSizes = [3, 1])
     xr = randn(rng, 4)
     @test Array(realified(q, to(xr))) == xr
-    @test Array(coordinates(q, to(xr))) == xr
+    @test coordinates(q, to(xr)) isa B.array{Float64} &&
+          Array(coordinates(q, to(xr))) == xr
     @test_throws ArgumentError complexView(to(xr), q, 1)
     err = try
         realified(q, to(ComplexF64[1, 2, 3, 4im]))
@@ -124,53 +125,6 @@ end
 # =============================================================================
 # Construction
 # =============================================================================
-
-include(joinpath(@__DIR__, "mixedReference.jl"))
-
-# The package's quadratic of the reference's data (mixedReference.jl), of
-# element type T: b per coordinate, or on the rows where the data have
-# parts there too (b's rows from the reference's layout, summed in
-# BigFloat); the diagonal's parts as OffsetDiagonals, per coordinate or on
-# the rows (D and DRows with zero offsets); the groups and couplings as they
-# are. Without completed squares unless asked, so that the stored parts are
-# the data's.
-function mixedQuadratic(data, ::Type{T} = Float64;
-                        completeSquares = false) where {T}
-    L = mixedLayout(data)
-    b, bRows = mixedPart(data, :b), mixedPart(data, :bRows)
-    if b !== nothing && bRows !== nothing
-        rowsB = big.(bRows)
-        for (p, rows) in enumerate(L.rows)
-            rowsB[rows[1]] += real(big(b[p]))
-            length(rows) == 2 && (rowsB[rows[2]] += imag(big(b[p])))
-        end
-        b = T.(rowsB)
-    elseif b === nothing
-        b = bRows
-    end
-    parts = OffsetDiagonal[]
-    for (d, count) in ((mixedPart(data, :D), L.N),
-                       (mixedPart(data, :DRows), L.nR))
-        d === nothing || push!(parts, OffsetDiagonal(d, zeros(count)))
-    end
-    for part in vcat(something(mixedPart(data, :offsets), []),
-                     something(mixedPart(data, :offsetsRows), []))
-        push!(parts, OffsetDiagonal(part.d, part.o))
-    end
-    groups = [LowRank(g.U, something(get(g, :β, nothing),
-                                     zeros(eltype(g.U), size(g.U, 2))),
-                      g.C; support = g.support)
-              for g in vcat(something(mixedPart(data, :groups), []),
-                            something(mixedPart(data, :groupsRows), []))]
-    couplings = [PointwiseCoupling(x.k, x.l, x.rows, x.cols, x.ξ)
-                 for x in something(mixedPart(data, :couplings), [])]
-    return Quadratic{T}(L.nR; c = data.c, b,
-                        D = isempty(parts) ? nothing : parts,
-                        lowRank = isempty(groups) ? nothing : groups,
-                        couplings = isempty(couplings) ? nothing : couplings,
-                        blockSizes = data.sizes, fields = data.fields,
-                        completeSquares)
-end
 
 @testset "mixed construction" begin
     rng = MersenneTwister(2)
@@ -295,20 +249,25 @@ end
     q = Quadratic(n; b = z, blockSizes = sizes, fields)
     @test_throws ArgumentError evaluate(q, complex(zeros(n)))
     @test_throws ArgumentError applyA(q, complex(zeros(n)))
-    # Rule parts and Lagrangians wait for mixed rules (stage 3 of the plan).
+    # Rule parts wait for mixed rules (stage 3 of the plan).
     rule = DenseRule(Matrix(1.0I, 3, 3))
     @test_throws ArgumentError Quadratic(
         n; rules = RuleTerm(2, rule, DiagonalParameter(1.0, zeros(3))),
         blockSizes = sizes, fields)
-    @test_throws ArgumentError ScalarConstraint(q; label = :equality)
-    @test_throws ArgumentError Lagrangian(
-        q, [ScalarConstraint(Quadratic(n); label = :equality)];
-        multipliers = [1.0])
 end
 
 # =============================================================================
 # Every operation against the reference
 # =============================================================================
+
+# The reference's own self-check (mixedReference.jl): its two routes, the
+# polarization of the value and the realified entries one by one, agree at
+# 256 bits, on two seeds (all twenty in the extended tier).
+@testset "the mixed reference's self-check" begin
+    worst = checkMixedReference(; seeds = EXTENDED ? (1:20) : (1:2),
+                                verbose = false)
+    @test all(≤(1e-60), values(worst))
+end
 
 # The reference's data for a battery in T: Float64 data, or for a wider T
 # data with bits beyond Float64's (stored in T, so rounded to it once).
@@ -382,10 +341,11 @@ end
         data = mixedData(rng, T; rows = isodd(seed))
         Q, _ = denseMixed(data)
         A = -Q[2:end, 2:end]
-        λ = eigvals(Symmetric(Float64.(A)))
+        # In BigFloat, as the high-precision types need.
+        λ = jacobiEigenvalues(A)
         # Shifted to definite by a diagonal on the rows, so that the solve
         # has one stationary point.
-        shift = max(0, -minimum(λ)) + 1
+        shift = ceil(Float64(max(0, -minimum(λ)))) + 1        # exact in T
         rows = something(mixedPart(data, :DRows), zeros(size(A, 1)))
         definite = merge(data, (DRows = rows .+ shift,))
         Qd, _ = denseMixed(definite)
@@ -406,7 +366,14 @@ end
         fields = solve(q, B.to(W))
         @test norm(BigFloat.(Array(fields.x)) - Ad \ big.(W)) <=
               sqrt(tol) * norm(Ad \ big.(W))
-        @test solve(q; method = ConjugateGradient(T)).status == :converged
+        # Conjugate gradients to their relative residual ε^(2/3), so to κ
+        # times it.
+        cg = solve(q; method = ConjugateGradient(T))
+        λd = jacobiEigenvalues(Ad)
+        κ = maximum(λd) / minimum(λd)
+        @test cg.status == :converged &&
+              norm(BigFloat.(Array(cg.x)) - stationary) <=
+              10 * κ * eps(T)^(2 / 3) * norm(stationary)
 
         # The minimum eigenvalue, with every method, on the unshifted
         # quadratic, and the realified count of negative eigenvalues.
@@ -414,17 +381,16 @@ end
         check = definiteCheck(q)
         @test within(check.λ, minimum(λ); atol = sqrt(tol) * maximum(abs, λ))
         @test check.w isa B.array{T}
-        for method in (PreconditionedLanczos(T), InertiaCount(T))
-            result = definiteCheck(q; method)
-            method isa InertiaCount ||
-                @test within(result.λ, minimum(λ);
-                             atol = sqrt(sqrt(tol)) * maximum(abs, λ))
-        end
+        lanczos = definiteCheck(q; method = PreconditionedLanczos(T))
+        @test within(lanczos.λ, minimum(λ);
+                     atol = sqrt(sqrt(tol)) * maximum(abs, λ))
+        # The inertia count's status, where λ_min is clear of its window.
+        inertia = definiteCheck(q; method = InertiaCount(T))
+        abs(minimum(λ)) > 1e-6 * maximum(abs, λ) &&
+            @test inertia.status === (minimum(λ) > 0 ? :definite : :notConcave)
         counted = solve(q; method = DirectSolve(T; statusCounts = true))
         @test counted.negativeCount == count(<(0), λ)
-        # A block plan of a mixed quadratic is its realification's.
-        plan = blockPlan(q; path = :grouped)
-        @test solve(q; plan).x ≈ solve(q).x
+        # (A block plan with several chunks: the testset below.)
     end
 end
 
@@ -596,8 +562,519 @@ end
     z = vcat(Array(x)[3:8], Array(x)[9:10])
     @test evaluate(s3, x) ≈ value(q1) + evaluate(realified(qc), B.to(z)) +
                             evaluate(qr, x[1:2])
-    @test_throws ArgumentError weightedSum([1, 1], [q1, place(qc, [2, 3])])
     @test_throws ArgumentError weightedSum([1, 1], [q1, place(qr, [3])])
+    @test_throws ArgumentError weightedSum([1, 1], [q1, place(qc, [1, 3])])
+
+    # A pure complex term placed as it is adds what its realification adds,
+    # every part included (offsets, a group, a coupling), in a new sum and
+    # in place, and into a sum that does not merge it with q1's parts.
+    qo = B.to(ComplexQuadratic(4; c = 0.5, b = randn(rng, ComplexF64, 4),
+                               D = OffsetDiagonal(rand(rng, 4) .+ 1,
+                                                  randn(rng, ComplexF64, 4)),
+                               lowRank = LowRank(randn(rng, ComplexF64, 4, 2),
+                                                 randn(rng, ComplexF64, 2),
+                                                 [1.0 0.3; 0.3 -0.5]),
+                               couplings = [PointwiseCoupling(
+                                   1, 2, [2], [1], [0.25 - 0.5im])],
+                               blockSizes = [3, 1]))
+    direct = weightedSum([1, 2], [q1, place(qo, [2, 3])])
+    through = weightedSum([1, 2], [q1, place(realified(qo), [2, 3])])
+    @test Array(homogeneousMatrix(direct)) ≈
+          Array(homogeneousMatrix(through))
+    @test evaluate(direct, x) ≈ evaluate(through, x)
+    plan = sumPlan([q1, place(qo, [2, 3])])
+    again = weightedSum!(copy(direct), [3, -1], plan)
+    @test Array(homogeneousMatrix(again)) ≈ Array(homogeneousMatrix(
+        weightedSum([3, -1], [q1, place(realified(qo), [2, 3])])))
+    alone = weightedSum([2], [place(qo, [2, 3])]; blockSizes = [2, 3, 1],
+                        fields)
+    @test isMixed(alone) && eltype(alone) == Float64
+    @test evaluate(alone, x) ≈ 2 * evaluate(realified(qo), B.to(z))
     @test_throws ArgumentError embed(q1, [2, 6, 2], [1, 2, 3])
     @test_throws ArgumentError weightedSum([1], [q1]; fields)
+
+    # A coupling given from a complex block to a real one, with complex ξ,
+    # adds what its mirror from the real block does.
+    forward = B.to(Quadratic(
+        n; D = ones(6),
+        couplings = [PointwiseCoupling(1, 2, [1], [2], [0.4 - 0.3im])],
+        blockSizes = sizes, fields))
+    backward = B.to(Quadratic(
+        n; D = ones(6),
+        couplings = [PointwiseCoupling(2, 1, [2], [1], [0.4 + 0.3im])],
+        blockSizes = sizes, fields))
+    @test Array(homogeneousMatrix(weightedSum([1, 1], [q1, forward]))) ≈
+          Array(homogeneousMatrix(weightedSum([1, 1], [q1, backward])))
+    # Rule parts do not enter a mixed sum, placed or embedded: the
+    # realification, on which every structural method runs, would drop them.
+    qrule = B.to(Quadratic(2; b = ones(2), D = ones(2),
+                           rules = RuleTerm(1, DenseRule(Matrix(2.0I, 2, 2)),
+                                            DiagonalParameter(1.0,
+                                                              zeros(2)))))
+    @test_throws ArgumentError weightedSum([1, 1], [q1, place(qrule, [1])])
+    @test_throws ArgumentError embed(qrule, [2, 1], [1];
+                                     fields = [:real, :complex])
+    # The trace inner product pairs quadratics of the same blocks and fields:
+    # not ℝ ⊕ ℝ² with ℝ ⊕ ℂ, whose rows agree, nor a mixed quadratic with a
+    # pure complex one, which pairs as realified(q).
+    plain = B.to(Quadratic(3; D = ones(3), blockSizes = [1, 2]))
+    twoFields = B.to(Quadratic(3; D = ones(2), blockSizes = [1, 1],
+                               fields = [:real, :complex]))
+    pure = B.to(ComplexQuadratic(3; D = ones(3), blockSizes = [1, 2]))
+    @test_throws DimensionMismatch traceInner(plain, twoFields)
+    @test_throws DimensionMismatch traceInner(twoFields, pure)
+    @test traceInner(realified(pure), realified(pure)) ≈
+          sum(abs2, Array(homogeneousMatrix(realified(pure))))
+end
+
+# =============================================================================
+# Lagrangians of mixed quadratics
+# =============================================================================
+
+# A complex objective on blocks of 3 and 2 coordinates, and complex families
+# of every built-in structure on them: a diagonal family on block 1, squared
+# differences across the blocks, a product family written on block 2, and a
+# scalar constraint.
+function complexProblem(rng, T)
+    C, n, sizes = complex(T), 5, [3, 2]
+    objective = Quadratic{C}(
+        n; c = T(3 // 10), b = rnd(rng, C, n), D = T.(4 .+ rand(rng, n)),
+        lowRank = LowRank(rnd(rng, C, n, 2) ./ 2, rnd(rng, C, 2),
+                          T[1 0.25; 0.25 0.5]),
+        couplings = [PointwiseCoupling(1, 2, [2], [1], C[0.3 - 0.2im])],
+        blockSizes = sizes)
+    families = [
+        DiagonalFamily{C}(fill(-one(T), 3), rnd(rng, C, 3) ./ 4, ones(T, 3);
+                          label = :inequality, into = [1]),
+        DifferenceFamily{C}(sizes, [((1, 1), (2, 2)), ((1, 3), (2, 1))]),
+        ProductFamily{C}(ones(C, 2), zeros(C, 2), rnd(rng, C, n),
+                         C(0.5 + 0.1im); label = :equality,
+                         blockSizes = sizes, written = [2]),
+        ScalarConstraint(Quadratic{C}(n; c = one(T), D = ones(T, n),
+                                      blockSizes = sizes);
+                         label = :inequality)]
+    return objective, families
+end
+
+# The same Lagrangian twice: complex, and with its objective realified, the
+# mixed one with every block complex, whose complex families read the
+# complex coordinates of their blocks. Every operation agrees to rounding,
+# vectors realified: the oracle of the family boundary (developer notes §3).
+@testset "a complex Lagrangian and its mixed form ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    rng = Xoshiro(41)
+    tol = tolerance(T)
+    objective, families = complexProblem(rng, T)
+    rows(z) = realified(objective, z)               # coordinates to rows
+    build(q) = Lagrangian(B.to(q), families; multipliers = T[0.4, 0.3, 0.2,
+                                                              0.5],
+                          instances = [2, 1, 1, 1], wallCapacity = 2)
+    Lc, Lm = build(objective), build(realified(objective))
+    @test isMixed(quadratic(Lm, 1)) && eltype(Lm.representatives[1]) <: Complex
+    w = rnd(rng, complex(T), 5)
+    r = T.(0.5 .+ rand(rng, 3))
+    for (L, direction) in ((Lc, w), (Lm, rows(w)))
+        addWallSource!(L, B.to(direction); μ = T(1 // 5))
+        # A second instance written and folded into the store.
+        updateRepresentative!(L, 1, r; instance = 2)
+        setMultipliers!(L, 1, T[0.4, 0.1, 0.3, 0.2, 0.5, 0, 0, 0, 0])
+        compress!(L; families = [1])
+        setMultipliers!(L, 1, T[0.2, 0.15, 0.3, 0.2, 0.5, 1, 0, 0, 0])
+        assemble!(L, 1)
+        solve!(L, 1)
+        definiteCheck!(L, 1; method = DirectEigen(T))
+    end
+    cc, cm = certificates(Lc, 1), certificates(Lm, 1)
+    @test cc.certified && cm.certified
+    for name in (:dual, :rawDual, :energy, :penalizedDual, :shor, :gap,
+                 :pointErrors)
+        a, b = getproperty(cc, name), getproperty(cm, name)
+        @test within(a, b; atol = tol * (1 + abs(a)))
+    end
+    @test within(Lc.evalSlots[1].check.λ, Lm.evalSlots[1].check.λ;
+                 atol = tol * normBound(quadratic(Lc, 1)))
+    (xc, Ŷc), (xm, Ŷm) = moments(Lc, 1), moments(Lm, 1)
+    @test xm isa B.array{T} && within(rows(Array(xc)), Array(xm); rtol = tol)
+    @test within(rows(Array(Ŷc)), Array(Ŷm); rtol = tol)
+    layout = length(Lc.representatives) + length(Lc.compressed)
+    gc, gm = gradient!(zeros(T, layout), Lc, 1), gradient!(zeros(T, layout),
+                                                            Lm, 1)
+    @test within(gc, gm; rtol = tol)
+    Hc, Hm = hessian!(zeros(T, layout, layout), Lc, 1),
+             hessian!(zeros(T, layout, layout), Lm, 1)
+    @test within(Hc, Hm; rtol = tol)
+    v = rnd(rng, T, layout)
+    @test within(hessianTimes!(zeros(T, layout), Lc, 1, v),
+                 hessianTimes!(zeros(T, layout), Lm, 1, v); rtol = tol)
+    m = count(activeMultipliers(Lc))
+    Gc = hessianColumns!(B.to(zeros(complex(T), 5, 2m)), Lc, 1)
+    Gm = hessianColumns!(B.to(zeros(T, 10, 2m)), Lm, 1)
+    @test within(rows(Array(Gc)), Array(Gm); rtol = tol)
+    for f in eachindex(families)
+        nf = Lc.families[f].count
+        Ec = errors!(B.to(zeros(T, nf, 2)), Lc, 1, f)
+        Em = errors!(B.to(zeros(T, nf, 2)), Lm, 1, f)
+        @test within(Array(Ec), Array(Em); rtol = tol, atol = tol)
+        @test within(crossPairings!(zeros(T, 1, 1), Lc, 1, f),
+                     crossPairings!(zeros(T, 1, 1), Lm, 1, f);
+                     rtol = tol, atol = tol)
+    end
+    # The direction quadratic, and the solve of a slot for given columns.
+    d = rnd(rng, T, layout)
+    Qc, Qm = directionQuadratic!(Lc, d), directionQuadratic!(Lm, d)
+    @test isMixed(Qm) && within(evaluate(Qc, B.to(xc)), evaluate(Qm, B.to(xm));
+                                atol = tol * (1 + abs(evaluate(Qc, B.to(xc)))))
+    G = rnd(rng, complex(T), 5, 2)
+    Zc = solve!(B.to(zeros(complex(T), 5, 2)), Lc, 1, B.to(G))
+    Zm = solve!(B.to(zeros(T, 10, 2)), Lm, 1, B.to(rows(G)))
+    @test within(rows(Array(Zc.x)), Array(Zm.x); rtol = tol)
+end
+
+# A real density ρ (block 1) beside a complex field p (block 2), each of
+# three coordinates: the objective spans both fields, and the families are a
+# real one on ρ, ρᵢ(1 − ρᵢ) = 0, a complex one on p, M² − |pᵢ|² ≥ 0, the
+# mixed envelope M²ρᵢ − |pᵢ|² ≥ 0 as a family of one's own on the rows, a
+# mixed scalar constraint, and a PointwiseFamily across the two with every
+# datum. Against the dense Lagrangian built piece by piece
+# from the stored parts (`denseHomogeneous` of each realified piece, placed
+# by index): the dual value and its bracket, x⊛, the gradient's identity
+# g = Σᵢ eᵢ, the Hessian's columns and the Hessian itself.
+function envelopeFamily(T, M²)
+    fields = [:real, :complex]
+    R = Quadratic{T}(9; b = vcat(fill(M² / 2, 3), zeros(T, 6)),
+                     D = vcat(zeros(T, 3), ones(T, 3)), blockSizes = [3, 3],
+                     fields)
+    update!(R, r) = (view(R.b, 1:3) .= r .* (M² / 2);
+                     view(R.D.diag, 4:2:9) .= r; view(R.D.diag, 5:2:9) .= r;
+                     R)
+    function combine!(Q, λ, R, ν, S)
+        Q.c = λ * R.c + ν * S.c
+        Q.b .= λ .* R.b .+ ν .* S.b
+        Q.D.diag .= λ .* R.D.diag .+ ν .* S.D.diag
+        return Q
+    end
+    function errors!(E, x, Y)
+        view(E, :, 1) .= M² .* view(x, 1:3) .- view(x, 4:2:9) .^ 2 .-
+                         view(x, 5:2:9) .^ 2
+        size(Y, 2) > 0 && (view(E, :, 2:size(E, 2)) .=
+            .-view(Y, 4:2:9, :) .^ 2 .- view(Y, 5:2:9, :) .^ 2)
+        return E
+    end
+    return ConstraintFamily(R, update!, combine!, errors!; count = 3,
+                            label = :inequality)
+end
+
+# The problem: the objective, the families and their multipliers.
+function densityAndField(rng, T)
+    C, M², fields = complex(T), T(2), [:real, :complex]
+    objective = Quadratic{T}(
+        9; c = T(1 // 10), b = rnd(rng, T, 9),
+        D = vcat(fill(T(1 // 2), 3), fill(T(3 // 2), 3)),
+        lowRank = [LowRank(rnd(rng, C, 6, 1), rnd(rng, C, 1),
+                           fill(T(1 // 2), 1, 1)),
+                   LowRank(rnd(rng, T, 3, 1), rnd(rng, T, 1),
+                           fill(-T(3 // 10), 1, 1); support = [1])],
+        couplings = [PointwiseCoupling(1, 2, [1, 3], [2, 1],
+                                       C[0.2 - 0.1im, 0.1im])],
+        blockSizes = [3, 3], fields)
+    families = [
+        DiagonalFamily{T}(zeros(T, 3), fill(T(1 // 2), 3), ones(T, 3);
+                          label = :equality, into = [1]),
+        DiagonalFamily{C}(fill(M², 3), zeros(C, 3), ones(T, 3);
+                          label = :inequality, into = [2]),
+        envelopeFamily(T, M²),
+        ScalarConstraint(Quadratic{T}(9; c = one(T),
+                                      b = vcat(fill(-T(1 // 4), 3),
+                                               zeros(T, 6)),
+                                      blockSizes = [3, 3], fields);
+                         label = :inequality),
+        PointwiseFamily{T}(3; fields, c = rnd(rng, T, 3),
+                           b = [rnd(rng, T, 3), rnd(rng, C, 3)],
+                           d = [T(1 // 4), T(1 // 2)],
+                           couplings = [(1, 2) => rnd(rng, C, 3) ./ 4],
+                           label = :equality)]
+    return objective, families, T[3 // 10, 3 // 5, 2 // 5, 1 // 5, 1 // 10]
+end
+
+@testset "a mixed Lagrangian against the dense reference ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    rng = Xoshiro(43)
+    tol = tolerance(T)
+    objective, families, λ = densityAndField(rng, T)
+    L = Lagrangian(B.to(objective), families; multipliers = λ,
+                   wallCapacity = 1)
+    @test isMixed(quadratic(L, 1)) && L.objective.n == 9
+    addWallSource!(L, B.to(rnd(rng, T, 9)); μ = T(3 // 10))
+    assemble!(L, 1)
+    solve!(L, 1)
+    definiteCheck!(L, 1; method = DirectEigen(T))
+    c = certificates(L, 1)
+    @test c.certified
+
+    # The dense Lagrangian: each piece's homogeneous matrix, realified, on
+    # the rows of its blocks (ρ is rows 1:3 and p rows 4:9 of x).
+    pieces, Q = Any[], zeros(BigFloat, 10, 10)
+    function add!(q, λᵢ, rows)
+        P, _ = denseHomogeneous(isMixed(q) ? Quadratics._realification(q) :
+                                realified(q))
+        indices = vcat(1, 1 .+ rows)
+        piece = zeros(BigFloat, 10, 10)
+        piece[indices, indices] .= P
+        push!(pieces, piece)
+        Q .+= big(λᵢ) .* piece
+    end
+    add!(adapt(Array, L.objective), 1, 1:9)
+    add!(adapt(Array, L.representatives[1]), λ[1], 1:3)
+    add!(adapt(Array, L.representatives[2]), λ[2], 4:9)
+    add!(adapt(Array, L.representatives[3]), λ[3], 1:9)
+    add!(adapt(Array, L.representatives[4]), λ[4], 1:9)
+    add!(adapt(Array, L.representatives[5]), λ[5], 1:9)
+    A, b = -Q[2:end, 2:end], Q[2:end, 1]
+    xExact = A \ b
+    D = real(Q[1, 1]) + dot(b, xExact)
+    x, Ŷ = moments(L, 1)
+    @test c.rawDual - D <= c.dualRounding && D <= c.dual
+    @test norm(big.(Array(x)) - xExact) <= c.displacement
+    # g = Σᵢ eᵢ for each family (each representative's weights are ones).
+    layout = length(L.representatives) + length(L.compressed)
+    g = gradient!(zeros(T, layout), L, 1)
+    for f in 1:5
+        E = errors!(B.to(zeros(T, L.families[f].count, 2)), L, 1, f)
+        @test within(g[f], sum(Array(E)); atol = tol * (1 + abs(g[f])))
+    end
+    # The Hessian's columns: ĝ_{j,0} = b_j − A_jx and ĝ_{j,1} = −A_jy from
+    # the dense pieces, and H = 2 Σₖ Gₖᵀ A⁻¹ Gₖ.
+    m = count(activeMultipliers(L))
+    G = Array(hessianColumns!(B.to(zeros(T, 9, 2m)), L, 1))
+    xb, y = big.(Array(x)), big(only(wallSources(L)[2])) .* big.(Array(Ŷ)[:, 1])
+    for j in 1:m
+        P = pieces[1 + j]
+        @test norm(G[:, j] - (P[2:end, 1] + P[2:end, 2:end] * xb)) <=
+              sqrt(tol) * (1 + norm(G[:, j]))
+        @test norm(G[:, m + j] - P[2:end, 2:end] * y) <=
+              sqrt(tol) * (1 + norm(G[:, m + j]))
+    end
+    H = hessian!(zeros(T, layout, layout), L, 1)
+    Gb = big.(G)
+    HExact = 2 .* (Gb[:, 1:m]' * (A \ Gb[:, 1:m]) +
+                   Gb[:, m+1:2m]' * (A \ Gb[:, m+1:2m]))
+    @test norm(H[1:m, 1:m] - HExact) <= sqrt(tol) * norm(HExact)
+end
+
+# The barrier model on the mixed Lagrangian above, as "the update at a
+# wall" of test_barrierModel.jl runs it on one field: a trial point past the
+# wall (the density's binary multiplier negative) alerts, and the update adds
+# the trial's bottom eigenvector, a vector of the rows, as a source and
+# solves the anchor inside the wall again, with the energy at the budget.
+@testset "the barrier model on a mixed Lagrangian ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    rng = Xoshiro(43)
+    tol = tolerance(T)
+    objective, families, λ = densityAndField(rng, T)
+    L = Lagrangian(B.to(objective), families; multipliers = λ,
+                   evalSlots = 2, wallCapacity = 2,
+                   barrier = BarrierOptions(budget = 1e-2,
+                                            memoryCapacity = 6))
+    assemble!(L, 1)
+    solve!(L, 1)
+    definiteCheck!(L, 1; method = DirectEigen(T))
+    @test definiteness(L, 1) === :verified
+    @test !updateBarrier!(L, 1).wall
+    trial = multipliers(L, 1)
+    trial[1] = -3
+    setMultipliers!(L, 2, trial)
+    assemble!(L, 2)
+    solve!(L, 2)
+    @test definiteness(L, 2) === :violated
+    update = updateBarrier!(L, 2)
+    @test update.wall && !update.covered && update.appended &&
+          update.anchor == 1
+    Ŵ, μ = wallSources(L)
+    w = B.to(Array(Ŵ)[:, 1])
+    λmin = update.check.λ
+    @test λmin < 0 && eltype(Ŵ) == T
+    residual = applyA(quadratic(L, 2), w) .- λmin .* w
+    @test norm(Array(residual)) <= sqrt(tol) * normBound(quadratic(L, 2))
+    @test L.evalSlots[1].stage === :solved &&
+          definiteness(L, 1) === :verified
+    @test within(certificates(L, 1).energy, 1e-2; rtol = 1e2 * tol)
+end
+
+# A complex Lagrangian embedded into a mixed layout, as when a real density
+# joins a complex field: its families read coordinates, its wall directions
+# are realified, and a decoupled real block of zero linear part leaves the
+# dual where it was.
+@testset "a complex Lagrangian embedded into a mixed layout ($(B.name))" for
+        B in BACKENDS
+    rng = Xoshiro(47)
+    objective, families = complexProblem(rng, Float64)
+    Lc = Lagrangian(B.to(objective), families;
+                    multipliers = [0.4, 0.3, 0.2, 0.5], wallCapacity = 1)
+    addWallSource!(Lc, B.to(randn(rng, ComplexF64, 5)); μ = 0.2)
+    fields = [:complex, :real, :complex]
+    larger = B.to(weightedSum([1, 1], [place(realified(objective), [1, 3]),
+                                       place(Quadratic(2; D = ones(2)), [2])];
+                              blockSizes = [3, 2, 2], fields))
+    E = embed(Lc, [3, 2, 2], [1, 3]; fields, objective = larger)
+    @test isMixed(quadratic(E, 1))
+    for L in (Lc, E)
+        assemble!(L, 1)
+        solve!(L, 1)
+        definiteCheck!(L, 1)
+    end
+    @test certificates(E, 1).dual ≈ certificates(Lc, 1).dual
+    Ŵc, Ŵe = Array(wallSources(Lc)[1]), Array(wallSources(E)[1])
+    @test eltype(Ŵe) == Float64 && iszero(Ŵe[7:8, 1]) &&
+          Ŵe[[1:6; 9:12], 1] == realified(objective, Ŵc[:, 1])
+    xc, xe = Array(moments(Lc, 1)[1]), Array(moments(E, 1)[1])
+    @test xe[[1:6; 9:12]] ≈ realified(objective, xc) && norm(xe[7:8]) < 1e-12
+    # Block 2 of Lc is complex, block 2 of the layout real.
+    @test_throws DimensionMismatch embed(Lc, [3, 2, 2], [1, 2]; fields,
+                                         objective = larger)
+end
+
+@testset "mixed Lagrangians: what is refused" begin
+    fields = [:real, :complex]
+    q = Quadratic(6; D = ones(4), blockSizes = [2, 2], fields)
+    # A complex family on a real block, and a mixed one in a Lagrangian
+    # without fields.
+    family = DiagonalFamily{ComplexF64}(zeros(2), zeros(ComplexF64, 2),
+                                        ones(2); label = :equality,
+                                        into = [1])
+    @test_throws ArgumentError Lagrangian(q, family; multipliers = [1.0])
+    @test_throws ArgumentError Lagrangian(
+        Quadratic(4; D = ones(4), blockSizes = [2, 2]),
+        ScalarConstraint(q; label = :equality); multipliers = [1.0])
+    # Sizes are coordinates: a block of 2 coordinates is not one of 4 rows.
+    @test_throws DimensionMismatch Lagrangian(
+        q, DiagonalFamily(zeros(4), zeros(4), ones(4); label = :equality,
+                          into = [2]); multipliers = [1.0])
+end
+
+# =============================================================================
+# The pointwise family across fields
+# =============================================================================
+
+# A PointwiseFamily on a real density (block 1) beside a field of two
+# complex components (blocks 2 and 3), three coordinates each, every kind of
+# datum given (vectors and numbers, a coupled pair given as (3, 1)): its
+# point errors against each constraint written out from the data in
+# BigFloat, its representative for r against Σᵢ rᵢqᵢ, its combine rule
+# against the sum of the parts, and its closed-form cross pairings against
+# the polarization of its point errors; then families of one field, the
+# envelope, and the refusals.
+@testset "PointwiseFamily across fields ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    rng = Xoshiro(53)
+    tol = tolerance(T)
+    C, n, fields = complex(T), 3, [:real, :complex, :complex]
+    c = rnd(rng, T, n)
+    b = [rnd(rng, T, n), rnd(rng, C, n), T(1 // 2)]
+    d = [T.(rand(rng, n)), T(1 // 3), T.(rand(rng, n))]
+    couplings = [(1, 2) => rnd(rng, C, n), (3, 1) => rnd(rng, C, n) ./ 2,
+                 (2, 3) => T(1 // 4)]
+    host = PointwiseFamily{T}(n; fields, c, b, d, couplings,
+                              label = :equality)
+    family = B.to(host)
+    R = family.representative
+    @test host isa PointwiseFamily{T} && isMixed(R) && R.n == 15
+    @test [(x.k, x.l) for x in R.couplings] == [(1, 2), (1, 3), (2, 3)]
+    @test all(x -> eltype(x) == C, R.couplings)
+    # Each constraint from the data as given, at a point and at fields.
+    entry(v, i) = v isa Number ? big(v) : big(v[i])
+    quadraticPart(i, z) =
+        -sum(entry(d[k], i) * abs2(z[k][i]) for k in 1:3) -
+        2 * sum(real(conj(z[k][i]) * entry(ξ, i) * z[l][i])
+                for ((k, l), ξ) in couplings)
+    constraint(i, z) =
+        big(c[i]) + 2 * sum(real(conj(entry(b[k], i)) * z[k][i])
+                            for k in 1:3) + quadraticPart(i, z)
+    complexRows(v) = complex.(big.(v[1:2:end]), big.(v[2:2:end]))
+    parts(v) = (big.(v[1:3]), complexRows(v[4:9]), complexRows(v[10:15]))
+    x, Y = rnd(rng, T, 15), rnd(rng, T, 15, 2)
+    E = Array(family.errors!(B.to(zeros(T, n, 3)), B.to(x), B.to(Y)))
+    scale = 1 + norm(x)^2 + norm(Y)^2
+    @test within(E[:, 1], [constraint(i, parts(x)) for i in 1:n];
+                 atol = tol * scale)
+    for k in 1:2
+        @test within(E[:, 1 + k],
+                     [quadraticPart(i, parts(Y[:, k])) for i in 1:n];
+                     atol = tol * scale)
+    end
+    # The representative for r, and λR + νQ by the combine rule.
+    r = T.(1 // 2 .+ rand(rng, n))
+    family.update!(R, B.to(r))
+    @test within(evaluate(R, B.to(x)),
+                 sum(r[i] * constraint(i, parts(x)) for i in 1:n);
+                 atol = tol * scale)
+    Q, S = copy(R), copy(R)
+    family.update!(Q, B.to(ones(T, n)))
+    family.combine!(S, T(2), R, T(3), Q)
+    @test within(evaluate(S, B.to(x)),
+                 2 * evaluate(R, B.to(x)) + 3 * evaluate(Q, B.to(x));
+                 atol = tol * scale * 10)
+    # The closed-form cross pairings against the polarization.
+    workspace = Quadratics.Workspace()
+    closed = Quadratics._crossPairings!(zeros(T, 2, 2), family.errors!,
+                                        family, B.to(x), B.to(Y), workspace)
+    polarized = invoke(Quadratics._crossPairings!,
+                       Tuple{AbstractMatrix, Any, Any, AbstractVector,
+                             AbstractMatrix, Quadratics.Workspace},
+                       zeros(T, 2, 2), family.errors!, family, B.to(x),
+                       B.to(Y), workspace)
+    @test within(closed, polarized; atol = sqrt(tol) * scale)
+    # One field: complex blocks make a complex representative on
+    # coordinates, real ones a real one.
+    complexOnes = PointwiseFamily{T}(n; fields = [:complex, :complex], c,
+                                     b = b[2:3], d = d[2:3],
+                                     couplings = [(2, 1) => couplings[1][2]],
+                                     label = :equality)
+    @test eltype(complexOnes.representative) == C &&
+          !isMixed(complexOnes.representative)
+    z = rnd(rng, C, 6)
+    Ec = complexOnes.errors!(zeros(T, n, 1), z, zeros(C, 6, 0))
+    reference(i) = big(c[i]) +
+        sum(2 * real(conj(entry(b[k + 1], i)) * big(z[3k-2:3k][i])) -
+            entry(d[k + 1], i) * abs2(big(z[3k-2:3k][i])) for k in 1:2) -
+        2 * real(conj(big(z[4:6][i])) * big(couplings[1][2][i]) *
+                 big(z[1:3][i]))
+    @test within(Ec[:, 1], [reference(i) for i in 1:n];
+                 atol = tol * (1 + norm(z)^2))
+    realOnes = PointwiseFamily{T}(n; fields = [:real, :real], c,
+                                  b = [b[1], 0], d = d[1:2],
+                                  couplings = [(1, 2) => T(1 // 5)],
+                                  label = :equality)
+    @test eltype(realOnes.representative) == T &&
+          only(realOnes.representative.couplings).ξ == fill(T(1 // 5), n)
+    # The envelope M²ρᵢ − |pᵢ|² ≥ 0, M = 2: no coupling, and its errors.
+    envelope = PointwiseFamily(n; fields = [:real, :complex],
+                               b = [2.0, 0], d = [0, 1],
+                               label = :inequality)
+    @test envelope.representative.couplings === nothing
+    ρp = rnd(rng, Float64, 9)
+    @test envelope.errors!(zeros(n, 1), ρp, zeros(9, 0))[:, 1] ≈
+          4 .* ρp[1:3] .- ρp[4:2:9] .^ 2 .- ρp[5:2:9] .^ 2
+    # What real blocks would not see, and malformed data, are refused.
+    two = [:real, :complex]
+    @test_throws ArgumentError PointwiseFamily(n; fields = two, b = [1im, 0],
+                                               label = :equality)
+    @test_throws ArgumentError PointwiseFamily(
+        n; fields = [:real, :complex, :real], couplings = [(1, 3) => 1im],
+        label = :equality)
+    @test_throws ArgumentError PointwiseFamily(n; fields = [:real, :maybe],
+                                               label = :equality)
+    @test_throws ArgumentError PointwiseFamily(n; fields = two,
+                                               couplings = [(1, 1) => 1],
+                                               label = :equality)
+    @test_throws ArgumentError PointwiseFamily(
+        n; fields = two, couplings = [(1, 2) => 1, (2, 1) => 1],
+        label = :equality)
+    @test_throws ArgumentError PointwiseFamily{ComplexF64}(
+        n; fields = [:real, :real], label = :equality)
+    @test_throws DimensionMismatch PointwiseFamily(n; fields = two,
+                                                   b = [ones(2), 0],
+                                                   label = :equality)
+    @test_throws DimensionMismatch PointwiseFamily(n; fields = two,
+                                                   d = [1, 2, 3],
+                                                   label = :equality)
 end
