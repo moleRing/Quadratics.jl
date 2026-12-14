@@ -5,51 +5,6 @@
 # the factorization in their preconditioners. References are dense and exact
 # for the stored data (BigFloat), as in test_solve.jl.
 
-# A coupled, blocked quadratic: groups on parts of the layout and couplings that
-# form components of sizes 2 to 5 (pairs, a chain across three blocks, a
-# component closed by two couplings on one pair), and a group with a negative
-# core on every block. `shift` moves the diagonal: at 8, A ≻ 0; at 0 and −1, A
-# is indefinite.
-function coupledQuadratic(rng, T, shift; rank = 2, n₁ = 4)
-    sizes = [n₁, n₁, 3, 3]
-    n = sum(sizes)
-    # pairs
-    couplings = [PointwiseCoupling(1, 2, rnd(rng, T, n₁)),
-                 PointwiseCoupling(3, 4, [1, 3], [2, 1], rnd(rng, T, 2)),
-                 # joins a pair to a chain
-                 PointwiseCoupling(2, 3, [1], [1], rnd(rng, T, 1)),
-                 # closes another component
-                 PointwiseCoupling(4, 1, [3], [2], rnd(rng, T, 1))]
-    M = rnd(rng, T, rank, rank)
-    groups = [LowRank(rnd(rng, T, n₁, rank), rnd(rng, T, rank),
-                      Hermitian(M * M'); support = [1]),
-              LowRank(rnd(rng, T, 6, 1), rnd(rng, T, 1), ones(real(T), 1, 1);
-                      support = [3, 4]),
-              # every block, indefinite
-              LowRank(rnd(rng, T, n, 1), rnd(rng, T, 1),
-                      -fill(real(T)(0.05), 1, 1))]
-    return Quadratic{T}(n; c = rnd(rng, real(T)), b = rnd(rng, T, n),
-                        D = Diagonal(real(T).(shift .+ rand(rng, n))),
-                        lowRank = groups, couplings, blockSizes = sizes)
-end
-
-# A quadratic whose couplings form larger, irregular components: random partial
-# maps on three blocks, several on one pair, with a group on blocks 1 and 3 and
-# one on every block.
-function sparseCoupledQuadratic(rng, T, shift; m = 12)
-    p = min(8, m)
-    couplings = [PointwiseCoupling(k, l, randperm(rng, m)[1:p],
-                                   randperm(rng, m)[1:p], rnd(rng, T, p))
-                 for (k, l) in ((1, 2), (2, 3), (1, 3), (1, 2))]
-    groups = [LowRank(rnd(rng, T, 2m, 2), rnd(rng, T, 2),
-                      Matrix{real(T)}(I, 2, 2); support = [1, 3]),
-              LowRank(rnd(rng, T, 3m, 1), rnd(rng, T, 1),
-                      -fill(real(T)(0.05), 1, 1))]
-    return Quadratic{T}(3m; b = rnd(rng, T, 3m),
-                        D = Diagonal(real(T).(shift .+ rand(rng, 3m))),
-                        lowRank = groups, couplings, blockSizes = fill(m, 3))
-end
-
 @testset "blocked direct methods against exact \
           references: $(B.name), $T" for B in BACKENDS,
                                          T in machineTypes(B)
@@ -225,9 +180,7 @@ end
         constraints = Quadratic(n; b = λ ./ 2, D = Diagonal(λ))
         q = weightedSum([1, 1, 1],
                         [place(objective, [1]), place(constraints, [1]),
-                         Quadratic(2n; D = Diagonal(vcat(zeros(n), μ)),
-                                   couplings = PointwiseCoupling(1, 2, ξ),
-                                   blockSizes = [n, n])])
+                         auxiliaryBlock(Float64, μ, ξ)])
         @test q.layout.sizes == [n, n] && only(q.lowRank).support == [1]
         A, rhs = exactSystem(q)
         exact = hermitianEigen(JuliaBackend(), A)[1][1]

@@ -273,8 +273,9 @@ function Quadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
                    lowRank = nothing, couplings = nothing, rules = nothing,
                    kwargs...)::Quadratic
     T = float(promote_type(typeof(c), _eltype(b), _eltype(D),
-                           _lowRankEltype(lowRank),
-                           _couplingEltype(couplings), _rulesEltype(rules)))
+                           _eltype(lowRank, LowRank, "lowRank"),
+                           _eltype(couplings, PointwiseCoupling, "couplings"),
+                           _eltype(rules, RuleTerm, "rules")))
     return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
 end
 
@@ -344,10 +345,11 @@ is complex even when they are all real.
 function ComplexQuadratic(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, couplings = nothing,
                           rules = nothing, kwargs...)::ComplexQuadratic
-    T = complex(float(promote_type(typeof(c), _eltype(b), _eltype(D),
-                                   _lowRankEltype(lowRank),
-                                   _couplingEltype(couplings),
-                                   _rulesEltype(rules))))
+    T = complex(float(promote_type(
+        typeof(c), _eltype(b), _eltype(D),
+        _eltype(lowRank, LowRank, "lowRank"),
+        _eltype(couplings, PointwiseCoupling, "couplings"),
+        _eltype(rules, RuleTerm, "rules"))))
     return Quadratic{T}(n; c, b, D, lowRank, couplings, rules, kwargs...)
 end
 
@@ -374,25 +376,67 @@ function Base.copy(q::Quadratic{T})::Quadratic{T} where {T}
 end
 
 # Moving to another device keeps the element type of the adapted arrays, so
-# adaptors that also convert precision (such as CUDA's `cu`) are respected.
-# The layout and the labels stay on the host.
+# adaptors that also convert precision (such as CUDA's `cu`) are respected:
+# the quadratic's type is promoted from theirs, and the parts meet on one
+# device, as the constructor's would. Each array is adapted once, and copied
+# again only where it is not yet the quadratic's own: of another element
+# type or device, or the array adapt was given (a quadratic owns its arrays,
+# so `adapt(Array, q)` on the host is a copy). The layout, labels and
+# coupling patterns are shared, as `copy` shares them, and the pointwise and
+# rule structures move their index sets to the values' device instead of
+# being built again (developer notes §9, "Devices").
 function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
     b = adapt(to, q.b)
     D = q.offsets === nothing ? adapt(to, q.D) :
         [adapt(to, part) for part in q.offsets]
-    lowRank = q.lowRank === nothing ? nothing :
-              [adapt(to, group) for group in q.lowRank]
-    couplings = q.couplings === nothing ? nothing :
-                [adapt(to, x) for x in q.couplings]
+    groups = q.lowRank === nothing ? nothing :
+             [(adapt(to, group.U), adapt(to, group.β), adapt(to, group.C))
+              for group in q.lowRank]
+    ξs = q.couplings === nothing ? nothing :
+         [adapt(to, x.ξ) for x in q.couplings]
     rules = q.rules === nothing ? nothing :
             [adapt(to, term) for term in q.rules]
-    T = promote_type(_eltype(b), _eltype(D), _eltype(lowRank),
-                     _couplingEltype(couplings), _rulesEltype(rules))
+    T = promote_type(_eltype(b), _eltype(D),
+                     mapreduce(group -> float(promote_type(eltype.(group)...)),
+                               promote_type, something(groups, ());
+                               init = Bool),
+                     mapreduce(eltype, promote_type, something(ξs, ());
+                               init = Bool),
+                     _eltype(rules))
     T = T === Bool ? eltype(q) : float(T)                 # nothing adapted
     T = eltype(q) <: Complex ? complex(T) : T
-    return Quadratic{T}(q.n; c = q.c, b, D, lowRank,
-                        blockSizes = q.layout.sizes, couplings,
-                        labels = q.labels, rules, completeSquares = false)
+    RealT = real(T)
+    like = _meetingArray("Quadratic", b, D, groups, ξs, rules)
+    own(S, X, given)::AbstractArray =
+        (eltype(X) === S && _sameDevice(like, X) &&
+         !Base.mightalias(X, given)) ? X : _copyAs(S, X, like)
+    b = b === nothing ? nothing : own(T, b, q.b)
+    offsets = nothing
+    if q.offsets !== nothing      # checked, copied and merged as constructed
+        D, offsets = _diagonalParts(T, q.layout, D, like)
+    elseif D !== nothing
+        D = Diagonal(own(RealT, D.diag, q.D.diag))
+    end
+    lowRank = groups === nothing ? nothing :
+              [LowRank{T}(_GivenParts(), own(T, U, group.U),
+                          own(T, β, group.β), own(T, C, group.C),
+                          group.support)
+               for ((U, β, C), group) in zip(groups, q.lowRank)]
+    couplings = ξs === nothing ? nothing :
+                [(ξ = own(T, ξ, x.ξ); indices = _adaptorOf(ξ);
+                  _coupling(x.k, x.l, x.rows, x.cols, ξ,
+                            adapt(indices, x.globalRows),
+                            adapt(indices, x.globalCols), x.ports))
+                 for (ξ, x) in zip(ξs, q.couplings)]
+    rules = rules === nothing ? nothing :
+            [RuleTerm(term.block, term.rule, _parameterAs(T, term.ϑ, like))
+             for term in rules]
+    pointwise = q.pointwise === nothing ? nothing :
+                adapt(_adaptorOf(first(couplings).ξ), q.pointwise)
+    ruleStructure = (q.ruleStructure === nothing || like === nothing) ?
+                    q.ruleStructure : adapt(_adaptorOf(like), q.ruleStructure)
+    return Quadratic{T}(q, q.c, b, D, lowRank, couplings, offsets, rules;
+                        pointwise, ruleStructure)
 end
 
 function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
@@ -420,7 +464,7 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
     blockCount(q) > 1 &&
         print(io, " in ", blockCount(q), " blocks of sizes ", q.layout.sizes)
     print(io, ": ", join(parts, " + "))
-    rule = _firstUndefinedRule(q)
+    rule = q.undefinedRule
     rule === nothing || print(io, "; :rule label without a rule term at ", rule)
     print(io, ")")
 end
@@ -595,8 +639,8 @@ function hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted)::Lifted
             "copied into Ĝ")
         product = hMul!(Lifted(_similarOnDeviceOf(like, Ĝ.top),
                                _similarOnDeviceOf(like, Ĝ.body)), q, F̂)
-        Ĝ.top .= _copyToDeviceOf(Ĝ.top, product.top)
-        Ĝ.body .= _copyToDeviceOf(Ĝ.body, product.body)
+        Ĝ.top .= _onDeviceOf(Ĝ.top, product.top)
+        Ĝ.body .= _onDeviceOf(Ĝ.body, product.body)
         return Ĝ
     end
     return _hMul!(Ĝ, q, F̂, true)
@@ -641,22 +685,11 @@ function applyA!(out::AbstractVecOrMat, q::Quadratic,
             "out is on $(_deviceName(out)) but the quadratic is on " *
             "$(_deviceName(like)), so the product is formed there and " *
             "copied into out")
-        out .= _copyToDeviceOf(out,
-                               applyA!(_similarOnDeviceOf(like, out), q, V))
+        out .= _onDeviceOf(out,
+                           applyA!(_similarOnDeviceOf(like, out), q, V))
         return out
     end
-    if q.D !== nothing
-        out .= q.D.diag .* V
-    else
-        fill!(out, 0)
-    end
-    q.couplings === nothing || _applyCouplings!(out, q, V)
-    if q.lowRank !== nothing
-        for group in q.lowRank
-            Z = multiply(group.C, _measure(q.layout, group, V))   # C Uᴴ V
-            _addFactorProduct!(out, q.layout, group, Z, true)
-        end
-    end
+    _applyStored!(out, q, V)
     q.rules === nothing || _applyRules!(out, q, V)
     return out
 end
@@ -673,29 +706,30 @@ end
     normBound(q)
 
 An upper bound on the spectral norm of A from its structure,
-`‖D + Ξ‖ + ‖C‖₂·‖U‖₂²`, plus the rule parts' bounds: the pointwise part by
+`‖D + Ξ‖ + ‖U|C|Uᴴ‖`, plus the rule parts' bounds: the pointwise part by
 row sums, maxᵢ (|dᵢ| + Σ |ξ| over the couplings at i), which is max|dᵢ|
-without couplings; ‖C‖₂ = max_g ‖C_g‖₂ over the factor groups and ‖U‖₂² the
-largest eigenvalue of the Gram matrix of the stacked U, from small
-eigendecompositions on the host; and for each rule part
-[`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupling on its port j.
-The solvers use it as the scale ‖A‖ of their tolerances and residuals.
+without couplings; the factor groups by ‖U|C|Uᴴ‖ = λ_max(S UᴴU S), with U
+the stacked columns and S the block-diagonal |C_g|^½, from the Gram matrix
+UᴴU and the cores on the host (equal to ‖UCUᴴ‖ for definite cores); and for
+each rule part [`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupling
+on its port j. The solvers use it as the scale ‖A‖ of their tolerances and
+residuals.
 """
 normBound(q::Quadratic)::Real = _normBound(q, _pointwiseNorm(q))
 
 # normBound(q) from the bound on its pointwise part, `_pointwiseNorm(q)`, for
 # the callers that need that bound too; and from its rule terms' norms
 # (`_ruleNorms(q)`) for those that need these as well: for a rule that gives
-# no bounds each is an estimate from thirty products, to form once.
+# no bounds each is an estimate from thirty products, to form once. `norms`,
+# each rule term's norms that no parameter changes (`_RuleNorms`), spare
+# those products to a caller that holds them (a Lagrangian, `_keptNormBound`;
+# `_rulesNormBound`).
 function _normBound(q::Quadratic{T}, pointwiseNorm::Real,
-                    ruleNorms = nothing)::real(T) where {T}
+                    ruleNorms = nothing; norms = nothing)::real(T) where {T}
     _checkRules(q, "normBound")
-    normC, normU² = _factorNorms(q)
-    bound = pointwiseNorm + normC * normU²
+    bound = pointwiseNorm + _factoredNorm(q)
     q.rules === nothing && return bound
-    # (Not `something(ruleNorms, _ruleNorms(q))`, which would estimate anyway.)
-    ruleNorms === nothing && (ruleNorms = _ruleNorms(q))
-    return bound + _rulesNormBound(q, ruleNorms)
+    return bound + _rulesNormBound(q, ruleNorms; norms)
 end
 
 """
@@ -704,19 +738,20 @@ end
 Bounds (lower, upper) on the spectrum of A from its structure,
 lower·I ⪯ A ⪯ upper·I: the pointwise part by the Gershgorin intervals of
 its rows, minᵢ (dᵢ − Σ |ξ|) and maxᵢ (dᵢ + Σ |ξ|) over the couplings at i;
-the factored part by its extreme eigenvalues with zero between them, those
-of the core in an orthonormal basis of the stacked U, from the
-eigendecompositions of the stacked U's Gram matrix and of that core on the
-host, widened by their rounding; and the rule parts by their bounds, as in
-[`normBound`](@ref), on both sides (for a rule that gives no norm bound
+the factored part by its extreme eigenvalues with zero between them, from
+the eigendecompositions on the host of the stacked U's Gram matrix balanced
+by the cores and of the cores' signs in its basis, widened by their
+rounding, 8rε‖U|C|Uᴴ‖ for r columns; and the rule parts by their bounds, as
+in [`normBound`](@ref), on both sides (for a rule that gives no norm bound
 they are an estimate's, as there, and bound nothing).
 
-They are sharper than ∓`normBound(q)`, which multiplies the largest ‖C_g‖₂
-by ‖U‖₂² of every group together, where the factor groups differ in scale
-or the spectrum is far from symmetric about zero. For the change of an
-operator, such as a Lagrangian's `directionQuadratic!`, `-lower` bounds its
-largest decrease and `upper` its largest increase (developer notes §7,
-"The carried split").
+They are sharper than ∓`normBound(q)`, which adds each group's |C_g| on its
+directions, where the cores' signs cancel or the spectrum is far from
+symmetric about zero; where the parts are semidefinite `normBound(q)` is
+the norm itself, and they can exceed it by their widening. For the change
+of an operator, such as a Lagrangian's `directionQuadratic!`, `-lower`
+bounds its largest decrease and `upper` its largest increase (developer
+notes §7, "The carried split").
 """
 function spectrumBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     _checkRules(q, "spectrumBounds")
@@ -765,26 +800,31 @@ function _couplingRadii(q::Quadratic{T})::AbstractVector{real(T)} where {T}
     return radii
 end
 
-# The extreme eigenvalues of the factored part Σ_g U_gC_gU_gᴴ, with zero
-# between them: those of K = XᴴCX for the stacked U's Gram matrix
-# UᴴU = XXᴴ (X = WΛ^{1/2} from its eigendecomposition on the host), which
-# has the part's nonzero eigenvalues, widened by the rounding of the two
-# decompositions, of order rε‖C‖₂‖U‖₂²; zeros when the part is absent.
+# The extreme eigenvalues of the factored part Σ_g U_gC_gU_gᴴ = (US)J(US)ᴴ,
+# with zero between them: those of K = XᴴJX for the balanced Gram matrix
+# S UᴴU S = XXᴴ (`_balancedGram`; X = WΛ^{1/2} from its eigendecomposition
+# on the host), which has the part's nonzero eigenvalues, widened by the
+# rounding of the two decompositions, of order rε‖U|C|Uᴴ‖ (‖J‖ ≤ 1; the
+# unbalanced Gram matrix's took rε‖C‖₂‖U‖₂² until 2026-12-12, developer
+# notes §2, "The norm bound"); zeros when the part is absent, and the whole
+# line for a core that is not finite.
 function _factorBounds(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
     RealT = real(T)
     (q.lowRank === nothing || _rank(q.lowRank) == 0) &&
         return zero(RealT), zero(RealT)
-    Λ, W = hermitianEigen(_stackedGram(q.layout, q.lowRank))
+    balanced = _balancedGram(q.lowRank, _stackedGram(q.layout, q.lowRank))
+    balanced === nothing && return RealT(-Inf), RealT(Inf)
+    M, signs = balanced
+    Λ, W = hermitianEigen(M)
     Λ = max.(Λ, zero(RealT))
     X = W .* transpose(sqrt.(Λ))
     K = zeros(eltype(X), size(X, 2), size(X, 2))
-    for (group, columns) in zip(q.lowRank, _groupColumns(q.lowRank))
+    for (J, columns) in zip(signs, _groupColumns(q.lowRank))
         isempty(columns) && continue
-        K .+= X[columns, :]' * Array(group.C) * X[columns, :]
+        K .+= X[columns, :]' * J * X[columns, :]
     end
     δ = hermitianEigen((K + K') / 2)[1]
-    rounding = 8 * length(Λ) * eps(RealT) * _coreNorm(q.lowRank, RealT) *
-               RealT(last(Λ))
+    rounding = 8 * length(Λ) * eps(RealT) * RealT(last(Λ))
     return min(RealT(first(δ)), zero(RealT)) - rounding,
            max(RealT(last(δ)), zero(RealT)) + rounding
 end
@@ -874,19 +914,15 @@ function homogeneousMatrix(q::Quadratic{T})::AbstractMatrix{T} where {T}
     n = q.n
     Q = similar(_prototype(q), T, n + 1, n + 1)
     fill!(Q, 0)
-    fill!(view(Q, 1:1, 1:1), q.c)
-    if q.b !== nothing
-        view(Q, 2:n+1, 1) .= q.b
-        view(Q, 1, 2:n+1) .= conj.(q.b)
+    # The explicit part expanded: c − Σ_t o_tᴴD_t o_t, and b + Σ_t D_t o_t in
+    # the border.
+    fill!(view(Q, 1:1, 1:1), _explicitConstant(q))
+    if q.b !== nothing || q.offsets !== nothing
+        border = _explicitLinear!(view(Q, 2:n+1, 1), q)
+        view(Q, 1, 2:n+1) .= conj.(border)
     end
     if q.D !== nothing
         view(Q, (n+3):(n+2):(n+1)^2) .-= q.D.diag      # entries (i+1, i+1)
-    end
-    for part in something(q.offsets, ())        # −oᴴDo, and Do in the border
-        Do = part.d .* part.o
-        view(Q, 1:1, 1:1) .-= real(sum(conj.(part.o) .* Do))
-        view(Q, 2:n+1, 1) .+= Do
-        view(Q, 1, 2:n+1) .+= conj.(Do)
     end
     if q.couplings !== nothing           # entries (r+1, c+1) and (c+1, r+1)
         for x in q.couplings
@@ -979,11 +1015,12 @@ _absCouplingTerm(a::Number, ξ::Number, b::Number)::Real =
 # adds, |c| + 2Σ|bᵢ||xᵢ| + Σ|dᵢ||xᵢ − oᵢ|² + 2Σ|ξ||x_r||x_c| over the
 # couplings, for each factor group 2zᵀ|Cζ| + |ζ|ᵀ|C||ζ| with ζ = Uᴴx + β and
 # z = |U|ᴴ|x| + |β| (the scale of ζ's rounding), and ‖R‖Σ‖x_b‖² for the rule
-# parts, with ‖R‖ their norm bound. To first order evaluate's rounding is a
-# small multiple of ε times it, and so is the effect on q(x) of rounding the
-# parts themselves (developer notes §1, "Rounding and residuals").
-function _evaluationScale(q::Quadratic{T},
-                          x::AbstractVector)::real(T) where {T}
+# parts, with ‖R‖ their norm bound (`rulesBound`, by default
+# `_rulesNormBound(q)`). To first order evaluate's rounding is a small
+# multiple of ε times it, and so is the effect on q(x) of rounding the parts
+# themselves (developer notes §1, "Rounding and residuals").
+function _evaluationScale(q::Quadratic{T}, x::AbstractVector,
+                          rulesBound = nothing)::real(T) where {T}
     RealT = real(T)
     scale = RealT(abs(q.c))
     q.b === nothing || (scale += 2 * RealT(_sumOf(_absTerm, q.b, x)))
@@ -1012,7 +1049,8 @@ function _evaluationScale(q::Quadratic{T},
     if q.rules !== nothing
         squares = sum(term -> RealT(sum(abs2, _ruleRows(x, blockRange(
                           q.layout, term.block)))), q.rules)
-        scale += _rulesNormBound(q) * squares
+        scale += (rulesBound === nothing ? _rulesNormBound(q) : rulesBound) *
+                 squares
     end
     return scale
 end
@@ -1063,36 +1101,41 @@ function _quadraticParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes,
     lowRank = _resolveGroups(T, layout, lowRank, like)
     couplings = _resolveCouplings(T, layout, couplings, like)
     rules = _resolveRules(T, layout, rules, like)
-    _checkPorts(layout, couplings, rules)
-    if rules === nothing
-        ruleStructure = nothing
-        pointwise = couplings === nothing ? nothing :
-                    _pointwiseStructure(layout, couplings, lowRank,
-                                        first(couplings).ξ)
-    else
-        # A rule's block is labelled :rule; the package's pointwise
-        # structure leaves the couplings that touch rule blocks out.
-        foreach(term -> (labels[term.block, term.block] = :rule), rules)
-        ruleStructure = _ruleStructure(layout, couplings, rules,
-                                       like === nothing ? Int[] : like)
-        pointwise = _packagePointwise(layout, couplings, lowRank,
-                                      ruleStructure)
-    end
+    (; pointwise, ruleStructure) =
+        _quadraticStructures(layout, labels, lowRank, couplings, rules, like)
     return (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
             rules, ruleStructure)
 end
 
+# The structures of a new quadratic's parts (checked, of its types, on the
+# device of `like`): the ports checked, the block of each rule labelled
+# :rule in `labels` (which this writes), and the pointwise and rule
+# structures; the package's pointwise structure leaves the couplings that
+# touch rule blocks out.
+function _quadraticStructures(layout::BlockLayout, labels::Matrix{Symbol},
+                              lowRank, couplings, rules, like)::NamedTuple
+    _checkPorts(layout, couplings, rules)
+    if rules === nothing
+        pointwise = couplings === nothing ? nothing :
+                    _pointwiseStructure(layout, couplings, lowRank,
+                                        first(couplings).ξ)
+        return (; pointwise, ruleStructure = nothing)
+    end
+    foreach(term -> (labels[term.block, term.block] = :rule), rules)
+    ruleStructure = _ruleStructure(layout, couplings, rules,
+                                   like === nothing ? Int[] : like)
+    return (; pointwise = _packagePointwise(layout, couplings, lowRank,
+                                            ruleStructure),
+            ruleStructure)
+end
+
 # The diagonal given as parts with offsets: each part checked and copied as T
 # (its entries real) on the device of `like`, zero outside its support, then
-# merged into the parts before it where their offsets agree on the blocks both
-# cover (`_mergeOffsets!`), and D, the sum of the parts' entries in their
-# order. The parts are dropped when every offset is zero: D is then the whole
-# diagonal part, stored as without offsets.
+# merged as `_mergedDiagonal` merges them.
 function _diagonalParts(::Type{T}, layout::BlockLayout, given::AbstractVector,
                         like)::Tuple where {T}
     RealT, n = real(T), _dimension(layout)
-    merged = OffsetDiagonal[]
-    for part in given
+    parts = map(given) do part
         (length(part.d) == n && length(part.o) == n) ||
             throw(DimensionMismatch(
                 "an OffsetDiagonal has entries and offsets of lengths " *
@@ -1111,8 +1154,20 @@ function _diagonalParts(::Type{T}, layout::BlockLayout, given::AbstractVector,
             foreach(k -> (fill!(view(d, blockRange(layout, k)), 0);
                           fill!(view(o, blockRange(layout, k)), 0)), outside)
         end
-        _mergeOffsets!(merged, OffsetDiagonal(d, o, support), layout)
+        OffsetDiagonal(d, o, support)
     end
+    return _mergedDiagonal(layout, parts)
+end
+
+# The diagonal of parts with offsets that are checked, of the quadratic's
+# types, zero outside their supports and its own (the constructor's copies,
+# a sum's): each merged into the parts before it where their offsets agree
+# on the blocks both cover (`_mergeOffsets!`), and D, the sum of the parts'
+# entries in their order. The parts are dropped when every offset is zero:
+# D is then the whole diagonal part, stored as without offsets.
+function _mergedDiagonal(layout::BlockLayout, parts)::Tuple
+    merged = OffsetDiagonal[]
+    foreach(part -> _mergeOffsets!(merged, part, layout), parts)
     D = Diagonal(_sumEntries(merged))
     (length(merged) == 1 && all(iszero, only(merged).o)) && return D, nothing
     # A concrete element type when the parts share one.
@@ -1172,9 +1227,13 @@ end
 function _explicitLinear(q::Quadratic{T}
                          )::Union{Nothing, AbstractVector} where {T}
     q.offsets === nothing && return q.b
-    b = q.b === nothing ? fill!(similar(first(q.offsets).o, T, q.n), 0) :
-                          copy(q.b)
-    foreach(part -> (b .+= part.d .* part.o), q.offsets)
+    return _explicitLinear!(similar(first(q.offsets).o, T, q.n), q)
+end
+
+# b + Σ_t D_t o_t into `b` (zero without either), which may be a view.
+function _explicitLinear!(b::AbstractVector, q::Quadratic)::AbstractVector
+    q.b === nothing ? fill!(b, 0) : (b .= q.b)
+    foreach(part -> (b .+= part.d .* part.o), something(q.offsets, ()))
     return b
 end
 
@@ -1229,34 +1288,27 @@ _rank(::Nothing)::Int = 0
 _rank(lowRank::LowRank)::Int = size(lowRank.U, 2)
 _rank(groups::AbstractVector)::Int = sum(_rank, groups; init = 0)
 
-_eltype(::Nothing)::Type = Bool          # neutral under promotion
+# The element type that a part brings to the promotion of a quadratic's: Bool,
+# which is neutral, for nothing; an array's or a part's own (a diagonal part's
+# with its offsets, a rule term's with its parameter); and for a vector of
+# parts the promotion of theirs.
+_eltype(::Nothing)::Type = Bool
 _eltype(x)::Type = eltype(x)
-_eltype(groups::AbstractVector{<:LowRank})::Type =
-    mapreduce(eltype, promote_type, groups; init = Bool)
 _eltype(part::OffsetDiagonal)::Type =
     promote_type(eltype(part.d), eltype(part.o))
-_eltype(parts::AbstractVector{<:OffsetDiagonal})::Type =
+_eltype(term::RuleTerm)::Type = _ruleEltype(term)
+_eltype(parts::AbstractVector{<:Union{LowRank, OffsetDiagonal,
+                                      PointwiseCoupling, RuleTerm}})::Type =
     mapreduce(_eltype, promote_type, parts; init = Bool)
 
-# The element type of a lowRank argument, checked to be nothing, a LowRank or
-# a vector of them before anything is promoted.
-_lowRankEltype(::Nothing)::Type = Bool
-_lowRankEltype(group::LowRank)::Type = eltype(group)
-function _lowRankEltype(groups)::Type
-    (groups isa AbstractVector && all(group -> group isa LowRank, groups)) ||
+# The same for the constructor's argument `name`, checked to be nothing, one
+# part of kind P or a vector of them before anything is promoted.
+function _eltype(argument, ::Type{P}, name::String)::Type where {P}
+    (argument === nothing || argument isa P) && return _eltype(argument)
+    (argument isa AbstractVector && all(part -> part isa P, argument)) ||
         throw(ArgumentError(
-            "lowRank must be a LowRank, a vector of them, or nothing"))
-    return mapreduce(eltype, promote_type, groups; init = Bool)
-end
-
-# The element type of a couplings argument, checked like lowRank's.
-_couplingEltype(::Nothing)::Type = Bool
-_couplingEltype(x::PointwiseCoupling)::Type = eltype(x)
-function _couplingEltype(couplings)::Type
-    (couplings isa AbstractVector &&
-     all(x -> x isa PointwiseCoupling, couplings)) || throw(ArgumentError(
-        "couplings must be a PointwiseCoupling, a vector of them, or nothing"))
-    return mapreduce(eltype, promote_type, couplings; init = Bool)
+            "$name must be a $(nameof(P)), a vector of them, or nothing"))
+    return mapreduce(_eltype, promote_type, argument; init = Bool)
 end
 
 # The couplings placed on the layout (checked, ξ copied as T on the device of
@@ -1267,8 +1319,8 @@ function _resolveCouplings(::Type{T}, layout::BlockLayout, couplings,
                            )::Union{Nothing,
                                     Vector{<:PointwiseCoupling{T}}} where {T}
     couplings === nothing && return nothing
+    _eltype(couplings, PointwiseCoupling, "couplings")  # checks the argument
     terms = couplings isa PointwiseCoupling ? [couplings] : couplings
-    _couplingEltype(terms)                         # checks the argument
     isempty(terms) && return nothing
     placed = [_placeCoupling(T, layout, _couplingOnDeviceOf(like, x))
               for x in terms]
@@ -1292,10 +1344,8 @@ function _resolveGroups(::Type{T}, layout::BlockLayout, lowRank,
                         like = nothing
                         )::Union{Nothing, Vector{<:LowRank{T}}} where {T}
     lowRank === nothing && return nothing
+    _eltype(lowRank, LowRank, "lowRank")           # checks the argument
     terms = lowRank isa LowRank ? [lowRank] : lowRank
-    terms isa AbstractVector && all(g -> g isa LowRank, terms) ||
-        throw(ArgumentError(
-            "lowRank must be a LowRank, a vector of them, or nothing"))
     K = blockCount(layout)
     groups = map(terms) do group
         support = group.support === nothing ? collect(1:K) : group.support
@@ -1487,20 +1537,21 @@ end
 # Every operation starts here: a quadratic with a block labelled :rule but no
 # rule term for it (an undefined rule, or a label between two blocks, where no
 # rule can live) cannot be evaluated. Constructors, accessors, `copy`, `adapt`
-# and `show` do not call it.
+# and `show` do not call it. The block is found at construction: the labels
+# and the rule terms are fixed then, and the K² labels are not read again.
 function _checkRules(q::Quadratic, operation::String)::Nothing
-    rule = _firstUndefinedRule(q)
+    rule = q.undefinedRule
     rule === nothing || throw(RuleUndefinedError(rule[1], rule[2], operation))
     return nothing
 end
 
-# The first block (k, l), k ≤ l, labelled :rule without a rule term, or
-# nothing.
-function _firstUndefinedRule(q::Quadratic)::Union{Nothing, Tuple{Int, Int}}
-    q.rules === nothing && return _firstRule(q.labels)
-    defined = Set(term.block for term in q.rules)
-    for k in axes(q.labels, 1), l in k:size(q.labels, 2)
-        q.labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
+# The first block (k, l), k ≤ l, labelled :rule without a rule term (the
+# terms `rules`, or nothing), or nothing.
+function _firstUndefinedRule(labels::AbstractMatrix{Symbol},
+                             rules)::Union{Nothing, Tuple{Int, Int}}
+    defined = Set{Int}(term.block for term in something(rules, ()))
+    for k in axes(labels, 1), l in k:size(labels, 2)
+        labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
     end
     return nothing
 end
@@ -1732,8 +1783,8 @@ end
 
 # ‖U‖₂² from the Gram matrix UᴴU of a stacked U (its lower triangle read):
 # its largest eigenvalue, from the eigenvalues alone, and at least zero; zero
-# for no columns. The direct methods' ‖A‖ and normBound(q) both take it, so
-# they agree bit for bit.
+# for no columns. `_factoredScale` takes it of S UᴴU S, which normBound(q) and
+# the direct methods' ‖A‖ share, so they agree bit for bit.
 function _gramNorm²(gram::AbstractMatrix)::Real
     RealT = real(eltype(gram))
     isempty(gram) && return zero(RealT)
@@ -1829,6 +1880,28 @@ end
 # Products and norms behind the operations
 # -----------------------------------------------------------------------------
 
+# out = (D + Ξ + UCUᴴ)·V, the product with the stored parts: the diagonal,
+# the plain couplings and the factor groups, without the rule parts (whose
+# terms and port couplings `_applyRules!` adds). applyA!'s body, and with the
+# port couplings the coupling blocks C and Cᴴ of the Davidson methods
+# (`_productWithoutRules!`, src/rules/davidson.jl).
+function _applyStored!(out::AbstractVecOrMat, q::Quadratic,
+                       V::AbstractVecOrMat)::AbstractVecOrMat
+    if q.D !== nothing
+        out .= q.D.diag .* V
+    else
+        fill!(out, 0)
+    end
+    q.couplings === nothing || _applyCouplings!(out, q, V)
+    if q.lowRank !== nothing
+        for group in q.lowRank
+            Z = multiply(group.C, _measure(q.layout, group, V))   # C Uᴴ V
+            _addFactorProduct!(out, q.layout, group, Z, true)
+        end
+    end
+    return out
+end
+
 # The product restricted to the rows of `support`: F̂ has the rows of that
 # support's stacking (zero implied elsewhere) and Ĝ receives the same rows of
 # Q̂F̂. With every block this is hMul!; the trace inner product uses it for the
@@ -1855,13 +1928,17 @@ function _hMul!(Ĝ::Lifted, q::Quadratic, F̂::Lifted, includeLowRank::Bool,
     if q.offsets !== nothing       # [oᴴD(f − oτ); −D(f − oτ)] for f̂ = (τ, f)
         # Outside the support f vanishes, and what is left of the top row
         # there is the constant −oᴴDo τ of those blocks.
+        # One n × m array per part, f − oτ, weighted in place (the same
+        # expression, entry by entry) for the top row's sums once the body
+        # has read it.
         outside = setdiff(_allBlocks(q.layout), support)
         for part in q.offsets
             d = _supportRows(part.d, q.layout, support)
             o = _supportRows(part.o, q.layout, support)
             centred = B .- o .* transpose(t)
-            Ĝ.top .+= vec(sum(conj.(o) .* d .* centred; dims = 1))
             Ĝ.body .-= d .* centred
+            centred .= conj.(o) .* d .* centred
+            Ĝ.top .+= vec(sum(centred; dims = 1))
             isempty(outside) && continue
             d = _supportRows(part.d, q.layout, outside)
             o = _supportRows(part.o, q.layout, outside)
@@ -1899,27 +1976,84 @@ function _gram(q::Quadratic, F̂::Lifted, includeLowRank::Bool,
     return conj.(F̂.top) .* transpose(Ĝ.top) .+ multiply(F̂.body', Ĝ.body)
 end
 
-# The norms of the factored part's pieces: ‖C‖₂ = max_g ‖C_g‖₂ (the core is
-# block diagonal) and ‖U‖₂², the largest eigenvalue of the Gram matrix of the
-# stacked U, from eigenvalue problems on the host; zeros when the part is
-# absent. With one group these are those of the r × r C and UᴴU.
-function _factorNorms(q::Quadratic{T})::Tuple{real(T), real(T)} where {T}
+# The factored part's term of normBound(q), ‖U|C|Uᴴ‖ of its stacked groups
+# (`_factoredScale`); zero when the part is absent.
+function _factoredNorm(q::Quadratic{T})::real(T) where {T}
     RealT = real(T)
-    (q.lowRank === nothing || _rank(q.lowRank) == 0) &&
-        return zero(RealT), zero(RealT)
-    return _coreNorm(q.lowRank, RealT),
-           RealT(_gramNorm²(_stackedGram(q.layout, q.lowRank)))
+    (q.lowRank === nothing || _rank(q.lowRank) == 0) && return zero(RealT)
+    return RealT(_factoredScale(q.lowRank,
+                                _stackedGram(q.layout, q.lowRank)))
 end
 
-# ‖C‖₂ = max_g ‖C_g‖₂ of factor groups (anything with a field C), from the
-# eigenvalues of each C_g on the host; zero for no columns. normBound(q) and
-# the direct methods' compression share it, so their ‖A‖ agree bit for bit.
+# ‖U|C|Uᴴ‖ = λ_max(S UᴴU S) of factor groups (anything with fields U and C),
+# from the Gram matrix of their stacked U, S the block-diagonal |C_g|^½
+# (`_balancedGram`; developer notes §2, "The norm bound"): a bound on ‖UCUᴴ‖
+# (−|C| ⪯ C ⪯ |C|) that equals it for a definite core and exceeds it only by
+# what the core's signs cancel, where ‖C‖‖U‖² paired the largest core value
+# with the longest column whatever their own product. Zero for no columns,
+# and infinite for a core that is not finite (which the direct methods then
+# refuse, on every backend, where the backends' eigensolvers fail each its
+# own way). normBound(q), the compression's ‖A‖ and its d_max without a
+# diagonal all take it.
+function _factoredScale(groups, gram::AbstractMatrix)::Real
+    RealT = real(eltype(gram))
+    isempty(gram) && return zero(RealT)
+    balanced = _balancedGram(groups, gram)
+    balanced === nothing && return RealT(Inf)
+    M = first(balanced)
+    isdiag(M) && return max(RealT(maximum(real, diag(M))), zero(RealT))
+    return RealT(_gramNorm²(M))
+end
+
+# The stacked groups' Gram matrix balanced by their cores, S UᴴU S with S the
+# block-diagonal |C_g|^½, and each core as S_g J_g S_g: J_g the signs of a
+# diagonal core, and otherwise V sign(Λ) Vᴴ from C_g = VΛVᴴ, Hermitian and
+# of norm at most one, so that UCUᴴ = (US) J (US)ᴴ. A diagonal core scales
+# its rows and columns by |cᵢ|^½, the diagonal itself being |cᵢ|·gᵢᵢ, so that
+# orthonormal columns under a diagonal core (an objective stored by its
+# eigendecomposition) give its |cᵢ| exactly; any other core by its
+# eigendecomposition. Returns (M, [J_g]), or nothing for a core that is not
+# finite.
+function _balancedGram(groups,
+                       gram::AbstractMatrix)::Union{Nothing, Tuple}
+    M = copy(gram)
+    signs = Matrix[]
+    for (group, columns) in zip(groups, _groupColumns(groups))
+        C = Array(group.C)
+        all(isfinite, C) || return nothing
+        if isdiag(C)
+            c = real.(diag(C))
+            s = sqrt.(abs.(c))
+            M[columns, :] .*= s
+            M[:, columns] .*= transpose(s)
+            for (j, column) in enumerate(columns)
+                M[column, column] = real(gram[column, column]) * abs(c[j])
+            end
+            push!(signs, Matrix{eltype(C)}(Diagonal(sign.(c))))
+        else
+            λ, V = hermitianEigen(C)
+            S = V * Diagonal(sqrt.(abs.(λ))) * V'
+            M[columns, :] .= S * M[columns, :]
+            M[:, columns] .= M[:, columns] * S
+            push!(signs, V * Diagonal(sign.(λ)) * V')
+        end
+    end
+    return M, signs
+end
+
+# ‖C‖₂ = max_g ‖C_g‖₂ of factor groups (anything with a field C), on the
+# host: max |C_ii| for a diagonal core, exactly, and otherwise from the
+# eigenvalues of C_g alone; zero for no columns, and infinite for a core that
+# is not finite. The split certificate's lift takes its core from it
+# (normBound's factored term is `_factoredScale`).
 function _coreNorm(groups, ::Type{RealT})::RealT where {RealT}
     normC = zero(RealT)
     for group in groups
         isempty(group.C) && continue
-        normC = max(normC, RealT(maximum(abs,
-                                         hermitianEigen(Array(group.C))[1])))
+        C = Array(group.C)
+        all(isfinite, C) || return RealT(Inf)
+        normC = max(normC, RealT(isdiag(C) ? maximum(abs ∘ real, diag(C)) :
+                                 maximum(abs, hermitianEigenvalues(C))))
     end
     return normC
 end

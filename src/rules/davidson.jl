@@ -55,9 +55,11 @@ check at every step; where the root lies close to the package's spectrum
 (graded multipliers put it there), the exact count of the projected
 matrix, by Haynsworth, brackets it on either side of the pole, and where
 it sits at the pole itself (the bottom eigenvector of A the package's own)
-the package's bottom eigenvector is deflated into the projected problem.
-Only if neither converges (a cluster at the bottom of the package) does the
-method continue as [`PreconditionedLanczos`](@ref) from its best vector.
+the package's bottom eigenvector is deflated into the projected problem, or
+a block of them where the package's lowest eigenvalues cluster (within
+`poleMargin` of its bottom, as a symmetry puts them). Only if neither
+converges does the method continue as [`PreconditionedLanczos`](@ref) from
+its best vector.
 
 A Ritz vector that is the package's own (the weight ‖u_x‖² of its rule rows
 at most `ownWeight`) is an eigenvector of A whatever the basis holds, so its
@@ -72,8 +74,11 @@ means a residual at most `marginResolution`·μ₂ through
 most the tolerance: an eigenvector below θ then lies 1/`marginResolution`
 residuals from the pair, each expansion multiplies its weight in the basis
 by about that factor squared, and a random start holds 1/n_x of it
-(developer notes §11). `details` then has `verificationSteps` and
-`ruleMargin` = μ₂: the rule side holds nothing within about that much of λ.
+(developer notes §11). `details` then has `verificationSteps`,
+`ruleMargin` = μ₂ (the rule side holds nothing within about that much of λ)
+and `ruleVector`, the pair's vector (unit): beside the eigenvector, a start
+for the check of a nearby quadratic (`warmStart = [w ruleVector]`, in a dual
+loop), whose verification it shortens.
 
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
 ‖Aw − λw‖/‖A‖), `maxIterations = 200` (outer iterations), `blockSize = 2`
@@ -110,14 +115,26 @@ TwoPathDavidson(T::Type{<:Number} = Float64;
                     poleMargin, ownWeight, marginResolution, smallDiagonal,
                     coreTolerance, pointwise)
 
-function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
-                        rng, workspace::Workspace)::EigenResult where {T}
+_definiteCheck(method::TwoPathDavidson, q::Quadratic, warmStart, rng,
+               workspace::Workspace)::EigenResult =
+    _twoPathCheck(method, q, warmStart, rng, workspace, nothing)
+
+# The check, from `systems` when they come from an earlier call at the same
+# quadratic (`_ShiftedSystems(systems, method, workspace)`:
+# ShiftInvertDavidson's, starting it). A function of its own, not a method of
+# `_definiteCheck` with the systems as for DirectEigen: with one, the first
+# `definiteCheck` of a session spent minutes inferring (thirty on three
+# chained blocks, where it takes ten seconds without; developer notes §9).
+function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
+                       rng, workspace::Workspace,
+                       systems::Union{Nothing, _ShiftedSystems}
+                       )::EigenResult where {T}
     RealT = real(T)
     q.rules === nothing && throw(ArgumentError(
         "TwoPathDavidson is for quadratics with rule parts; use DirectEigen " *
         "or PreconditionedLanczos"))
     _checkComposable(q, "TwoPathDavidson")
-    systems = _ShiftedSystems(q, method, workspace)
+    systems === nothing && (systems = _ShiftedSystems(q, method, workspace))
     normA = systems.normA                  # normBound(q), formed once
     target = RealT(method.tolerance) * normA      # in the problem's precision
     side = _ruleSide(q, systems.rules)
@@ -139,17 +156,18 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     # the pole of (Q − σ)⁻¹.
     belowQ = nothing
     best = nothing
-    # The package's bottom eigenpair (q₁, λ_Q), deflated once the root sits
-    # at the package's pole (the bottom eigenvector of A the package's own).
+    # The package's bottom eigenpairs (Q₁, Λ: q₁ and λ_Q but for a cluster),
+    # deflated once the root sits at the package's pole (the bottom
+    # eigenvector of A the package's own).
     deflation = nothing
     # The largest backward error of the package's own direct checks (its
     # lower bound and its bottom eigenpair), for the certificate.
     packageError = Ref(0.0)
     # The verification of the rule side, when the Ritz vector is the
-    # package's own: its steps, and the lowest eigenvalue it found of the
-    # rule side's problem at θ.
+    # package's own: its steps, and the lowest eigenpair it found of the
+    # rule side's problem at θ (its eigenvalue and the full vector).
     verificationSteps = 0
-    ruleMargin = nothing
+    ruleMargin = ruleVector = nothing
     # The verification steps in a row whose pair was resolved to
     # marginResolution of its margin, and how many of them end it (one more
     # than the expansions between them): an expansion multiplies the weight
@@ -180,8 +198,8 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                _deflatedRoot(H, CV, deflation, Qsystems, Qy, upper, method,
                              scale, workspace)
         if root === nothing && deflation === nothing && Qy !== nothing
-            deflation = _packageBottom(Qy, method, scale, workspace,
-                                       packageError)
+            deflation = _packageBottom(Qy, Qsystems, method, scale,
+                                       workspace, packageError)
             root = _deflatedRoot(H, CV, deflation, Qsystems, Qy, upper,
                                  method, scale, workspace)
         end
@@ -225,13 +243,14 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                 # is verified through the deflated problem before it is
                 # accepted (developer notes §11).
                 if deflation === nothing
-                    deflation = _packageBottom(Qy, method, scale, workspace,
+                    deflation = _packageBottom(Qy, Qsystems, method,
+                                               scale, workspace,
                                                packageError)
                     iterations -= 1          # the same step again, deflated
                     continue
                 end
-                ruleMargin, rx = _verificationPair(q, side, V, AV, H, CV,
-                                                   CVr, Zr, θ, deflation)
+                ruleMargin, rx, ruleVector = _verificationPair(
+                    q, side, V, AV, H, CV, CVr, Zr, θ, deflation)
                 verificationSteps += 1
                 resolvedSteps = norm(rx) <= method.marginResolution *
                                             ruleMargin ? resolvedSteps + 1 : 0
@@ -255,12 +274,15 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                                          deflation)
         if size(V, 2) + size(directions, 2) > method.basisSize
             # Deflated, the restart keeps the Ritz vector through the
-            # border (CVᴴq₁, λ_Q) of the projected problem.
+            # border (CVᴴQ₁, Λ) of the projected problem.
             border = deflation === nothing ? nothing :
                      (Array(multiply(CV', deflation[1])), deflation[2])
             V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ,
                                      method.restartSize; border)
         end
+        # Its further passes: none at the default tolerances; in Float32
+        # below its resolution one on 54 to 70% of the expansions, never two
+        # (developer notes §11).
         new = _orthonormalAgainst(V, directions)
         if size(new, 2) == 0
             status = :stagnated
@@ -276,7 +298,7 @@ function _definiteCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     status === :stagnated && residual <= method.tolerance &&
         (status = :converged)
     details = verificationSteps == 0 ? NamedTuple() :
-              (; verificationSteps, ruleMargin)
+              (; verificationSteps, ruleMargin, ruleVector = vec(ruleVector))
     return EigenResult(λ, vec(best), residual, status, iterations,
                        products + 1, nothing,
                        _davidsonError(systems, Qsystems, deflation,
@@ -292,7 +314,10 @@ end
 # sets on the device), their sizes, and each rule block's rows within the
 # rule side.
 function _ruleSide(q::Quadratic, base::_RuleBase)::NamedTuple
-    ruleRows = reduce(vcat, (collect(rows) for rows in base.rows))
+    # One gather: reduce(vcat, ·) over a vector of ranges allocates once,
+    # where over a generator it concatenates pairwise, quadratic in the
+    # number of pieces.
+    ruleRows = reduce(vcat, base.rows)
     packageRows = setdiff(1:q.n, ruleRows)
     like = _prototype(q)
     positions = UnitRange{Int}[]
@@ -325,8 +350,8 @@ function _packageQuadratic(q::Quadratic{T})::Quadratic where {T}
         kept = filter(k -> structure.ruleOf[k] == 0, group.support)
         isempty(kept) && continue
         start, _ = _stackingStarts(q.layout.sizes, group.support)
-        local₀ = reduce(vcat, (collect(start[k]+1:start[k]+q.layout.sizes[k])
-                               for k in kept))
+        local₀ = reduce(vcat, [start[k]+1:start[k]+q.layout.sizes[k]
+                               for k in kept])
         U = group.U[_indexSet(group.U, local₀), :]
         push!(groups, LowRank{T}(U, group.β, group.C;
                                  support = newIndex[kept]))
@@ -357,6 +382,9 @@ function _davidsonStart(q::Quadratic{T}, side, blockSize, warmStart,
         X = hcat(X, _orthonormalize(_projectOut(embedded, X)))
     end
     size(X, 2) > target && (X = X[:, 1:target])
+    # Five attempts, a guard: one filled every block measured in Float64 and
+    # ComplexF64; in Float32 a fill of the whole space of 200 took a second
+    # in 885 of 1000 starts and a third in one (developer notes §11).
     for attempt in 1:5
         size(X, 2) >= target && break
         X = hcat(X, _orthonormalize(_projectOut(
@@ -378,13 +406,7 @@ end
 # (the couplings on rule ports stay), for the coupling blocks C and Cᴴ.
 function _productWithoutRules!(out::AbstractVecOrMat, q::Quadratic,
                                V::AbstractVecOrMat)::AbstractVecOrMat
-    q.D === nothing ? fill!(out, 0) : (out .= q.D.diag .* V)
-    q.couplings === nothing || _applyCouplings!(out, q, V)
-    for group in something(q.lowRank, ())
-        _addFactorProduct!(out, q.layout, group,
-                           multiply(group.C, _measure(q.layout, group, V)),
-                           true)
-    end
+    _applyStored!(out, q, V)
     _applyPortCouplings!(out, q, V, true)
     return out
 end
@@ -416,27 +438,21 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
         return RealT(values[1]), vectors[:, 1], CV
     end
     work = _subWorkspace(workspace, :rayleighFunctional)
-    resolution(σ) = method.newtonTolerance * max(abs(σ), scale)
     vanishes(g) = abs(g) <= method.tolerance * scale
     lo, hi = RealT(-Inf), RealT(upper)
     σ = RealT(σ₀)
     left = nothing             # the last point left of the root and the pole
     for step in 1:method.newtonSteps
-        factor, compressed, σᵦ = _shifted(Qsystems, σ, work)
-        system = _solvingSystem(Qsystems, factor, compressed, σᵦ, σ)
-        countQ = _inertiaCount(compressed, system)
-        Z = similar(CV, _shiftedEltype(factor, compressed, CV))
-        _solvedOffSpectrum!(Z, factor, compressed, system, Qy, CV, work) ||
-            return nothing                 # σ on Q's spectrum, to rounding
+        countQ, Z = _packageSolve(Qsystems, Qy, CV, σ, work)
+        Z === nothing && return nothing    # σ on Q's spectrum, to rounding
         M = H - σ * I - Array(multiply(CV', Z))
         values, vectors = hermitianEigen((M + M') / 2)
         countP = countQ + count(<(0), values)
         countP == 0 ? (lo = max(lo, σ)) : (hi = min(hi, σ))
         if countQ == 0
             g, c = RealT(values[1]), vectors[:, 1]
-            Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
-            σnext = σ + g / (1 + RealT(norm(Zc))^2)
-            abs(σnext - σ) <= resolution(σ) &&
+            σnext, _ = _newtonStep(σ, g, Z, c)
+            _newtonResolved(method, σ, σnext, scale) &&
                 return vanishes(g) ? (σ, c, Z) : nothing
             countP == 0 && (left = (σ, c, Z, g))
             if lo < σnext < hi
@@ -444,7 +460,7 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
                 continue
             end
         end
-        if hi - lo <= resolution(hi)
+        if hi - lo <= method.newtonTolerance * max(abs(hi), scale)
             (left === nothing || !vanishes(left[4])) && return nothing
             return left[1], left[2], left[3]
         end
@@ -453,95 +469,197 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
     return nothing
 end
 
-# The root with the package's bottom eigenvector q₁ deflated (λ_Q its
-# eigenvalue), for when the root sits at the package's pole: the projected
-# problem keeps α q₁ explicit,
+# The root with the package's bottom cluster deflated (`_packageBottom`:
+# Q₁ = [q₁ … q_r] with its eigenvalues Λ, ascending; r = 1 but for a
+# cluster), for when the root sits at the package's pole: the projected
+# problem keeps Q₁α explicit,
 #
-#     T̃(σ) = [H − σ − (P⊥CV)ᴴZ⊥   CVᴴq₁; q₁ᴴCV   λ_Q − σ],
+#     T̃(σ) = [H − σ − (P⊥CV)ᴴZ⊥   CVᴴQ₁; Q₁ᴴCV   Λ − σ],
 #     Z⊥ = P⊥(Q − σ)⁻¹P⊥CV,
 #
-# whose pole lies at λ₂(Q). The solves are with Q̃ = Q + τ q₁q₁ᴴ (τ > 0),
-# which acts on q₁⊥ as Q does and is nonsingular up to λ₂(Q), by the
-# package's own direct method; its count, zero below λ₂(Q), guards each
-# step. θ ≤ λ_Q, so Newton from min(upper, λ_Q) starts right of the root and
-# left of the pole, and converges monotonically (g̃′ = −1 − ‖Z⊥c‖²). A step
-# to the right finds σ left of the root, where only rounding puts it (the
-# last root, `upper`, can lie a rounding left of the root after a restart,
-# which keeps the Ritz vector), and σ is then taken as at convergence: where
-# g̃ vanishes to the tolerance. Returns (θ, c, y = α q₁ − Z⊥c, P⊥CV, Z⊥), or
-# nothing (a cluster at the bottom of Q, which a block would deflate).
+# whose pole lies at λ_{r+1}(Q). The solves are with Q̃ = Q + τQ₁Q₁ᴴ
+# (τ > 0), which acts on Q₁⊥ as Q does and is nonsingular up to λ_{r+1}(Q),
+# by the package's own direct method; its count, zero below λ_{r+1}(Q),
+# guards each step. θ ≤ λ₁, so Newton from min(upper, λ₁) starts right of
+# the root and left of the pole, and converges monotonically
+# (g̃′ = −1 − ‖Z⊥c‖²). A step to the right finds σ left of the root, where
+# only rounding puts it (the last root, `upper`, can lie a rounding left of
+# the root after a restart, which keeps the Ritz vector), and σ is then
+# taken as at convergence: where g̃ vanishes to the tolerance. Returns
+# (θ, c, y = Q₁α − Z⊥c, P⊥CV, Z⊥), or nothing.
 function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
                        Qy, upper::Real, method::TwoPathDavidson, scale::Real,
                        workspace::Workspace)::Union{Nothing, Tuple}
     RealT = real(eltype(H))
-    q₁, λQ, Qd, Qdsystems = deflation
+    Q₁, Λ, Qd, Qdsystems = deflation
     k = size(H, 1)
-    b = Array(multiply(CV', q₁))                       # CVᴴq₁, k × 1
-    PCV = CV .- multiply(q₁, _onDeviceOf(CV, Matrix(b')))
+    b = Array(multiply(CV', Q₁))                       # CVᴴQ₁, k × r
+    PCV = CV .- multiply(Q₁, _onDeviceOf(CV, Matrix(b')))
     work = _subWorkspace(workspace, :deflatedRoot)
-    σ = min(RealT(upper), RealT(λQ))
+    σ = min(RealT(upper), RealT(first(Λ)))
     for step in 1:method.deflatedNewtonSteps
-        factor, compressed, σᵦ = _shifted(Qdsystems, σ, work)
-        system = _solvingSystem(Qdsystems, factor, compressed, σᵦ, σ)
-        _inertiaCount(compressed, system) == 0 || return nothing
-        Z = similar(PCV, _shiftedEltype(factor, compressed, PCV))
-        # Singular: λ_Q is a multiple eigenvalue (a cluster to deflate).
-        _solvedOffSpectrum!(Z, factor, compressed, system, Qd, PCV, work) ||
-            return nothing
-        Z .-= multiply(q₁, multiply(q₁', Z))           # P⊥
-        M = [H - σ * I - Array(multiply(PCV', Z))  b;
-             Matrix(b')                            RealT(λQ) - σ]
+        # Singular: λ_{r+1}(Q) is at σ (a cluster wider than the block).
+        count, Z = _packageSolve(Qdsystems, Qd, PCV, σ, work;
+                                 belowOnly = true)
+        (count == 0 && Z !== nothing) || return nothing
+        Z .-= multiply(Q₁, multiply(Q₁', Z))           # P⊥
+        M = _borderedProjection(H - σ * I - Array(multiply(PCV', Z)), b, Λ,
+                                σ)
         values, vectors = hermitianEigen((M + M') / 2)
-        g, c, α = RealT(values[1]), vectors[1:k, 1], vectors[k+1, 1]
-        Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
-        σnext = σ + g / (1 + RealT(norm(Zc))^2)
+        g, c, α = RealT(values[1]), vectors[1:k, 1], vectors[k+1:end, 1]
+        σnext, Zc = _newtonStep(σ, g, Z, c)
         isfinite(σnext) || return nothing
         # Converged, or left of the root (a step to the right).
-        if abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale) ||
-           σnext >= σ
+        if _newtonResolved(method, σ, σnext, scale) || σnext >= σ
             abs(g) <= method.tolerance * scale || return nothing
-            return σ, c, α .* q₁ .- Zc, PCV, Z
+            return σ, c, _clusterCombination(Q₁, α) .- Zc, PCV, Z
         end
         σ = σnext
     end
     return nothing
 end
 
-# Z = (Q − σ)⁻¹B by the package's direct solve at the shift of `system`;
-# false, Z untouched in meaning, when Q − σ is singular there.
-function _solvedOffSpectrum!(Z::AbstractMatrix, factor, compressed, system,
-                             Qy, B::AbstractMatrix, workspace::Workspace)::Bool
+# The deflated problem's projected matrix [S b; bᴴ Λ − σ]: S the projected
+# T(σ) off the cluster, b = CVᴴQ₁, Λ the cluster's eigenvalues.
+_borderedProjection(S::Matrix, b::Matrix, Λ::AbstractVector,
+                    σ::Real)::Matrix =
+    [S b; Matrix(b') Diagonal(Λ .- σ)]
+
+# Q₁α for the cluster's coefficients α (on the host): the broadcast α₁q₁ for
+# one vector, a product for a block.
+_clusterCombination(Q₁::AbstractMatrix, α::AbstractVector)::AbstractMatrix =
+    size(Q₁, 2) == 1 ? only(α) .* Q₁ :
+                       multiply(Q₁, _onDeviceOf(Q₁, reshape(α, :, 1)))
+
+# The package's solve at the shift σ, from its shifted systems `systems`
+# (of the package quadratic Qy): the count of its eigenvalues below σ and
+# Z = (Q − σ)⁻¹B by its direct method, or nothing where Q − σ is singular
+# there (σ on Q's spectrum, to rounding). With `belowOnly` the solve is made
+# only when the count is zero (σ below λ_min(Q)), where the callers need it.
+function _packageSolve(systems::_ShiftedSystems, Qy::Quadratic,
+                       B::AbstractMatrix, σ::Real, workspace::Workspace;
+                       belowOnly::Bool = false)::Tuple
+    factor, compressed, σᵦ = _shifted(systems, σ, workspace)
+    system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
+    count = _inertiaCount(compressed, system)
+    (belowOnly && count > 0) && return count, nothing
+    Z = similar(B, _shiftedEltype(factor, compressed, B))
     try
         _shiftedSolve!(Z, factor, compressed, system, Qy, B, false, workspace)
     catch err
         err isa SingularException || rethrow()
-        return false
+        return count, nothing
     end
-    return true
+    return count, Z
 end
 
-# The package's bottom eigenpair (q₁ as an n_y × 1 block, λ_Q), by its
-# direct method, with the deflated package Q̃ = Q + τ q₁q₁ᴴ (τ = the scale,
-# as a factor group across the package's blocks) and its shifted systems.
-function _packageBottom(Qy::Quadratic{T}, method::TwoPathDavidson,
-                        scale::Real, workspace::Workspace,
+# The Newton step of the root from σ, at which g(σ) = λ_min of the projected
+# T(σ) has the unit eigenvector c and Z = (Q − σ)⁻¹CV: σ + g/(1 + ‖Zc‖²),
+# since g′(σ) = −‖ũ‖² for the completed vector ũ = (c, −Zc); returned with
+# Zc.
+function _newtonStep(σ::RealT, g::RealT, Z::AbstractMatrix,
+                     c::AbstractVector)::Tuple where {RealT<:Real}
+    Zc = multiply(Z, _onDeviceOf(Z, reshape(c, :, 1)))
+    return σ + g / (1 + RealT(norm(Zc))^2), Zc
+end
+
+# Whether Newton's step from σ to σnext lies within the root's resolution,
+# `newtonTolerance` relative to max(|σ|, the scale of A's diagonal).
+_newtonResolved(method::TwoPathDavidson, σ::Real, σnext::Real,
+                scale::Real)::Bool =
+    abs(σnext - σ) <= method.newtonTolerance * max(abs(σ), scale)
+
+# The package's bottom cluster (Q₁ = [q₁ … q_r], n_y × r with orthonormal
+# columns, and Λ its eigenvalues, ascending), by its direct method, with the
+# deflated package Q̃ = Q + τQ₁Q₁ᴴ (τ = the scale, as a factor group across
+# the package's blocks) and its shifted systems. One vector, q₁ and λ₁ from
+# the package's DirectEigen, unless a count finds the package's lowest
+# eigenvalues clustered (`_clusterSize`), whose other members then come one
+# at a time (`_packageCluster`).
+function _packageBottom(Qy::Quadratic{T}, Qsystems::_ShiftedSystems,
+                        method::TwoPathDavidson, scale::Real,
+                        workspace::Workspace,
                         packageError::Base.RefValue{Float64})::Tuple where {T}
-    check = definiteCheck(Qy; method = DirectEigen(
-        T; smallDiagonal = method.smallDiagonal,
-        coreTolerance = method.coreTolerance, pointwise = method.pointwise),
-        workspace = _subWorkspace(workspace, :davidsonPackageBottom))
+    RealT = real(T)
+    check = _packageEigen(Qy, method,
+                          _subWorkspace(workspace, :davidsonPackageBottom))
     packageError[] = max(packageError[], check.factorizationError)
     q₁ = reshape(check.w, :, 1)
     q₁ = q₁ ./ norm(q₁)
-    τ = max(real(T)(scale), one(real(T)))
-    shifted = Quadratic{T}(Qy.n; blockSizes = Qy.layout.sizes,
-                           lowRank = LowRank{T}(q₁, _zerosLike(q₁, T, 1),
-                                                _onDeviceOf(q₁, fill(T(τ), 1,
-                                                                     1))))
-    Qd = weightedSum([1, 1], [Qy, shifted])
+    λ₁ = RealT(check.λ)
+    τ = max(RealT(scale), one(RealT))
+    r = _clusterSize(Qsystems, λ₁, τ, method, scale, workspace,
+                     packageError)
+    Q₁, Λ = r == 1 ? (q₁, [λ₁]) :
+            _packageCluster(Qy, q₁, r, τ, method, workspace, packageError)
+    Qd = _deflatedPackage(Qy, Q₁, τ)
     Qdsystems = _ShiftedSystems(Qd, method,
                                 _subWorkspace(workspace, :davidsonDeflated))
-    return q₁, real(T)(check.λ), Qd, Qdsystems
+    return Q₁, Λ, Qd, Qdsystems
+end
+
+# The package's bottom eigenpair by its direct method (DirectEigen with the
+# method's options for the package).
+(_packageEigen(Qy::Quadratic{T}, method::TwoPathDavidson,
+               workspace::Workspace)::EigenResult) where {T} =
+    definiteCheck(Qy; method = DirectEigen(
+        T; smallDiagonal = method.smallDiagonal,
+        coreTolerance = method.coreTolerance, pointwise = method.pointwise),
+        workspace)
+
+# Q + τQ₁Q₁ᴴ (τ > 0): the package with the cluster Q₁ deflated, which acts
+# on Q₁⊥ as Q does and moves Q₁'s eigenvalues up by τ.
+function _deflatedPackage(Qy::Quadratic{T}, Q₁::AbstractMatrix,
+                          τ::Real)::Quadratic where {T}
+    r = size(Q₁, 2)
+    shifted = Quadratic{T}(Qy.n; blockSizes = Qy.layout.sizes,
+                           lowRank = LowRank{T}(Q₁, _zerosLike(Q₁, T, r),
+                                                _onDeviceOf(Q₁, Matrix{T}(
+                                                    T(τ) * I, r, r))))
+    return weightedSum([1, 1], [Qy, shifted])
+end
+
+# The size r of the package's bottom cluster: the count of its eigenvalues
+# below λ₁ + window, the window poleMargin·max(|λ₁|, scale) (the distance
+# the method keeps from a pole elsewhere) and below τ/2 (so that the
+# deflation's shift moves each member past the others). 1 where the count
+# finds more than a restarted basis holds beside its expansions
+# (basisSize − restartSize − 1). The count runs in systems of its own, and
+# its factorization joins the certificate where a cluster is deflated.
+function _clusterSize(Qsystems::_ShiftedSystems, λ₁::RealT, τ::RealT,
+                      method::TwoPathDavidson, scale::Real,
+                      workspace::Workspace,
+                      packageError::Base.RefValue{Float64})::Int where {RealT}
+    window = min(RealT(method.poleMargin) * max(abs(λ₁), RealT(scale)),
+                 τ / 2)
+    systems = _ShiftedSystems(Qsystems, method,
+                              _subWorkspace(workspace, :davidsonCluster))
+    r = _countBelow(systems, λ₁ + window)
+    2 <= r <= method.basisSize - method.restartSize - 1 || return 1
+    packageError[] = max(packageError[], systems.factorizationError[])
+    return r
+end
+
+# The cluster's other members, q_j (j = 2, …, r) the bottom eigenvector of
+# the package with q₁, …, q_{j−1} deflated, by its direct method; then
+# Rayleigh–Ritz on Q over them, so that Q₁ has orthonormal columns and
+# Q₁ᴴQQ₁ = Λ (diagonal) to rounding. Returns (Q₁, Λ).
+function _packageCluster(Qy::Quadratic{T}, q₁::AbstractMatrix, r::Integer,
+                         τ::Real, method::TwoPathDavidson,
+                         workspace::Workspace,
+                         packageError::Base.RefValue{Float64}
+                         )::Tuple where {T}
+    Q₁ = q₁
+    for j in 2:r
+        check = _packageEigen(_deflatedPackage(Qy, Q₁, τ), method,
+                              _subWorkspace(workspace, :davidsonCluster))
+        packageError[] = max(packageError[], check.factorizationError)
+        Q₁ = hcat(Q₁, reshape(check.w, :, 1))
+    end
+    Q₁ = _orthonormalize(Q₁)
+    H = Array(multiply(Q₁', applyA(Qy, Q₁)))
+    Λ, X = hermitianEigen((H + H') / 2)
+    return multiply(Q₁, _onDeviceOf(Q₁, X)), real(T).(Λ)
 end
 
 # A start for Newton below λ_min(Q): the lower end of the package's
@@ -569,7 +687,7 @@ end
 
 # The completed Ritz vector ũ = (V c, y), unit, and its product
 # A ũ = AV c + (A without rules)·(0, y), with y the package part (−Z c, or
-# α q₁ − Z⊥c deflated; nothing without a package side). With `unit = false`
+# Q₁α − Z⊥c deflated; nothing without a package side). With `unit = false`
 # the vector is left as it is formed.
 function _completedVector(q::Quadratic{T}, side, V, AV, c, y;
                           unit::Bool = true)::Tuple where {T}
@@ -593,34 +711,53 @@ _ruleWeight(u::AbstractVecOrMat, side)::Real =
     norm(_denseRows(u, side.rules))^2
 
 # The verification of the rule side for a Ritz vector that is the package's
-# own, in deflated mode (developer notes §11). With q₁ kept explicit, A − θ
-# reduces to the bordered T̃(θ) of _deflatedRoot over the whole rule side
-# and q₁, the rest of the package eliminated, and by Haynsworth A has an
-# eigenvalue below θ exactly where that matrix has a negative one (θ left of
-# the deflated pole). Over V its lowest eigenpair is the Ritz vector's, with
-# eigenvalue zero; its second, (μ₂, (c₂, α₂)), is the verification pair, and
-# the rule rows of its residual,
+# own, in deflated mode (developer notes §11). With the package's bottom
+# cluster Q₁ kept explicit (q₁ alone but for a cluster), A − θ reduces to
+# the bordered T̃(θ) of _deflatedRoot over the whole rule side and Q₁, the
+# rest of the package eliminated, and by Haynsworth A has an eigenvalue
+# below θ exactly where that matrix has a negative one (θ left of the
+# deflated pole). Over V its lowest eigenpair is the Ritz vector's, with
+# eigenvalue zero; the verification pair (μ₂, (c₂, α₂)) is the next one,
+# past those of the cluster's own vectors (`_verificationIndex`), and the
+# rule rows of its residual,
 #
-#     r₂ = (A_xx − θ − μ₂)Vc₂ + C(α₂q₁ − Z⊥c₂),
+#     r₂ = (A_xx − θ − μ₂)Vc₂ + C(Q₁α₂ − Z⊥c₂),
 #
 # from the stored products and one product without the rule terms, are the
-# whole residual (the row along q₁ vanishes, q₁ being in the projected
-# problem). Returns (μ₂, r₂): the rule side is verified once ‖r₂‖ meets the
-# tolerance, and r₂ gives the directions until then.
+# whole residual (the rows along Q₁ vanish, Q₁ being in the projected
+# problem). Returns (μ₂, r₂, the pair's completed vector, unit): the rule
+# side is verified once ‖r₂‖ meets the tolerance, and r₂ gives the
+# directions until then.
 function _verificationPair(q::Quadratic, side, V, AV, H::Matrix,
                            CV::AbstractMatrix, PCV::AbstractMatrix,
                            Z::AbstractMatrix, θ::Real, deflation)::Tuple
-    q₁, λQ = deflation[1], deflation[2]
+    Q₁, Λ = deflation[1], deflation[2]
     k = size(H, 1)
-    b = Array(multiply(CV', q₁))
-    M = [H - θ * I - Array(multiply(PCV', Z))  b;
-         Matrix(b')                            λQ - θ]
+    b = Array(multiply(CV', Q₁))
+    M = _borderedProjection(H - θ * I - Array(multiply(PCV', Z)), b, Λ, θ)
     values, vectors = hermitianEigen((M + M') / 2)
-    μ₂, c₂, α₂ = real(values[2]), vectors[1:k, 2], vectors[k+1, 2]
-    y₂ = α₂ .* q₁ .- multiply(Z, _onDeviceOf(Z, reshape(c₂, :, 1)))
+    j = _verificationIndex(vectors, k)
+    μ₂, c₂, α₂ = real(values[j]), vectors[1:k, j], vectors[k+1:end, j]
+    y₂ = _clusterCombination(Q₁, α₂) .-
+         multiply(Z, _onDeviceOf(Z, reshape(c₂, :, 1)))
     ũ, Aũ = _completedVector(q, side, V, AV, c₂, y₂; unit = false)
     r₂ = _denseRows(Aũ, side.rules) .- (θ + μ₂) .* _denseRows(ũ, side.rules)
-    return μ₂, r₂
+    return μ₂, r₂, ũ ./ norm(ũ)
+end
+
+# The verification pair's index among the eigenvectors of the bordered
+# T̃(θ) (columns; the first k rows over V): with one deflated vector the
+# second, whose rule rows carry all but the Ritz vector's share; with a
+# cluster, the lowest after the first whose rule rows carry more than half
+# its weight. The others are mostly the cluster's own vectors, eigenvectors
+# of A on the package whatever V holds (their eigenvalues λⱼ − θ ≥ 0), whose
+# residual would vanish without verifying anything.
+function _verificationIndex(vectors::Matrix, k::Integer)::Int
+    size(vectors, 2) == k + 1 && return 2
+    for j in 2:size(vectors, 2)
+        2 * sum(abs2, view(vectors, 1:k, j)) > 1 && return j
+    end
+    return 2
 end
 
 # The directions of one step from the rule rows r_x of the residual, by the
@@ -693,23 +830,16 @@ function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
     X = fill!(similar(t, T, q.n, size(t, 2)), 0)
     _rowView(X, side.rules) .= t
     CHt = _denseRows(_productWithoutRules!(similar(X), q, X), side.package)
-    # Deflated, the package's part off q₁: P⊥(Q̃ − θ)⁻¹P⊥ (θ may be λ_Q).
+    # Deflated, the package's part off Q₁: P⊥(Q̃ − θ)⁻¹P⊥ (θ may be λ₁).
     if deflation !== nothing
-        q₁, _, Qy, Qsystems = deflation
-        CHt = CHt .- multiply(q₁, multiply(q₁', CHt))
+        Q₁, _, Qy, Qsystems = deflation
+        CHt = CHt .- multiply(Q₁, multiply(Q₁', CHt))
     end
-    work = _subWorkspace(workspace, :couplingCorrection)
-    factor, compressed, σᵦ = _shifted(Qsystems, θ, work)
-    system = _solvingSystem(Qsystems, factor, compressed, σᵦ, θ)
-    _inertiaCount(compressed, system) == 0 || return nothing
-    Z = similar(CHt, _shiftedEltype(factor, compressed, CHt))
-    try
-        _shiftedSolve!(Z, factor, compressed, system, Qy, copy(CHt), false,
-                       work)
-    catch err
-        err isa SingularException || rethrow()
-        return nothing                     # θ on the package's spectrum
-    end
+    # Nothing where θ is not below the package's spectrum, or on it.
+    count, Z = _packageSolve(Qsystems, Qy, CHt, θ,
+                             _subWorkspace(workspace, :couplingCorrection);
+                             belowOnly = true)
+    (count == 0 && Z !== nothing) || return nothing
     deflation === nothing ||
         (Z .-= multiply(deflation[1], multiply(deflation[1]', Z)))
     Y = fill!(similar(X), 0)
@@ -720,11 +850,13 @@ end
 
 # A restart: the restartSize lowest eigenvectors of the projected T(θ),
 # H − θI − CVᴴZ, rotate the basis and its products. Deflated (`border` the
-# pair (CVᴴq₁, λ_Q) for the unprojected CV, with CV and Z then P⊥CV and Z⊥),
+# pair (CVᴴQ₁, Λ) for the unprojected CV, with CV and Z then P⊥CV and Z⊥),
 # they are the eigenvectors of the bordered T̃(θ) of _deflatedRoot, of order
-# k + 1, whose lowest is the Ritz vector's (c, α): their first k rows,
+# k + r, whose lowest is the Ritz vector's (c, α): their first k rows,
 # orthonormalized, keep c in the basis, which the eigenvectors of T(θ)
-# without its border need not (developer notes §11).
+# without its border need not (developer notes §11); with a cluster, r − 1
+# more, since as many of the lowest are the cluster's own vectors, with
+# nothing on the rule side.
 function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize;
                           border = nothing)::Tuple
     M = H - θ * I - (size(Z, 1) == 0 ? zero(H) : Array(multiply(CV', Z)))
@@ -733,10 +865,11 @@ function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize;
         _, vectors = hermitianEigen((M + M') / 2)
         keep = vectors[:, 1:min(restartSize, k)]
     else
-        b, λQ = border
-        M = [M b; Matrix(b') λQ - θ]
+        b, Λ = border
+        M = _borderedProjection(M, b, Λ, θ)
         _, vectors = hermitianEigen((M + M') / 2)
-        keep = _orthonormalize(vectors[1:k, 1:min(restartSize, k)])
+        keep = _orthonormalize(
+            vectors[1:k, 1:min(restartSize + length(Λ) - 1, k)])
     end
     keep = _onDeviceOf(V, keep)
     return multiply(V, keep), multiply(AV, keep)

@@ -6,8 +6,6 @@ const MACHINE_TYPES = (Float32, Float64, ComplexF32, ComplexF64)
 const DOUBLE_TYPES = (Double64, Complex{Double64})  # double-double: pure Julia
 const HOST_BACKENDS = (FaerBackend(), LapackBackend(), JuliaBackend())
 
-linalgTolerance(T) = 1e3 * eps(real(T))
-
 randomHermitianPD(rng, T, n) = (M = rnd(rng, T, n, n); M * M' + n * I)
 
 # The host backends with the element types each one supports.
@@ -48,7 +46,7 @@ end
     rng = Xoshiro(26)
     backend = LapackBackend()
     for T in MACHINE_TYPES
-        tol = linalgTolerance(T)
+        tol = tolerance(T)
         A, B = rnd(rng, T, 6, 3), rnd(rng, T, 6, 4)
         copies = Quadratics._blasCopies[]
         C = multiply(backend, A', B)  # adjoints and plain matrices: no copy
@@ -76,7 +74,7 @@ end
          hostCases((MACHINE_TYPES..., DOUBLE_TYPES..., BigFloat))
     rng = Xoshiro(20)
     A, B, x = rnd(rng, T, 5, 3), rnd(rng, T, 5, 4), rnd(rng, T, 5)
-    tol = linalgTolerance(T)
+    tol = tolerance(T)
     @test multiply(backend, A', B) ≈ A' * B rtol = tol
     @test multiply(backend, transpose(A), B) ≈ transpose(A) * B rtol = tol
     @test multiply(backend, B', A) ≈ B' * A rtol = tol
@@ -114,9 +112,10 @@ end
                     1, 3) == fill(T(3), 2, 2)
     @test_throws DimensionMismatch multiply(backend, A, B)
 
-    @test innerProduct(backend, x, x) ≈ dot(x, x) rtol = tol
-    @test innerProduct(backend, A, A) ≈ dot(A, A) rtol = tol
-    @test innerProduct(backend, V, V) ≈ dot(Matrix(V), Matrix(V)) rtol = tol
+    @test within(innerProduct(backend, x, x), dot(x, x)) rtol = tol
+    @test within(innerProduct(backend, A, A), dot(A, A)) rtol = tol
+    @test within(innerProduct(backend, V, V),
+                 dot(Matrix(V), Matrix(V))) rtol = tol
     @test_throws DimensionMismatch innerProduct(backend, A, B)
 end
 
@@ -125,7 +124,7 @@ end
                     Complex{BigFloat}))
     rng = Xoshiro(21)
     n = 6
-    tol = linalgTolerance(T)
+    tol = tolerance(T)
     M = rnd(rng, T, n, n)
     H = randomHermitianPD(rng, T, n)
     b, B = rnd(rng, T, n), rnd(rng, T, n, 3)
@@ -151,6 +150,15 @@ end
           isequal(solveLU(F, b), solveLU(backend, M, b))
     @test_throws SingularException solveLU(factorLU(backend, T[1 2; 2 4]),
                                            T[1, 1])
+    # The zero pivot decides, whatever the right-hand side: an empty one
+    # throws on every backend too (faer's returned before it factored), and
+    # every backend reports the step of the zero pivot.
+    @test factorLU(backend, T[1 2; 2 4]).info == 2
+    @test_throws SingularException solveLU(backend, T[1 2; 2 4],
+                                           zeros(T, 2, 0))
+    @test_throws SingularException solveLU(factorLU(backend, T[1 2; 2 4]),
+                                           zeros(T, 2, 0))
+    @test size(solveLU(backend, M, zeros(T, n, 0))) == (n, 0)
     @test_throws DimensionMismatch solveLU(F, rnd(rng, T, n + 1))
     T <: Real && @test_throws ArgumentError solveLU(F, complex.(b))
 
@@ -174,7 +182,7 @@ end
                     Complex{BigFloat}))
     rng = Xoshiro(22)
     n = 7
-    tol = linalgTolerance(T)
+    tol = tolerance(T)
     M = rnd(rng, T, n, n)
     H = (M + M') / 2                                         # indefinite
     values, V = hermitianEigen(backend, H)
@@ -185,7 +193,8 @@ end
     valuesᴴ, Vᴴ = hermitianEigen(backend, H')        # H' == H
     @test norm(H * Vᴴ - Vᴴ * Diagonal(valuesᴴ)) <= tol * norm(H)
     # The minimum eigenpair, as at the PSD wall.
-    @test real(dot(V[:, 1], H * V[:, 1])) ≈ values[1] atol = tol * norm(H)
+    @test within(real(dot(V[:, 1], H * V[:, 1])),
+                 values[1]) atol = tol * norm(H)
     # Only the lower triangle is read.
     garbage = copy(H)
     garbage[1, end] = T(NaN)
@@ -241,10 +250,48 @@ end
     @test hermitianInertia(backend, B)[2] == expected
 end
 
+@testset "the reference's Bunch–Kaufman keeps its Schur complements \
+          Hermitian" begin
+    # A zero diagonal makes about every third pivot 2 × 2, whose update
+    # drifted the two triangles apart when each was updated on its own
+    # (developer notes §8): the blocks were off by 2.2 × 10² to 3.4 × 10²ε
+    # in Float64 and 2.6 × 10³ to 6.4 × 10³ε in ComplexF64 against the same
+    # elimination in BigFloat, and are within 80ε now on Julia 1.13; on
+    # 1.10, whose random matrices differ, one in ComplexF64 is off by
+    # 2.0 × 10²ε. Each type's bound lies between the two.
+    for (T, bound) in ((Float64, 150), (ComplexF64, 1000)), trial in 1:2
+        rng = Xoshiro(28 + trial)
+        M = randn(rng, T, 150, 150)
+        H = M + M'
+        H[diagind(H)] .= 0
+        d, s = Quadratics._bunchKaufmanBlocks(H)
+        dBig, sBig = Quadratics._bunchKaufmanBlocks(big.(H))
+        @test findall(!iszero, s) == findall(!iszero, sBig)
+        @test max(maximum(abs, d - dBig), maximum(abs, s - sBig)) <=
+              bound * eps() * max(maximum(abs, dBig), maximum(abs, sBig))
+        @test hermitianInertia(JuliaBackend(), H) ==
+              hermitianInertia(LapackBackend(), H)
+    end
+end
+
+@testset "Hermitian inertia on every backend: $(B.name), $T" for B in BACKENDS,
+                                                               T in B.eltypes
+    # A device's inertia is counted on the host (its matrices are small),
+    # from the lower triangle as there.
+    rng = Xoshiro(27)
+    λ = [-2.0, -0.5, 1e-3, 1.0, 3.0, 7.0]
+    Q = Matrix(qr(randn(rng, T <: Complex ? ComplexF64 : Float64, 6, 6)).Q)
+    H = T.(Q * Diagonal(λ) * Q')
+    H = (H + H') / 2
+    @test hermitianInertia(B.to(H)) == (4, 2, 0)
+    @test hermitianInertia(B.to(T[0 1 0; 1 0 0; 0 0 0])) == (1, 1, 1)
+    @test hermitianInertia(B.to(zeros(T, 0, 0))) == (0, 0, 0)
+end
+
 @testset "faer, LAPACK and Julia agree" begin
     rng = Xoshiro(23)
     for T in MACHINE_TYPES, backend in (FaerBackend(), LapackBackend())
-        tol = linalgTolerance(T)
+        tol = tolerance(T)
         H = randomHermitianPD(rng, T, 8)
         B = rnd(rng, T, 8, 2)
         @test hermitianEigen(backend, H)[1] ≈
@@ -279,7 +326,7 @@ end
 @testset "device backend (JLArray)" begin
     rng = Xoshiro(25)
     for T in (Float64, ComplexF64)
-        tol = linalgTolerance(T)
+        tol = tolerance(T)
         A, B, x = rnd(rng, T, 5, 3), rnd(rng, T, 5, 4), rnd(rng, T, 5)
         Ad, Bd, xd = JLArray(A), JLArray(B), JLArray(x)
         P = multiply(Ad', Bd)
@@ -310,36 +357,6 @@ end
 # -----------------------------------------------------------------------------
 # Structured matrices, every host backend against Julia's built-ins
 # -----------------------------------------------------------------------------
-
-# Hermitian test matrices of size n, exactly Hermitian as the routines assume.
-function structuredMatrix(family, rng, T, n)
-    R = real(T)
-    spread(a, b) = n == 1 ? [exp10(a)] : exp10.(range(a, b; length = n))
-    Q = Matrix(qr(randn(rng, T, n, n)).Q)
-    withSpectrum(λ) = (H = Q * Diagonal(T.(λ)) * Q'; (H + H') / 2)
-    if family == :random                                     # well-conditioned
-        M = randn(rng, T, n, n)
-        return (M + M') / 2 + 2n * I
-    # eigenvalues down to ε^(1/2)/100
-    elseif family == :psdWall
-        return withSpectrum(spread(0, log10(sqrt(eps(R))) - 2))
-    # eigenvalues 1 and 2, repeated
-    elseif family == :repeated
-        return withSpectrum([i <= n ÷ 2 ? 1 : 2 for i in 1:n])
-    # D·H·D, D from 1e-2 to 1e2
-    elseif family == :badlyScaled
-        M = randn(rng, T, n, n)
-        D = Diagonal(T.(spread(-2, 2)))
-        S = D * (M * M' + n * I) * D
-        return (S + S') / 2
-    # A_λ = diag(λ) + ssᵀ, integer s
-    elseif family == :lagrangian
-        s = T.(rand(rng, 1:2^10, n))
-        return Diagonal(T.(rand(rng, n) .+ 0.1)) + s * s'
-    end
-end
-
-const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
 
 @testset "structured matrices: $(nameof(typeof(backend))), \
           $T" for (backend, T) in hostCases(MACHINE_TYPES)

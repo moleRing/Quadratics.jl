@@ -1,0 +1,1053 @@
+# The iterative methods (developer notes §7): conjugate gradients, with
+# their deflation and preconditioners, and preconditioned Lanczos with
+# its congruence and confirming runs. The split certificate is in
+# src/splitCertificate.jl.
+
+# =============================================================================
+# Conjugate gradients
+# =============================================================================
+
+# (A block plan is the direct methods': ignored here.)
+function _solve!(method::ConjugateGradient, q::Quadratic, X, W,
+                 workspace::Workspace; deflation = nothing,
+                 plan = nothing)::SolveResult
+    return _cgSolve!(X, _cgSetup(method, q, workspace; deflation), method, q,
+                     W, workspace)
+end
+
+# The two solves of solve!(x, Y, q, W) share the preconditioner (and its
+# factorization, with couplings) and the deflation space, and run one after
+# the other.
+function _solveBoth!(method::ConjugateGradient, q::Quadratic, x, Y, W,
+                     workspace::Workspace; deflation = nothing, plan = nothing
+                     )::Tuple{SolveResult, SolveResult}
+    setup = _cgSetup(method, q, workspace; deflation)
+    return _cgSolve!(x, setup, method, q, nothing, workspace),
+           _cgSolve!(Y, setup, method, q, W, workspace)
+end
+
+# What the right-hand sides share (`_CGSetup`): ‖A‖, the preconditioner,
+# with couplings T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization at 0, and the deflation
+# space: the stiff columns and the caller's directions (`deflation`), or
+# nothing.
+function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
+                  workspace::Workspace; deflate::Bool = true,
+                  deflation = nothing)::_CGSetup where {T}
+    RealT = real(T)
+    normA = normBound(q)
+    factor = (method.preconditioner === :diagonal && q.pointwise !== nothing) ?
+             _factorPointwise(q, zero(RealT), method.pointwise; workspace) :
+             nothing
+    Minv = _diagonalPreconditioner(q, method.preconditioner, normA, factor)
+    # With rule parts, the rule rows take each rule's preconditioner.
+    rules = method.preconditioner === :diagonal && q.rules !== nothing ?
+            _rulePreconditioners(q) : nothing
+    space, setupProducts = deflate ?
+                           _deflationSpace(method, q, normA, deflation) :
+                           (nothing, 0)
+    return _CGSetup(normA, factor, Minv, rules, space, setupProducts)
+end
+
+# Conjugate gradients without a deflation space: the iteration of the
+# Hessian's quadrature (`_quadratureSolve!`) without a node, every column
+# stopping at its own tolerance and only the active ones multiplied
+# (developer notes §7), with the certificates of `_cgResult`.
+function _cgSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
+                   method::ConjugateGradient, q::Quadratic{T}, W,
+                   workspace::Workspace)::SolveResult where {T}
+    setup.deflation === nothing ||
+        return _deflatedCGSolve!(Xout, setup, method, q, W, workspace)
+    Wmatrix = _columns(q, W)
+    rhs = W === nothing ?
+          _asMatrix(_stationaryRightHandSide!(
+              _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)) :
+          Wmatrix
+    rhsNorms = _columnNorms(rhs)
+    _finiteRightHandSide(rhsNorms, rhs) ||
+        return _nonFiniteSolve(Xout, setup.factor)
+    # X, the caller's array, is the result; the rest is workspace storage.
+    X = _asMatrix(Xout)
+    m = size(rhs, 2)
+    run = _quadratureSolve!(X, setup, method, q, rhs, 0, 1:m, 0, workspace;
+                            errors = false)
+    # Certificates from the true errors, not the recurrence.
+    return _cgResult(Xout, X, q, Wmatrix, setup.normA, rhsNorms, run.status,
+                     run.iterations, setup.setupProducts + run.products,
+                     run.direction, setup.factor, workspace)
+end
+
+# The result of a conjugate-gradient solve (`_cgSolve!`,
+# `_deflatedCGSolve!`) with its certificates from the true errors of X,
+# not the recurrence's, which cost a product per column; a converged
+# solution that is not finite (an overflow on the way) solves nothing.
+function _cgResult(Xout::AbstractVecOrMat, X::AbstractMatrix,
+                   q::Quadratic{T}, Wmatrix, normA::Real, rhsNorms,
+                   status::Symbol, iterations::Integer, products::Integer,
+                   direction, factor, workspace::Workspace
+                   )::SolveResult where {T}
+    errors = _solveErrors!(_scratch(workspace, :errors, X,
+                                    promote_type(T, eltype(X)), size(X)...),
+                           q, X, Wmatrix)
+    residuals = _residuals(errors, X, normA, rhsNorms)
+    products += size(X, 2)
+    status === :converged && any(!isfinite, residuals) && (status = :singular)
+    return SolveResult(Xout, status, Float64(maximum(residuals)), iterations,
+                       products, direction, nothing,
+                       factor === nothing ? 0.0 : factor.backwardError,
+                       nothing)
+end
+
+# Whether a right-hand side is finite, from its columns' norms: where a norm
+# is not, the entries decide (a finite right-hand side whose squares overflow
+# goes on, and the iteration's own tests then find nothing resolved).
+_finiteRightHandSide(rhsNorms, rhs::AbstractVecOrMat)::Bool =
+    all(isfinite, rhsNorms) || all(isfinite, rhs)
+
+# Conjugate gradients on a right-hand side that is not finite: there is
+# nothing to solve, and a column the iteration never enters (its norm
+# compares false with everything) must not come back as a converged zero.
+# The solution is NaN and the status `:singular`, as for the direct solve's
+# breakdown.
+function _nonFiniteSolve(Xout::AbstractVecOrMat, factor)::SolveResult
+    fill!(Xout, NaN)
+    return SolveResult(Xout, :singular, Inf, 0, 0, nothing, nothing,
+                       factor === nothing ? 0.0 : factor.backwardError,
+                       nothing)
+end
+
+# A deflated solve whose caller's directions hold one of negative curvature
+# (`_deflationSpace`): A is not positive definite, and the solve ends before
+# the iteration, as at the iteration's own test, with that direction and the
+# solution zero, whose residual is the right-hand side's.
+function _negativeCurvatureSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
+                                  q::Quadratic{T}, Wmatrix, products::Integer,
+                                  workspace::Workspace
+                                  )::SolveResult where {T}
+    X = fill!(_asMatrix(Xout), 0)
+    errors = _solveErrors!(_scratch(workspace, :errors, X,
+                                    promote_type(T, eltype(X)), size(X)...),
+                           q, X, Wmatrix)
+    rhsNorms = _columnNorms(errors)          # the errors of 0: rhs itself
+    residuals = _residuals(errors, X, setup.normA, rhsNorms)
+    return SolveResult(Xout, :negativeCurvature,
+                       Float64(maximum(residuals; init = 0.0)), 0,
+                       products + size(X, 2), setup.deflation.negative,
+                       nothing,
+                       setup.factor === nothing ? 0.0 :
+                                                  setup.factor.backwardError,
+                       nothing)
+end
+
+# Conjugate gradients deflated by the coarse basis Z of `_deflationSpace`
+# (developer notes §7): the stiff columns of the compression and the
+# caller's directions. After Saad, Yeung, Erhel and Guyomarc'h (2000): the
+# part of the solution along Z comes from the coarse matrix E = ZᴴAZ, and
+# every search direction is made A-orthogonal to Z, so the iteration runs on
+# the complement, where A is as well conditioned as its other parts. The
+# recurrence's inner products are those of the preconditioned residual
+# after that projection, the line search's along the direction. The
+# coarse correction is applied at every step: rounding in the products AP
+# leaves components of the errors along AZ, of size ε‖A‖, that the recursion
+# alone never removes. With stiff columns Z_s, solve(q) starts from x_p, the
+# point of least norm where their factored arguments vanish
+# (Z_sᴴx_p = −β_Z), and solves A y = e(x_p), the stationarity error at x_p
+# formed from the compression without the stiff terms
+# (`_deflatedRightHandSide!`), so that the stiff offsets never enter a
+# right-hand side; without them it starts from 0. The curvature is tested
+# against the deflated operator's scale. The first coarse solve is refined
+# once where the error it leaves is its own, and a column is done, besides at
+# its tolerance, where its error is at the rounding of the coarse solve's
+# subtraction, and where its direction is spent. A caller's direction of
+# negative curvature ends the solve before the iteration, with that
+# direction. Returns what `_cgSolve!` returns.
+function _deflatedCGSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
+                           method::ConjugateGradient, q::Quadratic{T}, W,
+                           workspace::Workspace)::SolveResult where {T}
+    RealT = real(T)
+    (; normA, factor, deflation) = setup
+    (; Z, AZ, E, gramZ, βZ, scale, stiffZ) = deflation
+    Wmatrix = _columns(q, W)
+    X = fill!(_asMatrix(Xout), 0)            # the caller's array: x_p + y
+    products = setup.setupProducts           # AZ, formed with the setup
+    deflation.negative === nothing ||
+        return _negativeCurvatureSolve!(Xout, setup, q, Wmatrix, products,
+                                        workspace)
+    if W === nothing && stiffZ !== nothing
+        multiply!(X, stiffZ,
+                  _onDeviceOf(Z, reshape(-solveLU(gramZ, βZ), :, 1)))
+        rhs = _deflatedRightHandSide!(
+            _scratch(workspace, :shiftedRhs, X, promote_type(T, eltype(X)),
+                     size(X)...), q, X, deflation, workspace)
+        products += 1
+        # The certificate's scale, as for every solve(q): ‖b − UCβ‖.
+        given = _stationaryRightHandSide!(
+            _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)
+        rhsNorms = [norm(given)]
+    elseif W === nothing
+        given = _stationaryRightHandSide!(
+            _scratch(workspace, :stationaryRhs, _prototype(q), T, q.n), q)
+        rhs, rhsNorms = _asMatrix(given), [norm(given)]
+    else
+        rhs, rhsNorms = Wmatrix, _columnNorms(Wmatrix)
+        given = Wmatrix
+    end
+    _finiteRightHandSide(rhsNorms, given) ||
+        return _nonFiniteSolve(Xout, factor)
+    m = size(rhs, 2)
+    TZ = _preconditionedEltype(setup, rhs)
+    # E⁻¹B on the host, and the coarse solution E⁻¹Zᴴ·R of residuals R
+    # (k × m). A B that is not finite (an overflow on the way) gives NaN, so
+    # that the iteration ends by its own tests rather than by an exception.
+    coarseSolve(B)::Matrix = all(isfinite, B) ? solveLU(E, B) :
+                             fill!(similar(B, float(eltype(B))), NaN)
+    coarse(R)::Matrix = coarseSolve(Array(multiply(Z', R)))
+    # The directions' projection solves with Eᴴ: (AZ)ᴴP = 0 after it.
+    Eadjoint = deflation.Eadjoint
+    projectionSolve(B)::Matrix =
+        Eadjoint === E ? coarseSolve(B) :
+        all(isfinite, B) ? solveLU(Eadjoint, B) :
+        fill!(similar(B, float(eltype(B))), NaN)
+    # The preconditioned residual V made A-orthogonal to Z, in place: V̂ = ΠV,
+    # Π = I − Z E⁻ᴴ(AZ)ᴴ. The recurrence's inner products are eᴴV̂, which
+    # is eᴴV in exact arithmetic (Zᴴe = 0 after the coarse correction) and
+    # the step that minimizes along the direction in floating point: e
+    # keeps parts along Z at the products' rounding, which a
+    # preconditioner that is large there (|D|⁻¹ on the near-null
+    # coordinates of a wall's face, 10⁸ against 1) makes most of eᴴV, a
+    # step hundreds of times too long (developer notes §7).
+    project!(V)::AbstractMatrix =
+        multiply!(V, Z,
+                  _onDeviceOf(Z, projectionSolve(Array(multiply(AZ', V)))),
+                  -1, true)
+    # Where the coarse solve has left nothing outside Z, V and its part
+    # along Z cancel to rounding, a direction that is no direction (its
+    # curvature is the stiff columns', so the curvature test would pass it,
+    # and its step would be the residual's rounding divided by its own):
+    # the column is spent. So is one whose eᴴV̂ is not positive: what is
+    # left of its error lies along Z, to rounding.
+    spent(P, vNorms, ez)::Vector{Bool} =
+        (_columnNorms(P) .<= _dependenceThreshold(RealT) .* vNorms) .|
+        .!(ez .> 0)
+
+    R = copyto!(_scratch(workspace, :recurrenceErrors, rhs, eltype(rhs),
+                         size(rhs)...), rhs)
+    γhost = coarse(R)
+    γ = _onDeviceOf(Z, γhost)                # y₀ = Z E⁻¹ Zᴴ rhs
+    multiply!(X, Z, γ, true, true)
+    # The error the coarse solve leaves, rhs − AZγ, is resolved only above
+    # the rounding of its own formation, k + 1 terms that cancel; at or
+    # below it there is nothing left to iterate on (a size that is not
+    # finite sets no such level). The caller's columns count one by one:
+    # their coefficients are of the solution's size, and a stiff column's
+    # product, of its own scale, must not multiply them.
+    ks = stiffZ === nothing ? 0 : size(stiffZ, 2)
+    terms = ks == size(Z, 2) ? norm(AZ) .* _columnNorms(γ) :
+            (ks == 0 ? zeros(RealT, m) :
+             norm(view(AZ, :, 1:ks)) .* _columnNorms(γhost[1:ks, :])) .+
+            vec(transpose(_columnNorms(view(AZ, :, ks+1:size(Z, 2)))) *
+                abs.(γhost[ks+1:end, :]))
+    rounding = map(r -> isfinite(r) ? r : zero(r),
+                   (size(Z, 2) + 1) * eps(RealT) .*
+                   (_columnNorms(R) .+ terms))
+    multiply!(R, AZ, γ, -1, true)
+    # The coarse solve is as accurate as E allows. With stiff columns that
+    # are nearly dependent, the error it leaves holds AZ times the error of
+    # γ, far above the rounding of the subtraction, where it should be
+    # orthogonal to Z. A second coarse solve finds that part, and where it
+    # is most of what is left it is applied: one step of iterative
+    # refinement, which the iteration's own corrections would take only
+    # after a step along a direction made of that error.
+    AP = _scratch(workspace, :directionProducts, rhs, TZ, size(rhs)...)
+    δγ = coarse(R)
+    multiply!(AP, AZ, _onDeviceOf(Z, δγ))
+    refined = _columnNorms(AP) .> _columnNorms(R) ./ 2
+    if any(refined)
+        δγ = _onDeviceOf(Z, δγ .* transpose(refined))
+        multiply!(X, Z, δγ, true, true)
+        multiply!(R, AZ, δγ, -1, true)
+    end
+    V = _precondition!(_scratch(workspace, :preconditioned, rhs, TZ,
+                                size(rhs)...), R, setup, q, workspace)
+    vNorms = _columnNorms(V)
+    P = copyto!(_scratch(workspace, :directions, rhs, TZ, size(rhs)...),
+                project!(V))
+    ez = real.(_columnDots(R, V))
+    # Relative to the errors left after the coarse solve, which the iteration
+    # works on: the stationarity error at x_p carries the rounding of the
+    # stiff arguments along Z, which the coarse solve removes exactly, and
+    # measured against it every column would stop at once.
+    targetNorms = _columnNorms(R)
+    active = (targetNorms .> rounding) .& .!spent(P, vNorms, ez)
+    status = any(active) ? :maxIterations : :converged
+    direction = nothing
+    iterations = 0
+    while any(active) && iterations < method.maxIterations
+        iterations += 1
+        applyA!(AP, q, P)
+        products += m
+        curvature = real.(_columnDots(P, AP))
+        lengths² = _columnNorms(P) .^ 2
+        stop, direction = _curvatureStop(curvature, lengths², active, P,
+                                         method.curvatureTolerance * scale)
+        stop === nothing || ((status = stop); break)
+        stepLength = _deviceRow(X, [active[k] ? ez[k] / curvature[k] :
+                                                zero(RealT) for k in 1:m])
+        X .+= P .* stepLength
+        R .-= AP .* stepLength
+        γ = _onDeviceOf(Z, coarse(R) .* transpose(active))
+        multiply!(X, Z, γ, true, true)
+        multiply!(R, AZ, γ, -1, true)
+        active .&= _columnNorms(R) .> max.(method.tolerance .* targetNorms,
+                                           rounding)
+        if !any(active)
+            status = :converged
+            break
+        end
+        _precondition!(V, R, setup, q, workspace)
+        vNorms = _columnNorms(V)
+        project!(V)
+        ezNext = real.(_columnDots(R, V))
+        conjugation = [active[k] ? ezNext[k] / ez[k] : zero(RealT)
+                       for k in 1:m]
+        P .= V .+ P .* _deviceRow(X, conjugation)
+        ez = ezNext
+        active .&= .!spent(P, vNorms, ez)
+        if !any(active)
+            status = :converged
+            break
+        end
+    end
+
+    # Certificates from the true errors of x_p + y, not the recurrence.
+    return _cgResult(Xout, X, q, Wmatrix, normA, rhsNorms, status,
+                     iterations, products, direction, factor, workspace)
+end
+
+# The space conjugate gradients deflate (`_deflatedCGSolve!`; developer
+# notes §7): the stiff columns Z_s of the compression (`_stiffColumns`) and
+# the caller's directions (`deflation`, or nothing), which
+# `_callerDirections` turns into Ritz vectors Q̃ A-orthogonal to Z_s. The
+# coarse basis is Z = [Z_s Q̃] with AZ, and the coarse matrix E = ZᴴAZ for
+# the coarse correction, with `Eadjoint` for the directions' projection: the
+# stiff columns' own (Hermitian) alone, diag(θ) for Q̃ alone (θ the Ritz
+# values), and for both Zᴴ(AZ) as formed, with its adjoint; the scale of the
+# deflated operator is the stiff columns' (below), or ‖A‖ without them. With
+# the stiff columns' own (`stiffZ`, their Gram matrix, offsets and
+# compression, for solve(q)'s start) and `negative`, a caller's unit
+# direction of negative curvature, which ends the solve, or nothing. Nothing
+# when there is nothing to deflate. Returns the pair (space, the products
+# the setup took).
+function _deflationSpace(method::ConjugateGradient, q::Quadratic{T},
+                         normA::Real, directions)::Tuple where {T}
+    RealT = real(T)
+    stiff = _stiffColumns(method, q, normA)
+    scale = stiff === nothing ? RealT(normA) : stiff.scale
+    caller = directions === nothing ? nothing :
+             _callerDirections(method, q, directions, stiff, scale)
+    products = (stiff === nothing ? 0 : size(stiff.Z, 2)) +
+               (caller === nothing ? 0 : caller.products)
+    if caller === nothing || (isempty(caller.θ) && caller.negative === nothing)
+        stiff === nothing && return nothing, products
+        return merge(stiff, (; Eadjoint = stiff.E, stiffZ = stiff.Z,
+                             negative = nothing)), products
+    end
+    if stiff === nothing
+        E = Matrix(Diagonal(eltype(caller.Q).(caller.θ)))
+        return (; Z = caller.Q, AZ = caller.AQ, E, Eadjoint = E,
+                gramZ = nothing, βZ = nothing, scale, compressed = nothing,
+                stiff = Int[], offsets = nothing, stiffZ = nothing,
+                negative = caller.negative), products
+    end
+    # The coarse matrix in full, as formed, E = Zᴴ(AZ), for the coarse
+    # correction (ZᴴR = 0 after it), and its adjoint (AZ)ᴴZ for the
+    # directions' projection ((AZ)ᴴP = 0 after it). The caller's directions
+    # are A-orthogonal to the stiff columns only to the rounding of the
+    # products with them, which at the stiff columns' scale is a coupling
+    # far above the caller's curvature, and the two products round it
+    # differently: a block-diagonal E, or one made Hermitian, broke both
+    # conditions at the caller's scale, and the iteration diverged.
+    Z, AZ = hcat(stiff.Z, caller.Q), hcat(stiff.AZ, caller.AQ)
+    E = Array(multiply(Z', AZ))
+    return merge(stiff, (; Z, AZ, E, Eadjoint = Matrix(E'),
+                         stiffZ = stiff.Z, negative = caller.negative)),
+           products
+end
+
+# The caller's directions Q for `_deflationSpace` (developer notes §7): made
+# A-orthogonal to the stiff columns Z_s (Q − Z_sE_s⁻¹(AZ_s)ᴴQ, so that their
+# curvature is the complement's, which products resolve to the deflated
+# scale), given an orthonormal basis of their span (unit columns, then the
+# Gram matrix's eigenvectors twice, dropping directions dependent to
+# `_dependenceThreshold`), and replaced by the Ritz vectors of A in it, with
+# their Ritz values θ. Those with θ > flat = curvatureTolerance·scale are
+# kept, as Q̃ and AQ̃ with θ; a θ < −flat proves A indefinite to the products'
+# rounding, and its unit Ritz vector is `negative`; those between, unresolved,
+# are dropped. Also the products taken. Nothing for an empty space.
+function _callerDirections(method::ConjugateGradient, q::Quadratic{T},
+                           directions::AbstractVecOrMat, stiff,
+                           scale::Real)::Union{Nothing, NamedTuple} where {T}
+    RealT = real(T)
+    TQ = stiff === nothing ? promote_type(T, eltype(directions)) :
+         promote_type(eltype(stiff.Z), eltype(directions))
+    Q = copyto!(similar(directions, TQ, q.n, size(directions, 2)),
+                directions)
+    size(Q, 2) == 0 && return nothing
+    if stiff !== nothing
+        coefficients = solveLU(stiff.E, Array(multiply(stiff.AZ', Q)))
+        multiply!(Q, stiff.Z, _onDeviceOf(Q, coefficients), -1, true)
+    end
+    Q = _orthonormalColumns(Q)
+    Q === nothing && return nothing
+    AQ = applyA!(similar(Q), q, Q)
+    products = size(Q, 2)
+    θ, V = _rayleighRitz(Q, AQ)
+    flat = RealT(method.curvatureTolerance) * RealT(scale)
+    negative = nothing
+    if θ[1] < -flat                         # ascending: the most negative
+        w = multiply(Q, _onDeviceOf(Q, V[:, 1:1]))
+        negative = vec(w ./ sqrt(sum(abs2, w)))
+    end
+    kept = findall(>(flat), θ)
+    Vkept = _onDeviceOf(Q, V[:, kept])
+    return (; Q = multiply(Q, Vkept), AQ = multiply(AQ, Vkept),
+            θ = θ[kept], negative, products)
+end
+
+# An orthonormal basis of the span of the columns of Q, on its device: unit
+# columns (zero and non-finite ones dropped), then the Gram matrix's
+# eigenvectors twice, as in Cholesky QR's second step (developer notes §10),
+# dropping the directions dependent to `_dependenceThreshold`. Nothing for an
+# empty span.
+function _orthonormalColumns(Q::AbstractMatrix
+                             )::Union{Nothing, AbstractMatrix}
+    RealT = real(eltype(Q))
+    norms = _columnNorms(Q)
+    nonzero = findall(x -> isfinite(x) && x > 0, norms)
+    isempty(nonzero) && return nothing
+    Q = Q[:, _indexSet(Q, nonzero)] ./ _deviceRow(Q, norms[nonzero])
+    for pass in 1:2
+        G = Array(multiply(Q', Q))
+        values, vectors = hermitianEigen((G + G') / 2)
+        keep = findall(>(_dependenceThreshold(RealT) *
+                         maximum(values; init = zero(RealT))), values)
+        isempty(keep) && return nothing
+        Q = multiply(Q, _onDeviceOf(
+            Q, vectors[:, keep] ./ transpose(sqrt.(values[keep]))))
+    end
+    return Q
+end
+
+# The stiff columns conjugate gradients deflate (`_deflationSpace`;
+# developer notes §7): the compressed factor columns u₊ᵢ (developer notes §6)
+# with |Λᵢ|‖u₊ᵢ‖² ≥ stiffness·d_max, whose products with a direction round at
+# about ε|Λᵢ|‖u₊ᵢ‖², beyond what the rest of A resolves. Returns Z (n × k)
+# and AZ on the device; the coarse matrix E = ZᴴAZ, the Gram matrix ZᴴZ and
+# the columns' offsets β_Z on the host; and the scale of the deflated
+# operator, d_max plus the columns kept in the iteration plus ε times the
+# stiff ones (their share of a deflated direction's curvature is second
+# order in the rounding); and for `_deflatedRightHandSide!` the compression,
+# the stiff columns' positions and every column's offset. Nothing when no
+# column is stiff, when E or ZᴴZ is singular to coreTolerance, without a
+# factored part, or with rule parts.
+function _stiffColumns(method::ConjugateGradient, q::Quadratic{T},
+                       normA::Real)::Union{Nothing, NamedTuple} where {T}
+    RealT = real(T)
+    (isfinite(method.stiffness) && q.lowRank !== nothing &&
+     q.rules === nothing) || return nothing
+    compressed = _compress(q, method.coreTolerance; bracket = false)
+    p = length(compressed.Λhost)
+    p == 0 && return nothing
+    pointwiseNorm = _pointwiseNorm(q)
+    dScale = pointwiseNorm > 0 ? pointwiseNorm : RealT(normA)
+    weights, norms = zeros(RealT, p), zeros(RealT, p)
+    offsets = zeros(eltype(compressed.prototype), p)
+    for group in compressed.groups
+        norms[group.columns] .= _columnNorms(group.U)
+        weights[group.columns] .= abs.(compressed.Λhost[group.columns]) .*
+                                  norms[group.columns] .^ 2
+        offsets[group.columns] .= Array(group.β)
+    end
+    stiff = findall(>=(RealT(method.stiffness) * dScale), weights)
+    isempty(stiff) && return nothing
+    k = length(stiff)
+    # Z is the stiff columns times one power of two s, which brings the
+    # longest to a norm in [1/2, 1): exactly, so that E and ZᴴZ are those of
+    # the columns as given times s², and every solve with them the same
+    # bits, where E ≈ |Λ|‖u‖⁴ may overflow (subset-sum weights of 30 bits in
+    # Float32; developer notes §7). Z's offsets βZ scale with it.
+    s = inv(_powerOfTwo(maximum(norms[stiff])) * 2)
+    selection = zeros(eltype(compressed.prototype), p, k)
+    for (j, i) in enumerate(stiff)
+        selection[i, j] = s
+    end
+    TZ = promote_type(T, eltype(compressed.prototype))
+    Z = _factorTimes!(similar(compressed.prototype, TZ, q.n, k), compressed,
+                      selection)
+    AZ = applyA!(similar(Z), q, Z)
+    E = Array(multiply(Z', AZ))
+    E = (E + E') / 2
+    gramZ = Array(multiply(Z', Z))
+    gramZ = (gramZ + gramZ') / 2
+    # Coarse systems that do not resolve their own smallest values would do
+    # harm (stiff columns that are nearly dependent in A's inner product):
+    # then nothing is deflated, nor where one is not finite (an overflow on
+    # the way), whose eigenvalues each backend would give its own way.
+    for M in (E, gramZ)
+        all(isfinite, M) || return nothing
+        values = abs.(hermitianEigen(M)[1])
+        minimum(values) > method.coreTolerance * maximum(values) ||
+            return nothing
+    end
+    rest = setdiff(1:p, stiff)
+    scale = pointwiseNorm + sum(weights[rest]; init = zero(RealT)) +
+            eps(RealT) * sum(weights[stiff])
+    return (; Z, AZ, E, gramZ, βZ = s .* offsets[stiff], scale, compressed,
+            stiff, offsets)
+end
+
+# The stationarity error of solve(q) at x_p, where the stiff columns'
+# factored arguments vanish (`_deflatedCGSolve!`), formed from the
+# compression with those terms left out: b − (D + Ξ)x_p − ρ −
+# Σᵢ u₊ᵢΛᵢ(u₊ᵢᴴx_p + β₊ᵢ) over the other columns i, ρ the compression's
+# remainder. Leaving them out perturbs the stiff offsets by the rounding of
+# Zᴴx_p, where the raw form's evaluation of the stiff arguments adds that
+# rounding, of size ε‖A‖‖x_p‖, along Z to the right-hand side. Into E.
+function _deflatedRightHandSide!(E::AbstractMatrix, q::Quadratic,
+                                 Xp::AbstractMatrix, deflation::NamedTuple,
+                                 workspace::Workspace)::AbstractMatrix
+    (; compressed, stiff, offsets) = deflation
+    _pointwiseErrors!(E, q, Xp)
+    compressed.remainder === nothing || (E .-= compressed.remainder)
+    ζ = zeros(eltype(offsets), length(offsets), 1)
+    for group in compressed.groups
+        ζ[group.columns, :] .= Array(_measure(compressed.layout, group, Xp))
+    end
+    coefficients = compressed.Λhost .* (ζ .+ offsets)
+    coefficients[stiff, :] .= 0
+    terms = _scratch(workspace, :deflatedTerms, E, eltype(E), size(E)...)
+    E .-= _factorTimes!(terms, compressed, coefficients)
+    q.b === nothing || (E .+= q.b)
+    return E
+end
+
+# Where a conjugate gradient iteration stops on a direction's curvature
+# pᴴAp, among the active columns: (:negativeCurvature, the unit direction)
+# where pᴴAp < −flat·‖p‖², which proves A indefinite to the products'
+# rounding; (:unresolvedCurvature, nothing) where |pᴴAp| ≤ flat·‖p‖², a
+# curvature the products cannot resolve; (nothing, nothing) otherwise. Of
+# several negative ones, the direction of the column first by `rank` (the
+# right-hand sides' order, for a block that keeps its columns in another).
+function _curvatureStop(curvature::AbstractVector, lengths²::AbstractVector,
+                        active::AbstractVector, P::AbstractMatrix,
+                        flat::Real; rank = eachindex(curvature))::Tuple
+    negative = filter(k -> active[k] && curvature[k] < -flat * lengths²[k],
+                      eachindex(curvature))
+    if !isempty(negative)
+        j = negative[argmin(rank[negative])]
+        return :negativeCurvature, vec(P[:, j:j]) ./ sqrt(lengths²[j])
+    end
+    any(k -> active[k] && curvature[k] <= flat * lengths²[k],
+        eachindex(curvature)) && return :unresolvedCurvature, nothing
+    return nothing, nothing
+end
+
+# Z = M⁻¹E for the preconditioner of `setup` (`_cgSetup`): E itself without
+# one, |D|⁻¹E, or with couplings T⁻ᴴ|D_T|⁻¹T⁻¹E, the inner factor in the
+# workspace. Its arrays there keep `capacity` columns, of which E's are used,
+# so that a caller whose block of columns shrinks (the quadrature's) keeps
+# one of each.
+function _precondition!(Z::AbstractMatrix, E::AbstractMatrix,
+                        setup::_CGSetup, q::Quadratic, workspace::Workspace;
+                        capacity::Integer = size(E, 2))::AbstractMatrix
+    _preconditionPackage!(Z, E, setup, q, workspace; capacity)
+    setup.rules === nothing || _preconditionRules!(Z, E, setup.rules)
+    return Z
+end
+
+# The package rows of `_precondition!` (all rows without rules).
+function _preconditionPackage!(Z::AbstractMatrix, E::AbstractMatrix,
+                               setup::_CGSetup, q::Quadratic,
+                               workspace::Workspace;
+                               capacity::Integer = size(E, 2)
+                               )::AbstractMatrix
+    (; factor, Minv) = setup
+    Minv === nothing && return (Z .= E)
+    factor === nothing && return (Z .= Minv .* E)
+    inner = _scratch(workspace, :preconditionerInner, E,
+                     _transformEltype(factor, E), size(E, 1),
+                     max(capacity, size(E, 2)))
+    size(inner, 2) == size(E, 2) || (inner = view(inner, :, axes(E, 2)))
+    inner .= Minv .* _transform!(inner, factor, q.pointwise, E, :inverse,
+                                 workspace; capacity)
+    return _transform!(Z, factor, q.pointwise, inner, :inverseAdjoint,
+                       workspace; capacity)
+end
+
+# The element type of M⁻¹E: Minv is real and keeps E's, and the factor basis
+# may promote it.
+function _preconditionedEltype(setup::_CGSetup, E::AbstractArray)::Type
+    (; factor, Minv) = setup
+    Minv === nothing && return eltype(E)
+    factor === nothing && return promote_type(eltype(Minv), eltype(E))
+    return _transformEltype(factor, _transformEltype(factor, E))
+end
+
+# =============================================================================
+# Preconditioned Lanczos
+# =============================================================================
+
+function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
+                        warmStart, rng,
+                        workspace::Workspace)::EigenResult where {T}
+    RealT = real(T)
+    pointwiseNorm = _pointwiseNorm(q)
+    # The rule terms' norms, for ‖A‖ and for the congruence at every shift,
+    # from the norms no parameter changes, each formed once (a coupled
+    # port's serves its rule's bound and its couplings').
+    norms = _keptRuleNorms(q)
+    ruleNorms = _ruleNorms(q, norms)
+    normA = _normBound(q, pointwiseNorm, ruleNorms; norms)
+    # In the problem's precision: a Float64 target would promote the
+    # confirming runs, and the returned vector, of a Float32 problem.
+    target = RealT(method.tolerance) * normA
+    # Decreases of the shift below this may be rounding: 100ε‖A‖ bounds the
+    # error of a Rayleigh quotient computed from products with A.
+    resolvable = max(target, _dependenceThreshold(RealT) * normA)
+    # With couplings the congruence comes from the factorization of P − σ at
+    # every shift; without, from D.
+    coupled = method.preconditioner === :diagonal && q.pointwise !== nothing
+    pairs = coupled ? _pairEigen(q, workspace) : nothing  # for every shift
+    d = (method.preconditioner === :diagonal && q.D !== nothing && !coupled) ?
+        q.D.diag : nothing
+    # The floor's scale is d_max (with couplings the row-sum bound on
+    # ‖D + Ξ‖), or ‖A‖ for a zero diagonal, or 1 for A = 0 (where a zero
+    # floor would make M_σ^(−1/2) infinite).
+    dMax = d === nothing ? zero(RealT) : _maxAbs(d)
+    scale = coupled ? (pointwiseNorm > 0 ? pointwiseNorm :
+                       normA > 0 ? normA : one(RealT)) :
+            d === nothing ? zero(RealT) :
+            dMax > 0 ? dMax : normA > 0 ? normA : one(RealT)
+    floor = RealT(method.smallDiagonal) * scale
+    factorizationError = 0.0
+
+    # The start: the lowest Ritz vectors of the start block, and the Rayleigh
+    # quotient of the first as the first shift.
+    start, θ, products = _startBlock(q, method.blockSize, warmStart, rng)
+    σ = RealT(first(θ))
+    best, bestResidual = start[:, 1:1], RealT(Inf)
+    status = :maxIterations
+    confirming = false
+    # The lower end a confirming run that found nothing below certifies: its
+    # shift, or lower by its rounding (the exit test below).
+    lowerBound = RealT(-Inf)
+    iterations = 0
+    while iterations < method.maxIterations
+        iterations += 1
+        # The run's shift: σ, or for a confirming run σ − resolvable, where
+        # Sylvester's law turns "no negative Ritz value" into "no eigenvalue
+        # below σ − resolvable" (see the exit test below).
+        σRun = confirming ? σ - resolvable : σ
+        if coupled
+            factor = _factorPointwise(q, σRun, method.pointwise; pairs,
+                                      workspace)
+            factorizationError = max(factorizationError, factor.backwardError)
+            scaling = inv.(sqrt.(max.(abs.(factor.d), floor)))
+            q.rules === nothing || _scaleRuleRows!(scaling, q, ruleNorms)
+            F = _Congruence(q, factor, scaling, σRun)
+        else
+            scaling = d === nothing ? nothing :
+                      inv.(sqrt.(max.(abs.(d .- σRun), floor)))
+            q.rules === nothing || scaling === nothing ||
+                _scaleRuleRows!(scaling, q, ruleNorms)
+            F = _Congruence(q, nothing, scaling, σRun)
+        end
+
+        θ₁, x̃, Nx̃, ritzVectors, runProducts, normN =
+            _lanczosRun(X̃ -> _applyN(F, X̃, workspace), _toTilde(F, start),
+                        method, workspace; exhaustive = confirming)
+        products += runProducts
+        # xᴴ(A − σRun)x = x̃ᴴNx̃ = θ₁, so the Rayleigh quotient of A at x is
+        # σRun + θ₁/‖x‖². Outside a confirming run (σRun = σ) it is ≤ σ, since
+        # the start block contains the previous x, whose quotient is σ.
+        x = _fromTilde(F, x̃)
+        x² = sum(abs2, x)
+        λNext = σRun + θ₁ / x²
+        xNext = x ./ sqrt(x²)
+        # (A − σRun)x = F⁻ᴴNx̃, so the residual of A needs no new product.
+        residual = norm(_residualMap(F, Nx̃) .+ (σRun - λNext) .* x) / sqrt(x²)
+        quotient = λNext
+        if residual <= target
+            # Confirm with a fresh product, against the Rayleigh quotient of
+            # xNext that it gives: the quotient minimizes the residual, and
+            # it rounds at the scale of xNext's own product. The shift λNext
+            # is the same quotient in exact arithmetic but is computed through
+            # the Krylov basis, whose products with A round at ε‖A‖; it steers
+            # the iteration and is never reported.
+            AxNext = applyA(q, xNext)
+            quotient = _rayleighQuotient(xNext, AxNext)
+            residual = norm(AxNext .- quotient .* xNext)
+            products += 1
+        end
+        if confirming && λNext >= σRun
+            # A run at σ − resolvable, carried to invariance from fresh
+            # random directions, found no negative eigenvalue of N (θ₁ ≥ 0):
+            # by Sylvester's law no eigenvalue of A lies below σ − resolvable,
+            # so σ is λ_min to within resolvable (the tolerance, or what
+            # products with A resolve). It has converged if some vector met
+            # the residual tolerance; otherwise the tolerance is out of reach.
+            # Run at σ itself, the test accepted a decrease of up to
+            # resolvable, which a congruence can produce from far above
+            # λ_min: warm-started on a higher eigenvector, it returned that
+            # eigenvalue as converged.
+            # The run's lowest Ritz vector minimizes x̃ᴴNx̃/‖x̃‖², which is
+            # xᴴ(A − σRun)x/‖F⁻¹x‖², the quotient of the pencil and not of
+            # A: where nothing lies below σRun it can be another eigenvector,
+            # one that F⁻¹ stretches (where M_σ is large) while the confirmed
+            # one sits where it is small (developer notes §7, "The
+            # confirming run's vector"). It replaces the confirmed vector
+            # only where its own quotient is as low, to resolvable.
+            residual <= target && quotient <= σ + resolvable &&
+                ((best, bestResidual) = (xNext, residual))
+            status = bestResidual <= target ? :converged : :stagnated
+            # The test is exact to the rounding of the run's Ritz values,
+            # δ = 100ε‖N‖, and x̃ᴴNx̃ ≥ −δ‖x̃‖² is xᴴ(A − σRun)x ≥ −δ‖F⁻¹x‖²:
+            # no eigenvalue of A lies below σRun − δ‖F⁻¹‖². For a congruence
+            # of unit range that is the products' rounding, which
+            # `resolvable` holds; one of large range (a diagonal entry at
+            # the floor under a factored part that is not small there)
+            # raises it above, and the lower end is then σ less that
+            # rounding (developer notes §7).
+            rounding = _dependenceThreshold(RealT) * RealT(normN) *
+                       _congruenceNorm(F, RealT)
+            lowerBound = min(σRun, σ - rounding)
+            break
+        end
+        # The new vector replaces the best one even when λNext ≥ σ: that is
+        # rounding, at which the quotients cannot rank the two vectors, while
+        # the new one, from the larger space, usually has the smaller
+        # residual (keeping the old one instead stagnated where this
+        # converges).
+        best, bestResidual = xNext, residual
+        # Confirm that the vector is the lowest, with a run from fresh random
+        # directions, once it is an eigenpair to the tolerance, or once a run
+        # finds no decrease: θ₁ ≥ 0 is impossible in exact arithmetic (the
+        # start block contains x, whose pencil quotient is 0), so it means
+        # rounding dominates and a restart would only regenerate the same
+        # subspace. Otherwise restart from the lowest Ritz vectors at the new
+        # shift.
+        confirming = residual <= target || λNext >= σ
+        start = confirming ?
+                hcat(best, _randomBlock(rng, _prototype(q), T, q.n,
+                                        method.blockSize)) :
+                _fromTilde(F, ritzVectors)
+        σ = λNext
+    end
+    # λ is reported as the Rayleigh quotient of w, from a product with w (for
+    # a converged result it repeats the in-loop product), not as the last
+    # shift, which rounds at ε‖A‖: on graded subset-sum Lagrangians the shift
+    # was off the quotient of its own vector by up to 4e-4 at κ = 0.5 and
+    # 3.5e7 at κ = 1, both below ε‖A‖ but far above the rounding of the
+    # quotient.
+    Aw = applyA(q, best)
+    λ = _rayleighQuotient(best, Aw)
+    residual = normA > 0 ? Float64(norm(Aw .- λ .* best) / normA) : 0.0
+    # A confirmed fixed point whose final residual meets the tolerance has
+    # converged. The in-loop test measures the residual through M_σ, whose
+    # rounding can stay above a residual the final product resolves (graded
+    # problems at tolerances below ε: 1e-26 against a tolerance of 1e-18).
+    status === :stagnated && residual <= method.tolerance &&
+        (status = :converged)
+    bracket, negativeCount, coreRank =
+        _lanczosSign(method, q, (lowerBound, λ), pointwiseNorm, normA,
+                     workspace)
+    # A lower end above λ, a Rayleigh quotient, is refuted by it (a rounding
+    # beyond the one allowed for at the confirmation): where no count
+    # decided, none is certified then.
+    negativeCount === nothing && bracket[1] > bracket[2] &&
+        (bracket = (RealT(-Inf), bracket[2]))
+    return EigenResult(λ, vec(best), residual, status, iterations,
+                       products + 1, negativeCount, factorizationError,
+                       coreRank, bracket)
+end
+
+# The sign of λ_min where Lanczos's bracket (its lower end from the
+# confirming run, λ) does not resolve it (developer notes §7): where a
+# confirmed bracket meets the window ±singularTolerance·d_max, the
+# structured counts of `InertiaCount` decide, one below +window and, if it
+# finds eigenvalues, one below −window. The upper end λ is a Rayleigh
+# quotient from products, right to their rounding 100ε‖A‖ only (normA is
+# the run's ‖A‖), so it meets the window wherever it lies within that
+# rounding of it; the lower end, the confirming shift or the run's rounding
+# below the converged one, lies `resolvable` (at least that rounding) below
+# the converged shift already. Returns the bracket, narrowed by the counts,
+# the count of negative eigenvalues below −window (0 when none lies below
+# +window) and the core's rank; the bracket as it is and nothing for both
+# counts where no count was needed or possible (rule parts, no diagonal, or
+# `signCounts = false`).
+function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
+                      bracket::Tuple, pointwiseNorm::Real, normA::Real,
+                      workspace::Workspace)::Tuple where {T}
+    RealT = real(T)
+    lo, hi = bracket
+    window = RealT(method.singularTolerance) * RealT(pointwiseNorm)
+    rounding = _dependenceThreshold(RealT) * RealT(normA)
+    (method.signCounts && q.rules === nothing && pointwiseNorm > 0 &&
+     -Inf < lo < window && hi > -window - rounding) ||
+        return bracket, nothing, nothing
+    systems = _signSystems(method, q, workspace)
+    # The counts certify their side of the window. The ends they leave are
+    # the products': the confirming shift below and λ, a Rayleigh quotient,
+    # above, each right to a product's rounding only, which in this regime
+    # (d_max ≪ ‖A‖) exceeds the window. An end that contradicts a count is
+    # that rounding: λ below the lower end, or with no eigenvalue below it,
+    # which one count more finds. A bound the counts certify takes its
+    # place, −window where they found an eigenvalue below it, and otherwise
+    # the direct methods' bound from the structure (`_bracket`). Both ends
+    # then hold λ_min to the window.
+    if _countBelow(systems, window) == 0             # λ_min ≥ +window
+        lo, negativeCount = max(lo, window), 0
+        (hi < lo || (isfinite(hi) && _countBelow(systems, hi) == 0)) &&
+            (hi = max(lo, RealT(last(_bracket(systems)))))
+    else
+        negativeCount = _countBelow(systems, -window)
+        if negativeCount > 0                         # λ_min < −window
+            (hi < -window && _countBelow(systems, hi) > 0) || (hi = -window)
+            lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
+        else                                         # in the window
+            lo, hi = max(lo, -window), min(hi, window)
+            lo > hi && ((lo, hi) = (-window, window))
+        end
+    end
+    return (lo, hi), negativeCount, systems.coreRank[]
+end
+
+# The structured counts that decide the sign below the products' resolution:
+# `InertiaCount`'s shifted systems at the run's tolerance and factorization.
+function _signSystems(method::PreconditionedLanczos, q::Quadratic,
+                      workspace::Workspace)::_ShiftedSystems
+    counter = InertiaCount(real(eltype(q));
+                           singularTolerance = method.singularTolerance,
+                           pointwise = method.pointwise)
+    return _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
+end
+
+# =============================================================================
+# Helpers of preconditioned Lanczos
+# =============================================================================
+
+# The start: an orthonormal block of `blockSize` columns (at most n), the
+# warm start when given, filled up with random vectors orthogonal to it,
+# rotated to its Ritz vectors by Rayleigh–Ritz (a larger warm start is
+# reduced to its lowest `blockSize` Ritz vectors). Returns the Ritz vectors,
+# their Ritz values and the number of products taken.
+function _startBlock(q::Quadratic{T}, blockSize, warmStart,
+                     rng)::Tuple{AbstractMatrix, AbstractVector, Int} where {T}
+    proto = _prototype(q)
+    target = min(blockSize, q.n)
+    X = warmStart === nothing ? _zerosLike(proto, T, q.n, 0) :
+        _orthonormalize(_copyAs(T, _asMatrix(warmStart)))
+    # In Float32 a block that fills the space loses a column to the
+    # dependence test about once in 300 fills and takes a second attempt;
+    # none took a third (developer notes §9, 2026-12-12).
+    for attempt in 1:5
+        size(X, 2) >= target && break
+        X = hcat(X, _orthonormalize(_projectOut(
+            _randomBlock(rng, proto, T, q.n, target - size(X, 2)), X)))
+    end
+    θ, Y = _rayleighRitz(X, applyA(q, X))
+    keep = min(target, size(Y, 2))
+    return multiply(X, _onDeviceOf(X, Y[:, 1:keep])), θ[1:keep], size(X, 2)
+end
+
+# Project the columns of V out of the span of the orthonormal block X
+# (twice).
+function _projectOut(V, X)::AbstractMatrix
+    for pass in 1:2
+        V = V .- multiply(X, multiply(X', V))
+    end
+    return V
+end
+
+# The congruence F of a Lanczos run at the shift σ (σRun above): x = F x̃ and
+# N = Fᴴ(A − σ)F, with the residual mapped back by (A − σ)x = F⁻ᴴNx̃. Without
+# couplings F = M^(−1/2) is a diagonal, `scaling` (nothing for M = I), so
+# Fᴴ = F and F⁻ᴴ = F⁻¹. With couplings F = T⁻ᴴ max(|D_T|, floor)^(−1/2) from
+# the factorization P − σ = T D_T Tᴴ, `scaling` being that inverse square
+# root.
+_scaled(::Nothing, X)::AbstractVecOrMat = X
+_scaled(s, X)::AbstractVecOrMat = s .* X
+_unscaled(::Nothing, X)::AbstractVecOrMat = X
+_unscaled(s, X)::AbstractVecOrMat = X ./ s
+
+# x = F x̃, x̃ = F⁻¹x, and F⁻ᴴ.
+_fromTilde(F::_Congruence, X̃)::AbstractMatrix =
+    F.factor === nothing ? _scaled(F.scaling, X̃) :
+    _applyTInverseAdjoint(F.factor, F.q, F.scaling .* X̃)
+_toTilde(F::_Congruence, X)::AbstractMatrix =
+    F.factor === nothing ? _unscaled(F.scaling, X) :
+    _applyTAdjoint(F.factor, F.q, X) ./ F.scaling
+_residualMap(F::_Congruence, Ỹ)::AbstractMatrix =
+    F.factor === nothing ? _unscaled(F.scaling, Ỹ) :
+    _applyT(F.factor, F.q, Ỹ ./ F.scaling)
+
+# ‖F⁻¹‖², which turns a bound on N into one on A − σ (xᴴ(A − σ)x = x̃ᴴNx̃
+# with x̃ = F⁻¹x): 1 for M = I, the largest entry of M = scaling⁻² without
+# couplings, and with them the norm of F⁻ᴴF⁻¹ = T max(|D_T|, floor) Tᴴ, 1.1
+# times a power estimate from `iterations` applications from a start of its
+# own (the run's random numbers are not drawn on).
+function _congruenceNorm(F::_Congruence, ::Type{RealT};
+                         iterations::Integer = 20)::RealT where {RealT}
+    F.scaling === nothing && return one(RealT)
+    F.factor === nothing && return RealT(inv(minimum(F.scaling))^2)
+    v = _randomBlock(Xoshiro(0), _prototype(F.q), eltype(F.q), F.q.n, 1)
+    estimate = zero(RealT)
+    for iteration in 1:iterations
+        v = _residualMap(F, _toTilde(F, v ./ norm(v)))
+        estimate = RealT(norm(v))
+    end
+    return RealT(1.1) * estimate
+end
+
+# N X̃ = Fᴴ(A − σ)F X̃ (one product with A per column). The intermediate blocks
+# live in the workspace; the result is new, as it joins the basis's image NV.
+function _applyN(F::_Congruence, X̃, workspace::Workspace)::AbstractMatrix
+    if F.factor === nothing
+        X = F.scaling === nothing ? X̃ :
+            (_scratch(workspace, :lanczosX, X̃,
+                      promote_type(eltype(F.scaling), eltype(X̃)),
+                      size(X̃)...) .= F.scaling .* X̃)
+    else
+        scaled = _scratch(workspace, :lanczosScaled, X̃,
+                          promote_type(eltype(F.scaling), eltype(X̃)),
+                          size(X̃)...)
+        scaled .= F.scaling .* X̃
+        X = _transform!(_scratch(workspace, :lanczosX, X̃,
+                                 _transformEltype(F.factor, scaled),
+                                 size(X̃)...),
+                        F.factor, F.q.pointwise, scaled, :inverseAdjoint,
+                        workspace)
+    end
+    AX = applyA!(_scratch(workspace, :lanczosProduct, X,
+                          promote_type(eltype(F.q), eltype(X)), size(X)...),
+                 F.q, X)
+    F.factor === nothing || return _shiftedInFactorBasis(F, AX, X, workspace)
+    return F.scaling === nothing ? AX .- F.σ .* X :
+           F.scaling .* (AX .- F.σ .* X)
+end
+
+# F.scaling .* T⁻¹(AX − σX), the coupled case of `_applyN`.
+function _shiftedInFactorBasis(F::_Congruence, AX, X,
+                               workspace::Workspace)::AbstractMatrix
+    shifted = _scratch(workspace, :lanczosShifted, AX,
+                       promote_type(eltype(AX), typeof(F.σ), eltype(X)),
+                       size(AX)...)
+    shifted .= AX .- F.σ .* X
+    Z = _transform!(_scratch(workspace, :lanczosFactorBasis, AX,
+                             _transformEltype(F.factor, shifted),
+                             size(AX)...),
+                    F.factor, F.q.pointwise, shifted, :inverse, workspace)
+    return F.scaling .* Z
+end
+
+# One run of block Lanczos with full reorthogonalization on the Hermitian
+# operator `applyN`, from the block X̃₀: the basis V, its image NV and the
+# projected matrix VᴴNV are extended block by block. The run ends when the
+# lowest Ritz pair has converged (‖Nx̃ − θx̃‖ ≤ innerTolerance·|θ|, or to the
+# rounding level), when the Krylov space is invariant (the next block
+# vanishes to the rounding level), or at krylovDimension; with `exhaustive`,
+# only the last two end it. Returns the lowest Ritz pair (θ, x̃, Nx̃), the
+# lowest blockSize Ritz vectors, the number of products, and the largest
+# magnitude of the Ritz values, ‖N‖ on the run's space. V and NV grow in
+# workspace buffers, exactly as `hcat` would form them.
+function _lanczosRun(applyN, X̃₀, method::PreconditionedLanczos,
+                     workspace::Workspace = Workspace(); exhaustive::Bool
+                     )::Tuple{Real, AbstractMatrix, AbstractMatrix,
+                              AbstractMatrix, Int, Real}
+    RealT = real(eltype(X̃₀))
+    V = _orthonormalize(X̃₀)
+    NV = applyN(V)
+    products = size(V, 2)
+    projected = Array(multiply(V', NV))
+    projected = (projected + projected') / 2
+    newest = NV
+    while true
+        values, G = hermitianEigen(projected)    # Ritz values, coefficients
+        θ₁ = values[1]
+        # The rounding level, relative to ‖N‖.
+        rounding = _dependenceThreshold(RealT) * maximum(abs, values)
+        full = size(V, 2) + method.blockSize > method.krylovDimension
+        # The lowest Ritz pair and its convergence, which only a run that is
+        # not exhaustive reads before it returns: an exhaustive (confirming)
+        # run, the longest, forms the pair once, at its return.
+        x̃ = Nx̃ = nothing
+        converged = false
+        if !exhaustive || full
+            x̃, Nx̃ = _lowestRitzPair(V, NV, G)
+            converged = norm(Nx̃ .- θ₁ .* x̃) <=
+                        max(method.innerTolerance * abs(θ₁), rounding)
+        end
+        # The next block: N times the newest block, orthogonal to the basis;
+        # columns that vanish to the rounding level mean an invariant
+        # subspace.
+        next = nothing
+        if !full && (exhaustive || !converged)
+            next = _projectOut(newest, V)
+            alive = findall(>(rounding), _columnNorms(next))
+            next = isempty(alive) ? nothing : _orthonormalize(next[:, alive])
+            next !== nothing && size(next, 2) == 0 && (next = nothing)
+        end
+        if next === nothing
+            x̃ === nothing && ((x̃, Nx̃) = _lowestRitzPair(V, NV, G))
+            keep = min(method.blockSize, size(G, 2))
+            ritzVectors = multiply(V, _onDeviceOf(V, G[:, 1:keep]))
+            return θ₁, x̃, Nx̃, ritzVectors, products, maximum(abs, values)
+        end
+        Nnext = applyN(next)
+        products += size(next, 2)
+        VᴴNnext = Array(multiply(V', Nnext))
+        nextᴴNnext = Array(multiply(next', Nnext))
+        projected = [projected VᴴNnext;
+                     VᴴNnext' (nextᴴNnext + nextᴴNnext') / 2]
+        V = _appendColumns(workspace, :krylovBasis, V, next;
+                           capacity = method.krylovDimension)
+        NV = _appendColumns(workspace, :krylovImage, NV, Nnext;
+                            capacity = method.krylovDimension)
+        newest = Nnext
+    end
+end
+
+# The lowest Ritz vector x̃ = Vg and its image Nx̃ = NVg, g the first column
+# of the Ritz coefficients G.
+function _lowestRitzPair(V::AbstractMatrix, NV::AbstractMatrix,
+                         G::AbstractMatrix)::Tuple
+    g = _onDeviceOf(V, G[:, 1:1])
+    return multiply(V, g), multiply(NV, g)
+end
+
+# [V next] as `hcat` forms it (the promoted element type, the same values),
+# as a view of a workspace buffer that `role` keeps per element type and
+# grows by doubling, to `capacity` columns at most where that holds [V next]
+# (a run's Krylov dimension, which its basis never exceeds): V is the run's
+# first block, which is copied in, or already a view of that buffer. Its
+# columns are contiguous, so products read the view as they would the
+# matrix.
+function _appendColumns(workspace::Workspace, role, V::AbstractMatrix,
+                        next::AbstractMatrix;
+                        capacity::Integer = typemax(Int))::AbstractMatrix
+    T = promote_type(eltype(V), eltype(next))
+    n, k, b = size(V, 1), size(V, 2), size(next, 2)
+    key = (role, T, typeof(_storage(next)).name.wrapper)
+    buffer = get(workspace.arrays, key, nothing)
+    inBuffer = buffer !== nothing && V isa SubArray && parent(V) === buffer
+    if buffer === nothing || size(buffer, 1) != n || size(buffer, 2) < k + b
+        doubled = 2 * (buffer === nothing ? 0 : size(buffer, 2))
+        columns = max(k + b, min(doubled, capacity))
+        grown = similar(_storage(next), T, n, columns)
+        copyto!(view(grown, :, 1:k), V)
+        workspace.arrays[key] = buffer = grown
+    elseif !inBuffer
+        copyto!(view(buffer, :, 1:k), V)
+    end
+    copyto!(view(buffer, :, k+1:k+b), next)
+    return view(buffer, :, 1:k+b)
+end

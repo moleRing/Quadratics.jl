@@ -86,17 +86,6 @@ function _checkPorts(layout::BlockLayout, couplings, rules)::Nothing
     return nothing
 end
 
-# The element type the rules bring to a quadratic's promotion, checking the
-# argument as lowRank's is checked.
-_rulesEltype(::Nothing)::Type = Bool
-_rulesEltype(term::RuleTerm)::Type = _ruleEltype(term)
-function _rulesEltype(terms)::Type
-    (terms isa AbstractVector && all(term -> term isa RuleTerm, terms)) ||
-        throw(ArgumentError(
-            "rules must be a RuleTerm, a vector of them, or nothing"))
-    return mapreduce(_ruleEltype, promote_type, terms; init = Bool)
-end
-
 # =============================================================================
 # How the rules meet the other parts
 # =============================================================================
@@ -201,12 +190,19 @@ function _ruleStructure(layout::BlockLayout, couplings, rules,
              (layout.offsets[x.l] .+ x.cols, x.rows);
          (_indexSet(like, packageSide), _indexSet(like, pixels)))
         for (c, _, _, block) in ruleCouplings]
+    # The couplings on ports j ≥ 2 by (rule, port), in order.
+    grouped = Dict{Tuple{Int, Int}, Vector{Int}}()
+    for (position, (_, r, port, _)) in enumerate(ruleCouplings)
+        port >= 2 && push!(get!(grouped, (r, port), Int[]), position)
+    end
+    portGroups = [(r, port, positions) for ((r, port), positions) in
+                  sort!(collect(grouped); by = first)]
     problem = isempty(problems) ? "" :
               join(unique(problems)[1:min(end, 3)], "; ") *
               (length(unique(problems)) > 3 ? "; …" : "")
     return _RuleStructure{TI, TM}(ruleOf, packageCouplings, ruleCouplings,
                                   indices, pixelOf, touching, portPairs,
-                                  problem)
+                                  portGroups, problem)
 end
 
 # The pointwise structure of the package side: the couplings between package
@@ -224,6 +220,24 @@ function _packagePointwise(layout::BlockLayout, couplings, groups,
                 for (c, x) in enumerate(couplings)]
     return _pointwiseStructure(layout, standIns, groups,
                                couplings[first(structure.packageCouplings)].ξ)
+end
+
+# The structure on the device of the array type `to`, for a quadratic moved
+# there (its `adapt`, src/quadratic.jl): the index sets and per-rule maps
+# move, ranges staying ranges, and what lives on the host is shared. The same
+# structure as one built there from the patterns.
+function Adapt.adapt_structure(to, structure::_RuleStructure
+                               )::_RuleStructure
+    TI = typeof(adapt(to, Int[]))
+    TM = typeof(adapt(to, zeros(Int, 0, 0)))
+    indices = Tuple{_Indices{TI}, _Indices{TI}}[
+        (adapt(to, packageSide), adapt(to, pixels))
+        for (packageSide, pixels) in structure.indices]
+    return _RuleStructure{TI, TM}(
+        structure.ruleOf, structure.packageCouplings, structure.ruleCouplings,
+        indices, TI[adapt(to, pixels) for pixels in structure.pixelOf],
+        TM[adapt(to, touching) for touching in structure.touching],
+        structure.portPairs, structure.portGroups, structure.problem)
 end
 
 # The block of a coordinate of the flat x.

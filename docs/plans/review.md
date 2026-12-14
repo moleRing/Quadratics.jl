@@ -3,147 +3,20 @@
 The review of 2026-11-28 read every file of the package, measured it from the
 ground up and counted its GPU costs (developer notes §9, "The review before
 the split", "From the ground up" and "The GPU's cost model"). Its correctness
-fixes are built and tested; this file keeps what it found and did not build,
+fixes are built and tested (the last four on 2026-12-12: faer's `solveLU` of
+an empty right-hand side, `weightedSum!` into a narrower type, `embed` of a
+Lagrangian in another type, and the solve-based `HessianReport`); this file
+keeps what it found and did not build,
 each item with its evidence and the fix it proposes, until the item is built
 (its decisions then move into the notes and it leaves this file).
 "Pure refactor" means bit for bit by the harness (`experiments/bitIdentity.jl
 compare`); the other items move results within rounding and record their
 moves (§9).
 
-## Correctness and interface
-
-- **An empty right-hand side**: faer's `solveLU` returns before it factors
-  (no `SingularException` for a singular A), where LAPACK and the reference
-  throw. One generic CPU solve for faer and LAPACK, with the shared checks
-  first, would make them agree.
-- **`weightedSum!` into a narrower element type** rounds once only for
-  **b**, D's entries and the couplings; the parts with offsets
-  (`_sumOffsetPart!`), the merged cores (`_fillGroup!`) and the rule
-  parameters (`combineParameters!`) accumulate in the destination's type, at
-  every term (notes §4). One predicate for every part (fresh, then rounded
-  once, whenever the destination's type differs from the sum's) moves only
-  such sums.
-- **`embed` of a Lagrangian with a Float32 objective** leaves the compressed
-  constraints in Float64, and the wall directions are copied across devices
-  without conversion (found by the review, not yet reproduced in a test).
-- `show(::HessianReport)` prints NaN fields for the form `:solve`.
-
 ## Performance
 
 Measured by the review; the GPU items from `experiments/gpuCounts.jl`.
 
-- **`adapt` rebuilds the structures**: moving a quadratic builds its
-  pointwise and rule structures again from the patterns, through the
-  constructor (208 ms against `copy`'s 1.5 ms on L1random with 10⁵
-  coordinates). `Adapt.adapt_structure` methods for `PointwiseStructure` and
-  the rule structure, moving their index arrays, and an internal constructor
-  that takes them; a pure refactor.
-- **`weightedSum` copies its parts two or three times**: 313 MiB allocated
-  for a result of 107 MiB, 160 to 190 ms against 26 ms for `weightedSum!`
-  with a plan. Build the destination's arrays once and sum into them.
-- **Level two's shape** (K = 301 blocks, L2mock): every operation scans the
-  K² labels for rule terms (`_checkRules`, with `_firstRule` and
-  `_firstUndefinedRule` near duplicates: 26 of `applyA!`'s 26.5 µs), where
-  the answer is fixed at construction; the block indices are built by a
-  quadratic fold (`reduce(vcat, generator; init)` in `blockOf` and
-  `_globalRows`: 8.7 ms and 105 MiB against 0.09 ms). Both pure refactors.
-- **The pointwise factorization on a device** moves every coupling's values
-  and D's sparse rows to the host at every shift (`_factorPointwise`), where
-  once per call would do; `_groupInFactorBasis` zero-fills an nₛ × r host
-  block and sweeps the whole sparse factor per group per shift; `_fillGroup!`
-  merges with one launch per merged column and a transfer per member core at
-  every `weightedSum!`; `_accumulate!` and `_sumOffsetPart!` copy per block.
-- **The rule's norm is estimated at every call site** that needs a scale.
-  Since 2026-12-07 each solver call estimates once (developer notes §11,
-  "Norms and preconditioners formed once": Lanczos 524 → 254 rule products
-  on an operator rule of 40 pixels without a norm bound, `TwoPathDavidson`
-  164 → 104). Left: `ShiftInvertDavidson`'s three estimates per call and a
-  Lagrangian's per `certificates` and recombination
-  (`docs/plans/experiments.md`, items 13 and 14).
-- **Rule products allocate**: `applyA!` with a two-port `DensePortRule`
-  allocates 37 times (34 kB) per call, 67 times (62 kB) with a coupling on a
-  port. `_portCouplingGroups` builds a dictionary per call (precompute the
-  groups with the rule structure), `_portEntries` conjugates ξ per product,
-  `Z = Any[X]` is type-unstable, `_pixelSums` gathers per column, and
-  `_minres!` makes seven transfers per iteration.
-- **Conjugate gradients' transfers**: two or three column reductions per
-  iteration go to the host. Batching them into one transfer cost more
-  launches than it saved (§9); a fused kernel reducing several columns in
-  one launch is what would save, to be measured on a GPU.
-- **Fewer counts on a GPU**: the accelerated bisection (6 or 7 counts where
-  the bisection takes 14 to 31) did not pay on the CPU (§9) but saves
-  transfers; measure on a GPU.
 - **faer or BLAS by product shape**: faer is 1.0 to 2.3 times faster for UᴴV
   and BLAS 1.0 to 2.2 times faster for out += UW (§9); choosing per shape
   splits the CPU pipeline, a decision for the group.
-- **Smaller ones**: the Krylov buffers double to 64 columns for a
-  `krylovDimension` of 40 and regrow four times per call; `_hMul!` with
-  offsets allocates 2nm temporaries; `traceInner` allocates `d₁ .* d₂`, as
-  `_explicitConstant` does; the quadrature's `_columnAbsDots(Z, G)` forms an
-  n × m(1 + K) array.
-
-## Structure (pure refactors unless said)
-
-- **Split `src/solve.jl`** (4006 lines) into `src/solve/`: the methods and
-  results, the interface, the compression, the bordered systems, the direct
-  methods, the iterative methods and the Hessian's solves; moves only.
-- **Merge `_cgSolve!` into `_quadratureSolve!`**, the case without a node.
-- **One `_explicitLinear!`** for `homogeneousMatrix` and
-  `_stationaryRightHandSide!`, which repeat `_explicitConstant` and
-  `_explicitLinear` (moves the rounding of Q̂[1, 1]).
-- **One element-type helper** for `_lowRankEltype`, `_couplingEltype`,
-  `_rulesEltype` and `_eltype`.
-- **The direct setups**: three paths into one (`_directSolves!`), and a
-  struct for conjugate gradients' setup in place of a NamedTuple whose
-  `rules = []` is a `Vector{Any}`.
-- **Rules**: `_productWithoutRules!` repeats `applyA!`'s body (one
-  `_applyStored!`); `davidson.jl` writes the package's solve at a shift three
-  times and the Newton resolution twice; the wrapper does not forward
-  `ruleWitnesses`.
-- **Placement**: the lead rule term found three times, the combine call and
-  the constant's sum twice, the `SumPlan` rebuilt positionally twice, and
-  `_weightedSum!`'s 40 lines of checks (one `_checkDestination`).
-- **Devices**: two vocabularies for the same copies (`_onDeviceOf` and
-  `_readableOn` against `_copyToDeviceOf` and `_movedTo`;
-  `_familyOnDeviceOf` repeats `_movedTo`).
-- **The Lagrangian**: `assemble!` and `hessianTimes!` run the same loop (one
-  `_assembleInto!`); `L.representatives` and `L.into` are redundant fields;
-  `_slotSetup` rebuilds a `DirectSolve` positionally (a
-  `_withoutStatusCounts`).
-
-## Tests
-
-- **Independent references.** The dense references go through the package:
-  `exactSystem = homogeneousMatrix(bigCopy(q))`, `denseLinear` calls
-  `linearTerm`, the batteries of `test_quadratic.jl` check against
-  `homogeneousMatrix` itself, and `bigCopy` and `denseHomogeneous` drop the
-  offsets and the rule parts. Build the dense references from the parts by
-  hand, as CLAUDE.md asks. `test_stress.jl` does (2026-12-07,
-  `stressHomogeneous`: the homogeneous matrix from the stored parts by
-  loops, offsets included), and checks every operation of a quadratic and
-  `homogeneousMatrix` itself against it on random instances; the batteries
-  could take that helper.
-- **A helpers file.** The include order of the test files is load-bearing
-  (shared helpers live in whichever file runs first; a file run alone lacks
-  them); a `test/helpers.jl`, `runtests.jl` taking files as arguments, and a
-  testset per file.
-- **The default tier's time** (just under an hour since the two-pass tier of
-  2026-12-08, mostly compilation): the A-only batteries over structures
-  without a linear part only; `traceInner` over 22 pairs instead of 64; the
-  BigFloat LUs of order 400 repeated per backend.
-- **Coverage gaps**: Jacobi's default preconditioner from `operatorDiagonal`
-  never runs; `hermitianInertia` on JLArrays; `liftedFactor` directly;
-  `ruleWitnesses` and Davidson's witness start on the CPU only;
-  `filteredCertificate` without rules in CPU Float64 only.
-- **Duplicates**: a battery of `test_blocks.jl` appears twice, and smaller
-  ones (helpers with two names, the auxiliary block built four times, a tier
-  selected four ways).
-- **Double64's `≈` on scalars** (found 2026-12-03): DoubleFloats defines
-  `isapprox(x, y; rtol)` for two Double64s as `HI(x) === HI(y) || …`, so two
-  numbers whose high parts are equal pass whatever `rtol` asks, and its
-  absolute floor is `1e-32` whatever the scale. A scalar test held to
-  `rtol = 1e3 * eps(Double64)` checks only Float64 agreement whenever the
-  high parts happen to agree (arrays are not affected: `≈` on arrays compares
-  norms). A helper for the tests that compares `abs(x - y)` with the
-  tolerance itself, used wherever a Double64 scalar is compared, would make
-  the claims mean what they say; some may then fail, which is the point.

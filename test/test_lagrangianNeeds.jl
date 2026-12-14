@@ -3,9 +3,9 @@
 # definiteCheck!, sum plans with the exact merging of fixed columns, core
 # compression per connected component, the numerical rank, the direct solve
 # without its status counts, and the definite check by inertia counts alone.
-# Helpers (rnd, BACKENDS, bigCopy, exactSystem, exactEigen, definiteQuadratic,
-# coupledQuadratic, sparseCoupledQuadratic, subsetSumLagrangian) come from the
-# files included before this one.
+# Helpers (rnd, BACKENDS, exactSystem, exactEigen, definiteQuadratic,
+# coupledQuadratic, sparseCoupledQuadratic, subsetSumLagrangian) come from
+# helpers.jl.
 
 
 # Every field of two results, arrays compared on the host, exactly.
@@ -282,7 +282,8 @@ end
     Qm, Qp = homogeneousMatrix(merged), homogeneousMatrix(plain)
     @test norm(Array(Qm) - Array(Qp)) <= 10 * eps(real(T)) * norm(Array(Qp))
     xv, Yv = B.to(rnd(rng, T, n)), B.to(rnd(rng, T, n, 2))
-    @test pair(merged, xv, Yv) ≈ pair(plain, xv, Yv) rtol = 1e3 * eps(real(T))
+    @test within(pair(merged, xv, Yv),
+                 pair(plain, xv, Yv)) rtol = 1e3 * eps(real(T))
     # In place, at other weights, through the plan.
     weightedSum!(merged, 2 .* α, plan)
     @test isequal(hostParts(merged), hostParts(weightedSum(2 .* α, plan)))
@@ -378,6 +379,70 @@ end
     @test isequal(hostParts(dest), hostParts(weightedSum(2 .* ones(7), terms)))
 end
 
+@testset "weightedSum: a new sum is the quadratic the constructor makes of \
+          its parts, each formed once ($(B.name), $T)" for B in BACKENDS,
+                                                           T in B.eltypes
+    # Until 2026-12-12 the parts of a new sum went through the keyword
+    # constructor, which copied them again (developer notes §4): the sum is
+    # that quadratic, field by field and type by type (`sameStructure`,
+    # test_pointwise.jl), and weightedSum! into it gives the new sum.
+    rng = Xoshiro(207)
+    RealT = real(T)
+    # A narrower term, whose parts are formed in its type and converted.
+    S = T in (Float64, ComplexF64) ? (T <: Complex ? ComplexF32 : Float32) : T
+    m = 4
+    M = rnd(rng, T, 2, 2)
+    wide = Quadratic{T}(
+        3m; c = randn(rng), b = rnd(rng, T, 3m),
+        D = [OffsetDiagonal(RealT.(1 .+ rand(rng, 3m)), rnd(rng, T, 3m)),
+             OffsetDiagonal(RealT.(rand(rng, 3m)), rnd(rng, T, 3m);
+                            support = [2])],
+        lowRank = [LowRank(rnd(rng, T, 2m, 2), rnd(rng, T, 2), M + M';
+                           support = [1, 3]),
+                   LowRank(rnd(rng, T, 3m, 1), rnd(rng, T, 1),
+                           ones(T, 1, 1))],
+        blockSizes = [m, m, m],
+        couplings = [PointwiseCoupling(1, 2, rnd(rng, T, m)),
+                     PointwiseCoupling(2, 3, [1, 3], [2, 4],
+                                       rnd(rng, T, 2))])
+    narrow = Quadratic{S}(
+        2m; b = rnd(rng, S, 2m), D = real(S).(rand(rng, 2m)),
+        lowRank = LowRank(rnd(rng, S, m, 1), rnd(rng, S, 1), ones(S, 1, 1);
+                          support = [2]),
+        blockSizes = [m, m],
+        couplings = PointwiseCoupling(1, 2, [2, 4], [1, 3], rnd(rng, S, 2)))
+    H = rnd(rng, T, m, m)
+    rule = Quadratics.DenseRule((H + H') / 2)
+    ruled(weight) = Quadratic{T}(
+        2m; D = RealT.(randn(rng, 2m)), blockSizes = [m, m],
+        couplings = PointwiseCoupling(1, 2, [1, 2, 4], [1, 2, 3],
+                                      rnd(rng, T, 3)),
+        rules = Quadratics.RuleTerm(
+            1, rule, Quadratics.DiagonalParameter(RealT(weight),
+                                                  RealT.(randn(rng, m)))))
+    # Placed, the narrow term's blocks reversed (its coupling conjugated).
+    cases = [[wide, place(narrow, [3, 1])], [ruled(1.5), ruled(0.5)]]
+    for terms in cases
+        terms = [t isa Quadratic ? B.to(t) : place(B.to(t.q), t.into)
+                 for t in terms]
+        α = rnd(rng, RealT, length(terms))
+        sum = weightedSum(α, terms)
+        @test eltype(sum) == T
+        built = Quadratic{T}(
+            sum.n; c = sum.c, b = sum.b,
+            D = sum.offsets === nothing ? sum.D : sum.offsets,
+            lowRank = sum.lowRank, blockSizes = sum.layout.sizes,
+            couplings = sum.couplings, rules = sum.rules,
+            completeSquares = false)
+        @test sameStructure(sum, built)
+        plan = sumPlan(terms)
+        @test sameStructure(weightedSum(α, plan), sum)
+        β = rnd(rng, RealT, length(terms))
+        @test sameStructure(weightedSum!(weightedSum(α, plan), β, plan),
+                            weightedSum(β, plan))
+    end
+end
+
 # =============================================================================
 # Core compression per connected component, and the numerical rank
 # =============================================================================
@@ -450,8 +515,12 @@ end
     a, c, ξ = 1 + RealT(2)^-40, 1 - RealT(2)^-40, one(T)
     @test Quadratics._determinant2(a, c, ξ) == -RealT(2)^-80
     μ₁, μ₂ = Quadratics._accurateEigen2(a, c, ξ)
-    @test μ₁ ≈ 2 rtol = 4 * eps(RealT)
-    @test μ₂ ≈ -RealT(2)^-81 rtol = 4 * eps(RealT)
+    # Each to a few ε of itself (the larger from the rotation, the other as
+    # det/μ₁), against 1 ± √(1 + 2⁻⁸⁰): 2 and −2⁻⁸¹ to 2⁻⁸², which is below
+    # Float64's ε but not Double64's.
+    exact₁ = 1 + sqrt(1 + big(2)^-80)
+    @test within(μ₁, exact₁) rtol = 4 * eps(RealT)
+    @test within(μ₂, -big(2)^-80 / exact₁) rtol = 4 * eps(RealT)
     # A star: the fixed side joined to three written sides, rank two. The
     # factorization keeps two values, and the matrix they represent has the
     # star's small eigenvalue to a few ε of itself and its null space to
@@ -517,12 +586,7 @@ function mixedCoreQuadratic(rng, T; coupled = false)
                                D = Diagonal(real(T).(20 .+ rand(rng, n))))
     terms, α = [objective, product, rankOne, constraints], [1.0, 0.5, -1.0, 1.0]
     coupled || return weightedSum(α, terms)
-    auxiliary = Quadratic{T}(2n;
-                             D = Diagonal(real(T).(vcat(zeros(n),
-                                                        20 .+ rand(rng, n)))),
-                             couplings = PointwiseCoupling(1, 2,
-                                                           rnd(rng, T, n)),
-                             blockSizes = [n, n])
+    auxiliary = auxiliaryBlock(T, 20 .+ rand(rng, n), rnd(rng, T, n))
     return weightedSum(vcat(α, 1.0),
                        vcat([place(t, [1]) for t in terms], auxiliary))
 end
@@ -632,6 +696,20 @@ end
         @test definiteCheck(cancelling;
                             method = InertiaCount(T)).status === :definite
     end
+    # A coreTolerance far above the rounding collapses the columns within
+    # it: u and u + w/20 with w ⊥ u, ‖w‖ = ‖u‖, are parallel to 0.05, so
+    # 0.1 takes them as one column (the filter of candidates took only pairs
+    # within 5nε of parallel, and kept these two), and 100ε does not.
+    u = rnd(rng, T, n)
+    w = rnd(rng, T, n)
+    w .-= (dot(u, w) / dot(u, u)) .* u
+    w .*= norm(u) / norm(w)
+    near = B.to(Quadratic{T}(n; D = Diagonal(ones(real(T), n)),
+                             lowRank = LowRank(hcat(u, u .+ w ./ 20),
+                                               zeros(T, 2),
+                                               Matrix{T}(I, 2, 2))))
+    @test length(Quadratics._compress(near, 0.1).Λhost) == 1
+    @test length(Quadratics._compress(near, 100 * ε(T)).Λhost) == 2
 end
 
 @testset "columns that add nothing to A leave the compression, their \
@@ -797,10 +875,8 @@ end
         if auxiliary
             μ = scale .* (0.5 .+ rand(rng, 40))
             ξ = 0.9 .* sqrt.(λ .* μ) .* sign.(randn(rng, 40))
-            coupling = Quadratic(80; D = Diagonal(vcat(zeros(40), μ)),
-                                 couplings = PointwiseCoupling(1, 2, ξ),
-                                 blockSizes = [40, 40])
-            q = weightedSum([1.0, 1.0], [place(q, [1]), coupling])
+            q = weightedSum([1.0, 1.0],
+                            [place(q, [1]), auxiliaryBlock(Float64, μ, ξ)])
         end
         push!(cases,
               ("graded κ=$κ scale=$scale$(auxiliary ? " auxiliary" : "")", q))

@@ -2,7 +2,7 @@
 # certifies definite quadratics, with and without rule parts and on the
 # device, never an indefinite one (even with a wrong interval), and its step
 # count and degree follow their formulas. Helpers (ruleQuadratic,
-# denseRuleA, …) come from test_rules.jl.
+# denseRuleA, …) come from helpers.jl.
 
 using Quadratics: filteredCertificate, CertificateReport
 
@@ -43,7 +43,7 @@ end
     rng = Xoshiro(800)
     for shape in RULE_SHAPES[[1, 4, 7]], shift in (8.0, 0.0)
         qc = ruleQuadratic(rng, T; shape..., factorization = false, shift)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         values = real(T) <: Union{Float32, Float64} ?
                  real.(eigvals(Hermitian(A))) :
@@ -65,12 +65,13 @@ end
             report = filteredCertificate(q; lower = 1.0, upper = 1.1 * normA)
             @test report.quotient < 0
             w = Array(report.vector)
-            @test real(dot(w, A * w)) ≈ report.quotient rtol = 1e-8
+            @test within(real(dot(w, A * w)), report.quotient) rtol = 1e-8
         end
     end
 end
 
-@testset "filtered certificate: a plain quadratic near the wall" begin
+@testset "filtered certificate: a plain quadratic near the wall \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # Subset sum's level zero just inside the wall: definite, with λ_min
     # small against ‖A‖, so that the degree grows as √(upper/lower).
     rng = Xoshiro(801)
@@ -79,8 +80,9 @@ end
     λ = 0.5 .+ rand(rng, n)
     wall = -s[1]^2 / (1 + sum(s[2:end] .^ 2 ./ λ[2:end]))
     λ[1] = 0.9 * wall
-    q = weightedSum([1, 1], [Quadratic(n; lowRank = LowRank(s, -50.0)),
-                             Quadratic(n; b = λ ./ 2, D = λ)])
+    q = B.to(weightedSum([1, 1],
+                         [Quadratic{T}(n; lowRank = LowRank(T.(s), T(-50))),
+                          Quadratic{T}(n; b = T.(λ ./ 2), D = λ)]))
     check = definiteCheck(q)
     @test check.λ > 0
     report = filteredCertificate(q; lower = check.λ / 2)

@@ -5,190 +5,6 @@
 # scalar indexing disabled (runtests.jl). The solvers with rule parts are
 # tested in test_ruleSolve.jl.
 
-using Quadratics: RuleTerm, DiagonalParameter, PortParameter, DenseRule,
-    DensePortRule, RulePart, OperatorRule, PortRule, RuleCouplingError,
-    RuleUnsupportedError, applyRule!, ruleFactorization, ruleInertia,
-    hasRuleFactorization, rulePreconditioner, ruleNormBound, absorb!,
-    combineParameters!, parameterSize, absorbsPorts, portCount,
-    TwoPathDavidson, ShiftInvertDavidson
-
-# =============================================================================
-# Helpers shared with test_ruleSolve.jl and test_conformance.jl
-# =============================================================================
-
-randomHermitian(rng, T, m) = (M = rnd(rng, T, m, m); (M + M') / 2)
-
-# Per-pixel Hermitian blocks, m × r × r, real on the diagonal.
-function randomPortBlocks(rng, T, m, r; scale = 1)
-    blocks = zeros(T, m, r, r)
-    for j in 1:r, l in j:r
-        if j == l
-            blocks[:, j, j] .= scale .* real.(rnd(rng, T, m))
-        else
-            v = scale .* rnd(rng, T, m)
-            blocks[:, j, l] .= v
-            blocks[:, l, j] .= conj.(v)
-        end
-    end
-    return blocks
-end
-
-# The dense R(ϑ) of a reference rule, from its matrices, in the working
-# precision W (the rule's own by default; BigFloat for an exact reference of
-# the stored data).
-denseRule(rule::DenseRule, ϑ::DiagonalParameter, W = nothing) =
-    _as(W, ϑ.weight) .* _as(W, Array(rule.R₀)) + Diagonal(_as(W, Array(ϑ.d)))
-function denseRule(rule::DensePortRule, ϑ::PortParameter, W = nothing)
-    blocks = _as(W, Array(ϑ.blocks))
-    m, r = size(blocks, 1), size(blocks, 2)
-    Φ = [j == 1 ? Matrix{eltype(blocks)}(I, m, m) :
-                  _as(W, Array(rule.ports[j - 1])) for j in 1:r]
-    return sum(Φ[j]' * Diagonal(blocks[:, j, l]) * Φ[l] for j in 1:r, l in 1:r)
-end
-portMatrix(rule::DensePortRule, j, W = nothing) =
-    _as(W, Array(rule.ports[j - 1]))
-# x in the working precision: as it is, or converted to W (complex(W) for
-# complex x).
-_as(::Nothing, x) = x
-_as(W::Type, x::Number) = x isa Complex ? complex(W)(x) : W(x)
-_as(W::Type, x::AbstractArray) =
-    eltype(x) <: Complex ? complex(W).(x) : W.(x)
-
-# The dense A of a quadratic with rule parts, entry by entry from its parts on
-# the host: the diagonal, the factor groups on their supports, every coupling
-# (plain ones as entries; on a rule's port j as rows of Lⱼ: x_kᴴ ξ (Lⱼx_l) for
-# pₗ = j), and each rule term's dense R(ϑ). With W (BigFloat), every part is
-# converted before any arithmetic: the exact A of the stored data.
-function denseRuleA(q; W = nothing)
-    qc = adapt(Array, q)
-    n = qc.n
-    T = W === nothing ? eltype(qc) :
-        eltype(qc) <: Complex ? complex(W) : W
-    layout = qc.layout
-    range(k) = Quadratics.blockRange(layout, k)
-    A = zeros(T, n, n)
-    if qc.D !== nothing
-        for i in 1:n
-            A[i, i] += _as(W, qc.D.diag[i])
-        end
-    end
-    for group in something(qc.lowRank, ())
-        rows = reduce(vcat, (collect(range(k)) for k in group.support))
-        U = _as(W, group.U)
-        A[rows, rows] .+= U * _as(W, group.C) * U'
-    end
-    ruleOn = Dict(term.block => term for term in something(qc.rules, ()))
-    for x in something(qc.couplings, ())
-        ok, ol = layout.offsets[x.k], layout.offsets[x.l]
-        pk, pl = x.ports
-        for (r, c, ξ) in zip(x.rows, x.cols, _as(W, x.ξ))
-            if (pk, pl) == (1, 1)
-                A[ok + r, ol + c] += ξ
-                A[ol + c, ok + r] += conj(ξ)
-            elseif pl >= 2                    # the rule on block l
-                row = ξ .* portMatrix(ruleOn[x.l].rule, pl, W)[c, :]
-                A[ok + r, range(x.l)] .+= row
-                A[range(x.l), ok + r] .+= conj.(row)
-            else                              # the rule on block k
-                column = conj.(portMatrix(ruleOn[x.k].rule, pk, W)[r, :]) .* ξ
-                A[range(x.k), ol + c] .+= column
-                A[ol + c, range(x.k)] .+= conj.(column)
-            end
-        end
-    end
-    for term in something(qc.rules, ())
-        A[range(term.block), range(term.block)] .+= denseRule(term.rule,
-                                                              term.ϑ, W)
-    end
-    return A
-end
-
-# The linear part of q as a polynomial, b − Σ_g U_gC_gβ_g (without diagonal
-# offsets), on the host; with W, from the parts converted first.
-function denseLinear(q; W = nothing)
-    W === nothing && return Array(Quadratics.linearTerm(adapt(Array, q)))
-    qc = adapt(Array, q)
-    qc.offsets === nothing || error("denseLinear: offsets not supported")
-    b = qc.b === nothing ? zeros(eltype(qc) <: Complex ? complex(W) : W,
-                                 qc.n) : _as(W, qc.b)
-    for group in something(qc.lowRank, ())
-        rows = reduce(vcat, (collect(Quadratics.blockRange(qc.layout, k))
-                             for k in group.support))
-        b[rows] .-= _as(W, group.U) * (_as(W, group.C) * _as(W, group.β))
-    end
-    return b
-end
-
-# A quadratic with a rule on block 1 (m coordinates) and package blocks
-# around it, the shapes the coupled methods meet:
-#
-# - `kind`: :operator (a DenseRule) or :ports (a DensePortRule with r ports);
-# - `pairs`: block 2 (n₂) coupled to block 3 (n₃) entrywise, the package's
-#   pairs; `chains`: block 4 (n₄) coupled to block 3 as well, so that
-#   y₂ᵢ–y₃ᵢ–y₄ᵢ are components of three (the sparse engine);
-# - every package block coupled to the rule at its pixels i on port 1 (block
-#   2) and, for :ports, on port 2 (block 3), so that each component touches
-#   one pixel;
-# - a diagonal, a linear part and factor groups: one on every block, one on
-#   blocks 1 and 3 with an indefinite core, one on the package side.
-#
-# `shift` moves the package's diagonal (and the rule's) up, for definiteness.
-function ruleQuadratic(rng, T; kind = :operator, m = 6, n₂ = 4, n₃ = 3,
-                       n₄ = 0, r = 2, pairs = true, factorization = true,
-                       preconditioner = :spectral, shift = 0.0,
-                       couplingScale = 0.5, rank = 2, groups = true,
-                       ruleCouplings = true)
-    RealT = real(T)
-    sizes = n₄ > 0 ? [m, n₂, n₃, n₄] : [m, n₂, n₃]
-    n = sum(sizes)
-    couplings = PointwiseCoupling[]
-    pairs && push!(couplings, PointwiseCoupling(
-        2, 3, 1:min(n₂, n₃), 1:min(n₂, n₃),
-        couplingScale .* rnd(rng, T, min(n₂, n₃))))
-    n₄ > 0 && push!(couplings, PointwiseCoupling(
-        3, 4, 1:min(n₃, n₄), 1:min(n₃, n₄),
-        couplingScale .* rnd(rng, T, min(n₃, n₄))))
-    if ruleCouplings
-        push!(couplings, PointwiseCoupling(
-            2, 1, 1:min(n₂, m), 1:min(n₂, m),
-            couplingScale .* rnd(rng, T, min(n₂, m))))
-        kind === :ports && push!(couplings, PointwiseCoupling(
-            3, 1, 1:min(n₃, m), 1:min(n₃, m),
-            couplingScale .* rnd(rng, T, min(n₃, m)); ports = (1, 2)))
-    end
-    if kind === :operator
-        rule = DenseRule(randomHermitian(rng, T, m); factorization,
-                         preconditioner)
-        ϑ = DiagonalParameter(RealT(1.5), RealT.(shift .+ randn(rng, m)))
-    else
-        rule = DensePortRule((0.5 .* rnd(rng, T, m, m) for _ in 2:r)...;
-                             factorization, preconditioner)
-        blocks = randomPortBlocks(rng, T, m, r)
-        blocks[:, 1, 1] .+= shift
-        ϑ = PortParameter(blocks)
-    end
-    lowRank = LowRank[]
-    if groups && rank > 0
-        M = rnd(rng, T, rank, rank)
-        push!(lowRank, LowRank(rnd(rng, T, n, rank), rnd(rng, T, rank),
-                               Hermitian(M * M')))
-        push!(lowRank, LowRank(rnd(rng, T, m + n₃, 2), rnd(rng, T, 2),
-                               T[1 0; 0 -1] ./ 2; support = [1, 3]))
-        push!(lowRank, LowRank(rnd(rng, T, n₂ + n₃, 1), rnd(rng, T, 1),
-                               ones(T, 1, 1); support = [2, 3]))
-    end
-    return Quadratic{T}(n; c = randn(rng), b = rnd(rng, T, n),
-                        D = RealT.(shift .+ randn(rng, n)),
-                        lowRank = isempty(lowRank) ? nothing : lowRank,
-                        couplings = isempty(couplings) ? nothing : couplings,
-                        blockSizes = sizes,
-                        rules = RuleTerm(1, rule, ϑ))
-end
-
-# A quadratic on the device of backend B: adapt moves the parameters and the
-# reference rule's matrices.
-onBackend(B, q) = B.to(q)
-
 # =============================================================================
 # The reference rules and the parameters
 # =============================================================================
@@ -391,7 +207,7 @@ end
     for (n₄, pairs, groups) in ((0, true, true), (2, true, true),
                                 (0, false, false))
         qc = ruleQuadratic(rng, T; kind, n₄, pairs, groups)
-        q = onBackend(B, qc)
+        q = B.to(qc)
         A = denseRuleA(qc)
         @test A ≈ A' atol = 10 * eps(real(T)) * norm(A)
         Q = Array(homogeneousMatrix(q))
@@ -399,7 +215,7 @@ end
         @test Q[2:end, 1] ≈ denseLinear(qc) rtol = tolerance(T)
         n = qc.n
         x, Y = rnd(rng, T, n), rnd(rng, T, n, 3)
-        value = Quadratics.constantTerm(qc) +
+        value = real(denseHomogeneous(qc)[1][1, 1]) +
                 2 * real(dot(denseLinear(qc), x)) - real(dot(x, A * x))
         scale = norm(A) * (1 + norm(x))^2
         @test agree(evaluate(q, B.to(x)), value, scale, T)
@@ -426,7 +242,7 @@ end
     rng = Xoshiro(404)
     for kind in (:operator, :ports)
         q1c = ruleQuadratic(rng, T; kind)
-        q1 = onBackend(B, q1c)
+        q1 = B.to(q1c)
         # A second term with the same rule and another parameter, and a term
         # without rules on the same layout.
         rule = only(q1.rules).rule
@@ -436,8 +252,8 @@ end
         q2 = Quadratic{T}(q1.n; b = B.to(rnd(rng, T, q1.n)),
                           blockSizes = q1.layout.sizes,
                           rules = RuleTerm(1, rule, B.to(ϑ2)))
-        q3 = onBackend(B, Quadratic{T}(q1.n; D = randn(rng, q1.n),
-                                       blockSizes = q1.layout.sizes))
+        q3 = B.to(Quadratic{T}(q1.n; D = randn(rng, q1.n),
+                               blockSizes = q1.layout.sizes))
         α = [0.7, -1.3, 2.0]
         s = weightedSum(α, [q1, q2, q3])
         @test only(s.rules).rule === rule
@@ -482,11 +298,81 @@ end
     end
 end
 
+@testset "weighted sums in place into a narrower type: the sum, rounded \
+          once: $(B.name), $T" for B in BACKENDS, T in machineTypes(B)
+    # Part by part, weightedSum! into a destination of a narrower type gives
+    # weightedSum's sum rounded once: b, the diagonal's parts with offsets,
+    # the factor groups (merged columns accumulate their cores), the
+    # couplings and the rule parameters. Until 2026-12-12 the offsets, the
+    # merged cores and the parameters accumulated in the destination's type,
+    # rounding at every term (docs/plans/review.md).
+    rng = Xoshiro(405)
+    S = T <: Complex ? ComplexF32 : Float32
+    narrowed(q) = Quadratic{S}(q.n; c = q.c, b = q.b,
+                               D = something(q.offsets, Some(q.D)),
+                               lowRank = q.lowRank, couplings = q.couplings,
+                               blockSizes = q.layout.sizes, rules = q.rules,
+                               completeSquares = false)
+    host(a) = Array(a)
+    for kind in (:operator, :ports)
+        q1 = B.to(ruleQuadratic(rng, T; kind))
+        rule = only(q1.rules).rule
+        x = first(q1.couplings)
+        sizes = q1.layout.sizes
+        # The same group as q1's first (merged as fixed columns), a coupling
+        # of the same pattern, offsets on block 2, and another parameter.
+        q2 = Quadratic{T}(q1.n; blockSizes = sizes,
+            D = OffsetDiagonal(B.to(rand(rng, q1.n)), B.to(rnd(rng, T, q1.n));
+                               support = [2]),
+            lowRank = first(q1.lowRank),
+            couplings = PointwiseCoupling(x.k, x.l, x.rows, x.cols,
+                                          B.to(rnd(rng, T, length(x.ξ)))),
+            rules = RuleTerm(1, rule, B.to(kind === :operator ?
+                DiagonalParameter(-0.5, randn(rng, sizes[1])) :
+                PortParameter(randomPortBlocks(rng, T, sizes[1], 2)))))
+        # A plain diagonal, whose part merges with q1's (both without
+        # offsets), so that its entries accumulate.
+        q3 = Quadratic{T}(q1.n; blockSizes = sizes,
+                          D = B.to(randn(rng, q1.n)))
+        terms = [q1, q2, q3]
+        plan = sumPlan(terms; fixedColumns = fill(:all, 3))
+        α = [0.7, -1.3, 2.1]
+        fresh = weightedSum(α, plan)
+        @test size(first(fresh.lowRank).U, 2) <
+              size(first(q1.lowRank).U, 2) + size(first(q2.lowRank).U, 2)
+        dest = narrowed(fresh)
+        @test weightedSum!(dest, α, plan) === dest
+        @test dest.c == S(fresh.c)
+        @test host(dest.b) == S.(host(fresh.b))
+        @test length(dest.offsets) == length(fresh.offsets) == 2
+        for (part, f) in zip(dest.offsets, fresh.offsets)
+            @test host(part.d) == real(S).(host(f.d))
+            @test host(part.o) == S.(host(f.o))
+        end
+        @test host(dest.D.diag) ≈ host(fresh.D.diag) rtol = 4 * eps(Float32)
+        for (group, f) in zip(dest.lowRank, fresh.lowRank)
+            @test host(group.U) == S.(host(f.U)) &&
+                  host(group.β) == S.(host(f.β)) &&
+                  host(group.C) == S.(host(f.C))
+        end
+        for (coupling, f) in zip(dest.couplings, fresh.couplings)
+            @test host(coupling.ξ) == S.(host(f.ξ))
+        end
+        ϑ, ϑf = only(dest.rules).ϑ, only(fresh.rules).ϑ
+        if kind === :operator
+            @test ϑ.weight == Float32(ϑf.weight) &&
+                  host(ϑ.d) == Float32.(host(ϑf.d))
+        else
+            @test host(ϑ.blocks) == S.(host(ϑf.blocks))
+        end
+    end
+end
+
 @testset "placement of rule parts and port couplings: $(B.name), $T" for
         B in BACKENDS, T in B.eltypes
     rng = Xoshiro(405)
     qc = ruleQuadratic(rng, T; kind = :ports, groups = false)
-    q = onBackend(B, qc)
+    q = B.to(qc)
     # Reverse the blocks: the rule moves to block 3, the couplings reverse
     # (maps swapped, ξ conjugated, ports swapped).
     into = [3, 2, 1]
@@ -509,20 +395,6 @@ end
     @test denseRuleA(big)[[1:6; 9:15], [1:6; 9:15]] ≈ A rtol = tolerance(T)
 end
 
-# A port rule from products that knows its port's diagonal and column norms:
-# its default preconditioner is Jacobi's, on the diagonal of R(ϑ).
-struct DiagonalKnowingPortRule{TM} <: PortRule
-    L::TM
-end
-Quadratics.portCount(::DiagonalKnowingPortRule) = 2
-Quadratics.applyPort!(Y, rule::DiagonalKnowingPortRule, j, X) =
-    multiply!(Y, rule.L, X)
-Quadratics.applyPortAdjoint!(Y, rule::DiagonalKnowingPortRule, j, X) =
-    multiply!(Y, rule.L', X)
-Quadratics.portDiagonal(rule::DiagonalKnowingPortRule, j) = diag(rule.L)
-Quadratics.portColumnNorms(rule::DiagonalKnowingPortRule, j) =
-    vec(sum(abs2, rule.L; dims = 1))
-
 @testset "port rules: Jacobi's preconditioner from the ports' diagonals" begin
     rng = Xoshiro(405)
     m = 7
@@ -541,6 +413,40 @@ Quadratics.portColumnNorms(rule::DiagonalKnowingPortRule, j) =
     @test rulePreconditioner(DiagonalKnowingPortRule(L),
                              DiagonalParameter(ones(m)), σ) isa
           Quadratics._IdentityPreconditioner
+end
+
+# An operator rule from products that knows R₀'s diagonal: its default
+# preconditioner is Jacobi's, on the diagonal of R(ϑ) = w·R₀ + Diagonal(d).
+struct DiagonalKnowingOperatorRule{TM} <: OperatorRule
+    R₀::TM
+end
+Quadratics.applyOperator!(Y, rule::DiagonalKnowingOperatorRule, X) =
+    multiply!(Y, rule.R₀, X)
+Quadratics.operatorDiagonal(rule::DiagonalKnowingOperatorRule) =
+    real.(view(rule.R₀, 1:(size(rule.R₀, 1) + 1):length(rule.R₀)))
+Adapt.adapt_structure(to, rule::DiagonalKnowingOperatorRule) =
+    DiagonalKnowingOperatorRule(adapt(to, rule.R₀))
+
+@testset "operator rules: Jacobi's preconditioner from the operator's \
+          diagonal ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # |w·diag(R₀) + d − σ|, floored at √ε of its largest entry, on the
+    # rule's device; with a parameter of another kind, the identity.
+    rng = Xoshiro(408)
+    m = 7
+    R₀ = randomHermitian(rng, T, m)
+    weight, d, σ = real(T)(1.5), real(T).(randn(rng, m)), real(T)(0.3)
+    rule = B.to(DiagonalKnowingOperatorRule(R₀))
+    M = rulePreconditioner(rule, B.to(DiagonalParameter(weight, d)), σ)
+    @test M isa Quadratics._DiagonalPreconditioner
+    v = weight .* real.(diag(R₀)) .+ d .- σ
+    expected = 1 ./ max.(abs.(v), sqrt(eps(real(T))) * maximum(abs, v))
+    X = rnd(rng, T, m, 2)
+    Y = B.to(zeros(T, m, 2))
+    @test ldiv!(Y, M, B.to(X)) === Y
+    @test B.name == "CPU" || Y isa B.array
+    @test Array(Y) ≈ expected .* X rtol = tolerance(T)
+    @test rulePreconditioner(rule, B.to(PortParameter(randomPortBlocks(
+              rng, T, m, 1))), σ) isa Quadratics._IdentityPreconditioner
 end
 
 # Rules whose own methods take untyped arguments, as a student writes them:

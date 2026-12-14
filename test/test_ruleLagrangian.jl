@@ -9,7 +9,7 @@
 # direct methods solve and whose Hessian is the energy split; central
 # differences in Double64 and BigFloat; dense eigenvalues. Helpers (rnd,
 # solved!, binaryFamily, randomPortBlocks, denseRuleA, …) come from
-# test_lagrangian.jl and test_rules.jl.
+# helpers.jl.
 
 using Quadratics: hessianReport
 
@@ -221,6 +221,14 @@ end
             hessian!(zeros(real(T), 6, 6), grouped, 1)
     @test hessianReport(ruled, 1).form === :solve
     @test hessianReport(grouped, 1).form === :energy
+    # The solve-based form reports the inner products' condition, as the
+    # quadrature does, and shows what it has: no NaN fields.
+    report = hessianReport(ruled, 1)
+    @test isfinite(report.cancellation) && report.cancellation >= 1
+    @test isfinite(report.residual)
+    @test isnan(report.errorBound) && isempty(report.bounds)
+    @test !occursin("NaN", sprint(show, report))
+    @test occursin("HessianReport(form = :solve", sprint(show, report))
     @test norm(H - Hᵍ) <= tolerance * norm(Hᵍ)
     @test H == H'
     active = findall(activeMultipliers(ruled))
@@ -445,4 +453,24 @@ end
                            rtol = 1e-12, atol = 1e-12 * abs(original.rawDual))
         end
     end
+end
+
+@testset "rule Lagrangian: the definite check's random start takes an rng \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # definiteCheck!(L, k; rng) draws the start's random vectors from rng, as
+    # definiteCheck does (Xoshiro(0) by default, the same results as before
+    # the keyword); another rng finds the same λ_min to the tolerance.
+    L, = localLagrangians(722, T, B.to; forms = (true,))
+    assemble!(L, 1)
+    method = TwoPathDavidson(T; tolerance = 1e-10)
+    first = definiteCheck!(L, 1; method, warmStart = nothing)
+    again = definiteCheck!(L, 1; method, warmStart = nothing,
+                           rng = Xoshiro(0))
+    @test again.λ == first.λ && again.products == first.products
+    other = definiteCheck!(L, 1; method, warmStart = nothing,
+                           rng = Xoshiro(7))
+    λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+        adapt(Array, quadratic(L, 1))))))
+    @test other.status === :converged
+    @test abs(other.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
 end

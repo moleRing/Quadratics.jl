@@ -138,8 +138,7 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     # The families on the objective's device, their representatives in T, the
     # placements checked, and the further instances and the stores as
     # copies.
-    families = ConstraintFamily[_familyOnDeviceOf(like, family)
-                                for family in families]
+    families = ConstraintFamily[_movedTo(like, family) for family in families]
     into = Vector{Int}[]
     firsts = Quadratic[]
     for (f, family) in enumerate(families)
@@ -174,10 +173,11 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                                  copy(start), wallCapacity, like)
                     for _ in 1:evalSlots]
     Ŵ = _zerosLike(like, T, objective.n, wallCapacity)
+    ruleNorms = _lagrangianRuleNorms(q₀, firsts)
     L = Lagrangian{T, RealT, typeof(q₀), eltype(evalSlotList), typeof(Ŵ),
                    typeof(solveMethod), typeof(eigenMethod)}(
         q₀, families, counts, offsets, representatives, written, storeCounts,
-        storeOffsets, compressed, falses(length(compressed)), into,
+        storeOffsets, compressed, falses(length(compressed)), into, ruleNorms,
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces], Ŵ,
@@ -219,15 +219,20 @@ function Base.show(io::IO, c::DualCertificates)::Nothing
           " residual ", c.residual, ")")
 end
 
+# Each form's fields: the energy split's cancellation; the solve-based
+# form's, with its solve's residual and iterations; and the quadrature's
+# bounds besides.
 function Base.show(io::IO, report::HessianReport)::Nothing
     print(io, "HessianReport(form = :", report.form, ", status = :",
           report.status)
-    report.form === :energy ?
-        print(io, ", cancellation = ", report.cancellation) :
-        print(io, ", errorBound = ", report.errorBound, ", cancellation = ",
-              report.cancellation, ", iterations = ", report.iterations,
-              ", eigenvalueBound = ", report.eigenvalueBound, ", residual = ",
-              report.residual)
+    report.form === :quadrature &&
+        print(io, ", errorBound = ", report.errorBound)
+    print(io, ", cancellation = ", report.cancellation)
+    report.form === :energy ||
+        print(io, ", iterations = ", report.iterations)
+    report.form === :quadrature &&
+        print(io, ", eigenvalueBound = ", report.eigenvalueBound)
+    report.form === :energy || print(io, ", residual = ", report.residual)
     print(io, ")")
 end
 
@@ -404,8 +409,12 @@ Write the vector `r` into the representative R_{f,i} of family f's instance
 device first); its multiplier λ_{f,i} is active from then on. The current
 evaluation slot's multipliers are copied into the other evaluation slots,
 and every evaluation slot goes back to stage `:multipliers` with the label
-`:unverified`. λ_{f,i} is left to the caller. Serial: no operation on an
-evaluation slot may run meanwhile.
+`:unverified`. A slot that was solved holds its fields, those of the
+quadratic before, until it is assembled again or the sources change: the
+barrier model's cluster test reads them across the update
+([`observeStep!`](@ref)) when the new quadratic is solved in another slot.
+λ_{f,i} is left to the caller. Serial: no operation on an evaluation slot
+may run meanwhile.
 """
 function updateRepresentative!(L::Lagrangian, f::Integer, r::AbstractVector;
                                instance::Integer = 1)::Lagrangian
@@ -638,7 +647,9 @@ slot (their other multipliers inactive).
 The new evaluation slots start at their multipliers (stage `:multipliers`,
 label `:unverified`): the quadratic is new, so nothing is assembled, solved
 or checked, and the fields of the wall sources come with the first solve.
-The element type and device are L's.
+The element type and device are the objective's, L's by default: what is
+carried (the representatives, the stores, the wall directions) is converted
+and moved to them, the directions rounded once in a narrower type.
 """
 function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                into::AbstractVector{<:Integer};
@@ -702,14 +713,18 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                    solveMethod, eigenMethod)
     # The other instances, the stores and their folds, before the
     # multipliers that use them; L's families come first in E, at the same
-    # positions.
+    # positions. Each is a copy in E's element type, on its device, as the
+    # constructor makes the families' own.
+    TE, like = eltype(objective), _deviceArray(objective)
+    carry(q::Quadratic)::Quadratic = _asEltype(TE, _movedTo(like, q))
     for f in 1:F, i in 2:L.instances[f]
         j = L.offsets[f] + i
-        E.representatives[j] = copy(L.representatives[j])
+        E.representatives[j] = carry(L.representatives[j])
         E.written[j] = L.written[j]
     end
     for k in 1:Mν
-        L.compressed[k] === nothing || (E.compressed[k] = copy(L.compressed[k]))
+        L.compressed[k] === nothing ||
+            (E.compressed[k] = carry(L.compressed[k]))
         E.folded[k] = L.folded[k]
     end
     # The new families' λ_{g,1} at their places among the new multipliers.
@@ -721,11 +736,12 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
                                    zeros(RealT, length(E.compressed) - Mν)))
     end
     E.current = something(findfirst(==(L.current), evalSlots), 1)
-    # The unit directions, padded, not renormalized.
+    # The unit directions, padded, not renormalized, on E's device and in its
+    # element type.
     for (j, k) in enumerate(wallSources)
         for b in eachindex(into)
-            copyto!(view(E.Ŵ, blockRange(layout, into[b]), j),
-                    view(L.Ŵ, blockRange(old, b), k))
+            view(E.Ŵ, blockRange(layout, into[b]), j) .=
+                _movedTo(E.Ŵ, view(L.Ŵ, blockRange(old, b), k))
         end
         push!(E.μ, L.μ[k])
     end
@@ -841,17 +857,32 @@ end
 
 # Every evaluation slot to the current evaluation slot's multipliers, back to
 # :multipliers and :unverified, with no wall direction (it was found at other
-# multipliers).
+# multipliers). A slot found solved holds its fields, those of the current
+# sources at the quadratic before (`_holdsFields`).
 function _resetEvalSlots!(L::Lagrangian)::Nothing
     m = L.evalSlots[L.current].multipliers
     for s in L.evalSlots
         s.multipliers === m || copyto!(s.multipliers, m)
+        solved = s.stage === :solved
         _invalidate!(s)
+        solved && (s.held = L.wallChanges)
     end
     return nothing
 end
 
+# Whether slot s holds fields of the current sources: solved, or found solved
+# by a reset of the quadratic (`_resetEvalSlots!`) and neither assembled
+# since (assembling is the step before a solve, which overwrites the fields)
+# nor left behind by a change of the sources (the recombinations transform
+# only solved slots' fields). Its fields are then A⁻¹Ŵ for the quadratic of
+# its last solve.
+_holdsFields(L::Lagrangian, s::_EvalSlot)::Bool =
+    s.stage === :solved ||
+    (s.stage === :multipliers && s.held == L.wallChanges)
+
 function _invalidate!(s::_EvalSlot)::_EvalSlot
+    # A held slot stays held at :multipliers; assembled, it holds nothing.
+    s.stage === :multipliers || (s.held = -1)
     s.stage = :multipliers
     s.definiteness = :unverified
     # The wall direction, the last check, the Hessian's report and the setup
@@ -876,7 +907,7 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      _zerosLike(like, T, q₀.n, wallCapacity),
                      _zerosLike(like, T, q₀.n), false, false, nothing,
                      nothing, nothing, :unverified, :multipliers,
-                     Workspace(), nothing, nothing, 0)
+                     Workspace(), nothing, nothing, 0, -1, nothing)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'
@@ -935,12 +966,4 @@ function _asEltype(::Type{T}, q::Quadratic)::Quadratic{T} where {T}
                         lowRank = q.lowRank, blockSizes = q.layout.sizes,
                         couplings = q.couplings, labels = q.labels,
                         rules = q.rules, completeSquares = false)
-end
-
-# A family on the device of `like`, moved with adapt when it is elsewhere.
-function _familyOnDeviceOf(like::AbstractArray,
-                           family::ConstraintFamily)::ConstraintFamily
-    array = _deviceArray(family.representative)
-    (array === nothing || _sameDevice(array, like)) && return family
-    return adapt(_adaptorOf(like), family)
 end

@@ -12,7 +12,7 @@
 #   5. Quadratics                  src/quadratic.jl
 #   6. Placement                   src/placement.jl
 #   7. The pointwise part          src/pointwise.jl
-#   8. Solve and definiteCheck     src/solve.jl, src/rules/coupled.jl,
+#   8. Solve and definiteCheck     src/solve/, src/rules/coupled.jl,
 #                                  src/rules/iterative.jl, src/rules/davidson.jl
 #   9. Constraint families         src/qcqp/families.jl
 #  10. The barrier model           src/qcqp/barrierModel.jl
@@ -376,8 +376,11 @@ end
 # components that touch each pixel (a device m × w index matrix, padded with
 # the sentinel n + 1), and `portPairs`, the pairs (j, l), j ≤ l, of ports that
 # one component touches at one pixel: the entries of ϑ that eliminations
-# update. `problem` is empty when the parts compose for the direct methods
-# (developer notes §11), and otherwise says why not.
+# update. `portGroups` holds the rules' couplings on ports j ≥ 2 grouped by
+# (rule, port), in that order: (rule, port, their positions in
+# `ruleCouplings`), which the products read. `problem` is empty when the
+# parts compose for the direct methods (developer notes §11), and otherwise
+# says why not.
 struct _RuleStructure{TI, TM}
     ruleOf::Vector{Int}
     packageCouplings::Vector{Int}
@@ -386,7 +389,21 @@ struct _RuleStructure{TI, TM}
     pixelOf::Vector{TI}
     touching::Vector{TM}
     portPairs::Vector{Vector{Tuple{Int, Int}}}
+    portGroups::Vector{Tuple{Int, Int, Vector{Int}}}
     problem::String
+end
+
+# Internal: a rule's norms that no parameter changes (developer notes §11,
+# "Norms and preconditioners formed once"): ‖R₀‖ of an operator rule and
+# ‖Lⱼ‖ of its ports j ≥ 2 (at j − 1), each the rule's bound or the package's
+# estimate from products, `nothing` where not formed. An estimate depends on
+# the rule and on the element type and device of its vectors, never on the
+# parameter's values, so one formed beside one parameter serves every other
+# of the same rule, bit for bit (src/rules/interface.jl). A call's shifted
+# systems keep one per rule term (`_RuleBase`), a Lagrangian one per rule.
+struct _RuleNorms
+    operator::Union{Nothing, Real}
+    ports::Vector{Union{Nothing, Real}}
 end
 
 """
@@ -504,9 +521,11 @@ end
 # =============================================================================
 
 # Internal: marks the inner constructors that take their parts as given: of
-# Quadratic, the keyword constructor's arguments by position, and of LowRank,
-# parts that are already checked and of type T, shared rather than copied
-# (a block plan's chunks, src/blockPlan.jl).
+# Quadratic, the keyword constructor's arguments by position, and parts that
+# are already checked, of its types and its own, with their labels and
+# structures (a weighted sum's, src/placement.jl); and of LowRank, parts that
+# are already checked and of type T, shared rather than copied (a block
+# plan's chunks, src/blockPlan.jl; a sum's groups).
 struct _GivenParts end
 
 # A factored part, −(Uᴴx + β)ᴴ C (Uᴴx + β): the directions U (the rows of the
@@ -577,10 +596,11 @@ end
 # is zero, so that D is the whole diagonal part; otherwise OffsetDiagonals with
 # distinct offsets whose entries sum to D); the block layout, the pointwise
 # couplings Ξ between blocks and the rule labels; the structure of the
-# pointwise part D + Ξ of the blocks without rules; and the rule parts, each
+# pointwise part D + Ξ of the blocks without rules; the rule parts, each
 # −x_bᴴR(ϑ)x_b on its block, with the structure of how they meet the other
-# parts (`nothing` without rules). Constructors and documentation:
-# src/quadratic.jl.
+# parts (`nothing` without rules); and the first block labelled :rule without
+# a rule term, which every operation refuses (`nothing` when there is none).
+# Constructors and documentation: src/quadratic.jl.
 mutable struct Quadratic{T<:Number, RealT<:Real,
                          TB<:Union{Nothing, AbstractVector{T}},
                          TD<:Union{Nothing, Diagonal{RealT}},
@@ -602,6 +622,9 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
     const offsets::TO     # nothing, or the diagonal's parts (their d sum to D)
     const rules::TR       # nothing, or the rule terms (one per rule block)
     const ruleStructure::TS   # nothing, or their _RuleStructure
+    # Fixed with the labels and the rule terms, so found at construction
+    # (`_checkRules`, developer notes §2).
+    const undefinedRule::Union{Nothing, Tuple{Int, Int}}
     function Quadratic{T}(n::Integer; c::Real = 0, b = nothing, D = nothing,
                           lowRank = nothing, blockSizes = nothing,
                           couplings = nothing, labels = nothing,
@@ -631,24 +654,37 @@ mutable struct Quadratic{T<:Number, RealT<:Real,
         if completeSquares && b !== nothing && lowRank !== nothing
             c, b, lowRank = _completeSquares(c, b, lowRank, layout)
         end
+        return Quadratic{T}(_GivenParts(), layout, labels, c, b, D, offsets,
+                            lowRank, couplings, pointwise, rules,
+                            ruleStructure)
+    end
+    function Quadratic{T}(::_GivenParts, layout::BlockLayout,
+                          labels::Matrix{Symbol}, c::Real, b, D, offsets,
+                          lowRank, couplings, pointwise, rules, ruleStructure
+                          )::Quadratic{T} where {T<:Number}
+        RealT = real(T)
         return new{T, RealT, typeof(b), typeof(D), typeof(lowRank),
                    typeof(couplings), typeof(pointwise), typeof(offsets),
                    typeof(rules), typeof(ruleStructure)}(
-            n, c, b, D, lowRank, layout, couplings, labels, pointwise,
-            offsets, rules, ruleStructure)
+            _dimension(layout), RealT(c), b, D, lowRank, layout, couplings,
+            labels, pointwise, offsets, rules, ruleStructure,
+            _firstUndefinedRule(labels, rules))
     end
     # Internal: a quadratic with the layout, labels and the structures of
     # `like` and new values for its parts, which have its structure (`copy`).
-    # The structures hold no numbers, so they are shared rather than rebuilt.
+    # The structures hold no numbers, so they are shared rather than rebuilt;
+    # `adapt` passes them moved to the values' device.
     function Quadratic{T}(like::Quadratic, c::Real, b, D, lowRank, couplings,
-                          offsets, rules)::Quadratic{T} where {T<:Number}
+                          offsets, rules; pointwise = like.pointwise,
+                          ruleStructure = like.ruleStructure
+                          )::Quadratic{T} where {T<:Number}
         RealT = real(T)
         return new{T, RealT, typeof(b), typeof(D), typeof(lowRank),
-                   typeof(couplings), typeof(like.pointwise),
-                   typeof(offsets), typeof(rules),
-                   typeof(like.ruleStructure)}(
+                   typeof(couplings), typeof(pointwise), typeof(offsets),
+                   typeof(rules), typeof(ruleStructure)}(
             like.n, RealT(c), b, D, lowRank, like.layout, couplings,
-            like.labels, like.pointwise, offsets, rules, like.ruleStructure)
+            like.labels, pointwise, offsets, rules, ruleStructure,
+            like.undefinedRule)
     end
 end
 
@@ -684,7 +720,8 @@ end
 
 # Pairs of row ranges, rows of one stacking against rows of another: the runs
 # of blocks that two supports share (`_sharedRuns`, src/blocks.jl), and the
-# row copies that re-sort a placed group's row blocks (src/placement.jl).
+# row copies that re-sort a placed group's row blocks or place a term's
+# blocks in a sum (`_placedRows`, `_placedRuns`, src/placement.jl).
 const _RangePairs = Vector{Tuple{UnitRange{Int}, UnitRange{Int}}}
 
 # A member of a sum plan's factor group, (term, group, row copies), and a
@@ -855,6 +892,17 @@ struct _PairEigen{TR, TV}
     backwardError::Float64
 end
 
+# What the factorization of P − σ computes once per call, for every shift it
+# is needed at (`_pairEigen`, src/pointwise.jl): the pairs'
+# eigendecompositions (nothing without pairs), and the sparse part's inputs
+# on the host (nothing without a sparse part): D on its coordinates, and the
+# couplings' values, those that do not reach it left empty on a device.
+struct _PointwiseOnce{TP, TD, TX}
+    pairs::TP
+    sparseD::TD
+    sparseξ::TX
+end
+
 # The factorization of the sparse part, T = L·blockdiag(Q) over the local
 # variables, chunk by chunk, and D_T on all the local variables. The chunks
 # share no variable, so each is factored and applied on its own, on Julia's
@@ -943,7 +991,7 @@ struct BlockPlan
 end
 
 # =============================================================================
-# 9. Solve and definiteCheck (src/solve.jl, src/rules/)
+# 9. Solve and definiteCheck (src/solve/, src/rules/)
 # =============================================================================
 
 """
@@ -955,7 +1003,7 @@ How [`solve`](@ref) applies A⁻¹: [`DirectSolve`](@ref) or
 abstract type SolveMethod end
 
 # The options of the direct solve. Constructor, defaults and documentation:
-# src/solve.jl.
+# src/solve/methods.jl.
 struct DirectSolve <: SolveMethod
     smallDiagonal::Float64
     coreTolerance::Float64
@@ -986,7 +1034,7 @@ struct DirectSolve <: SolveMethod
 end
 
 # The options of conjugate gradients. Constructor, defaults and
-# documentation: src/solve.jl.
+# documentation: src/solve/methods.jl.
 struct ConjugateGradient <: SolveMethod
     tolerance::Float64
     maxIterations::Int
@@ -1062,7 +1110,7 @@ counts alone, with [`InertiaCount`](@ref), which gives no eigenpair.
 abstract type EigenMethod end
 
 # The options of the direct eigenvalue method. Constructor, defaults and
-# documentation: src/solve.jl.
+# documentation: src/solve/methods.jl.
 struct DirectEigen <: EigenMethod
     tolerance::Float64
     maxBisections::Int
@@ -1082,7 +1130,7 @@ struct DirectEigen <: EigenMethod
 end
 
 # The options of preconditioned Lanczos. Constructor, defaults and
-# documentation: src/solve.jl.
+# documentation: src/solve/methods.jl.
 struct PreconditionedLanczos <: EigenMethod
     blockSize::Int
     tolerance::Float64
@@ -1314,7 +1362,7 @@ mutable struct _ShiftInvertCost
 end
 
 # The options of the definite check by inertia counts alone. Constructor,
-# defaults and documentation: src/solve.jl.
+# defaults and documentation: src/solve/methods.jl.
 struct InertiaCount <: EigenMethod
     singularTolerance::Float64
     smallDiagonal::Float64
@@ -1375,7 +1423,8 @@ certificates:
   `factorizations`, `counts`, `innerIterations`, `borderIterations`,
   `ruleProducts` and `portProducts`. `TwoPathDavidson`, where it verified
   the rule side under a vector of the other blocks alone:
-  `verificationSteps` and `ruleMargin`.
+  `verificationSteps`, `ruleMargin` and `ruleVector`, the verification's
+  vector (a start for the next point's check beside the eigenvector).
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
@@ -1394,7 +1443,7 @@ end
 # Internal: the direct methods' compressed structure and bordered systems.
 
 # A factor group with its core compressed to an invertible diagonal,
-# U ← UQ₊ and β ← Q₊ᴴβ (the compression, src/solve.jl).
+# U ← UQ₊ and β ← Q₊ᴴβ (the compression, src/solve/compression.jl).
 struct _CompressedGroup{TU, TB}
     support::Vector{Int}
     U::TU                    # the rows of the support × p_g
@@ -1417,7 +1466,7 @@ struct _Compressed{RealT, TD, TP, TG, TL, TGU, TR}
     # formed (the per-shift compressions, `_compress`'s `bracket`).
     gram₊::TGU
     normA::RealT             # normBound(q)
-    dMax::RealT              # max|dᵢ| = ‖D‖, or normBound(q) for D = 0
+    dMax::RealT              # max|dᵢ| = ‖D‖, or ‖U|C|Uᴴ‖ for D = 0 (§6)
     # Σ_g E_gU_gρ_g, the linear part of the columns the compression removed,
     # n, on the device and in the groups' basis; nothing when none.
     remainder::TR
@@ -1435,7 +1484,7 @@ struct _Partition{TM, TS, T, RealT}
 end
 
 # The bordered system of A − σI: the coordinates of S stay in the system and
-# those of S̄ are eliminated through the diagonal (src/solve.jl).
+# those of S̄ are eliminated through the diagonal (src/solve/bordered.jl).
 struct _BorderedSystem{TI, TS, TB, RealT}
     # 1/(dᵢ − σ) on S̄, 0 on S (nothing when only counting); workspace
     # storage, valid until the next system for solving is built.
@@ -1450,12 +1499,14 @@ struct _BorderedSystem{TI, TS, TB, RealT}
 end
 
 # The shifted systems A − σ of one call of a direct method, with what does not
-# depend on the shift computed once (src/solve.jl).
+# depend on the shift computed once (src/solve/direct.jl).
 struct _ShiftedSystems{Q, M, P, G, F, RealT, RS}
     q::Q
     method::M
     workspace::Workspace
-    pairs::P             # the pairs' eigendecompositions, or nothing
+    pairs::P             # P − σ's inputs for every shift (`_pairEigen`:
+                         # the pairs' eigendecompositions and the sparse
+                         # part's host values), or nothing
     onPairs::G           # each group's rows rotated on the pairs, or nothing
     fixed::F             # (factor, compressed) for every shift, or nothing
     normA::RealT         # normBound(q)
@@ -1476,9 +1527,11 @@ end
 # on the device; the couplings to the rules as vectors over the flat x, one
 # column per (rule, port) that receives couplings, gⱼ = Σᵢ Ξ[(j, i), :]ᴴ
 # (columns of `couplingColumns`, their (rule, port) in `columnOf`); the
-# rule blocks' rows of D (nothing without D); and the package side's
+# rule blocks' rows of D (nothing without D); the package side's
 # factorization and compression when they hold at every shift (no couplings
-# among package blocks, or pairs only: (factor or nothing, compressed)).
+# among package blocks, or pairs only: (factor or nothing, compressed)); and
+# each rule term's norms that no parameter changes (`_RuleNorms`), for its
+# norm at every shift's reduced parameter.
 struct _RuleBase{TM, TG, TD, TF}
     rows::Vector{UnitRange{Int}}
     mask::TM
@@ -1486,6 +1539,7 @@ struct _RuleBase{TM, TG, TD, TF}
     columnOf::Vector{Tuple{Int, Int}}
     diagonals::TD
     fixedPackage::TF
+    norms::Vector{_RuleNorms}
 end
 
 # Internal: one rule block in a coupled bordered system at a shift: the rule
@@ -1537,7 +1591,9 @@ end
 # (src/rules/iterative.jl): it solves (`ldiv!`) but does not count. It keeps
 # the most iterations a solve took and whether every solve met the tolerance,
 # and for the cost measures the iterations summed over its solves and the
-# products with R(ϑ) they took (one per column per iteration).
+# products with R(ϑ) they took (one per column per iteration). Its solves
+# keep their buffers, and a port rule's products their temporaries, in
+# `workspace` (one solve at a time).
 struct _KrylovRuleSolve{R, P, M, RealT}
     rule::R
     ϑ::P
@@ -1549,14 +1605,16 @@ struct _KrylovRuleSolve{R, P, M, RealT}
     converged::Base.RefValue{Bool}
     iterationSum::Base.RefValue{Int}
     products::Base.RefValue{Int}
+    workspace::Workspace
 end
 
-# What every right-hand side of a direct solve shares, at σ = 0 (src/solve.jl):
-# the shifted systems, the factorization of the pointwise part (nothing without
-# couplings) and the compression in its factor basis, the partition into S and
-# S̄ and the bordered system, with the count of negative eigenvalues and the
-# status from the counts. A Lagrangian's evaluation slot keeps the setup of its
-# last solve for its Hessian and its definite checks (src/qcqp/evalSlots.jl).
+# What every right-hand side of a direct solve shares, at σ = 0
+# (src/solve/direct.jl): the shifted systems, the factorization of the
+# pointwise part (nothing without couplings) and the compression in its factor
+# basis, the partition into S and S̄ and the bordered system, with the count of
+# negative eigenvalues and the status from the counts. A Lagrangian's
+# evaluation slot keeps the setup of its last solve for its Hessian and its
+# definite checks (src/qcqp/evalSlots.jl).
 struct _DirectSetup{SS<:_ShiftedSystems, F, C<:_Compressed, P<:_Partition,
                     B}
     systems::SS
@@ -1583,10 +1641,29 @@ struct _ChunkedSetup{RealT}
     status::Symbol
 end
 
+# Internal: conjugate gradients.
+
+# What the right-hand sides of a conjugate-gradient solve share (`_cgSetup`,
+# src/solve/iterative.jl), and the Hessian's quadrature with them: ‖A‖, the
+# factorization of the pointwise part at 0 (with couplings, for the
+# preconditioner T⁻ᴴ|D_T|⁻¹T⁻¹; nothing otherwise), the inverse entries of
+# the diagonal preconditioner (nothing without one), each rule block's rows
+# and preconditioner (nothing without rules or a preconditioner), the
+# deflation space (nothing when there is nothing to deflate) and the products
+# the setup took.
+struct _CGSetup{RealT<:Real, F, M, R, S}
+    normA::RealT
+    factor::F
+    Minv::M
+    rules::R
+    deflation::S
+    setupProducts::Int
+end
+
 # Internal: preconditioned Lanczos.
 
 # The congruence F of one Lanczos run at the shift σ: x = F x̃ and
-# N = Fᴴ(A − σ)F (src/solve.jl).
+# N = Fᴴ(A − σ)F (src/solve/iterative.jl).
 struct _Congruence{Q, F, S, RealT}
     q::Q
     factor::F                    # the factorization of P − σ, or nothing
@@ -1896,27 +1973,31 @@ what it can say about its accuracy ([`hessianReport`](@ref)):
   terms, Σ|energies| / |Σ energies| ≥ 1 for each term's diagonal entry, 1
   when D, Λ and so A are positive definite; it does not see the bordered
   system's own conditioning, which dependent factored columns can spoil. For
-  the quadrature, the largest condition of the inner products that form the
-  diagonal, Σ|z|ᴴ|ĝ| / Σ zᴴĝ, large for columns along stiff factored
-  directions, where the solves' z is nearly orthogonal to ĝ; sums of n
-  terms, they round to about √n times it (developer notes §10).
+  the quadrature and the solve-based form, the largest condition of the
+  inner products that form the diagonal, Σ|z|ᴴ|ĝ| / Σ zᴴĝ, large for columns
+  along stiff factored directions, where the solves' z is nearly orthogonal
+  to ĝ (the digits `:solve` can lose there); sums of n terms, they round to
+  about √n times it (developer notes §10). `NaN` for a Hessian that is not
+  finite.
 - `residual`: the largest residual of the solves of the Hessian's columns
   ĝ, ‖ĝ − A_λz‖/(‖A_λ‖‖z‖ + ‖ĝ‖) from the true residuals; `NaN` for
   `:energy`, which solves nothing beyond the bordered system.
 - `errorBound`: the relative accuracy of H, τ̂ = maxᵢ βᵢ/Hᵢᵢ, so that
   |Hᵢⱼ − H⋆ᵢⱼ| ≤ τ̂·√(HᵢᵢHⱼⱼ) for the exact Hessian H⋆, to which the rounding
   of the inner products adds about √n·`cancellation`·ε; `Inf` when no bound
-  was certified; `NaN` for `:energy`. A bound with `:converged` and
+  was certified; `NaN` for `:energy` and `:solve`. A bound with `:converged` and
   `:maxIterations`; with `:stagnated`, an estimate of the accuracy reached
   (within a factor of three of the errors measured, developer notes §10).
 - `bounds`: the vector β on the multipliers' layout (zero for inactive ones):
   |H⋆ᵢⱼ − Hᵢⱼ| ≤ √(βᵢβⱼ), so |H⋆ᵢᵢ − Hᵢᵢ| ≤ βᵢ, in the same sense as
   `errorBound`; H is below H⋆ on the diagonal in exact arithmetic. Empty
-  for `:energy`.
+  for `:energy` and `:solve`.
 - `eigenvalueBound`: the lower bound μ on the smallest eigenvalue of the
   preconditioned A_λ that the bounds rest on, certified by an inertia count;
-  0 when none was (the bounds are then `Inf`); `NaN` for `:energy`.
-- `iterations`: the conjugate gradients' iterations; 0 for `:energy`.
+  0 when none was (the bounds are then `Inf`); `NaN` for `:energy` and
+  `:solve`.
+- `iterations`: the conjugate gradients' iterations, or for `:solve` the
+  solve's (`SolveResult`'s `iterations`); 0 for `:energy`.
 
 No certificate depends on the Hessian: it chooses the next multipliers, and
 the dual's certificates are recomputed wherever the step lands.
@@ -1932,6 +2013,21 @@ struct HessianReport
     iterations::Int
 end
 
+# The stacked Gram matrix UᴴU of an evaluation slot's factor groups over the
+# pairs of its setups' plan, and normBound's factored term ‖U|C|Uᴴ‖ formed
+# from it (`_stackedGram`, `_factoredScale`), kept with the slot between the
+# direct setups of its quadratic, with copies of the groups' columns and
+# cores they were formed from, which validate them bit for bit
+# (`_slotGram`, src/qcqp/evalSlots.jl).
+struct _KeptGram{VU<:AbstractVector, VC<:AbstractVector, G<:AbstractMatrix,
+                 RealT<:Real}
+    U::VU                             # each group's columns
+    C::VC                             # each group's core
+    pairs::Vector{Tuple{Int, Int}}
+    gram::G                           # on the host
+    factored::RealT
+end
+
 # One evaluation slot of a Lagrangian: its multipliers (λ, ν), its copies T_f
 # of the families' structures (nothing for scalar constraints, which enter by
 # their representative), the assembled quadratic and the plan of its sum, the
@@ -1939,7 +2035,8 @@ end
 # capacity grows, `growWalls!`), the wall direction, the results of its last
 # solve and definite check, its definiteness label and its stage; the setup
 # of its last direct solve, valid while it is solved, in storage of its own,
-# and the report of its last Hessian. Built and documented in
+# the report of its last Hessian, and the Gram matrix of its factor groups
+# kept across solves (`_KeptGram`). Built and documented in
 # src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
@@ -1966,6 +2063,15 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     setup::Union{Nothing, _DirectSetup}
     hessian::Union{Nothing, HessianReport}
     solves::Int                          # solves so far: which fields it holds
+    # The Lagrangian's wallChanges when a reset of its quadratic (a
+    # representative update, a fold) found the slot solved, −1 for none: its
+    # fields stay those of the current sources at the quadratic before, held
+    # for the cluster test across the reset until the slot is assembled
+    # again or the sources change (src/qcqp/lagrangian.jl).
+    held::Int
+    # Valid while its copies match the quadratic's groups, whatever happens
+    # to the slot in between: no reset drops it.
+    keptGram::Union{Nothing, _KeptGram}
 end
 
 # What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:
@@ -2004,6 +2110,9 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const compressed::Vector{Union{Nothing, Quadratic}}
     const folded::Vector{Bool}           # ν_{f,j} active: Q_{f,j} folded into
     const into::Vector{Vector{Int}}      # where each family's blocks go
+    # Each rule's norms that no parameter changes, by the rule object
+    # (`_RuleNorms`; src/qcqp/evalSlots.jl, `_lagrangianRuleNorms`).
+    const ruleNorms::IdDict{RulePart, _RuleNorms}
     const evalSlots::Vector{S}
     current::Int
     const workspaces::Vector{Workspace}

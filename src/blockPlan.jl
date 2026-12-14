@@ -110,10 +110,10 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
                                 scales.normA, negativeCount, status)
 end
 
-# What _directSolve! reads of a chunked setup (src/solve.jl, `_setupNormA`
-# and the others): the whole quadratic's ‖A‖, and from the chunks the
-# largest backward error, the summed rank and the promoted element type; and
-# the solve, chunk by chunk on the chunk's rows, in tasks.
+# What _directSolve! reads of a chunked setup (src/solve/direct.jl,
+# `_setupNormA` and the others): the whole quadratic's ‖A‖, and from the
+# chunks the largest backward error, the summed rank and the promoted element
+# type; and the solve, chunk by chunk on the chunk's rows, in tasks.
 _setupNormA(setup::_ChunkedSetup)::Real = setup.normA
 _setupFactorizationError(setup::_ChunkedSetup)::Float64 =
     maximum(_setupFactorizationError, setup.setups; init = 0.0)
@@ -490,12 +490,14 @@ end
 # The quadratic of each chunk of the plan at this call, in the plan's runs,
 # and the whole quadratic's scales from them (`_chunkScales`).
 function _chunkQuadratics(q::Quadratic, plan::BlockPlan)::Tuple
+    pointwiseNorm = _pointwiseNorm(q)
     made = _inRuns(plan) do c
         chunk = _chunkQuadratic(q, plan.chunks[c])
-        (chunk, _stackedNormU²(chunk))
+        (chunk, _factoredNorm(chunk))
     end
-    quadratics = Quadratic[first(pair) for pair in made]
-    return quadratics, _chunkScales(q, [last(pair) for pair in made])
+    quadratics = Quadratic[first(made_c) for made_c in made]
+    return quadratics, _chunkScales(q, pointwiseNorm,
+                                    [last(made_c) for made_c in made])
 end
 
 # The quadratic of a chunk at this call: the template's structure with q's
@@ -519,26 +521,18 @@ function _chunkQuadratic(q::Quadratic{T},
                         couplings, nothing, nothing)
 end
 
-# ‖U‖₂² of a quadratic's stacked factored part: the largest eigenvalue of its
-# Gram matrix, zero without one.
-function _stackedNormU²(q::Quadratic{T})::real(T) where {T}
-    q.lowRank === nothing && return zero(real(T))
-    return real(T)(_gramNorm²(_stackedGram(q.layout, q.lowRank)))
-end
-
-# The whole quadratic's scales from its chunks' ‖U_c‖₂², for every chunk's
-# methods: normBound(q) = ‖P‖ + ‖C‖‖U‖² with ‖U‖² the largest of the
-# chunks' (the Gram matrix of the stacked U is block diagonal over the
-# chunks), the scale of D + Ξ, and d_max, as `_ShiftedSystems` and the
-# compression take them.
-function _chunkScales(q::Quadratic{T}, normsU²)::NamedTuple where {T}
+# The whole quadratic's scales from its chunks' factored norms, for every
+# chunk's methods: normBound(q) = ‖P‖ + ‖U|C|Uᴴ‖ with ‖U|C|Uᴴ‖ the largest of
+# the chunks' (the Gram matrix of the stacked U and the cores' S are block
+# diagonal over the chunks), the scale of D + Ξ, and d_max, as
+# `_ShiftedSystems` and the compression take them.
+function _chunkScales(q::Quadratic{T}, pointwiseNorm::Real,
+                      factoredNorms)::NamedTuple where {T}
     RealT = real(T)
-    pointwiseNorm = _pointwiseNorm(q)
-    normU² = maximum(normsU²; init = zero(RealT))
-    normC = q.lowRank === nothing ? zero(RealT) : _coreNorm(q.lowRank, RealT)
-    normA = _checkFinite(pointwiseNorm + normC * normU²)
-    scale = q.pointwise === nothing ? zero(RealT) : pointwiseNorm
-    dMax = pointwiseNorm > 0 ? pointwiseNorm : normA
+    factored = maximum(factoredNorms; init = zero(RealT))
+    normA = _checkFinite(pointwiseNorm + factored)
+    scale = q.pointwise === nothing ? zero(RealT) : RealT(pointwiseNorm)
+    dMax = pointwiseNorm > 0 ? RealT(pointwiseNorm) : factored
     return (; normA, scale, dMax)
 end
 

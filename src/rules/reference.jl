@@ -128,7 +128,7 @@ function rulePreconditioner(rule::DensePortRule, ϑ::PortParameter,
     M = _denseRuleMatrix(rule, ϑ, σ)
     if rule.preconditioner === :diagonal
         m = size(M, 1)
-        return _jacobiPreconditioner(_readableOn(
+        return _jacobiPreconditioner(_movedTo(
             view(ϑ.blocks, :, 1, 1), real.(M[1:(m + 1):m^2])))
     end
     return _spectralPreconditioner(M, ϑ.blocks)
@@ -250,7 +250,7 @@ function _hostSolve!(Y::AbstractVecOrMat, V::Matrix, w::Vector,
                      X::AbstractVecOrMat)::AbstractVecOrMat
     Xh = _asMatrix(_onHost(X))
     Yh = multiply(V, w .* multiply(V', Xh))
-    copyto!(Y, _readableOn(Y, Y isa AbstractVector ? vec(Yh) : Yh))
+    copyto!(Y, _movedTo(Y, Y isa AbstractVector ? vec(Yh) : Yh))
     return Y
 end
 

@@ -206,7 +206,7 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
         found.tight && break
     end
     (; Q, θ, γ, δE, B, ℓ, lifted, rounds) = split
-    λ, w = θ[1], Q[:, 1]
+    λ, w = θ[1], _unitFirstColumn(Q)
     residual = Float64(norm(B[:, 1]) / normA)
     if lifted !== nothing && lifted.w !== nothing && lifted.λ < λ
         # The lifted run's vector lies below the cluster's: its Rayleigh
@@ -461,7 +461,8 @@ function _carryStages(method::CarriedSplit, q::Quadratic{T},
     ℓ = max(bound.ℓ, cluster.ℓ)
     λ = θ[1]
     details = _splitDetails(cluster, γkept, rounds, label)
-    result = EigenResult(λ, vec(Q[:, 1]), Float64(norm(B[:, 1]) / normA),
+    result = EigenResult(λ, _unitFirstColumn(Q),
+                         Float64(norm(B[:, 1]) / normA),
                          :converged, iterations + rounds, products, nothing,
                          0.0, nothing, (min(ℓ, λ), λ), (; split = details))
     return (; result, space, model)
@@ -682,6 +683,15 @@ function _splitCorrection(split::NamedTuple, R::AbstractMatrix)::Vector
     across = (ρ .+ slack .+ sqrt(b²) .* (_columnNorms(c) .+
                                          slack ./ minimum(θlow))) .^ 2
     return along .+ across ./ schur
+end
+
+# The first column of a cluster's Ritz basis, scaled to a unit vector as the
+# other methods return theirs (Lanczos's and the Davidson methods'): the
+# basis is orthonormal only to its rounding, which left ‖w‖ − 1 at 101ε on
+# LAPACK in the split certificate's tests (n = 60).
+function _unitFirstColumn(Q::AbstractMatrix)::AbstractVector
+    w = Q[:, 1]
+    return w ./ norm(w)
 end
 
 # The extreme eigenvalues of a small Hermitian matrix on the host.

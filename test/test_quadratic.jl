@@ -1,108 +1,9 @@
 # Tests for src/quadratic.jl. The reference for every operation is the dense
-# homogeneous matrix Q̂, built on the CPU from a CPU copy of the quadratic.
+# homogeneous matrix Q̂, built on the CPU from the quadratic's stored parts
+# by loops, in BigFloat (denseHomogeneous).
 # Every test runs on plain arrays and on JLArrays (a GPU array without a GPU,
 # with scalar indexing disabled in runtests.jl), and on CuArrays when
 # runtests.jl opts into a real GPU (QUADRATICS_CUDA=true).
-
-# The test tiers. Test time is almost all compilation, one specialization per
-# element type, backend and structure, so the tiers split by element type. The
-# default tier runs every battery twice: in Float64 on the CPU and in
-# ComplexF64 on JLArrays, so real and complex arithmetic, the host and a
-# device each run once. Outside src/linalg/ the package is one code path for
-# both kinds of array, the backends' own routines are tested in every element
-# type (test_linalg.jl), and compact testsets run every operation once in the
-# high-precision types. The extended tier (QUADRATICS_EXTENDED=true, run
-# nightly in CI) runs every battery in every element type, on both kinds of
-# array where the type allows, with the full grids of the precision
-# measurements behind the developer notes.
-const EXTENDED = get(ENV, "QUADRATICS_EXTENDED", "false") == "true"
-
-# Backends: a name, an adaptor, the array type the backend keeps its arrays
-# in, whether its kernels may fuse a multiply and an add, and the element
-# types to test there. CUDA's compiler fuses (FMA contraction) where the host
-# and JLArrays do not, so a result can round once on a GPU where the host
-# rounds twice: there an exact comparison with the host allows that rounding
-# (developer notes §9).
-const BACKENDS = NamedTuple[
-    (name = "CPU", to = identity, array = Array, fuses = false,
-     eltypes = EXTENDED ? (Float64, Double64, BigFloat, ComplexF64,
-                           Complex{Double64}, Complex{BigFloat}) :
-                          (Float64,)),
-    (name = "JLArray", to = x -> adapt(JLArray, x), array = JLArray,
-     fuses = false, eltypes = EXTENDED ? (Float64, ComplexF64) :
-                                         (ComplexF64,))]
-# A real GPU, when runtests.jl has loaded CUDA.jl (QUADRATICS_CUDA=true), in
-# real and complex arithmetic in either tier: a run opted into for the device
-# covers there what the default tier splits between the CPU and JLArrays. It
-# comes last, so the lists below that pick backends by position keep theirs.
-CUDA_TESTS && push!(BACKENDS, (name = "CuArray", to = x -> adapt(CuArray, x),
-                               array = CuArray, fuses = true,
-                               eltypes = (Float64, ComplexF64)))
-
-# A backend's double-precision machine floats, for the batteries that leave
-# the high-precision types to their own testsets, and the single-precision
-# counterparts, for the batteries about Float32.
-machineTypes(B) = filter(T -> T in (Float64, ComplexF64), B.eltypes)
-singleTypes(B) = map(T -> T <: Complex ? ComplexF32 : Float32, machineTypes(B))
-
-# The element types of the batteries whose claims are about precision (the
-# solvers on plain quadratics; a Lagrangian's certificates and its Hessian's
-# energy split): on the CPU they keep Double64 in the default tier, where a
-# tolerance written for Float64 passes every test in Float64.
-precisionTypes(B) = B.name == "CPU" && !EXTENDED ? (B.eltypes..., Double64) :
-                                                   B.eltypes
-
-# The backends of a testset written in one real element type. On JLArrays it
-# is a specialization that no battery of the default tier shares, so there
-# it runs on the CPU; and the backend of the testsets about Float32, for the
-# same reason one in the default tier, the device's.
-const REAL_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[1:1]
-const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:2]
-
-# Whether a JLArray can hold elements of type T: only types stored inline.
-# BigFloat is not (JLArrays refuses it on Julia 1.10, and from JLArrays 0.5
-# its kernels are compiled through KernelAbstractions' POCL backend, which
-# cannot call MPFR), so the CPU testsets move such data to JLArrays only for
-# the other types.
-jlArraysHold(T::Type)::Bool = isbitstype(T)
-
-# Whether the CPU's dense routines are faer's, the default. OpenBLAS's, behind
-# the LAPACK backend, round by the processor, the operands' alignment and the
-# block's width (developer notes §8), so a test that compares bit for bit
-# across storage (a slot's views against new arrays, a block of columns
-# against each alone), or a cost that rounding steers, claims that on faer,
-# where these instances keep it, and agreement to rounding on LAPACK.
-onFaer()::Bool = cpuBackend() isa FaerBackend
-
-# Random data of element type T, drawn in Float64/ComplexF64 and converted.
-rnd(rng, T, dims...) = T.(randn(rng, T <: Complex ? ComplexF64 : Float64,
-                                dims...))
-
-function randomQuadratic(rng, T, n; linear = true, diagonal = true, rank = 2)
-    RealT = real(T)
-    b = linear ? rnd(rng, T, n) : nothing
-    D = diagonal ? Diagonal(rnd(rng, RealT, n)) : nothing
-    lowRank = nothing
-    if rank > 0
-        M = rnd(rng, T, rank, rank)
-        lowRank = LowRank(rnd(rng, T, n, rank), rnd(rng, T, rank), M + M')
-    end
-    return Quadratic{T}(n; c = rnd(rng, RealT), b, D, lowRank)
-end
-
-# Every combination of absent and present components.
-const STRUCTURES = vec([
-    (linear = l, diagonal = g, rank = r) for
-    l in (false, true), g in (false, true), r in (0, 2)])
-
-tolerance(T) = 1e3 * eps(real(T))
-
-# Scalar results can cancel to far below the size of their terms, so compare
-# them on the scale of the terms: |Tr(Q̂X̂)| ≤ ‖Q̂‖_F ‖X̂‖_F.
-agree(a, b, scale, T) = abs(a - b) <= tolerance(T) * scale
-
-# Dense CPU copy of a lifted array, homogeneous row first.
-dense(F̂::Lifted) = vcat(transpose(Array(F̂.top)), Array(F̂.body))
 
 @testset "construction and validation" begin
     # Diagonal parts: a support beyond the blocks is refused, and no parts
@@ -157,6 +58,30 @@ dense(F̂::Lifted) = vcat(transpose(Array(F̂.top)), Array(F̂.body))
     @test_throws DimensionMismatch Lifted([1.0], zeros(3, 2))
 end
 
+@testset "construction: the parts' kinds are checked before their element \
+          types promote" begin
+    for (name, wrong) in (("lowRank", [1.0, 2.0]), ("couplings", 3),
+                          ("rules", ["a rule"]))
+        message = "$name must be a " *
+                  Dict("lowRank" => "LowRank",
+                       "couplings" => "PointwiseCoupling",
+                       "rules" => "RuleTerm")[name] *
+                  ", a vector of them, or nothing"
+        @test_throws message Quadratic(4; (Symbol(name) => wrong,)...)
+        @test_throws message ComplexQuadratic(4; (Symbol(name) => wrong,)...)
+    end
+    # A vector of any element type is read part by part.
+    groups = Any[LowRank(ones(Float32, 4), 1.0f0), LowRank(ones(4), 1.0)]
+    @test eltype(Quadratic(4; lowRank = groups)) == Float64
+    @test eltype(Quadratic(4; lowRank = groups[1:1])) == Float32
+    @test eltype(Quadratic(4; blockSizes = [2, 2],
+                           couplings = PointwiseCoupling(1, 2,
+                                                         ComplexF32[1, 2]),
+                           D = OffsetDiagonal(ones(Float32, 4),
+                                              zeros(Float32, 4)))) ==
+          ComplexF32
+end
+
 @testset "complex quadratics" begin
     # complex even from real data
     q = ComplexQuadratic(3; b = [1.0, 2.0, 3.0])
@@ -194,13 +119,13 @@ end
     expected = sum(α[k] * real(conj(affine(pairs[k][1])) * affine(pairs[k][2]))
                    for k in eachindex(pairs))
     q = Quadratic{T}(n; lowRank)
-    @test evaluate(q, B.to(xc)) ≈ -expected rtol = tolerance(T)
+    @test within(evaluate(q, B.to(xc)), -expected) rtol = tolerance(T)
 
     # The element type can be given, and the weights may live on the device.
     @test LowRank{T}(pairs; weights = α) isa LowRank{T}
-    @test homogeneousMatrix(adapt(Array, Quadratic{T}(
-              n; lowRank = LowRank(pairs; weights = B.to(α))))) ≈
-          homogeneousMatrix(adapt(Array, q)) rtol = tolerance(T)
+    @test denseHomogeneous(Quadratic{T}(
+              n; lowRank = LowRank(pairs; weights = B.to(α))))[1] ≈
+          denseHomogeneous(q)[1] rtol = tolerance(T)
 
     @test_throws ArgumentError LowRank([])
     @test_throws DimensionMismatch LowRank(pairs; weights = [1.0])
@@ -260,6 +185,22 @@ end
     @test evaluate(q, x) ≈ dot(r, x) * (sum(x) - l)
 end
 
+@testset "liftedFactor: Û = [βᴴ; U], whose −ÛCÛᴴ is the factored part of Q̂ \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(13)
+    n = 6
+    U, β, M = rnd(rng, T, n, 2), rnd(rng, T, 2), rnd(rng, T, 2, 2)
+    C = M + M'
+    group = B.to(LowRank(U, β, C))
+    Û = liftedFactor(group)
+    @test Û isa Lifted && size(Û) == (n + 1, 2)
+    @test B.name == "CPU" || (Û.top isa B.array && Û.body isa B.array)
+    # copies, exactly
+    @test Array(Û.top) == conj.(β) && Array(Û.body) == U
+    Q, _ = denseHomogeneous(Quadratic{T}(n; lowRank = group))
+    @test -dense(Û) * C * dense(Û)' ≈ Q rtol = tolerance(T)
+end
+
 @testset "nothing is exported; the interface is public" begin
     # The module exports nothing (a module always lists its own name), so
     # callers qualify names or import them; the interface is declared public
@@ -290,7 +231,7 @@ end
         @test eltype(q) == T
         @test homogeneousMatrix(q) isa B.array{T,2}
         @test Array(homogeneousMatrix(q)) ≈
-              homogeneousMatrix(qc) rtol = tolerance(T)
+              denseHomogeneous(qc)[1] rtol = tolerance(T)
         if B.name != "CPU"
             @test q.b isa B.array && q.D.diag isa B.array
             group = only(q.lowRank)
@@ -311,8 +252,8 @@ end
     n, K = 6, 3
     for s in STRUCTURES
         qc = randomQuadratic(rng, T, n; s...)
-        Q = homogeneousMatrix(qc)
-        @test Q ≈ Q'
+        Q, _ = denseHomogeneous(qc)
+        @test homogeneousMatrix(qc) ≈ Q rtol = tolerance(T)
         # point and fields yₖ
         xc, Yc = rnd(rng, T, n), rnd(rng, T, n, K)
         F = dense(lift(xc, Yc))
@@ -456,7 +397,7 @@ end
     n = 5
     for s in STRUCTURES
         qc = randomQuadratic(rng, T, n; s...)
-        Q = homogeneousMatrix(qc)
+        Q, _ = denseHomogeneous(qc)
         q = B.to(qc)
         F̂ = Lifted(B.to(rnd(rng, T, 3)), B.to(rnd(rng, T, n, 3)))
         @test dense(hMul(q, F̂)) ≈ Q * dense(F̂) rtol = tolerance(T)
@@ -474,10 +415,14 @@ end
 @testset "trace inner product: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(3)
     n = 5
-    for s1 in STRUCTURES, s2 in STRUCTURES
+    # Each structure with itself and with the full one, both ways (the check
+    # of symmetry): every part of either side meets every part of the other,
+    # and its absence, in 22 of the 64 ordered pairs, each compiled anew.
+    full = STRUCTURES[end]
+    for s1 in STRUCTURES, s2 in unique((s1, full))
         q1c = randomQuadratic(rng, T, n; s1...)
         q2c = randomQuadratic(rng, T, n; s2...)
-        Q1, Q2 = homogeneousMatrix(q1c), homogeneousMatrix(q2c)
+        (Q1, _), (Q2, _) = denseHomogeneous(q1c), denseHomogeneous(q2c)
         scale = norm(Q1) * norm(Q2)
         q1, q2 = B.to(q1c), B.to(q2c)
         @test agree(traceInner(q1, q2), real(tr(Q1 * Q2)), scale, T)
@@ -488,7 +433,7 @@ end
     # term with U = x, β = 1, C = 1 has Q̂ = −x̂x̂ᴴ.
     qc, xc = randomQuadratic(rng, T, n), rnd(rng, T, n)
     q, x = B.to(qc), B.to(xc)
-    scale = norm(homogeneousMatrix(qc)) * (1 + norm(xc)^2)
+    scale = norm(denseHomogeneous(qc)[1]) * (1 + norm(xc)^2)
     @test agree(traceInner(q, Quadratic{T}(n; lowRank = LowRank(x, 1))),
                 -evaluate(q, x), scale, T)
     @test_throws DimensionMismatch traceInner(q,
@@ -499,7 +444,7 @@ end
 @testset "weighted sums: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(4)
     n = 5
-    H(q) = Array(homogeneousMatrix(q))
+    H(q) = denseHomogeneous(q)[1]
     # Three terms at a time, over a spread of structures.
     for (s1, s2, s3) in
         zip(STRUCTURES, circshift(STRUCTURES, 3), circshift(STRUCTURES, 5))
@@ -687,12 +632,12 @@ end
         scale = abs(target) +
                 2 * norm(bIn) * norm(Array(x)) +
                 sum(g -> opnorm(Array(g.C)), groups) * norm(Array(x))^2 * 1e2
-        @test isapprox(evaluate(rewritten, x), evaluate(given, x);
-                       atol = tolerance(T) * scale)
-        @test isapprox(pair(rewritten, x, Y), pair(given, x, Y);
-                       atol = tolerance(T) * scale)
-        @test isapprox(constantTerm(rewritten), constantTerm(given);
-                       atol = tolerance(T) * abs(target))
+        @test within(evaluate(rewritten, x), evaluate(given, x);
+                     atol = tolerance(T) * scale)
+        @test within(pair(rewritten, x, Y), pair(given, x, Y);
+                     atol = tolerance(T) * scale)
+        @test within(constantTerm(rewritten), constantTerm(given);
+                     atol = tolerance(T) * abs(target))
         @test isapprox(Array(linearTerm(rewritten)), Array(linearTerm(given));
                        atol = tolerance(T) * norm(bIn))
     end
@@ -790,14 +735,17 @@ end
     F̂ = B.to(Lifted(rnd(rng, T, 3), rnd(rng, T, n, 3)))
     magnitude = 1e2 * (1 + norm(b) + norm(d1 .* o1) + norm(d2 .* o2))^2
     host(v) = v isa Number ? v : Array(v)
-    agree(a, e) = isapprox(host(a), host(e); atol = tolerance(T) * magnitude)
+    agree(a, e) = within(host(a), host(e); atol = tolerance(T) * magnitude)
     @test agree(evaluate(q, x), evaluate(expanded, x)) &&
           agree(pair(q, x, Y), pair(expanded, x, Y))
     @test agree(hPair(q, F̂), hPair(expanded, F̂))
     Ĝ, Ê = hMul(q, F̂), hMul(expanded, F̂)
     @test agree(Ĝ.top, Ê.top) &&
           agree(Ĝ.body, Ê.body) &&
-          agree(homogeneousMatrix(q), homogeneousMatrix(expanded))
+          agree(homogeneousMatrix(q), denseHomogeneous(expanded)[1])
+    # The reference's loop over the parts with offsets against the expansion
+    # by hand.
+    @test agree(denseHomogeneous(q)[1], denseHomogeneous(expanded)[1])
     @test agree(constantTerm(q), constantTerm(expanded)) &&
           agree(linearTerm(q), linearTerm(expanded))
     @test agree(traceInner(q, q), traceInner(expanded, expanded)) &&
@@ -997,7 +945,8 @@ end
     group = only(q.lowRank)
     @test group.U isa JLArray && group.β isa JLArray && group.C isa JLArray
     @test homogeneousMatrix(adapt(Array, q)) ≈
-          homogeneousMatrix(Quadratic(n; b, D = d, lowRank = LowRank(U, β, C)))
+          denseHomogeneous(Quadratic(n; b, D = d,
+                                     lowRank = LowRank(U, β, C)))[1]
     group = @test_logs deviceWarning("LowRank") LowRank(adapt(JLArray, U), β, C)
     @test group.U isa JLArray && group.β isa JLArray && group.C isa JLArray
     F̂ = @test_logs deviceWarning("lift") lift(rnd(rng, Float64, n),
@@ -1022,7 +971,7 @@ end
                                                             [qc, qd])
     @test s.b isa JLArray
     @test Array(homogeneousMatrix(s)) ≈
-          2.5 * homogeneousMatrix(qc) rtol = tolerance(Float64)
+          2.5 * denseHomogeneous(qc)[1] rtol = tolerance(Float64)
     @test (@test_logs deviceWarning("weightedSum") qc + qd).b isa JLArray
     placed = @test_logs deviceWarning("weightedSum") weightedSum(
         [1.0, 1.0], [place(qc, [1]), place(qd, [2])]; blockSizes = [n, n])
@@ -1033,5 +982,5 @@ end
                                                                  [qc, qd])) ===
           dest
     @test maximum(abs, Array(homogeneousMatrix(dest))) <=
-          tolerance(Float64) * norm(homogeneousMatrix(qc))
+          tolerance(Float64) * norm(denseHomogeneous(qc)[1])
 end
