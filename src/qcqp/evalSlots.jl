@@ -325,7 +325,8 @@ which nothing checks.
 the package's pairwise sums at their worst measured length, developer notes
 §9). With `refine = true` the dual's correction and the point's
 displacement are certified again from the residual in twice the working
-precision (Double64 for Float64) and one more solve with `refineMethod`,
+precision (Double64 for Float64, BigFloat at twice its precision for
+BigFloat) and one more solve with `refineMethod`,
 each the smaller of the two bounds, and the energy takes, source by source,
 the first- or second-order form whose bound from the fields' residuals in
 that precision is the smaller (`refined`), the bounds rounded up into the
@@ -1246,12 +1247,14 @@ function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
     host = adapt(Array, q)
     TE = _extendedType(T)
     RE = real(TE)
-    r = _solveErrors!(zeros(TE, q.n, 1), host,
-                      reshape(TE.(Array(x)), :, 1), nothing)
-    λ, ρ = RE(lower), norm(r)
+    r, λ, ρ = _extended(T) do
+        r = _solveErrors!(zeros(TE, q.n, 1), host,
+                          reshape(TE.(Array(x)), :, 1), nothing)
+        return r, RE(lower), norm(r)
+    end
     # What a solution z of Az = r certifies: a², the displacement, whether
     # its own residual sets a², and that residual.
-    function certified(z)::Tuple
+    certified(z)::Tuple = _extended(T) do
         r₂ = _solveErrors!(zeros(TE, q.n, 1), host, z, r)
         β = norm(r₂) / sqrt(λ)
         γ = max(real(dot(r, z)), zero(RE))
@@ -1274,7 +1277,10 @@ function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
         z, r₂, correction = zNext, r₂Next, correctionNext
         distance = smaller(distance, distanceNext)
     end
-    return smaller(ρ^2 / λ, correction), smaller(ρ / λ, distance), result
+    correction, distance = _extended(T) do
+        return smaller(ρ^2 / λ, correction), smaller(ρ / λ, distance)
+    end
+    return correction, distance, result
 end
 
 # The energy in its second-order form, refined: R̂ = Σₖ μₖ² (2Re(ŵₖᴴŷₖ) −
@@ -1291,33 +1297,50 @@ function _refinedEnergy(L::Lagrangian{T, RealT}, s::_EvalSlot,
     K = length(L.μ)
     host = adapt(Array, s.quadratic)
     TE = _extendedType(T)
-    Ŷ, Ŵ = TE.(Array(view(s.Ŷ, :, 1:K))), TE.(Array(view(L.Ŵ, :, 1:K)))
-    R = _solveErrors!(zeros(TE, length(s.x), K), host, Ŷ, Ŵ)
-    λ = real(TE)(lower)
-    energy, bound = zero(real(TE)), zero(real(TE))
-    for k in 1:K
-        μ², ρ = real(TE)(L.μ[k])^2, norm(view(R, :, k))
-        first = real(dot(view(Ŵ, :, k), view(Ŷ, :, k)))
-        # The form whose bound is smaller: ‖rₖ‖²/λ_lower for the second
-        # order, ‖ŵₖ‖‖rₖ‖/λ_lower = ‖rₖ‖/λ_lower for the first.
-        if ρ < 1
-            energy += μ² * (first + real(dot(view(Ŷ, :, k), view(R, :, k))))
-            bound += μ² * ρ^2 / λ
-        else
-            energy += μ² * first
-            bound += μ² * ρ / λ
+    energy, bound = _extended(T) do
+        Ŷ = TE.(Array(view(s.Ŷ, :, 1:K)))
+        Ŵ = TE.(Array(view(L.Ŵ, :, 1:K)))
+        R = _solveErrors!(zeros(TE, length(s.x), K), host, Ŷ, Ŵ)
+        λ = real(TE)(lower)
+        energy, bound = zero(real(TE)), zero(real(TE))
+        for k in 1:K
+            μ², ρ = real(TE)(L.μ[k])^2, norm(view(R, :, k))
+            first = real(dot(view(Ŵ, :, k), view(Ŷ, :, k)))
+            # The form whose bound is smaller: ‖rₖ‖²/λ_lower for the
+            # second order, ‖ŵₖ‖‖rₖ‖/λ_lower = ‖rₖ‖/λ_lower for the first.
+            if ρ < 1
+                energy += μ² * (first +
+                                real(dot(view(Ŷ, :, k), view(R, :, k))))
+                bound += μ² * ρ^2 / λ
+            else
+                energy += μ² * first
+                bound += μ² * ρ / λ
+            end
         end
+        return energy, bound
     end
     return RealT(energy), _upperBound(RealT, bound)
 end
 
 # Twice the working precision, where the package has it: Float64 for Float16
-# and Float32, Double64 for Float64, BigFloat beyond (at its precision).
+# and Float32, Double64 for Float64, BigFloat beyond, and for BigFloat
+# itself BigFloat at twice the precision in force (`_extended`).
 _extendedType(::Type{<:Union{Float16, Float32}})::Type = Float64
 _extendedType(::Type{Float64})::Type = Double64
 _extendedType(::Type{<:AbstractFloat})::Type = BigFloat
 (_extendedType(::Type{Complex{T}})::Type) where {T} =
     Complex{_extendedType(T)}
+
+# f(), the computations in the extended type, at twice BigFloat's precision
+# where the working type is BigFloat: a BigFloat rounds to the precision in
+# force where it is computed, so at its own the extended residual would be
+# mostly its rounding, and a refined bound fall below what it bounds. The
+# values come back at that precision; the working type's are taken from
+# them outside (`_upperBound`), and the solves in working precision run
+# outside too. Any other type is its own extended type's: f() as it is.
+_extended(f, ::Type{T}) where {T} =
+    real(T) <: BigFloat ? setprecision(f, BigFloat, 2 * precision(BigFloat)) :
+                          f()
 
 # A bound computed in the extended type, in the working type RealT without
 # rounding down: RealT's nearest value, or the next one up where that lies
