@@ -274,6 +274,65 @@ end
 end
 
 # =============================================================================
+# Phase-normalized pairs beside a rule
+# =============================================================================
+
+# The field's rule (block 1) with an auxiliary pair of complex blocks, each
+# coordinate of block 3 coupled to the rule's port 2 at its pixel and to the
+# coordinate of block 2 beside it: complex–complex pairs on the package side,
+# which the phases make two real pairs of one closed form, pivots paired
+# (developer notes §5). Their eliminations into the rule are proper, so the
+# rule's pixels are, and a rule that factors proper parameters only counts;
+# the plain realification (`phases = false`) pairs no pivots there, so its
+# pixels are improper and the counting methods refuse. In the reference's
+# format.
+function phasedRuleData(rng, m)
+    data = photonicData(rng, m; shift = 0.5, density = :complex)
+    pairs = (k = 2, l = 3, rows = collect(1:m), cols = collect(1:m),
+             ξ = 0.6 .* randn(rng, ComplexF64, m))
+    toRule = (k = 1, l = 3, rows = collect(1:m), cols = collect(1:m),
+              ξ = 0.5 .* randn(rng, ComplexF64, m), ports = (2, 1))
+    return merge(data, (sizes = [m, m, m],
+                        fields = [:complex, :complex, :complex],
+                        b = vcat(data.b, randn(rng, ComplexF64, m)),
+                        D = vcat(data.D, 1 .+ rand(rng, m)),
+                        couplings = [pairs, toRule]))
+end
+
+@testset "phase-normalized pairs beside a rule ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    rng = MersenneTwister(71)
+    data = phasedRuleData(rng, 5)
+    A, ℓ, λ = denseProblem(data)
+    width = Float64(maximum(abs, λ))
+    stationary = A \ ℓ
+    for wrap in (identity, ProperOnlyRule)
+        q = B.to(mixedQuadratic(data, T; wrap))
+        R = Quadratics._realification(q)
+        plain = Quadratics._realification(q; phases = false)
+        @test Quadratics._phaseNormalized(R) &&
+              length(R.pointwise.phases.paired) == 10
+        @test all(Array(R.ruleStructure.properPixels[1]))
+        @test plain.ruleStructure.properPixels[1] === nothing
+        x = BigFloat.(Array(solve(q).x))
+        @test norm(x - stationary) <= sqrt(tol) * norm(stationary)
+        counted = solve(q; method = DirectSolve(T; statusCounts = true))
+        @test counted.negativeCount == count(<(0), λ)
+        e = definiteCheck(q; method = DirectEigen(T))
+        @test within(e.λ, Float64(minimum(λ)); atol = sqrt(tol) * width)
+        @test e.bracket[1] <= minimum(λ) + sqrt(tol) * width
+        if wrap === ProperOnlyRule
+            @test_throws RuleUnsupportedError definiteCheck(
+                plain; method = DirectEigen(T))
+        else
+            @test within(definiteCheck(plain; method = DirectEigen(T)).λ,
+                         e.λ; atol = sqrt(tol) * width)
+        end
+    end
+end
+
+# =============================================================================
 # What is refused
 # =============================================================================
 
