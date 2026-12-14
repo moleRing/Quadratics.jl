@@ -17,7 +17,9 @@
 #
 # - pairs (two coordinates, from one coupling between two blocks): one 2 × 2
 #   pivot each, diagonalized in closed form, batched along the pairs on the
-#   device. It holds for every σ, so the pairs are factored once per call;
+#   device. It holds for every σ, so the pairs are factored once per call.
+#   In a mixed quadratic's realification a pair with a complex coordinate z
+#   is made real pairs by a phase, z' = ωz, a step of T (`_Phases`);
 # - larger components: a sparse multifrontal LBLᴴ on the host. An approximate
 #   minimum degree ordering and the elimination tree give the fronts. Each
 #   front eliminates its fully summed variables with threshold pivoting
@@ -90,15 +92,23 @@ PointwiseFactorization(; pivotThreshold = _bunchKaufmanα(Float64)
 
 function Base.show(io::IO, structure::PointwiseStructure)::Nothing
     larger = structure.sparse === nothing ? 0 : structure.sparse.components
-    print(io, "PointwiseStructure(", _pairCount(structure.pairs), " pairs, ",
-          larger, " larger components; largest ", structure.largest, ")")
+    phases = structure.phases === nothing ? "" :
+             " ($(length(structure.phases.re)) phase-normalized coordinates)"
+    print(io, "PointwiseStructure(", _pairCount(structure.pairs), " pairs",
+          phases, ", ", larger, " larger components; largest ",
+          structure.largest, ")")
 end
 
 # The structure for the couplings (placed, with global indices) and factor
 # groups of a quadratic on `layout`; `like` is a device array for the index
 # arrays. Every coupled entry joins coordinates r < c (block k precedes block
-# l); a component is named by its smallest coordinate, its root.
+# l); a component is named by its smallest coordinate, its root. `phases`
+# describes the phase-normalized pairs of a mixed quadratic's realification
+# (`_phasePairs`, src/mixed.jl): the couplings' entries that join them stay
+# out of the components and of the pairs' entries, and the real pairs they
+# become join the components in their place.
 function _pointwiseStructure(layout::BlockLayout, couplings, groups, like;
+                             phases::Union{Nothing, NamedTuple} = nothing,
                              chunkVariables::Integer = _CHUNK_VARIABLES,
                              relaxedColumns::Integer = _RELAXED_COLUMNS
                              )::PointwiseStructure
@@ -106,7 +116,8 @@ function _pointwiseStructure(layout::BlockLayout, couplings, groups, like;
     TI = typeof(_onDeviceOf(like, Int[]))
     entryRows = [layout.offsets[x.k] .+ x.rows for x in couplings]
     entryCols = [layout.offsets[x.l] .+ x.cols for x in couplings]
-    root = _componentRoots(n, entryRows, entryCols)
+    root = phases === nothing ? _componentRoots(n, entryRows, entryCols) :
+           _componentRoots(n, _phasedEntries(entryRows, entryCols, phases)...)
     sizes = zeros(Int, n)                      # of each component, at its root
     for r in root
         r > 0 && (sizes[r] += 1)
@@ -125,8 +136,9 @@ function _pointwiseStructure(layout::BlockLayout, couplings, groups, like;
     pairOf[pairSecond] .= eachindex(pairFirst)
     entries = Tuple{TI, TI}[
         (joined = findall(>(0), view(pairOf, rows));
+         phases === nothing || (joined = setdiff(joined, phases.excluded[t]));
          (_onDeviceOf(like, joined), _onDeviceOf(like, pairOf[rows[joined]])))
-        for rows in entryRows]
+        for (t, rows) in enumerate(entryRows)]
     pairs = _Pairs{TI}(_indexSet(like, pairFirst), _indexSet(like, pairSecond),
                        entries)
 
@@ -140,12 +152,17 @@ function _pointwiseStructure(layout::BlockLayout, couplings, groups, like;
     sparseOf = zeros(Int, n)            # the local variable of a coordinate
     sparse === nothing ||
         (sparseOf[sparse.coordinates] .= eachindex(sparse.coordinates))
+    # Each phase's rows and the pair of its row Re z', for the closures.
+    phaseRows = phases === nothing ? nothing :
+                (re = phases.re, im = phases.im, rePairs = pairOf[phases.re])
     closures = _GroupClosure{TI}[
         _groupClosure(layout, group.support, blockOf, pairFirst, pairSecond,
-                      pairOf, sparse, sparseOf, like)
+                      pairOf, sparse, sparseOf, like; phases = phaseRows)
         for group in something(groups, ())]
     return PointwiseStructure{TI}(maximum(sizes; init = 0), count(>(0), root),
-                                  pairs, sparse, closures)
+                                  pairs, sparse, closures,
+                                  phases === nothing ? nothing :
+                                  _phaseStructure(phases, pairOf, like))
 end
 
 # The structure on the device of the array type `to`, for a quadratic moved
@@ -171,10 +188,29 @@ function Adapt.adapt_structure(to, structure::PointwiseStructure
                           adapt(to, closure.pairFirstRows),
                           adapt(to, closure.pairSecondRows),
                           closure.sparseVariables,
-                          adapt(to, closure.sparseRows), closure.trivial)
+                          adapt(to, closure.sparseRows), closure.trivial,
+                          adapt(to, closure.phaseColumns),
+                          adapt(to, closure.phaseReRows),
+                          adapt(to, closure.phaseImRows))
         for closure in structure.closures]
+    phases = structure.phases === nothing ? nothing :
+             adapt(to, structure.phases)
     return PointwiseStructure{TI}(structure.largest, structure.coupled,
-                                  pairs, sparse, closures)
+                                  pairs, sparse, closures, phases)
+end
+
+# The phases on the device of `to`, as the structure's other index sets
+# move; the rows of the paired coordinates stay on the host.
+function Adapt.adapt_structure(to, phases::_Phases)::_Phases
+    TI = typeof(adapt(to, Int[]))
+    moved(entries)::Vector{Tuple{TI, TI}} =
+        Tuple{TI, TI}[(adapt(to, e), adapt(to, p)) for (e, p) in entries]
+    return _Phases{TI}(adapt(to, phases.re), adapt(to, phases.im),
+                       moved(phases.a), moved(phases.β),
+                       adapt(to, phases.pairColumns),
+                       adapt(to, phases.pairPhases),
+                       adapt(to, phases.rePairs), adapt(to, phases.checkRe),
+                       adapt(to, phases.checkIm), phases.paired)
 end
 
 # -----------------------------------------------------------------------------
@@ -268,7 +304,8 @@ end
 
 # The eigendecompositions of all pairs (`_PairEigen`), or nothing when there
 # are none: one batched closed form on the device, with the largest backward
-# error.
+# error. A phase-normalized pair's coupling is its phase's |ξ|, and its
+# phase ω comes with it (`_phaseValues`).
 function _pairEigendecompositions(q::Quadratic{T},
                                   workspace::Workspace = Workspace()
                                   )::Union{Nothing, _PairEigen} where {T}
@@ -286,6 +323,11 @@ function _pairEigendecompositions(q::Quadratic{T},
     for (x, (entries, columns)) in zip(q.couplings, pairs.entries)
         view(ξ, columns) .+= view(x.ξ, entries)
     end
+    phases = q.pointwise.phases
+    phased = phases === nothing ? nothing :
+             _phaseValues(q, phases, D, workspace)
+    phased === nothing ||
+        (view(ξ, phases.pairColumns) .= view(phased.h, phases.pairPhases))
     a, c = _denseRows(D, pairs.first), _denseRows(D, pairs.second)  # read twice
     values = _eigen2.(a, c, ξ)
     vector(role, S)::AbstractVector = _scratch(workspace, role, D, S, N)
@@ -296,7 +338,11 @@ function _pairEigendecompositions(q::Quadratic{T},
     φ = (vector(:pairφ, T) .= _part.(values, Val(5)))
     backward = Float64(maximum(_lazy(_pairResidual, a, c, ξ, μ₁, μ₂, cs, sn,
                                      φ)))
-    return _PairEigen(μ₁, μ₂, cs, sn, φ, backward)
+    phased === nothing && return _PairEigen(μ₁, μ₂, cs, sn, φ, nothing,
+                                            backward)
+    backward = max(backward, _phaseBackwardError(q.pointwise, D, phased, μ₁,
+                                                 μ₂, cs, sn))
+    return _PairEigen(μ₁, μ₂, cs, sn, φ, phased.ω, backward)
 end
 
 # -----------------------------------------------------------------------------
@@ -306,8 +352,9 @@ end
 # One of T⁻¹X (:inverse), T⁻ᴴX (:inverseAdjoint), TX (:multiply) and TᴴX
 # (:adjoint), for X over the flat x, into Y (which must not alias X; element
 # type `_transformEltype`). Uncoupled rows are copied exactly; on the pairs
-# T = Q is unitary (T⁻¹ = Tᴴ = Qᴴ, T⁻ᴴ = T = Q); the sparse part's rows go
-# through the factorization on the host, in a block from the workspace.
+# T = Q is unitary (T⁻¹ = Tᴴ = Qᴴ, T⁻ᴴ = T = Q), and with phase-normalized
+# pairs T = ΦᴴQ (`_transformPhased!`); the sparse part's rows go through the
+# factorization on the host, in a block from the workspace.
 _transform(factor::_PointwiseFactor, structure::PointwiseStructure,
            X::AbstractVecOrMat, which::Symbol)::AbstractVecOrMat =
     _transform!(similar(X, _transformEltype(factor, X)), factor, structure,
@@ -323,12 +370,16 @@ function _transform!(Y::AbstractVecOrMat, factor::_PointwiseFactor,
                      which::Symbol, workspace::Workspace = Workspace();
                      capacity::Integer = size(X, 2))::AbstractVecOrMat
     T = eltype(Y)
-    # Every row is written below otherwise.
-    structure.coupled < size(X, 1) && (Y .= X)
-    if factor.pairs !== nothing
-        p = factor.pairs
-        _rotatePairs!(Y, X, structure.pairs.first, structure.pairs.second,
-                      p.cs, p.sn, p.φ, which in (:inverse, :adjoint))
+    if structure.phases === nothing
+        # Every row is written below otherwise.
+        structure.coupled < size(X, 1) && (Y .= X)
+        if factor.pairs !== nothing
+            p = factor.pairs
+            _rotatePairs!(Y, X, structure.pairs.first, structure.pairs.second,
+                          p.cs, p.sn, p.φ, which in (:inverse, :adjoint))
+        end
+    else
+        _transformPhased!(Y, factor.pairs, structure, X, which)
     end
     if factor.sparse !== nothing
         rows = structure.sparse.deviceCoordinates
@@ -350,8 +401,10 @@ end
 # A factor group in the factor basis, T⁻¹E_gU_g on the rows of its closure,
 # in two steps. `_groupOnPairs`, which does not depend on the shift: U_g's
 # rows copied into place (exact, and all that is needed on uncoupled
-# coordinates) and rotated on the pairs it touches. `_groupInFactorBasis`, at
-# each shift: T⁻¹ on the sparse components it touches, in a copy.
+# coordinates), rotated by the phases of the phase-normalized coordinates in
+# the pairs it touches and then on those pairs (T⁻¹ = QᴴΦ there).
+# `_groupInFactorBasis`, at each shift: T⁻¹ on the sparse components it
+# touches, in a copy.
 function _groupOnPairs(pairs, closure::_GroupClosure, group,
                        layout::BlockLayout, workspace::Workspace = Workspace(),
                        g = 1)::AbstractMatrix
@@ -362,6 +415,9 @@ function _groupOnPairs(pairs, closure::_GroupClosure, group,
     for (from, to) in closure.copies
         view(Z, to, :) .= view(U, from, :)
     end
+    length(closure.phaseColumns) > 0 &&
+        _rotatePhases!(Z, Z, closure.phaseReRows, closure.phaseImRows,
+                       view(pairs.ω, closure.phaseColumns), false)
     if length(closure.pairColumns) > 0
         columns = closure.pairColumns
         _rotatePairs!(Z, Z, closure.pairFirstRows, closure.pairSecondRows,
@@ -695,10 +751,13 @@ end
 # A group's closure: the blocks that share a component with its support, and
 # how to bring its rows into the factor basis there. `blockOf` and `sparseOf`
 # give each coordinate's block and local sparse variable (0 if none),
-# `pairOf` its pair (0 if none).
+# `pairOf` its pair (0 if none); `phases`, with phase-normalized pairs, the
+# rows of each phase's coordinate and the pair of its row Re z', through
+# which a group touches the phase.
 function _groupClosure(layout::BlockLayout, support, blockOf, pairFirst,
-                       pairSecond, pairOf, sparse, sparseOf,
-                       like)::_GroupClosure
+                       pairSecond, pairOf, sparse, sparseOf, like;
+                       phases::Union{Nothing, NamedTuple} = nothing
+                       )::_GroupClosure
     coordinates = _globalRows(layout, support)
     touchedPairs = falses(length(pairFirst))
     for j in view(pairOf, coordinates)
@@ -726,6 +785,12 @@ function _groupClosure(layout::BlockLayout, support, blockOf, pairFirst,
     start[closure] .= cumsum(vcat(0, layout.sizes[closure]))[1:end-1]
     stacked(i)::Vector{Int} =
         (blocks = blockOf[i]; start[blocks] .+ i .- layout.offsets[blocks])
+    # The phases of the coordinates in the pairs it touches: those whose row
+    # Re z' is in such a pair (Im z' is in a pair with it, or free).
+    phaseColumns = phases === nothing ? Int[] :
+                   findall(view(touchedPairs, phases.rePairs))
+    phaseRe, phaseIm = phases === nothing ? (Int[], Int[]) :
+                       (phases.re[phaseColumns], phases.im[phaseColumns])
     TI = typeof(_onDeviceOf(like, Int[]))
     return _GroupClosure{TI}(closure, _sharedRuns(layout, support, closure),
                              _indexSet(like, pairColumns),
@@ -733,7 +798,47 @@ function _groupClosure(layout::BlockLayout, support, blockOf, pairFirst,
                              _indexSet(like, stacked(pairSecond[pairColumns])),
                              sparseVariables,
                              _indexSet(like, stacked(sparseCoordinates)),
-                             isempty(pairColumns) && isempty(sparseVariables))
+                             isempty(pairColumns) && isempty(sparseVariables),
+                             _indexSet(like, phaseColumns),
+                             _indexSet(like, stacked(phaseRe)),
+                             _indexSet(like, stacked(phaseIm)))
+end
+
+# The entries (rows, columns, a list per coupling) that form the components
+# with phase-normalized pairs: each coupling's but those that join the pairs
+# (`phases.excluded`), and a last list, the real pairs they become.
+function _phasedEntries(entryRows, entryCols, phases::NamedTuple)::Tuple
+    kept = [setdiff(eachindex(rows), excluded)
+            for (rows, excluded) in zip(entryRows, phases.excluded)]
+    rows = Vector{Int}[r[k] for (r, k) in zip(entryRows, kept)]
+    cols = Vector{Int}[c[k] for (c, k) in zip(entryCols, kept)]
+    push!(rows, first.(phases.pairs))
+    push!(cols, last.(phases.pairs))
+    return rows, cols
+end
+
+# The phases of a structure (`_Phases`) from their description (`phases`,
+# `_phasePairs`, src/mixed.jl) and the pair of each row (`pairOf`): the
+# pairs of their rows Re z' and, between complex coordinates, Im z' (free,
+# in no pair, otherwise), whose coupling is the phase's |ξ|.
+function _phaseStructure(phases::NamedTuple, pairOf::Vector{Int},
+                         like)::_Phases
+    TI = typeof(_onDeviceOf(like, Int[]))
+    rePairs, imPairs = pairOf[phases.re], pairOf[phases.im]
+    all(>(0), rePairs) ||
+        error("internal error: a phase-normalized row Re z' is in no pair")
+    complexPairs = findall(>(0), imPairs)
+    onDevice(entries)::Vector{Tuple{TI, TI}} =
+        Tuple{TI, TI}[(_onDeviceOf(like, e), _onDeviceOf(like, p))
+                      for (e, p) in entries]
+    return _Phases{TI}(_indexSet(like, phases.re), _indexSet(like, phases.im),
+                       onDevice(phases.a), onDevice(phases.β),
+                       _indexSet(like, vcat(rePairs, imPairs[complexPairs])),
+                       _indexSet(like, vcat(eachindex(rePairs),
+                                            complexPairs)),
+                       _indexSet(like, rePairs),
+                       _indexSet(like, phases.check),
+                       _indexSet(like, phases.check .+ 1), phases.paired)
 end
 
 # -----------------------------------------------------------------------------
@@ -773,6 +878,120 @@ end
 # real and complex entries, and a GPU kernel cannot index such a tuple at run
 # time.
 (_part(t::Tuple, ::Val{k})::Number) where {k} = t[k]
+
+# -----------------------------------------------------------------------------
+# Phase-normalized pairs: values, residuals and rotations
+# -----------------------------------------------------------------------------
+#
+# In a mixed quadratic's realification, a pair with a complex coordinate z is
+# made real by the phase z' = ωz (`_Phases`): T = ΦᴴQ, Φ rotating the rows
+# (Re z, Im z) of each such coordinate by ω, as the multiplication of the
+# complex value Re z + i Im z, and Q the real pairs' rotations, so that
+# T⁻¹ = Tᴴ = QᴴΦ and T⁻ᴴ = T = ΦᴴQ.
+
+# The phases' values at a call: a and β, the realified couplings' values on
+# the rows (other coordinate's first row, Re z) and (…, Im z) of each phase
+# (summed over the couplings that join its coordinates), |ξ| = |a − iβ| (h)
+# and the phases ω (`_pairPhase`), in the workspace, which serves the call.
+function _phaseValues(q::Quadratic, phases::_Phases, D::AbstractVector,
+                      workspace::Workspace)::NamedTuple
+    RealT = eltype(D)
+    P = length(phases.re)
+    a, β = fill!(similar(D, RealT, P), 0), fill!(similar(D, RealT, P), 0)
+    for (values, sources) in ((a, phases.a), (β, phases.β)),
+        (x, (entries, columns)) in zip(q.couplings, sources)
+        isempty(columns) || (view(values, columns) .+= view(x.ξ, entries))
+    end
+    h = hypot.(a, β)
+    ω = (_scratch(workspace, :pairω, D, Complex{RealT}, P) .=
+             _pairPhase.(a, β, h))
+    return (; a, β, h, ω)
+end
+
+# The phase ω = (a − iβ)/h, h = |a − iβ|, that makes a pair's coupling real:
+# of unit modulus even where h is subnormal, as `_eigen2` takes its phase,
+# and 1 for a zero coupling.
+function _pairPhase(a::RealT, β::RealT,
+                    h::RealT)::Complex{RealT} where {RealT<:Real}
+    iszero(h) && return one(Complex{RealT})
+    ξ = complex(a, -β)
+    return h >= floatmin(RealT) ? ξ / h : _unitPhase(ξ)
+end
+
+# The backward error of the phases: the largest `_phaseResidual` over the
+# phase-normalized coordinates, given the pairs' eigendecompositions and the
+# phases' values (`_phaseValues`). The diagonal of Q diag(μ₁, μ₂) Qᴴ is
+# formed on every row, D's own off the pairs, so that a free row Im z' reads
+# its entry as a paired one does.
+function _phaseBackwardError(structure::PointwiseStructure, D::AbstractVector,
+                             phased::NamedTuple, μ₁, μ₂, cs, sn)::Float64
+    (; pairs, phases) = structure
+    m = copyto!(similar(D), D)
+    view(m, pairs.first) .= μ₁ .* cs .^ 2 .+ μ₂ .* sn .^ 2
+    view(m, pairs.second) .= μ₁ .* sn .^ 2 .+ μ₂ .* cs .^ 2
+    j = phases.rePairs
+    return Float64(maximum(_lazy(_phaseResidual, phased.ω, phased.a,
+                                 phased.β, phased.h, view(m, phases.re),
+                                 view(m, phases.im), view(μ₁, j),
+                                 view(μ₂, j), view(cs, j), view(sn, j),
+                                 view(D, phases.re), view(D, phases.im))))
+end
+
+# The backward error of T D_T Tᴴ on the entries that the phase ω of a
+# coordinate z moves, relative to the largest of |dᵣ|, |dᵢ| and h = |ξ|:
+# with R the rotation of (Re z, Im z) by ω and m₁, m₂ the diagonal of
+# Q diag(μ₁, μ₂) Qᴴ on Re z' and Im z', the block Rᵀdiag(m₁, m₂)R against
+# diag(dᵣ, dᵢ), D's entries; and from the other coordinate's first row,
+# m(ωᵣ, −ωᵢ), m = cs·sn·(μ₂ − μ₁) the coupling of the pair of Re z', against
+# the realified couplings' (a, β).
+function _phaseResidual(ω, a, β, h, m₁, m₂, μ₁, μ₂, cs, sn, dᵣ, dᵢ)::Real
+    ωᵣ, ωᵢ = real(ω), imag(ω)
+    m = cs * sn * (μ₂ - μ₁)
+    residual = max(abs(ωᵣ^2 * m₁ + ωᵢ^2 * m₂ - dᵣ),
+                   abs(ωᵢ^2 * m₁ + ωᵣ^2 * m₂ - dᵢ),
+                   abs(ωᵣ * ωᵢ * (m₂ - m₁)), abs(m * ωᵣ - a),
+                   abs(m * ωᵢ + β))
+    scale = max(abs(dᵣ), abs(dᵢ), h)
+    return iszero(scale) ? residual : residual / scale
+end
+
+# Y ← ΦX (z ← ωz) or ΦᴴX (z ← conj(ω)z, adjoint) on the rows `re` and `im`
+# of each phase-normalized coordinate, a real rotation of the two rows (so
+# that it holds for any element type of X); other rows are not written. Y
+# may be X: both rows are then copied before anything is written.
+function _rotatePhases!(Y::AbstractVecOrMat, X::AbstractVecOrMat, re, im, ω,
+                        adjoint::Bool)::AbstractVecOrMat
+    x₁, x₂ = Y === X ? (_gather(X, re), _gather(X, im)) :
+                       (_rowView(X, re), _rowView(X, im))
+    if adjoint
+        _rowView(Y, re) .= real.(ω) .* x₁ .+ imag.(ω) .* x₂
+        _rowView(Y, im) .= real.(ω) .* x₂ .- imag.(ω) .* x₁
+    else
+        _rowView(Y, re) .= real.(ω) .* x₁ .- imag.(ω) .* x₂
+        _rowView(Y, im) .= real.(ω) .* x₂ .+ imag.(ω) .* x₁
+    end
+    return Y
+end
+
+# `_transform!` on the pairs with phase-normalized ones, T = ΦᴴQ: for T⁻¹
+# and Tᴴ the phases then Qᴴ, for T⁻ᴴ and T Q then the phases' Φᴴ. Every row
+# is copied first, so that the steps that work in place find the pairs' rows
+# and the free rows Im z' there (the sparse part's are written after).
+function _transformPhased!(Y::AbstractVecOrMat, pairs::_PairEigen,
+                           structure::PointwiseStructure, X::AbstractVecOrMat,
+                           which::Symbol)::AbstractVecOrMat
+    rows₁, rows₂ = structure.pairs.first, structure.pairs.second
+    (; re, im) = structure.phases
+    Y .= X
+    if which in (:inverse, :adjoint)
+        _rotatePhases!(Y, X, re, im, pairs.ω, false)
+        _rotatePairs!(Y, Y, rows₁, rows₂, pairs.cs, pairs.sn, pairs.φ, true)
+    else
+        _rotatePairs!(Y, X, rows₁, rows₂, pairs.cs, pairs.sn, pairs.φ, false)
+        _rotatePhases!(Y, Y, re, im, pairs.ω, true)
+    end
+    return Y
+end
 
 # -----------------------------------------------------------------------------
 # The sparse part: multifrontal LBLᴴ with threshold pivoting and delays

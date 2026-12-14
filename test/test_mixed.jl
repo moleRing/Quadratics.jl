@@ -175,7 +175,10 @@ end
     # Their global indices are coordinates: block 2 starts at coordinate 3.
     @test collect(q.couplings[1].globalCols) == [5, 3]
     @test q.pointwise isa Quadratics._MixedStructure
-    @test Quadratics._pointwiseOf(q).largest == 4
+    # Its pairs, real–complex and complex–complex, are phase-normalized: real
+    # pairs, where the plain realification has a component of four rows.
+    @test Quadratics._pointwiseOf(q).largest == 2
+    @test Quadratics._realification(q; phases = false).pointwise.largest == 4
 
     # Completed squares on real groups only: −4 + 4sᵀr − (sᵀr)² is
     # −(sᵀr − 2)², and a complex group keeps its terms.
@@ -424,6 +427,159 @@ end
     x = solve(q).x
     @test norm(solve(q; plan).x - x) <= 1e-12 * norm(x)
     @test definiteCheck(q; plan).λ ≈ definiteCheck(q).λ
+end
+
+# =============================================================================
+# Phase-normalized pairs
+# =============================================================================
+
+# Pairs with a complex coordinate, which the realification makes real pairs
+# by a phase (developer notes §5): between the complex blocks 2 and 3 (one
+# with a real negative ξ, one with an imaginary ξ, one joined by two
+# couplings), from the real block 1 to block 3 and from block 3 to the real
+# block 4; beside a real pair and a component of four rows on the sparse
+# path, with groups that reach them all. In the reference's format.
+function phasePairData(rng, T)
+    C = complex(T)
+    hermitian(r) = (G = rnd(rng, C, r, r); (G + G') / 2)
+    couplings = [
+        (k = 2, l = 3, rows = [1, 2], cols = [2, 1], ξ = C[-0.7, 0.4 - 0.3im]),
+        (k = 2, l = 3, rows = [3], cols = [3], ξ = C[0.2 + 0.5im]),
+        (k = 2, l = 3, rows = [4, 3], cols = [4, 3],
+         ξ = C[-0.3im, 0.25 + 0.1im]),
+        (k = 1, l = 3, rows = [1], cols = [5], ξ = C[0.6 - 0.2im]),
+        (k = 3, l = 4, rows = [6], cols = [1], ξ = C[-0.1 + 0.45im]),
+        (k = 1, l = 4, rows = [2], cols = [2], ξ = T[0.35]),
+        (k = 1, l = 2, rows = [3], cols = [5], ξ = C[0.3 + 0.3im]),
+        (k = 2, l = 4, rows = [5], cols = [3], ξ = C[-0.2 + 0.1im])]
+    groups = [(U = rnd(rng, C, 5, 2), β = rnd(rng, C, 2), C = hermitian(2),
+               support = [2]),
+              (U = rnd(rng, C, 10, 1), β = rnd(rng, C, 1), C = hermitian(1),
+               support = [1, 3])]
+    groupsRows = [(U = rnd(rng, T, 3, 1), β = rnd(rng, T, 1),
+                   C = ones(T, 1, 1), support = [4])]
+    return (sizes = [4, 5, 6, 3], fields = [:real, :complex, :complex, :real],
+            c = T(1 // 2), bRows = rnd(rng, T, 29), D = rnd(rng, T, 18),
+            groups, groupsRows, couplings)
+end
+
+# The structure, the factor basis against the reference's D + Ξ (the pivots
+# of complex–complex pairs paired bitwise), and solves, counts and λ_min
+# against the plain realification and the reference; then D unequal on the
+# rows of a paired coordinate, which takes the plain structure.
+@testset "phase-normalized pairs ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    rng = Xoshiro(23)
+    data = phasePairData(rng, T)
+    q = B.to(mixedQuadratic(data, T))
+    n = q.n
+    R = Quadratics._realification(q)
+    plain = Quadratics._realification(q; phases = false)
+    phases = R.pointwise.phases
+    # Six coordinates take phases, and the eight of the four complex–complex
+    # pairs pair their pivots: eleven real pairs, where the plain structure
+    # has the real pair and seven components of three or four rows.
+    @test Quadratics._phaseNormalized(R) && !Quadratics._phaseNormalized(plain)
+    @test length(phases.re) == 6 && length(phases.paired) == 8
+    @test Quadratics._pairCount(R.pointwise.pairs) == 11 &&
+          R.pointwise.sparse.components == 1
+    @test Quadratics._pairCount(plain.pointwise.pairs) == 1 &&
+          plain.pointwise.sparse.components == 7
+
+    # The factor basis, P − σ = T D_T Tᴴ, against P = D + Ξ of the data.
+    P = -denseMixed(merge(data, (c = zero(T), bRows = nothing, groups = [],
+                                 groupsRows = [])))[1][2:end, 2:end]
+    normP = maximum(sum(abs, P; dims = 2))
+    Id = B.to(Matrix{T}(I, n, n))
+    for σ in (zero(T), T(-0.6), T(1.3))
+        f = Quadratics._factorPointwise(R, σ, PointwiseFactorization())
+        @test f.backwardError <= tol
+        d = Array(f.d)
+        @test all(r -> d[r] == d[r+1], phases.paired)
+        transform(which) = BigFloat.(Array(Quadratics._transform(
+            f, R.pointwise, Id, which)))
+        Tm, Ti = transform(:multiply), transform(:inverse)
+        @test maximum(abs, Tm * Diagonal(BigFloat.(d)) * Tm' - (P - σ * I)) <=
+              tol * normP
+        @test maximum(abs, Ti * Tm - I) <= tol
+        @test maximum(abs, transform(:adjoint) - Tm') <= tol
+        @test maximum(abs, transform(:inverseAdjoint) - Ti') <= tol
+        # The groups in the factor basis: T⁻¹EU on their closures.
+        onPairs = Quadratics._groupsOnPairs(R, f.pairs)
+        for (g, (group, closure)) in enumerate(zip(R.lowRank,
+                                                   R.pointwise.closures))
+            E = zeros(BigFloat, n, size(group.U, 2))
+            E[Quadratics._globalRows(R.layout, group.support), :] .=
+                Array(group.U)
+            rows = Quadratics._globalRows(R.layout, closure.support)
+            Z = Array(Quadratics._groupInFactorBasis(f, closure, onPairs[g]))
+            @test maximum(abs, (Ti * E)[rows, :] - Z) <= tol * maximum(abs, E)
+        end
+    end
+
+    # Counts at shifts between eigenvalues (D − σ on every row keeps the
+    # phases), λ_min and its bracket, against the plain path and the
+    # spectrum.
+    Q, _ = denseMixed(data)
+    λ = jacobiEigenvalues(-Q[2:end, 2:end])
+    width = maximum(abs, λ)
+    counted(q) = solve(q; method = DirectSolve(T; statusCounts = true)
+                       ).negativeCount
+    @test counted(q) == counted(plain) == count(<(0), λ)
+    for σ in (λ[1] - 1, (λ[2] + λ[3]) / 2, (λ[14] + λ[15]) / 2)
+        shifted = B.to(mixedQuadratic(merge(data, (DRows = fill(-T(σ), n),)),
+                                      T))
+        @test Quadratics._phaseNormalized(Quadratics._realification(shifted))
+        @test definiteCheck(shifted; method = InertiaCount(T)).negativeCount ==
+              count(<(σ), λ)
+    end
+    e = definiteCheck(q; method = DirectEigen(T))
+    @test within(e.λ, λ[1]; atol = tol * width) &&
+          within(e.λ, definiteCheck(plain; method = DirectEigen(T)).λ;
+                 atol = tol * width)
+    @test e.bracket[1] <= λ[1] + tol * width &&
+          λ[1] <= e.bracket[2] + tol * width
+    @test e.factorizationError <= tol
+    @test within(definiteCheck(q).λ, λ[1]; atol = sqrt(tol) * width)
+
+    # Solves at a definite point, against the plain path and the reference.
+    shift = ceil(Float64(max(0, -λ[1]))) + 1                   # exact in T
+    definite = merge(data, (DRows = fill(T(shift), n),))
+    qd = B.to(mixedQuadratic(definite, T))
+    Qd, _ = denseMixed(definite)
+    Ad, W = -Qd[2:end, 2:end], rnd(rng, T, n, 2)
+    stationary, fields = Ad \ Qd[2:end, 1], Ad \ big.(W)
+    κ = (λ[end] + shift) / (λ[1] + shift)
+    result = solve(qd)
+    @test result.status == :converged && result.factorizationError <= tol
+    @test norm(BigFloat.(Array(result.x)) - stationary) <=
+          κ * tol * norm(stationary)
+    @test norm(Array(result.x) -
+               Array(solve(Quadratics._realification(qd; phases = false)).x)
+               ) <= κ * tol * norm(stationary)
+    @test norm(BigFloat.(Array(solve(qd, B.to(W)).x)) - fields) <=
+          κ * tol * norm(fields)
+
+    # D unequal on the rows of a paired coordinate (improper data): the call
+    # takes the plain structure, built once and kept, also where the
+    # quadratic moves to a device, and its results are the reference's.
+    rows = zeros(T, n)
+    rows[first(phases.paired)] = T(1 // 4)
+    improper = merge(data, (DRows = rows,))
+    q₂ = B.to(mixedQuadratic(improper, T))
+    R₂ = Quadratics._realification(q₂)
+    @test !Quadratics._phaseNormalized(R₂) &&
+          Quadratics._realification(q₂).pointwise === R₂.pointwise
+    if jlArraysHold(T)
+        moved = adapt(JLArray, q₂)
+        @test Quadratics._realification(moved).pointwise ===
+              moved.pointwise.plain[]
+    end
+    λ₂ = jacobiEigenvalues(-denseMixed(improper)[1][2:end, 2:end])
+    @test counted(q₂) == count(<(0), λ₂)
+    @test within(definiteCheck(q₂; method = DirectEigen(T)).λ, λ₂[1];
+                 atol = tol * maximum(abs, λ₂))
 end
 
 # =============================================================================
