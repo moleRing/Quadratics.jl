@@ -430,10 +430,11 @@ end
     # A rule known only by its products makes the default the check
     # certified both ways (CertifiedDavidson), which labels a definite slot
     # :verified with a finite dual and an indefinite one :violated; with a
-    # factorization of every rule the default stays DirectEigen. One function
-    # of the structure chooses for definiteCheck(q) and the Lagrangian, and
-    # with rules of both kinds it is the composite (developer notes §11,
-    # "Defaults by structure").
+    # factorization of every rule the default stays DirectEigen. The same
+    # test of the structure chooses for definiteCheck(q) and for the
+    # Lagrangian, which asks it of its objective and families before any
+    # slot exists, and with rules of both kinds across them it is the
+    # composite (developer notes §11, "Defaults by structure").
     factored, = localLagrangians(722, T, B.to; forms = (true,))
     @test factored.eigenMethod isa DirectEigen
     L, = localLagrangians(722, T, B.to; forms = (true,),
@@ -441,8 +442,12 @@ end
     @test L.eigenMethod isa CertifiedDavidson
     @test Quadratics._defaultEigenMethod(quadratic(L, 1)) isa
           CertifiedDavidson
-    @test Quadratics._defaultEigenMethod(T, (quadratic(factored, 1),
-                                             quadratic(L, 1))) isa
+    objective, families = localProgram(722, T)
+    objectiveP, familiesP = localProgram(722, T; factorization = false)
+    @test Quadratics._defaultEigenMethod(objective, families) isa DirectEigen
+    @test Quadratics._defaultEigenMethod(objective, familiesP) isa
+          CertifiedDavidson
+    @test Quadratics._defaultEigenMethod(objectiveP, families) isa
           CertifiedDavidson
     for scale in (1, 12)
         m = multipliers(L, 1)
