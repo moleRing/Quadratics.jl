@@ -89,7 +89,8 @@ notes §10).
   default a direct solve that checks nothing about definiteness beyond its own
   count at zero, and the eigenvalue method that [`definiteCheck`](@ref)
   takes by default for the slots' structure: `DirectEigen(T)`, or where a
-  rule of the objective or of a family is known only by its products
+  rule of the objective or of a family is known only by its products, or
+  factors proper parameters only on a complex block of a mixed layout,
   [`CertifiedDavidson`](@ref)`(T)`, certified both ways from products
   (developer notes §11, "Defaults by structure").
 - **Block plan.** The direct methods of every evaluation slot follow one
@@ -125,10 +126,8 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                     wallCapacity::Integer = 0,
                     solveMethod::SolveMethod =
                         DirectSolve(T; statusCounts = false),
-                    eigenMethod::EigenMethod = _defaultEigenMethod(
-                        T, (objective, (family.representative
-                                        for family in families
-                                        if family isa ConstraintFamily)...)),
+                    eigenMethod::EigenMethod =
+                        _defaultEigenMethod(objective, families),
                     blockPath::Symbol = :auto,
                     barrier::Union{Nothing, BarrierOptions} = nothing
                     )::Lagrangian where {T}

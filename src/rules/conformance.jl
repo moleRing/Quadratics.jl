@@ -59,7 +59,9 @@ bit-identity harness (developer notes §11). The checks:
   ports (m ≤ `denseLimit`), linear in (ϑ, K), and its norm bound.
 - `:improperPreconditioner` (with [`hasImproperPreconditioner`](@ref)): the
   preconditioner at the improper parameter, symmetric, positive definite and
-  a fixed linear map on realified vectors.
+  a fixed linear map on realified vectors, and not the package's identity
+  where the rule's own preconditioner is not (a method for the rule's own
+  parameter alone, which the trait misreports).
 - `:improperFactorization`, `:improperInertia`, `:improperPerturbedPivots`
   (with [`hasImproperFactorization`](@ref)): the factorization at the
   improper parameter: the residual of its solves, its inertia in real
@@ -484,9 +486,18 @@ function _checkRealified!(record, guarded, rule::RulePart, ϑ, K, ϑ₂,
         linearity = norm(precondition(X .+ 2 .* Y) .- MX .- 2 .* MY) /
                     (3 * norm(MX) + 3 * norm(MY))
         fixed = norm(precondition(X) .- MX) / norm(MX)
+        # A method for the rule's own parameter alone leaves an improper one
+        # to the package's fallback, the identity, where the rule's own
+        # preconditioner is not: the trait claims what the rule lacks.
+        fellBack = M.inner isa _IdentityPreconditioner &&
+                   !(rulePreconditioner(rule, ϑ, σ) isa
+                     _IdentityPreconditioner)
         record(:improperPreconditioner,
-               positivity > 0 && fixed == 0 ? max(symmetry, linearity) :
-                                              RealT(Inf), tolerance,
+               positivity > 0 && fixed == 0 && !fellBack ?
+                   max(symmetry, linearity) : RealT(Inf), tolerance,
+               (fellBack ? "the identity at the improper parameter, where " *
+                           "the rule's own is not: no method for an " *
+                           "ImproperParameter; " : "") *
                "smallest ⟨x, M⁻¹x⟩/(‖x‖‖M⁻¹x‖) = $(positivity); " *
                "symmetry $(symmetry), linearity $(linearity), the same " *
                "twice to $(fixed)")
@@ -655,6 +666,8 @@ applyPortAdjoint!(Y, wrapper::_WithoutFactorization, j,
     applyPortAdjoint!(Y, wrapper.rule, j, X)
 rulePreconditioner(wrapper::_WithoutFactorization, ϑ, σ)::Any =
     rulePreconditioner(wrapper.rule, ϑ, σ)
+hasImproperPreconditioner(wrapper::_WithoutFactorization)::Bool =
+    hasImproperPreconditioner(wrapper.rule)
 ruleNormBound(wrapper::_WithoutFactorization, ϑ)::Real =
     ruleNormBound(wrapper.rule, ϑ)
 _ruleNormBound(wrapper::_WithoutFactorization, ϑ, like,

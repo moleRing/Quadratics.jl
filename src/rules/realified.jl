@@ -113,18 +113,20 @@ hasImproperFactorization(::RulePart)::Bool = false
     hasImproperPreconditioner(rule)
 
 Whether the rule's [`rulePreconditioner`](@ref) accepts an
-[`ImproperParameter`](@ref): a trait, [`hasImproperFactorization`](@ref)
-by default. The preconditioner then approximates |R̂ − σ|⁻¹ for the
-realified operator R̂ of the improper parameter, as a positive definite map
-on complex vectors (`ldiv!`, real-linear: positive definite for the real
-inner product Re⟨x, y⟩). Without it, MINRES on the rule's block at an
-improper parameter is preconditioned at the proper part, which ignores K:
-a rule known by its products alone (a volume integral's) with a strong
-preconditioner may give one that sees K (developer notes §11). The
-reference rules do, for each of their preconditioners.
+[`ImproperParameter`](@ref): a trait, `false` by default, which a rule sets
+when it has a method for one. The preconditioner then approximates
+|R̂ − σ|⁻¹ for the realified operator R̂ of the improper parameter, as a
+positive definite map on complex vectors (`ldiv!`, real-linear: positive
+definite for the real inner product Re⟨x, y⟩). Without it, a complex rule
+on a mixed quadratic is preconditioned at the proper part of an improper
+parameter (MINRES on its block, the iterative methods' rule rows), which
+ignores K: a rule with a strong preconditioner, a volume integral's above
+all, gains by giving one that sees K (developer notes §11). It is apart
+from [`hasImproperFactorization`](@ref): a rule that factors improper
+parameters may precondition at proper ones only. The reference rules take
+improper parameters in each of their preconditioners.
 """
-hasImproperPreconditioner(rule::RulePart)::Bool =
-    hasImproperFactorization(rule)
+hasImproperPreconditioner(::RulePart)::Bool = false
 
 # The parameter converted to a quadratic's element type T (complex parts
 # in Complex{real(T)}), as a copy on the device of `like`, as `_parameterAs`

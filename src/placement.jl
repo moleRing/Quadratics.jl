@@ -122,16 +122,18 @@ end
     weightedSum!(dest, α, terms)
 
 Overwrite `dest` with `Σₜ αₜ qₜ`, reusing its storage: the in-place version of
-[`weightedSum`](@ref), for reassembling a Lagrangian at new multipliers.
-`dest` provides the container layout and must have the structure that
-`weightedSum` produces: a linear part if any term has one, a diagonal if any
-has one, the same factor groups (supports and ranks, in order) and the same
-coupling patterns in order; parts that no term has are zero-filled. `dest`
-may be one of the terms. Every check runs before anything is written, so a
-failed call leaves `dest` unchanged. The result is `weightedSum`'s rounded
-once to `dest`'s element type: a part that `dest` holds in another type, or
-in storage a term shares, is summed in fresh storage first. Terms on another
-device than `dest` are copied to its device, with a warning.
+[`weightedSum`](@ref), for reassembling a Lagrangian at new multipliers. `dest`
+provides the container layout and must have the structure that `weightedSum`
+produces: a linear part if any term has one, a diagonal if any has one, the same
+factor groups (supports and ranks, in order), the same coupling patterns in
+order, and the same rule terms (blocks and rules), with a parameter that has an
+improper part ([`ImproperParameter`](@ref)) wherever a term's on that block has
+one; parts that no term has are zero-filled. `dest` may be one of the terms.
+Every check runs before anything is written, so a failed call leaves `dest`
+unchanged. The result is `weightedSum`'s rounded once to `dest`'s element type:
+a part that `dest` holds in another type, or in storage a term shares, is summed
+in fresh storage first. Terms on another device than `dest` are copied to its
+device, with a warning.
 """
 function weightedSum!(dest::Quadratic, α::AbstractVector{<:Real},
                       terms)::Quadratic
@@ -769,7 +771,9 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
                              nothing)
             _copyParameter!(term.ϑ, _combineMembers!(ϑ, α, plan, members))
         else
-            _combineMembers!(term.ϑ, α, plan, members)
+            _combineMembers!(term.ϑ, α, plan, members) === term.ϑ ||
+                error("internal: the sum's parameter on block " *
+                      "$(term.block) is not dest's")
         end
     end
     dest.c = c
@@ -818,6 +822,17 @@ function _checkDestination(dest::Quadratic, plan::SumPlan)::Nothing
      all(((a, b),) -> a[1] == b[1] && _sameRule(a[2], b[2]),
          zip(destRules, sumRules))) || throw(ArgumentError(
         "dest's rule terms (blocks and rules) differ from the sum's"))
+    # A parameter without an improper part cannot hold a sum with one.
+    for (term, (block, members)) in zip(something(dest.rules, ()),
+                                        plan.rules)
+        term.ϑ isa ImproperParameter && continue
+        any(member -> _ruleTerm(plan.terms, member).ϑ isa ImproperParameter,
+            members) && throw(ArgumentError(
+            "dest's rule parameter on block $block has no improper part, " *
+            "but a term's has one (a K stored on a complex rule block); " *
+            "use a dest whose parameter there has one, such as a new sum " *
+            "(weightedSum) or a copy of that term"))
+    end
     eltype(dest) <: Real && _sumEltype(plan) <: Complex &&
         throw(ArgumentError(
             "dest is real, but the sum is complex; use a complex dest"))
@@ -1195,6 +1210,12 @@ function _copyParameter!(dest::ImproperParameter,
                                          _copyAs(eltype(dest.K), ϑ.K, dest.K)
     return dest
 end
+# A sum without an improper part into a parameter with one, emptied.
+function _copyParameter!(dest::ImproperParameter, ϑ)::ImproperParameter
+    _copyParameter!(dest.proper, ϑ)
+    isempty(dest.K) || (dest.K = similar(dest.K, 0, 0, 0))
+    return dest
+end
 
 # The rule terms of the sum: on each block the shared rule with the
 # parameter Σₜ αₜϑₜ, formed in the sum's element type T.
@@ -1211,13 +1232,15 @@ function _sumRules(α, plan::SumPlan,
 end
 
 # ϑ = Σₜ αₜϑₜ over the members (term, rule term) of a rule part of the sum,
-# by the parameter's own combineParameters!; returns ϑ. Where a member's
-# parameter is improper (a complex block of a mixed sum), all are combined
-# as improper ones, those without an improper part with an empty one, and ϑ
-# returned as one.
+# by the parameter's own combineParameters!; returns ϑ. Where ϑ or a
+# member's parameter is improper (a complex block of a mixed sum), all are
+# combined as improper ones, those without an improper part with an empty
+# one, and ϑ returned as one (a new one where ϑ was proper, which an
+# in-place sum's dest never is: `_checkDestination`).
 function _combineMembers!(ϑ, α, plan::SumPlan, members)::Any
     sources = [_ruleTerm(plan.terms, member).ϑ for member in members]
-    if any(source -> source isa ImproperParameter, sources)
+    if ϑ isa ImproperParameter ||
+       any(source -> source isa ImproperParameter, sources)
         ϑ isa ImproperParameter ||
             (ϑ = _withoutImproper(ϑ, _complexArrayLike(ϑ, nothing)))
         sources = [source isa ImproperParameter ? source :

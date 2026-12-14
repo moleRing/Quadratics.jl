@@ -186,6 +186,38 @@ end
     end
 end
 
+# A density coupled to two of the rule's ports at each pixel, 1 and 2: its
+# eliminations update the cross-port entries of the parameter, ΔΘ₁₂ and
+# ΔK₁₂ (the branch j ≠ l of `_absorbChannelPairs!`, which a density on one
+# port leaves alone), whose conjugation the counts cannot see and λ can
+# (the review's mutation of ΔΘ₁₂ moved λ by 0.7% to 2.4% of ‖A‖).
+@testset "a density on two ports of the rule at each pixel \
+          ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    for (c, shift) in enumerate((2.0, -0.5))
+        rng = MersenneTwister(450 + c)
+        m = 6
+        data = photonicData(rng, m; shift)
+        onPort1 = (k = 1, l = 2, rows = collect(1:m), cols = collect(1:m),
+                   ξ = 0.4 .* randn(rng, ComplexF64, m), ports = (1, 1))
+        data = merge(data, (couplings = [data.couplings..., onPort1],))
+        A, ℓ, λ = denseProblem(data)
+        λmin, width = Float64(minimum(λ)), Float64(maximum(abs, λ))
+        stationary = A \ ℓ
+        q = B.to(mixedQuadratic(data, T))
+        @test norm(BigFloat.(Array(solve(q).x)) - stationary) <=
+              sqrt(tol) * norm(stationary)
+        check = definiteCheck(q; method = DirectEigen(T))
+        @test within(check.λ, λmin; atol = sqrt(tol) * width)
+        @test check.bracket[1] <= λmin + sqrt(tol) * width
+        counted = solve(q; method = DirectSolve(T; statusCounts = true))
+        @test counted.negativeCount == count(<(0), λ)
+        inverted = definiteCheck(q; method = ShiftInvertDavidson(
+            T; tolerance = 1e-10))
+        @test within(inverted.λ, λmin; atol = 1e-7 * width)
+    end
+end
+
 # =============================================================================
 # The complex-path oracle with rules
 # =============================================================================
@@ -253,6 +285,13 @@ end
         tolerance = 1e-10))
     @test inverted.λ ≈ Float64(minimum(λ)) rtol = 1e-7
     @test !isfinite(inverted.bracket[1])
+    # The default check takes the composite here, from products, where the
+    # counts would refuse (until the review it took DirectEigen and threw).
+    λmin, width = Float64(minimum(λ)), Float64(maximum(abs, λ))
+    @test Quadratics._defaultEigenMethod(q) isa CertifiedDavidson
+    default = definiteCheck(q)
+    @test within(default.λ, λmin; atol = 1e-7 * width)
+    @test default.bracket[1] <= λmin + 1e-9 * width
     # A diagonal that differs between a complex coordinate's two rows makes
     # the rule's parameter improper by itself, with no real coordinate.
     complexData = photonicData(rng, 4; shift = 2.0, density = :complex)
@@ -263,12 +302,14 @@ end
     qs = B.to(mixedQuadratic(skewed; wrap = ProperOnlyRule))
     @test_throws RuleUnsupportedError definiteCheck(qs;
                                                     method = DirectEigen())
+    @test Quadratics._defaultEigenMethod(qs) isa CertifiedDavidson
     As, ℓs, _ = denseProblem(skewed)
     @test norm(BigFloat.(Array(solve(qs).x)) - As \ ℓs) <=
           1e-10 * norm(As \ ℓs)
     # Without it the same quadratic counts.
     qp = B.to(mixedQuadratic(complexData; wrap = ProperOnlyRule))
     _, _, λp = denseProblem(complexData)
+    @test Quadratics._defaultEigenMethod(qp) isa DirectEigen
     @test within(definiteCheck(qp; method = DirectEigen()).λ,
                  Float64(minimum(λp)); atol = 1e-10)
 end
@@ -413,6 +454,26 @@ end
     dest = weightedSum([1.0, 1.0], plan)
     weightedSum!(dest, α, plan)
     @test Array(homogeneousMatrix(dest)) == Array(homogeneousMatrix(total))
+    # A dest whose parameter there has no improper part cannot hold the
+    # sum's K: it is refused (until the review it took the proper part and
+    # dropped K, silently). One with an improper part holds any sum: a copy
+    # of q₁ takes the sum, and the sum of terms without K, its K emptied.
+    @test_throws ArgumentError weightedSum!(copy(q₂), α, [q₁, q₂])
+    into = weightedSum!(copy(q₁), α, [q₁, q₂])
+    @test maximum(abs, BigFloat.(Array(homogeneousMatrix(into))) -
+                       expected) <= 1e3 * eps() * scale
+    emptied = weightedSum!(copy(q₁), α, [q₂, q₂])
+    @test maximum(abs, BigFloat.(Array(homogeneousMatrix(emptied))) -
+                       sum(α) .* Q₂) <= 1e3 * eps() * sum(abs, α) * maximum(M₂)
+    @test isempty(only(term for term in emptied.rules
+                       if term.ϑ isa ImproperParameter).ϑ.K)
+    # A dest of another element type takes the sum through a fresh
+    # parameter, copied over: a proper one into an improper parameter
+    # empties its K.
+    ϑ = complexTerm.ϑ
+    fresh = Quadratics._parameterAs(ComplexF32, ϑ, nothing)
+    @test isempty(Quadratics._copyParameter!(fresh, ϑ.proper).K) &&
+          Array(fresh.proper.blocks) == ComplexF32.(Array(ϑ.proper.blocks))
 end
 
 # A complex quadratic with its rule embedded onto the complex block of a
@@ -441,16 +502,17 @@ end
 # =============================================================================
 
 # The photonic program on a mixed layout: the field (block 1, complex) with
-# its rule, the local families on it (complex, their functions reading the
-# field's coordinates), and a binary family on a real block (block 2)
-# coupled to the field. Against the same program with the rule written as a
-# factor group, which the plain direct methods solve on the realification.
+# its rule (`wrap` of it, shared by the objective and the families), the
+# local families on it (complex, their functions reading the field's
+# coordinates), and a binary family on a real block (block 2) coupled to
+# the field. Against the same program with the rule written as a factor
+# group, which the plain direct methods solve on the realification.
 function mixedLocalProgram(seed; m = 6, n₂ = 4, rule = true,
-                           factorization = true)
+                           factorization = true, wrap = identity)
     rng = Xoshiro(seed)
     T = ComplexF64
     G₀ = 0.5 .* rnd(rng, T, m, m) ./ sqrt(m)
-    port = DensePortRule(G₀; factorization)
+    port = wrap(DensePortRule(G₀; factorization))
     ϑobj = randomPortBlocks(rng, T, m, 2; scale = 0.2)
     k = min(m, n₂)
     coupling = PointwiseCoupling(2, 1, 1:k, 1:k, 0.3 .* rnd(rng, T, k))
@@ -528,4 +590,34 @@ end
     check = definiteCheck!(ruled, 1; method = TwoPathDavidson(
         tolerance = 1e-10))
     @test check.λ ≈ λmin rtol = 1e-7
+end
+
+# The Lagrangian's default check, chosen before any slot exists: DirectEigen
+# where the rule on the complex block factors improper parameters, and the
+# composite where it factors proper parameters only (a slot's eliminations
+# of the real block make its parameter improper, where the counts refuse)
+# or is known by its products. The composite then checks a slot where
+# DirectEigen would refuse.
+@testset "a mixed rule Lagrangian's default definite check" begin
+    methods = map(((true, identity), (true, ProperOnlyRule),
+                   (false, identity))) do (factorization, wrap)
+        objective, families = mixedLocalProgram(800; factorization, wrap)
+        Lagrangian(objective, families;
+                   multipliers = [0.3, -0.2, 0.5]).eigenMethod
+    end
+    @test methods[1] isa DirectEigen && methods[2] isa CertifiedDavidson &&
+          methods[3] isa CertifiedDavidson
+    ruled, grouped = map((ProperOnlyRule, nothing)) do wrap
+        objective, families = wrap === nothing ?
+            mixedLocalProgram(800; rule = false) :
+            mixedLocalProgram(800; wrap)
+        L = Lagrangian(objective, families; multipliers = [0.3, -0.2, 0.5])
+        solved!(L, 1)
+        L
+    end
+    λmin = eigmin(Symmetric(-homogeneousMatrix(quadratic(grouped, 1))[
+        2:end, 2:end]))
+    @test_throws RuleUnsupportedError definiteCheck!(
+        ruled, 1; method = DirectEigen())
+    @test definiteCheck!(ruled, 1).λ ≈ λmin rtol = 1e-7
 end

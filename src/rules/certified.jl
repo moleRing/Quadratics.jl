@@ -13,10 +13,12 @@
 The definite check certified both ways from products, in two stages: the
 default of [`definiteCheck`](@ref) and of a [`Lagrangian`](@ref)'s
 `eigenMethod` where a rule is known only by its products (no
-factorization, [`hasRuleFactorization`](@ref)), since `DirectEigen`'s counts
-need a factorization of every rule (developer notes §11, "Defaults by
-structure"). `search` ([`TwoPathDavidson`](@ref)) runs first. Its λ is a
-Rayleigh quotient, so a λ ≤ 0 stands as it is: a negative one certifies a
+factorization, [`hasRuleFactorization`](@ref)), or on a mixed layout
+factors proper parameters only where its reduced parameter is improper,
+since `DirectEigen`'s counts need a factorization of every rule there
+(developer notes §11, "Defaults by structure"). `search`
+([`TwoPathDavidson`](@ref)) runs first. Its λ is a Rayleigh quotient, so a
+λ ≤ 0 stands as it is: a negative one certifies a
 negative eigenvalue (on a Lagrangian's slot the label `:violated`), and
 nothing is left to certify, as where the search bounded λ_min below itself.
 Otherwise `certificate` bounds λ_min below: by default
@@ -179,15 +181,50 @@ function _withStages(best::EigenResult, search::EigenResult,
 end
 
 # The default definite check by the structure (developer notes §11,
-# "Defaults by structure"): DirectEigen, unless one of the quadratics has a
-# rule term known only by its products, where its counts fail: then
-# CertifiedDavidson. definiteCheck(q) asks of q, a Lagrangian of its
-# objective and its families' representatives.
-function _defaultEigenMethod(T::Type{<:Number}, quadratics)::EigenMethod
-    productsOnly(q) = q isa Quadratic && q.rules !== nothing &&
-                      any(term -> !hasRuleFactorization(term.rule), q.rules)
-    return any(productsOnly, quadratics) ? CertifiedDavidson(T) :
-                                           DirectEigen(T)
-end
+# "Defaults by structure"): DirectEigen, unless the direct counts fail for a
+# rule, and then CertifiedDavidson. definiteCheck(q) asks of q: a rule
+# known only by its products, or on a mixed quadratic a complex block's
+# rule that factors proper parameters only where the realification's
+# reduced parameter is improper (§11, "The routes"; the test of
+# `_checkCountable`).
 _defaultEigenMethod(q::Quadratic)::EigenMethod =
-    _defaultEigenMethod(eltype(q), (q,))
+    _countsFail(q) ? CertifiedDavidson(eltype(q)) : DirectEigen(eltype(q))
+
+# A Lagrangian's, from its objective and its families' representatives,
+# before any slot exists: a rule known only by its products, or one that
+# factors proper parameters only on a complex block of a mixed objective's
+# layout, where a slot's eliminations (the objective's couplings beside a
+# family's rule) can leave its parameter improper, whatever the pixels.
+function _defaultEigenMethod(objective::Quadratic{T},
+                             families::AbstractVector)::EigenMethod where {T}
+    placed = Any[(objective, nothing)]
+    for family in families
+        family isa ConstraintFamily &&
+            push!(placed, (family.representative, family.into))
+    end
+    fails = any(placed) do (q, into)
+        (q isa Quadratic && q.rules !== nothing) || return false
+        return any(q.rules) do term
+            hasRuleFactorization(term.rule) || return true
+            block = into === nothing ? term.block : into[term.block]
+            return isMixed(objective) && !hasImproperFactorization(term.rule) &&
+                   blockField(objective, block) === :complex
+        end
+    end
+    return fails ? CertifiedDavidson(T) : DirectEigen(T)
+end
+
+# Whether the direct counts of q fail for one of its rules: one without a
+# factorization, or on a mixed quadratic a complex block's rule that factors
+# proper parameters only, at a realification whose reduced parameter there
+# may be improper (`_factorsEverywhere`).
+function _countsFail(q::Quadratic)::Bool
+    q.rules === nothing && return false
+    any(term -> !hasRuleFactorization(term.rule), q.rules) && return true
+    (isMixed(q) &&
+     any(term -> _isComplexBlock(q.layout, term.block) &&
+                 !hasImproperFactorization(term.rule), q.rules)) ||
+        return false
+    R = _realification(q)
+    return !all(r -> _factorsEverywhere(R, r), eachindex(R.rules))
+end

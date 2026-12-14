@@ -189,9 +189,11 @@ A ⪰ 0). The eigenvector is the wall direction, the candidate wall source.
 Returns an [`EigenResult`](@ref); see [`DirectEigen`](@ref),
 [`PreconditionedLanczos`](@ref) and [`InertiaCount`](@ref). The default
 `method` follows q's structure: `DirectEigen(eltype(q))`, whose counts need a
-factorization of every rule, or where a rule is known only by its products
-[`CertifiedDavidson`](@ref)`(eltype(q))`, certified both ways from products
-(developer notes §11, "Defaults by structure").
+factorization of every rule, or where a rule is known only by its products,
+or on a mixed quadratic factors proper parameters only where its reduced
+parameter is improper, [`CertifiedDavidson`](@ref)`(eltype(q))`, certified
+both ways from products (developer notes §11, "Defaults by structure" and
+"The routes").
 
 `warmStart` is a vector or a block of vectors (e.g. `[x⊛ Y]`) that the
 iterative method starts from, filled up with random vectors from `rng` to the

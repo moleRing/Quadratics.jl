@@ -178,6 +178,22 @@ Quadratics.rulePreconditioner(rule::NegativeImproperRule, ϑ, σ) =
     NegatedPreconditioner(rulePreconditioner(rule.inner, ϑ, σ)) :
     rulePreconditioner(rule.inner, ϑ, σ)
 
+# A rule that claims a preconditioner at improper parameters but has a
+# method for its own parameter alone: an improper one falls to the
+# package's default, the identity.
+struct ClaimsImproperRule{TR} <: PortRule
+    inner::TR
+end
+Quadratics.portCount(rule::ClaimsImproperRule) = portCount(rule.inner)
+Quadratics.applyPort!(Y, rule::ClaimsImproperRule, j, X) =
+    Quadratics.applyPort!(Y, rule.inner, j, X)
+Quadratics.applyPortAdjoint!(Y, rule::ClaimsImproperRule, j, X) =
+    Quadratics.applyPortAdjoint!(Y, rule.inner, j, X)
+Quadratics.hasImproperPreconditioner(::ClaimsImproperRule) = true
+Quadratics.rulePreconditioner(rule::ClaimsImproperRule, ϑ::PortParameter,
+                              σ) =
+    rulePreconditioner(rule.inner, ϑ, σ)
+
 # A norm bound below the norm.
 struct SmallBoundRule{TM} <: OperatorRule
     R₀::TM
@@ -216,9 +232,13 @@ EXTENDED && @testset "conformance kit: broken rules fail their checks" begin
           failed(checkRule(IgnoresImproperRule(port), cϑ))
     @test checkRule(ProperOnlyRule(port), cϑ).passed
     # A rule known by its products may precondition improper parameters
-    # (hasImproperPreconditioner), and the kit checks that preconditioner.
+    # (hasImproperPreconditioner), and the kit checks that preconditioner,
+    # and that it is the rule's own: one with a method for its own
+    # parameter alone gets the identity there, and fails.
     @test :improperPreconditioner in
           failed(checkRule(NegativeImproperRule(port), cϑ))
+    @test failed(checkRule(ClaimsImproperRule(port), cϑ)) ==
+          Set([:improperPreconditioner])
     # The minimal interface (products only) passes, with an estimated norm.
     report = checkRule(ProductsOnlyRule(R₀), ϑ)
     @test report.passed
@@ -233,9 +253,10 @@ end
           methods" begin
     # The kit withholds a rule's factorization by a wrapper, which must
     # forward everything else: the witnesses that start the Davidson
-    # methods, the ports' diagonals and column norms, and whether the norm
-    # is a bound (an estimate stays one through the wrapper's own
-    # ruleNormBound).
+    # methods, the ports' diagonals and column norms, whether the norm is a
+    # bound (an estimate stays one through the wrapper's own ruleNormBound),
+    # and whether the preconditioner takes improper parameters (so that the
+    # kit's MINRES runs precondition as the rule does in a quadratic).
     rng = Xoshiro(602)
     m = 7
     withheld(rule) = Quadratics._WithoutFactorization(rule)
@@ -251,4 +272,7 @@ end
     estimated, bounded = ProductsOnlyRule(R₀), DenseRule(R₀)
     @test !Quadratics._ruleBounded(withheld(estimated), ϑ)
     @test Quadratics._ruleBounded(withheld(bounded), ϑ)
+    @test Quadratics.hasImproperPreconditioner(withheld(bounded)) &&
+          !Quadratics.hasImproperPreconditioner(withheld(port)) &&
+          !Quadratics.hasImproperFactorization(withheld(bounded))
 end
