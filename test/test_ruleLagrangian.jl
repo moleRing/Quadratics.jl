@@ -610,7 +610,10 @@ end
             check = definiteCheck!(L, 1; method = filter)
             @test definiteness(L, 1) === :verified
             @test check.details.certificate isa CertificateReport
-            @test check.bracket[1] ≈ check.λ / 4 && check.λ > 0
+            # The level certified is the filter's, in Float64 (λ/4 there).
+            below = check.details.certificate.below
+            @test check.bracket[1] == below && below ≈ Float64(check.λ) / 4
+            @test check.λ > 0
             @test definitenessFailureProbability(L, 1) == 1e-10
             c = certificates(L, 1)
             @test c.definitenessFailureProbability == 1e-10

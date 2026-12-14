@@ -1163,8 +1163,9 @@ end
             report = filtered.details.certificate
             @test report isa CertificateReport && report.certified
             @test filtered.products == search.products + report.products
-            @test filtered.bracket[1] ≈ filtered.λ / 4 &&
-                  filtered.bracket[1] > 0
+            # The level certified is the filter's, in Float64 (λ/4 there).
+            @test filtered.bracket[1] == report.below > 0
+            @test report.below ≈ Float64(filtered.λ) / 4
             @test filtered.details.failureProbability == 1e-10
         else
             # A negative Rayleigh quotient: the search's result stands.
