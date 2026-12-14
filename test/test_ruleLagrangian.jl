@@ -337,7 +337,7 @@ end
     assemble!(L, 1)
     for solved in (false, true)
         solved && solve!(L, 1)
-        for method in (L.eigenMethod, InertiaCount(T))
+        for method in (DirectEigen(T), InertiaCount(T))
             err = try definiteCheck!(L, 1; method) catch caught; caught end
             @test err isa RuleUnsupportedError &&
                   occursin("SplitLanczos", sprint(showerror, err))
@@ -418,6 +418,72 @@ end
           abs(perturbed.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
 end
 
+@testset "rule Lagrangian: the slot carries the verification's vector to \
+          its next check ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # Where the slot's eigenvector is the package's own (a package block
+    # below the rule block, which a diagonal family moves), the check
+    # verifies the rule side and the slot keeps the verification's vector
+    # (details.ruleVector) across new multipliers: the next check starts
+    # from the wall direction and that vector, as they are (developer notes
+    # §11, "The verification's vector, carried to the next point"), and its
+    # verification takes fewer steps than from the wall direction alone.
+    # ShiftInvertDavidson carries its start's vector; a check without the
+    # vector drops it.
+    rng = Xoshiro(723)
+    machine = real(T) <: Union{Float32, Float64}
+    tolerance = machine ? 1e-10 : 1e-14
+    RealT = real(T)
+    method = TwoPathDavidson(T; tolerance)
+    steps = zeros(Int, 2)
+    for m in (8, 40), κ in (0.0, 1e-3)
+        objective = ownVectorCase(rng, T; m, κ, δ = -0.6)
+        # A·(1 + λ·randn) on the rule block's diagonal.
+        moves = RealT.(objective.D.diag[1:m] .* randn(rng, m))
+        family = DiagonalFamily(zeros(RealT, m), zeros(T, m), moves;
+                                label = :equality, into = [1])
+        L = Lagrangian(B.to(objective), [family]; multipliers = [0.0],
+                       evalSlots = 1)
+        assemble!(L, 1)
+        last = definiteCheck!(L, 1; method)
+        s = L.evalSlots[1]
+        @test last.details.verificationSteps >= 1
+        @test s.hasRuleVector &&
+              Array(s.ruleVector) == Array(last.details.ruleVector)
+        @test B.name == "CPU" || s.ruleVector isa B.array
+        w, v = Array(last.w), Array(last.details.ruleVector)
+        setMultipliers!(L, 1, RealT[1e-2, 0])         # the next point
+        @test wallDirection(L, 1) === nothing && s.hasRuleVector
+        assemble!(L, 1)
+        start = Array(Quadratics._automaticStart(L, s, method, Workspace(),
+                                                 Xoshiro(0), 0.05))
+        @test start == hcat(w, v)
+        values = eigvals(Hermitian(ComplexF64.(denseRuleA(
+            adapt(Array, quadratic(L, 1))))))
+        λmin, normA = values[1], maximum(abs, values)
+        carried = definiteCheck!(L, 1; method)
+        alone = definiteCheck!(L, 1; method, warmStart = B.to(w))
+        for check in (carried, alone)
+            @test check.status === :converged
+            @test abs(check.λ - λmin) <= 1e-8 * normA
+        end
+        steps .+= (carried.details.verificationSteps,
+                   alone.details.verificationSteps)
+        # Shift-and-invert Davidson, started by the two-path method,
+        # carries its start's vector.
+        shifted = definiteCheck!(L, 1; method = ShiftInvertDavidson(
+            T; tolerance))
+        @test s.hasRuleVector ==
+              haskey(shifted.details, :ruleVector) == true
+        @test abs(shifted.λ - λmin) <= 1e-8 * normA
+        # A check that finds an eigenvector without the vector drops it.
+        definiteCheck!(L, 1; method = PreconditionedLanczos())
+        @test !s.hasRuleVector
+        @test size(Quadratics._automaticStart(L, s, method, Workspace(),
+                                              Xoshiro(0), 0.05), 2) == 1
+    end
+    @test steps[1] < steps[2]
+end
+
 @testset "rule Lagrangian: a family in another element type keeps its \
           rule" begin
     rng = Xoshiro(730)
@@ -473,4 +539,96 @@ end
         adapt(Array, quadratic(L, 1))))))
     @test other.status === :converged
     @test abs(other.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
+end
+
+@testset "rule Lagrangian: the default eigenMethod by structure \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # A rule known only by its products makes the default the check
+    # certified both ways (CertifiedDavidson), which labels a definite slot
+    # :verified with a finite dual and an indefinite one :violated; with a
+    # factorization of every rule the default stays DirectEigen. One function
+    # of the structure chooses for definiteCheck(q) and the Lagrangian, and
+    # with rules of both kinds it is the composite (developer notes §11,
+    # "Defaults by structure").
+    factored, = localLagrangians(722, T, B.to; forms = (true,))
+    @test factored.eigenMethod isa DirectEigen
+    L, = localLagrangians(722, T, B.to; forms = (true,),
+                          factorization = false)
+    @test L.eigenMethod isa CertifiedDavidson
+    @test Quadratics._defaultEigenMethod(quadratic(L, 1)) isa
+          CertifiedDavidson
+    @test Quadratics._defaultEigenMethod(T, (quadratic(factored, 1),
+                                             quadratic(L, 1))) isa
+          CertifiedDavidson
+    for scale in (1, 12)
+        m = multipliers(L, 1)
+        m[1:4] .= scale .* real(T)[0.25, -0.15, 0.6, 0.1]
+        setMultipliers!(L, 1, m)
+        assemble!(L, 1)
+        λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+            adapt(Array, quadratic(L, 1))))))
+        @test abs(λmin) > 1e-2
+        check = definiteCheck!(L, 1)
+        @test definiteness(L, 1) === (λmin > 0 ? :verified : :violated)
+        c = solved!(L, 1)
+        @test c.certified == (λmin > 0 && c.inCone)
+        λmin > 0 && @test isfinite(c.dual)
+        λmin > 0 && @test check.bracket[1] > 0
+    end
+end
+
+@testset "rule Lagrangian: the label's probability, 0 by default and the \
+          filtered certificate's ($(B.name), $T)" for B in BACKENDS,
+                                                     T in B.eltypes
+    # The default check from products certifies a definite slot by the split
+    # certificate, deterministically: :verified with δ = 0 exactly, on the
+    # slot, from the accessor and in DualCertificates. The filtered
+    # certificate as the composite's stage labels it :verified with the
+    # probability that the label is wrong, 10⁻¹⁰, beside it, and a finite
+    # dual that bounds the primal except with that probability (developer
+    # notes §11, "The label").
+    L, = localLagrangians(722, T, B.to; forms = (true,),
+                          factorization = false)
+    @test definitenessFailureProbability(L, 1) === 0.0
+    filter = CertifiedDavidson(T; certificate = FilteredCertificate(T))
+    for scale in (1, 12)
+        m = multipliers(L, 1)
+        m[1:4] .= scale .* real(T)[0.25, -0.15, 0.6, 0.1]
+        setMultipliers!(L, 1, m)
+        @test definitenessFailureProbability(L, 1) === 0.0
+        assemble!(L, 1)
+        λmin = eigmin(Hermitian(ComplexF64.(denseRuleA(
+            adapt(Array, quadratic(L, 1))))))
+        check = definiteCheck!(L, 1)
+        @test check.details.failureProbability === 0.0
+        @test definitenessFailureProbability(L, 1) === 0.0
+        if λmin > 0
+            @test definiteness(L, 1) === :verified
+            c = solved!(L, 1)
+            @test c.definitenessFailureProbability === 0.0
+            @test !occursin("except with probability", sprint(show, c))
+            check = definiteCheck!(L, 1; method = filter)
+            @test definiteness(L, 1) === :verified
+            @test check.details.certificate isa CertificateReport
+            # The level certified is the filter's, in Float64 (λ/4 there).
+            below = check.details.certificate.below
+            @test check.bracket[1] == below && below ≈ Float64(check.λ) / 4
+            @test check.λ > 0
+            @test definitenessFailureProbability(L, 1) == 1e-10
+            c = certificates(L, 1)
+            @test c.definitenessFailureProbability == 1e-10
+            @test isfinite(c.dual) && c.certified == c.inCone
+            @test occursin("except with probability", sprint(show, c)) ==
+                  c.certified
+            # New multipliers drop the label and its probability.
+            setMultipliers!(L, 1, multipliers(L, 1))
+            @test definitenessFailureProbability(L, 1) === 0.0
+        else
+            @test definiteness(L, 1) === :violated
+            definiteCheck!(L, 1; method = filter)
+            @test definiteness(L, 1) === :violated
+            @test definitenessFailureProbability(L, 1) === 0.0
+            @test solved!(L, 1).definitenessFailureProbability === 0.0
+        end
+    end
 end

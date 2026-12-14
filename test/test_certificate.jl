@@ -18,6 +18,17 @@ using Quadratics: filteredCertificate, CertificateReport
           cosh((report.degree - 1) * acosh(atZero))
     @test report.certified && report.products ==
           2 * report.degree * report.steps + 1
+    # Certifying no eigenvalue at or below `below`: the degree reaches the
+    # growth at x(below), and below = 0 is the certificate at zero, bit for
+    # bit.
+    atBelow = (101 + 0.5 - 2 * 0.25) / (101 - 0.5)
+    shifted = filteredCertificate(q; lower = 0.5, upper = 101.0, below = 0.25)
+    @test cosh(shifted.degree * acosh(atBelow)) >= 2 >
+          cosh((shifted.degree - 1) * acosh(atBelow))
+    @test shifted.certified && shifted.below == 0.25
+    explicit = filteredCertificate(q; lower = 0.5, upper = 101.0, below = 0)
+    @test explicit.estimate == report.estimate &&
+          explicit.degree == report.degree && report.below == 0
     # Near the wall upper/lower is large and 1 + δ rounds in the working
     # precision; the degree, computed in BigFloat, still reaches the growth
     # (it had come out too small, or thrown an InexactError).
@@ -36,6 +47,11 @@ using Quadratics: filteredCertificate, CertificateReport
     @test_throws ArgumentError filteredCertificate(q; lower = 2.0, upper = 1.0)
     @test_throws ArgumentError filteredCertificate(q; lower = 0.5,
                                                    failureProbability = 0)
+    # `lower` must exceed `below` by what products resolve.
+    @test_throws ArgumentError filteredCertificate(q; lower = 0.5,
+                                                   upper = 101.0, below = 0.5)
+    @test_throws ArgumentError filteredCertificate(
+        q; lower = 0.5, upper = 101.0, below = 0.5 - 1e-13)
 end
 
 @testset "filtered certificate: definite and indefinite quadratics \
@@ -88,4 +104,33 @@ end
     report = filteredCertificate(q; lower = check.λ / 2)
     @test report.certified
     @test report.degree >= 0.6 * sqrt(normBound(q) / (check.λ / 2)) - 1
+end
+
+@testset "filtered certificate: no eigenvalue at or below `below` \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # Certified where λ_min lies above `below` and in [lower, upper]; never
+    # where an eigenvalue lies at or below it (developer notes §11, "A
+    # positive lower end").
+    rng = Xoshiro(802)
+    for shape in RULE_SHAPES[[1, 4]]
+        qc = ruleQuadratic(rng, T; shape..., factorization = false,
+                           shift = 8.0)
+        q = B.to(qc)
+        A = denseRuleA(qc)
+        values = real(T) <: Union{Float32, Float64} ?
+                 real.(eigvals(Hermitian(A))) :
+                 hermitianEigen(JuliaBackend(), A)[1]
+        λmin, normA = Float64(minimum(values)), Float64(maximum(abs, values))
+        @test λmin > 0
+        report = filteredCertificate(q; lower = λmin / 2, below = λmin / 4,
+                                     upper = 1.1 * normA)
+        @test report.certified && report.below == λmin / 4
+        atZero = filteredCertificate(q; lower = λmin / 2, upper = 1.1 * normA)
+        @test report.degree > atZero.degree
+        for below in (λmin, 1.2 * λmin)
+            report = filteredCertificate(q; lower = 1.5 * λmin, below,
+                                         upper = 1.1 * normA)
+            @test !report.certified
+        end
+    end
 end

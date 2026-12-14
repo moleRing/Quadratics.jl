@@ -378,6 +378,7 @@ using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
     updateRepresentative!, compress!, addWallSource!, removeWallSource!,
     setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,
     multipliers, multiplierIndices, activeMultipliers, labels, definiteness,
+    definitenessFailureProbability,
     wallDirection, wallSources, hessianReport, HessianReport, SolveResult,
     EigenResult
 
@@ -474,7 +475,8 @@ using Quadratics: RuleTerm, DiagonalParameter, PortParameter, DenseRule,
     RuleUnsupportedError, applyRule!, ruleFactorization, ruleInertia,
     hasRuleFactorization, rulePreconditioner, ruleNormBound, absorb!,
     combineParameters!, parameterSize, absorbsPorts, portCount,
-    TwoPathDavidson, ShiftInvertDavidson
+    TwoPathDavidson, ShiftInvertDavidson, CertifiedDavidson,
+    FilteredCertificate, CertificateReport
 
 using Quadratics: checkRule, RuleReport
 

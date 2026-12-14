@@ -67,6 +67,7 @@ include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
 include("rules/davidson.jl")        # the two-path Davidson method,
 include("rules/shiftInvert.jl")     # shift-and-invert Davidson,
+include("rules/certified.jl")       # the check certified both ways,
 include("rules/conformance.jl")     # and the conformance kit
 include("certificate.jl")            # the filtered one-sided certificate
 include("qcqp/families.jl")          # the Lagrangian: constraint families,
@@ -145,8 +146,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   carried from a nearby operator)                     src/splitCertificate.jl
 #   TwoPathDavidson (with rule parts)                      src/rules/davidson.jl
 #   ShiftInvertDavidson (any quadratic)                 src/rules/shiftInvert.jl
+#   CertifiedDavidson (with rule parts, the default by structure)
+#                                                       src/rules/certified.jl
 @compat public SplitLanczos, CarriedSplit, TwoPathDavidson,
-               ShiftInvertDavidson
+               ShiftInvertDavidson, CertifiedDavidson, FilteredCertificate
 @compat public SolveResult, EigenResult, Workspace, workspaceArray
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
@@ -165,6 +168,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public Lagrangian, StaleEvalSlotError
 @compat public currentEvalSlot, quadratic, moments, multipliers,
                multiplierIndices, activeMultipliers, labels, definiteness,
+               definitenessFailureProbability,
                wallDirection, wallSources, wallCapacity, hessianReport
 @compat public updateRepresentative!, compress!, addWallSource!,
                removeWallSource!, growWalls!, setWallMagnitudes!, accept!

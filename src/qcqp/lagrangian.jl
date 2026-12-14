@@ -25,8 +25,7 @@
     Lagrangian(objective, families; multipliers, instances = 1, stores = 1,
                evalSlots = 2, workspaces = 1, wallCapacity = 0,
                solveMethod = DirectSolve(T; statusCounts = false),
-               eigenMethod = DirectEigen(T), blockPath = :auto,
-               barrier = nothing)
+               eigenMethod, blockPath = :auto, barrier = nothing)
 
 The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
 of the objective q₀ and the [`ConstraintFamily`](@ref)s `families` (a vector
@@ -88,7 +87,11 @@ notes §10).
 - **Methods.** `solveMethod` and `eigenMethod` are the defaults of
   [`solve!`](@ref) and [`definiteCheck!`](@ref) on an evaluation slot: by
   default a direct solve that checks nothing about definiteness beyond its own
-  count at zero, and the direct eigenvalue method.
+  count at zero, and the eigenvalue method that [`definiteCheck`](@ref)
+  takes by default for the slots' structure: `DirectEigen(T)`, or where a
+  rule of the objective or of a family is known only by its products
+  [`CertifiedDavidson`](@ref)`(T)`, certified both ways from products
+  (developer notes §11, "Defaults by structure").
 - **Block plan.** The direct methods of every evaluation slot follow one
   [`BlockPlan`](@ref), made here from the slots' structure with the path
   `blockPath` (`:auto`, `:whole` or `:blocks`, as for
@@ -119,7 +122,10 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
                     wallCapacity::Integer = 0,
                     solveMethod::SolveMethod =
                         DirectSolve(T; statusCounts = false),
-                    eigenMethod::EigenMethod = DirectEigen(T),
+                    eigenMethod::EigenMethod = _defaultEigenMethod(
+                        T, (objective, (family.representative
+                                        for family in families
+                                        if family isa ConstraintFamily)...)),
                     blockPath::Symbol = :auto,
                     barrier::Union{Nothing, BarrierOptions} = nothing
                     )::Lagrangian where {T}
@@ -232,7 +238,10 @@ function Base.show(io::IO, c::DualCertificates)::Nothing
           c.penalizedDual, ", P̆ = ", c.shor, ", λᵀe = ", c.gap, ", ‖e‖∞ = ",
           c.pointErrors, ", defect = ", c.defect, ", :", c.definiteness,
           c.inCone ? ", in the cone" : ", outside the cone",
-          c.certified ? ", certified" : "", ", solve :", c.status,
+          !c.certified ? "" :
+          iszero(c.definitenessFailureProbability) ? ", certified" :
+          ", certified except with probability " *
+          string(c.definitenessFailureProbability), ", solve :", c.status,
           " residual ", c.residual, ")")
 end
 
@@ -372,6 +381,21 @@ at its tolerance: the wall).
 """
 definiteness(L::Lagrangian, evalSlot::Integer)::Symbol =
     _evalSlot(L, evalSlot).definiteness
+
+"""
+    definitenessFailureProbability(L, evalSlot)
+
+At most the probability that the evaluation slot's label
+([`definiteness`](@ref)) is wrong, over the random start of the certificate
+that gave it: 0 for every label but a `:verified` one from a probabilistic
+certificate (the filtered certificate as [`CertifiedDavidson`](@ref)'s
+stage, [`FilteredCertificate`](@ref)), and that certificate's failure
+probability there; 0 for the default checks, deterministic. A slot
+`certified` by its [`DualCertificates`](@ref) then bounds the primal except
+with this probability.
+"""
+definitenessFailureProbability(L::Lagrangian, evalSlot::Integer)::Float64 =
+    _definitenessFailureProbability(_evalSlot(L, evalSlot))
 
 """
     wallDirection(L, evalSlot)
@@ -915,8 +939,11 @@ function _invalidate!(s::_EvalSlot)::_EvalSlot
     s.stage === :multipliers || (s.held = -1)
     s.stage = :multipliers
     s.definiteness = :unverified
+    s.definitenessFailureProbability = 0.0
     # The wall direction, the last check, the Hessian's report and the setup
-    # belong to the quadratic that is about to change.
+    # belong to the quadratic that is about to change; the last wall
+    # direction and the verification's vector stay, as the Davidson
+    # methods' start (definiteCheck!), which certifies nothing.
     s.hasWall = false
     s.check = nothing
     s.hessian = nothing
@@ -939,8 +966,9 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      _zerosLike(like, T, q₀.n),
                      _zerosLike(like, T, q₀.n, wallCapacity),
                      _zerosLike(like, T, q₀.n), false, false, nothing,
-                     nothing, nothing, :unverified, :multipliers,
-                     Workspace(), nothing, nothing, 0, -1, nothing)
+                     false, nothing, nothing, nothing, :unverified, 0.0,
+                     :multipliers, Workspace(), nothing, nothing, 0, -1,
+                     nothing)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'
