@@ -533,3 +533,74 @@ end
         @test lower <= extremes[1] + slack && upper >= extremes[2] - slack
     end
 end
+
+@testset "the norm estimate from products: $(B.name), $T" for B in BACKENDS,
+                                                              T in B.eltypes
+    # A rule known by its products has its norms estimated by fifteen
+    # Lanczos steps, one product a step, times 1.1 (`_normEstimate`): within
+    # [0.9676, 1]·1.1‖A‖, the range fifteen steps reached from 50 starts on
+    # the operators rules meet (developer notes §11). Here on operators of
+    # known norm: indefinite, its extremes crowded as at the ends of a path
+    # graph's spectrum, ±2cos(π/41); and the circulant second difference,
+    # semidefinite with norm 4 and a crowded top. Fewer steps where the
+    # space is exhausted (m < 15) or invariant (β zero to the type's
+    # resolution), and then 1.1‖A‖ to rounding.
+    rng = Xoshiro(408)
+    RealT = real(T)
+    m = 40
+    like = B.to(zeros(T, 0))
+    products = Ref(0)
+    function estimate(A)
+        products[] = 0
+        onDevice = B.to(A)
+        return Quadratics._normEstimate(
+            X -> (products[] += size(X, 2); multiply(onDevice, X)), like,
+            size(A, 1), T <: Real)
+    end
+    unitary(k) = Matrix(qr(rnd(rng, T, k, k)).Q)
+    spectral(Λ) = (Q = unitary(length(Λ)); A = Q * Diagonal(T.(Λ)) * Q';
+                   (A + A') / 2)
+    path = 2 .* cospi.(RealT.(1:m) ./ (m + 1))
+    circulant = Matrix{T}(2I, m, m)
+    for i in 1:m
+        circulant[i, mod1(i + 1, m)] -= 1
+        circulant[i, mod1(i - 1, m)] -= 1
+    end
+    lowest, factor = RealT(0.9676), RealT(1.1)
+    slack = 1 + 1e2 * eps(RealT)
+    for (A, normA) in ((spectral(path), maximum(abs, path)),
+                       (circulant, RealT(4)))
+        value = estimate(A)
+        @test products[] == 15
+        @test lowest * factor * normA <= value <= factor * normA * slack
+    end
+    # The space exhausted after six steps, and invariant after two.
+    Λ = RealT[-5, -2, 0, 1, 2, 4] ./ 2
+    @test within(estimate(spectral(Λ)), factor * 5 / 2;
+                 rtol = 1e2 * eps(RealT))
+    @test products[] == 6
+    Λ = RealT.(vcat(fill(-1, m ÷ 2), fill(2, m ÷ 2)))
+    @test within(estimate(spectral(Λ)), factor * 2; rtol = 1e2 * eps(RealT))
+    @test products[] == 2
+    # A first product that is zero or not finite ends the estimate with its
+    # norm, as does a space of dimension zero.
+    filled(value) = X -> fill!(similar(X), value)
+    @test iszero(Quadratics._normEstimate(filled(0), like, m, T <: Real))
+    @test Quadratics._normEstimate(filled(Inf), like, m, T <: Real) == Inf
+    @test isnan(Quadratics._normEstimate(filled(NaN), like, m, T <: Real))
+    @test iszero(Quadratics._normEstimate(filled(1), like, 0, T <: Real))
+
+    # The rules' norms from it: ‖R₀‖ of an operator rule, and a port's ‖L‖,
+    # the root of the estimate of ‖LᴴL‖ (singular values 0.1 to 2).
+    ϑ = B.to(DiagonalParameter(RealT(1), zeros(RealT, m)))
+    @test lowest * factor * maximum(abs, path) <=
+          Quadratics._operatorNorm(ProductsOnlyRule(B.to(spectral(path))),
+                                   ϑ, like) <=
+          factor * maximum(abs, path) * slack
+    σ = RealT.(range(1, 20; length = m)) ./ 10
+    L = unitary(m) * Diagonal(T.(σ)) * unitary(m)
+    pϑ = B.to(PortParameter(randomPortBlocks(rng, T, m, 2)))
+    @test sqrt(lowest * factor) * 2 <=
+          Quadratics._portNorm(DiagonalKnowingPortRule(B.to(L)), pϑ, 2,
+                               like) <= sqrt(factor) * 2 * slack
+end

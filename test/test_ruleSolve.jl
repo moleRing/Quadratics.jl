@@ -1113,7 +1113,8 @@ end
                   rules = RuleTerm(1, rule, ϑ))
     A = Matrix{T}(I, n, n)
     A[1:m, 1:m] .+= 1.5 .* R₀ .+ Diagonal(d)
-    # The estimate of ‖R₀‖ is a scale: thirty power steps and a factor 1.1.
+    # The estimate of ‖R₀‖ is a scale: fifteen Lanczos steps and a factor
+    # 1.1.
     @test 0.5 * opnorm(A) <= normBound(q) <= 2 * (1 + 1.5 * opnorm(R₀) +
                                                  maximum(d))
     r = solve(q)
