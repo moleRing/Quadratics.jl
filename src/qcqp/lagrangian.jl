@@ -94,13 +94,16 @@ notes §10).
   (developer notes §11, "Defaults by structure").
 - **Block plan.** The direct methods of every evaluation slot follow one
   [`BlockPlan`](@ref), made here from the slots' structure with the path
-  `blockPath` (`:auto`, `:whole` or `:blocks`, as for
+  `blockPath` (`:auto`, `:whole`, `:blocks` or `:grouped`, as for
   [`blockPlan`](@ref)`(q)`) and valid at every multiplier point, since the
-  multipliers change values and never the structure: with `:auto`, a
-  Lagrangian whose blocks fall into several chunks (the components of the
-  blocks that its factor groups and couplings join, the families' terms
-  included) solves, differentiates and checks them as quadratics of their
-  own, in concurrent tasks. [`blockPlan`](@ref)`(L)` returns it.
+  multipliers change values and never the structure. A Lagrangian whose
+  blocks fall into several chunks (the components of the blocks that its
+  factor groups and couplings join, the families' terms included, a border
+  of the groups over many blocks set aside) can solve, differentiate and
+  check them as quadratics of their own, in concurrent tasks; `:auto` does
+  where a cost model of the structure finds it cheaper than the whole
+  quadratic, so that small Lagrangians stay whole (developer notes §6, "Who
+  decides the path"). [`blockPlan`](@ref)`(L)` returns it.
 - **Barrier.** `barrier = BarrierOptions(…)` gives the Lagrangian a barrier
   model that manages its wall sources ([`BarrierOptions`](@ref), manual §6.6).
   A solve or a definite check that finds its slot past the wall says so by

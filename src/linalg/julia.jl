@@ -139,6 +139,8 @@ function choleskySolve(::JuliaBackend, A::AbstractMatrix,
 end
 
 """
+    hermitianEigen(::JuliaBackend, A; maxSweeps = 100)
+
 Cyclic Jacobi method for a Hermitian matrix (lower triangle read).
 
 Each rotation zeroes one off-diagonal pair (p, q). The pair's phase
@@ -153,7 +155,7 @@ A pair is skipped when it is negligible relative to its diagonal,
 small eigenvalues accurate relative to their own size), or when it is so
 small that rotating on it would only add rounding error. The phase is
 computed with `cis(angle(·))` so that it has unit modulus even for subnormal
-entries. Sweeps stop when one makes no rotation.
+entries. Sweeps stop when one makes no rotation, or after `maxSweeps`.
 """
 function hermitianEigen(::JuliaBackend, A::AbstractMatrix;
                         maxSweeps::Integer = 100)::Tuple{Vector, Matrix}

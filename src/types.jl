@@ -1461,6 +1461,10 @@ certificates:
   ±singularTolerance·d_max, as its counts place λ_min.
   `ShiftInvertDavidson`: above, λ; below, the count that closed it when
   every rule has a factorization (or there are none), −Inf otherwise.
+  `CertifiedDavidson`: above, the lower of its stages' λ; below, the better
+  of their lower ends (the certificate's, where it ran: the split's, or the
+  filtered certificate's λ/4, which holds except with its failure
+  probability).
 - `details`: a method's counts of its own work, which certify nothing (an
   empty NamedTuple for most methods), and the split certificates' split,
   `details.split`, by which [`certificates`](@ref) bounds the dual's
@@ -1472,6 +1476,11 @@ certificates:
   other blocks alone: `verificationSteps`, `ruleMargin` and `ruleVector`,
   the verification's vector (a start for the next point's check beside the
   eigenvector, which a Lagrangian's evaluation slot keeps for this).
+  `CertifiedDavidson`: its search's details, `searchProducts`, the
+  certificate's result or report as `certificate` (`nothing` where the
+  search's λ decided), a split certificate's `split`, and
+  `failureProbability`, the probability that the lower end is wrong (0 but
+  where the filtered certificate certified).
 """
 struct EigenResult{TR, TW, TB}
     λ::TR

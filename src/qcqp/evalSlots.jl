@@ -201,9 +201,9 @@ The definite check of the evaluation slot's assembled quadratic, the only
 operation that sets the labels `:verified` and `:singular`. Returns the
 `EigenResult` and keeps it. With an eigenpair method (`DirectEigen`,
 `PreconditionedLanczos`, `SplitLanczos`, `CarriedSplit`, `TwoPathDavidson`,
-`ShiftInvertDavidson`) the eigenvector goes into the evaluation slot's wall
-direction; with `InertiaCount` there is none, and the wall direction is
-marked absent. It needs the evaluation slot assembled.
+`ShiftInvertDavidson`, `CertifiedDavidson`) the eigenvector goes into the
+evaluation slot's wall direction; with `InertiaCount` there is none, and the
+wall direction is marked absent. It needs the evaluation slot assembled.
 
 `warmStart` starts the iterative methods (the direct ones take no start). By
 default (`:auto`) the Davidson methods start from the slot's last wall
@@ -249,7 +249,13 @@ developer notes §11) bounds λ_min only above: a negative λ labels the slot
 `:violated`, and a positive one leaves it `:unverified`;
 `ShiftInvertDavidson` does the same, unless every rule has a factorization
 (or there are no rule parts), when a closing count bounds λ_min below and the
-slot is labelled as by `DirectEigen`'s bracket.
+slot is labelled as by `DirectEigen`'s bracket. `CertifiedDavidson`, the
+default where a rule is known only by its products, bounds it below by its
+certificate (the split's, or with [`FilteredCertificate`](@ref) the
+filtered one's, which holds except with the probability that
+[`definitenessFailureProbability`](@ref) returns), and a lower end that
+does not reach above zero under a positive λ leaves the slot `:unverified`,
+as for `TwoPathDavidson`, never `:singular`.
 
 The direct methods follow the Lagrangian's block plan, as the slot's solve
 does. On a solved evaluation slot they start from the setup its direct solve
@@ -1338,8 +1344,9 @@ _keptNormBound(L::Lagrangian, q::Quadratic)::Real =
 # same value bit for bit, since without couplings, which `_slotGram`
 # requires, the plan's pairs are normBound's. On the block path, the ‖A‖
 # that the slot's direct methods take (`_chunkScales`, the largest of the
-# chunks' factored terms in place of the whole's, equal up to rounding):
-# its kept setup's, or formed from the chunks.
+# chunks' factored terms in place of the whole's, equal up to rounding, and
+# with a border plus the border's term, at most twice it): its kept setup's,
+# or formed from the chunks.
 function _slotNormBound(L::Lagrangian, s::_EvalSlot)::Real
     q = s.quadratic
     if _isChunked(s.blockPlan)
