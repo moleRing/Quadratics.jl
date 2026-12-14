@@ -7,7 +7,7 @@
 
 using Quadratics: blockField, blockSize, complexView, coordinates, isMixed,
     realified, DenseRule, DiagonalParameter, RuleTerm, crossPairings!,
-    PointwiseFamily, BarrierOptions, updateBarrier!
+    pairings!, PointwiseFamily, BarrierOptions, updateBarrier!
 
 # =============================================================================
 # Layouts with fields
@@ -562,8 +562,15 @@ end
     z = vcat(Array(x)[3:8], Array(x)[9:10])
     @test evaluate(s3, x) ≈ value(q1) + evaluate(realified(qc), B.to(z)) +
                             evaluate(qr, x[1:2])
-    @test_throws ArgumentError weightedSum([1, 1], [q1, place(qr, [3])])
-    @test_throws ArgumentError weightedSum([1, 1], [q1, place(qc, [1, 3])])
+    # Blocks match by coordinates, then by field: a real block of one
+    # coordinate does not go onto a complex block of one, nor a complex
+    # block of two onto a real one of two.
+    @test_throws DimensionMismatch weightedSum([1, 1], [q1, place(qr, [3])])
+    qr1 = B.to(Quadratic(1; b = randn(rng, 1)))
+    qc2 = B.to(ComplexQuadratic(3; b = randn(rng, ComplexF64, 3),
+                                blockSizes = [2, 1]))
+    @test_throws ArgumentError weightedSum([1, 1], [q1, place(qr1, [3])])
+    @test_throws ArgumentError weightedSum([1, 1], [q1, place(qc2, [1, 3])])
 
     # A pure complex term placed as it is adds what its realification adds,
     # every part included (offsets, a group, a coupling), in a new sum and
@@ -718,6 +725,9 @@ end
         @test within(crossPairings!(zeros(T, 1, 1), Lc, 1, f),
                      crossPairings!(zeros(T, 1, 1), Lm, 1, f);
                      rtol = tol, atol = tol)
+        Pc = pairings!(B.to(zeros(T, nf, 2, 2)), Lc, 1, f)
+        Pm = pairings!(B.to(zeros(T, nf, 2, 2)), Lm, 1, f)
+        @test within(Array(Pc), Array(Pm); rtol = tol, atol = tol)
     end
     # The direction quadratic, and the solve of a slot for given columns.
     d = rnd(rng, T, layout)
@@ -1027,6 +1037,30 @@ end
                        zeros(T, 2, 2), family.errors!, family, B.to(x),
                        B.to(Y), workspace)
     @test within(closed, polarized; atol = sqrt(tol) * scale)
+    # The pairings of [x̂ ŷ₁ ŷ₂] with each constraint, in closed form,
+    # against the polarization of the constraints written out in BigFloat:
+    # P[i, 1, 1] = qᵢ(x), P[i, 1, 1 + l] = (qᵢ(x + yₗ) − qᵢ(x) − aᵢ(yₗ))/2 and
+    # P[i, 1 + k, 1 + l] = (aᵢ(yₖ + yₗ) − aᵢ(yₖ) − aᵢ(yₗ))/2, aᵢ the
+    # quadratic part; the diagonal is errors!'s to the bit.
+    P = Array(Quadratics._pairings!(B.to(zeros(T, n, 3, 3)), family.errors!,
+                                    family, B.to(x), B.to(Y), workspace))
+    zs = (parts(x), parts(Y[:, 1]), parts(Y[:, 2]))
+    plus(u, v) = map(.+, u, v)
+    for i in 1:n
+        q(z) = constraint(i, z)
+        a(z) = quadraticPart(i, z)
+        reference = zeros(BigFloat, 3, 3)
+        reference[1, 1] = q(zs[1])
+        for l in 2:3
+            reference[1, l] = reference[l, 1] =
+                (q(plus(zs[1], zs[l])) - q(zs[1]) - a(zs[l])) / 2
+            reference[l, l] = a(zs[l])
+        end
+        reference[2, 3] = reference[3, 2] =
+            (a(plus(zs[2], zs[3])) - a(zs[2]) - a(zs[3])) / 2
+        @test within(P[i, :, :], reference; atol = tol * scale)
+    end
+    @test [P[i, k, k] for i in 1:n, k in 1:3] == E
     # One field: complex blocks make a complex representative on
     # coordinates, real ones a real one.
     complexOnes = PointwiseFamily{T}(n; fields = [:complex, :complex], c,

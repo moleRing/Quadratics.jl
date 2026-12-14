@@ -762,7 +762,8 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
     carried = [ConstraintFamily(_representative(L, f), family.update!,
                                 family.combine!, family.errors!, family.count,
                                 collect(Int, into[L.into[f]]), family.label,
-                                family.fixedColumns, family.crossPairings!)
+                                family.fixedColumns, family.crossPairings!,
+                                family.pairings!)
                for (f, family) in enumerate(L.families)]
     λ = RealT.(multipliers)
     M, Mν = length(L.representatives), length(L.compressed)
@@ -1034,7 +1035,7 @@ function _familyInEltype(::Type{T},
     return ConstraintFamily(R, _inPrecision(T, family.update!),
                             family.combine!, errors!, family.count,
                             family.into, family.label, family.fixedColumns,
-                            family.crossPairings!)
+                            family.crossPairings!, family.pairings!)
 end
 
 # The element type of family f's quadratics in a Lagrangian of element type

@@ -67,7 +67,7 @@ Results stay realified, and a conversion function gives their complex view.
 |---|---|---|---|
 | H1 | the Green function between blocks | L | a channelled (Kronecker) rule: the lifted fields as channels of one rule block, with per-pixel parameter $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$ |
 | H2 | a Lagrangian grows but never shrinks | M | extracting a sub-quadratic; fixing or Schur-eliminating auxiliaries |
-| H3 | no cross terms per constraint | S | an optional family function for point–wall and wall–wall pairings, in closed form |
+| H3 | no cross terms per constraint | S | an optional family function for point–wall and wall–wall pairings, in closed form: built on 2026-12-14 (`pairings!`, developer notes §10) |
 | H4 | consistency along dense directions; the scaling of full level two | S | families of one's own; the scaling is planned in `docs/plans/blockDecomposition.md` |
 
 ## 1. The mathematics
@@ -339,7 +339,7 @@ Each stage leaves the package releasable, with one-field quadratics bit for bit.
 
 The hierarchy's barriers (`docs/plans/multiplierHierarchy.md`) form a second track, independent of the stages above except where noted.
 
-8. **Cross terms per constraint** (H3): small and independent, and the first one needed, since the playground's lock-in experiments on subset sum can use it at once.
+8. **Cross terms per constraint** (H3): small and independent, and the first one needed, since the playground's lock-in experiments on subset sum can use it at once. Built on 2026-12-14 (`pairings!`; developer notes §10, "Pairings per constraint"), the pointwise family's closed form with it.
 9. **Shrinking** (H2): extracting a sub-quadratic, fixing and Schur-eliminating auxiliaries, and the Lagrangian's inverse of `embed`.
 10. **The channelled rule** (H1), after stage 3, with the improper slot $\mathbf K$ in its parameter from the start.
 11. **Consistency along dense directions** (H4), on the channelled block. The scaling of full level two follows `docs/plans/blockDecomposition.md`.
@@ -352,7 +352,7 @@ The hierarchy's barriers (`docs/plans/multiplierHierarchy.md`) form a second tra
 - **What $\mathbf J$ without copies gains** on real problems: it cannot lose (R7), so this is a measurement, not a decision.
 - **The envelope's bound $M_{i}$** for RF problems (§9).
 - **The rule preconditioner at a channelled parameter** (H1). Its per-pixel blocks, of order $(m+1)r$, couple the channels. Whether the photonic preconditioners extend from $r\times r$ blocks as they stand, or need the structure $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$, is to be checked.
-- **Which pairings select directions** (H3): point–wall, wall–wall or both, measured in the playground before the interface is fixed.
+- **Which pairings select directions** (H3): point–wall, wall–wall or both, to be measured in the playground; `pairings!` gives both (P's first row and the block below it), so the measurement fixes the selection, not the interface.
 
 Closed later on 2026-12-13: interleaving (R1); natural storage, with the split order as notation only (R2); counts by field (R3); the `form` keyword for improper data (R2); $\mathbf J$ without copies (R7); the complex relaxation, dropped (§8); and, that evening, the name of the hierarchy (`docs/plans/multiplierHierarchy.md`).
 

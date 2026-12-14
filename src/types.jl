@@ -1831,12 +1831,13 @@ end
 # (errors!), their number n_f (which sizes the point errors E_f,
 # n_f × (1 + K)), the placement of the family's blocks, its label, the
 # columns that no function writes, and optionally the cross pairings of the
-# fields with the underlying constraints (crossPairings!, nothing for the
-# built-in closed forms or the polarization of errors!). A family without a
+# fields with the underlying constraints (crossPairings!) and the pairings
+# of the moment's columns with each of them (pairings!), nothing for the
+# built-in closed forms or the polarization of errors!. A family without a
 # combine function (FC = Nothing) is a scalar constraint: one constraint,
 # entering as λR, with no compressed constraint. Constructors and
 # documentation: src/qcqp/families.jl.
-struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP}
+struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP, FQ}
     representative::Q
     update!::FU
     combine!::FC
@@ -1846,6 +1847,7 @@ struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP}
     label::Symbol                        # :equality or :inequality
     fixedColumns::FX                     # an entry of sumPlan's fixedColumns
     crossPairings!::FP                   # nothing: closed form or polarization
+    pairings!::FQ                        # nothing: closed form or polarization
 end
 
 # The functions of the built-in structures, as callable structs that hold the

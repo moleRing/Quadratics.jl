@@ -18,7 +18,7 @@
 """
     ConstraintFamily(representative, update!, combine!, errors!; count, label,
                      into = nothing, fixedColumns = nothing,
-                     crossPairings = nothing)
+                     crossPairings = nothing, pairings = nothing)
 
 A family of `count` underlying constraints q_{f,i}(x) ≥ 0 (`label =
 :inequality`) or q_{f,i}(x) = 0 (`label = :equality`) that share one
@@ -50,10 +50,23 @@ structure, for a [`Lagrangian`](@ref):
   the K × K real matrix `P` (on the host) the largest cross pairing of the
   fields with the underlying constraints, P[k, l] = maxᵢ |Re(yₖᴴA_{f,i}yₗ)|,
   given the rows of x and of the fields on the family's blocks as for
-  `errors!`. Without it the cross pairings come from the polarization of
+  `errors!`. Without it the cross pairings come from the family's
+  `pairings!` where it has one, and otherwise from the polarization of
   `errors!` (K(K − 1)/2 more columns); the built-in structures have closed
   forms. The barrier model packs wall sources by them
   ([`crossPairings!`](@ref), developer notes §10).
+- `pairings`: optionally, `pairings!(P, x, Y)`, which writes into the real
+  array `P`, `count` × (1 + K) × (1 + K) on the Lagrangian's device, the
+  pairings of the moment's columns ẑ₀ = (1, x) and ẑₖ = (0, yₖ) with each
+  underlying constraint, P[i, 1 + k, 1 + l] = Re(ẑₖᴴQ̂_{f,i}ẑₗ) for k, l
+  from 0 to K, given the rows of x and of the fields on the family's blocks
+  as for `errors!`. For q_{f,i}(x) = c + 2Re(bᴴx) − xᴴA_{f,i}x that is
+  P[i, 1, 1 + l] = Re((b − A_{f,i}x)ᴴyₗ) and P[i, 1 + k, 1 + l] =
+  −Re(yₖᴴA_{f,i}yₗ) for k, l ≥ 1: symmetric in its last two indices, with
+  the point errors on its diagonal, P[i, k, k] = E[i, k]. Without it the
+  pairings come from the polarization of `errors!`, which rounds at ε times
+  the constraints' terms at shifted points; the built-in structures have
+  closed forms ([`pairings!`](@ref), developer notes §10).
 
 The functions may follow any rule within the structure, unchecked; they must
 not change it. Keeping an inequality representative, and every fold of one, a
@@ -66,12 +79,13 @@ the Lagrangian.
 function ConstraintFamily(representative::Quadratic, update!, combine!,
                           errors!; count::Integer, label::Symbol,
                           into = nothing, fixedColumns = nothing,
-                          crossPairings = nothing)::ConstraintFamily
+                          crossPairings = nothing,
+                          pairings = nothing)::ConstraintFamily
     combine! === nothing && throw(ArgumentError(
         "a family needs a combine function; a single constraint without one " *
         "is a ScalarConstraint"))
     return _newFamily(representative, update!, combine!, errors!, count, label,
-                      into, fixedColumns, crossPairings)
+                      into, fixedColumns, crossPairings, pairings)
 end
 
 """
@@ -447,7 +461,8 @@ Adapt.adapt_structure(to, family::ConstraintFamily)::ConstraintFamily =
                      adapt(to, family.update!), adapt(to, family.combine!),
                      adapt(to, family.errors!), family.count, family.into,
                      family.label, family.fixedColumns,
-                     adapt(to, family.crossPairings!))
+                     adapt(to, family.crossPairings!),
+                     adapt(to, family.pairings!))
 
 # =============================================================================
 # The built-in structures' functions
@@ -662,7 +677,8 @@ Adapt.adapt_structure(to, errors::_PointwiseErrors)::_PointwiseErrors =
 # goes to, if given: one per block of the representative, distinct).
 function _newFamily(representative::Quadratic, update!, combine!, errors!,
                     count::Integer, label::Symbol, into, fixedColumns,
-                    crossPairings = nothing)::ConstraintFamily
+                    crossPairings = nothing,
+                    pairings = nothing)::ConstraintFamily
     label in (:equality, :inequality) || throw(ArgumentError(
         "a family's label is :equality or :inequality; got :$label"))
     count >= 1 || throw(ArgumentError(
@@ -674,7 +690,7 @@ function _newFamily(representative::Quadratic, update!, combine!, errors!,
     end
     return ConstraintFamily(representative, update!, combine!, errors!,
                             Int(count), into, label, fixedColumns,
-                            crossPairings)
+                            crossPairings, pairings)
 end
 
 # The first vector r of a built-in family: the weights (real) in RealT, all

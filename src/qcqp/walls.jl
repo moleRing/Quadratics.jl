@@ -1,9 +1,11 @@
 # The wall sources of a Lagrangian beyond adding, removing and scaling them:
 # recombining them without a solve, the Gram matrices and Ritz pairs of their
-# fields, the cross Gram of two evaluation slots' fields, and the cross
-# pairings of the fields with the underlying constraints (developer notes
-# §10, "The barrier model"). They are the primitives the barrier model is
-# built on (src/qcqp/barrierModel.jl).
+# fields, the cross Gram of two evaluation slots' fields, the cross pairings
+# of the fields with the underlying constraints (developer notes §10, "The
+# barrier model"), and the pairings of the moment's columns with each
+# underlying constraint (developer notes §10, "Pairings per constraint").
+# They are the primitives the barrier model is built on
+# (src/qcqp/barrierModel.jl) and that a dual program's lock-in reads.
 #
 # The sources enter the dual only through S = WWᴴ, W = Ŵ diag(μ) (developer
 # notes §1), and A_λ(ŶT) = ŴT for any T: every recombination of the sources
@@ -178,14 +180,16 @@ n × K′, which take their place, P then K′ × K′). Superposing the sources
 and l moves every point error of the family by −2Re(yₖᴴA_{f,i}yₗ), so
 2P[k, l] is what packing them moves the family's point errors by (developer
 notes §10); the diagonal is the largest point error of each field alone,
-maxᵢ |yₖᴴA_{f,i}yₖ|. From the family's own `crossPairings!` when it has one;
-in closed form for the built-in structures (a `DiagonalFamily` from
-d₀ᵢRe(ȳₖᵢyₗᵢ), a `ProductFamily` from the inner products aᴴyₖ, a
-`DifferenceFamily` from the differences of the fields at each pair, a
-`PointwiseFamily` from the coordinates of its two blocks, a
-`ScalarConstraint` from one pairing); otherwise by the polarization of the
-family's point errors, (eₖ + eₗ − e_{k+l})/2, K(K − 1)/2 more columns of
-`errors!`, which rounds at ε times the fields' own pairings.
+maxᵢ |yₖᴴA_{f,i}yₖ|. From the family's own `crossPairings!` when it has one,
+and otherwise from its own `pairings!` when it has that (the largest
+magnitudes of the wall–wall block of [`pairings!`](@ref)); in closed form
+for the built-in structures (a `DiagonalFamily` from d₀ᵢRe(ȳₖᵢyₗᵢ), a
+`ProductFamily` from the inner products aᴴyₖ, a `DifferenceFamily` from the
+differences of the fields at each pair, a `PointwiseFamily` from the
+coordinates of its blocks, a `ScalarConstraint` from one pairing); otherwise
+by the polarization of the family's point errors, (eₖ + eₗ − e_{k+l})/2,
+K(K − 1)/2 more columns of `errors!`, which rounds at ε times the fields'
+own pairings.
 """
 function crossPairings!(P::AbstractMatrix, L::Lagrangian{T, RealT},
                         evalSlot::Integer, f::Integer;
@@ -209,11 +213,97 @@ function crossPairings!(P::AbstractMatrix, L::Lagrangian{T, RealT},
     host = zeros(RealT, columns, columns)
     if columns > 0
         x, Yf = _familyRows(L, f, s.x, Y, ws)
-        family.crossPairings! === nothing ?
-            _crossPairings!(host, family.errors!, family, x, Yf, ws) :
+        if family.crossPairings! !== nothing
             family.crossPairings!(host, x, Yf)
+        elseif family.pairings! !== nothing
+            _crossPairingsFrom!(host, family, x, Yf, ws)
+        else
+            _crossPairings!(host, family.errors!, family, x, Yf, ws)
+        end
     end
     copyto!(P, host)
+    return P
+end
+
+"""
+    pairings!(P, L, evalSlot, f; workspace = 1, fields = nothing,
+              point = nothing)
+
+The pairings of the moment's columns with each of family f's underlying
+constraints at a solved evaluation slot, into the real array `P`
+(n_f × (1 + K) × (1 + K), on the Lagrangian's device):
+
+    P[i, 1 + k, 1 + l] = Re(ẑₖᴴQ̂_{f,i}ẑₗ),   k, l = 0, …, K,
+
+with Q̂_{f,i} the homogeneous matrix of the underlying constraint
+q_{f,i}(x) = c + 2Re(bᴴx) − xᴴA_{f,i}x and the moment's columns ẑ₀ = (1, x)
+and ẑₖ = (0, yₖ), yₖ = μₖŷₖ the scaled fields. So P[i, :, :] is the real
+part of V̂ᴴQ̂_{f,i}V̂ for the moment's factor V̂ = [1 0; x Y], and the point
+errors of a moment V̂M̂V̂ᴴ in its span, for a real symmetric M̂ with M̂₁₁ = 1,
+are ⟨P[i, :, :], M̂⟩ (developer notes §10, "Pairings per constraint"). P is
+symmetric in its last two indices, and:
+
+- its diagonal holds the point errors of [`errors!`](@ref),
+  P[:, k, k] = E[:, k];
+- P[i, 1, 1 + l] = Re((b − A_{f,i}x)ᴴyₗ) is the point–wall pairing, half the
+  derivative of q_{f,i} at x along yₗ;
+- P[i, 1 + k, 1 + l] = −Re(yₖᴴA_{f,i}yₗ) is the wall–wall pairing, whose
+  largest magnitude over i is [`crossPairings!`](@ref)'s P[k, l].
+
+From the family's own `pairings!` when it has one. In closed form for the
+built-in structures: a `DiagonalFamily` from b₀ᵢ − d₀ᵢxᵢ and the
+coordinates, a `ProductFamily` from the 1 + K inner products aᴴx + α and
+aᴴyₖ and entrywise products, a `DifferenceFamily` from the differences of
+the columns at each pair, a `ScalarConstraint` from one product with Q̂;
+each pairing to rounding relative to the terms it sums, the diagonal from
+`errors!` to the bit. Otherwise by the polarization of the family's point
+errors: the point–wall pairings from the errors at x ± tₗyₗ, tₗ =
+max(1, ‖x‖/‖yₗ‖), and the wall–wall ones from those of the unit fields and
+their sums, rounding at ε times the constraints' terms at those points (a
+family that needs small pairings resolved gives its own function).
+
+`fields` (n × K′) and `point` (length n) take the place of the slot's
+scaled fields and its x⊛, as for `errors!` (`P` is then
+n_f × (1 + K′) × (1 + K′)): the pairings at any factor [x Y] that the
+caller gives, such as one moved within the fields' span at fixed
+multipliers. Arguments on another device are copied over, and a `P` on
+another device receives a copy, each with a warning.
+"""
+function pairings!(P::AbstractArray{<:Real}, L::Lagrangian, evalSlot::Integer,
+                   f::Integer; workspace::Integer = 1,
+                   fields::Union{Nothing, AbstractMatrix} = nothing,
+                   point::Union{Nothing, AbstractVector} = nothing
+                   )::AbstractArray
+    s = _evalSlot(L, evalSlot)
+    ws = _workspace(L, workspace)
+    family = _family(L, f)
+    columns = fields === nothing ? length(L.μ) : size(fields, 2)
+    fields === nothing || size(fields, 1) == L.objective.n ||
+        throw(DimensionMismatch(
+            "fields has $(size(fields, 1)) rows; expected n = " *
+            "$(L.objective.n)"))
+    size(P) == (family.count, 1 + columns, 1 + columns) ||
+        throw(DimensionMismatch(
+            "P has size $(size(P)); family $f's pairings are " *
+            "$(family.count) × $(1 + columns) × $(1 + columns)"))
+    point === nothing || length(point) == L.objective.n ||
+        throw(DimensionMismatch(
+            "point has length $(length(point)); expected n = " *
+            "$(L.objective.n)"))
+    _needStage(L, evalSlot, :solved, "pairings!")
+    Y = fields === nothing ? _scaledFields(L, s, ws) :
+                             _matchDevice(s.x, fields, "pairings!", "fields")
+    x = point === nothing ? s.x :
+                            _matchDevice(s.x, point, "pairings!", "point")
+    x, Y = _familyRows(L, f, x, Y, ws)
+    _sameDevice(P, s.x) && return _familyPairings!(P, family, x, Y, ws)
+    _warnDeviceCopy(
+        "pairings!",
+        "P is on $(_deviceName(P)) but the Lagrangian is on " *
+        "$(_deviceName(s.x)), so the pairings are formed there and copied")
+    inner = _familyPairings!(similar(s.x, eltype(P), size(P)), family, x, Y,
+                             ws)
+    copyto!(P, _onDeviceOf(P, inner))
     return P
 end
 
@@ -648,3 +738,246 @@ _productCross(s::Number, yₖ::Number, hₖ::Number, yₗ::Number,
     abs(real(conj(s * yₖ) * hₗ + conj(s * yₗ) * hₖ)) / 2
 _polarized(eₖ::Real, eₗ::Real, eₖₗ::Real)::Real = abs(eₖ + eₗ - eₖₗ) / 2
 _absReal(z::Number)::Real = abs(real(z))
+
+# The cross pairings from a family's own pairings!: the largest magnitude
+# over its constraints of each entry of the wall–wall block.
+function _crossPairingsFrom!(host::AbstractMatrix, family::ConstraintFamily,
+                             x::AbstractVector, Y::AbstractMatrix,
+                             workspace::Workspace)::AbstractMatrix
+    K = size(Y, 2)
+    P = workspaceArray(workspace, (:walls, :ownPairings), Y, eltype(host),
+                       family.count, 1 + K, 1 + K)
+    family.pairings!(P, x, Y)
+    block = _reducible(view(P, :, 2:1+K, 2:1+K))
+    host .= reshape(Array(maximum(abs, block; dims = 1)), K, K)
+    return host
+end
+
+# Family f's pairings at the rows x and Y of its blocks: its own function,
+# and otherwise the closed form or the polarization (`_pairings!`).
+function _familyPairings!(P::AbstractArray, family::ConstraintFamily,
+                          x::AbstractVector, Y::AbstractMatrix,
+                          workspace::Workspace)::AbstractArray
+    family.pairings! === nothing ||
+        return (family.pairings!(P, x, Y); P)
+    return _pairings!(P, family.errors!, family, x, Y, workspace)
+end
+
+# The pairings of a family without its own function. The diagonal of each
+# P[i, :, :] is the point errors, from `errors` itself, so that it is
+# errors!'s to the bit; the strict upper triangle is the built-in
+# structure's closed form, by its errors function's type, or otherwise the
+# polarization of the point errors (`_upperPairings!`), and the lower one
+# its copy, so that P is symmetric to the bit.
+function _pairings!(P::AbstractArray, errors, family, x::AbstractVector,
+                    Y::AbstractMatrix, workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    E = workspaceArray(workspace, (:walls, :pairingErrors), Y, eltype(P),
+                       family.count, 1 + K)
+    errors(E, x, Y)
+    _upperPairings!(P, errors, family, x, Y, workspace)
+    for j in 1:1+K
+        view(P, :, j, j) .= view(E, :, j)
+        j <= K || continue
+        row = workspaceArray(workspace, (:walls, :pairingRow), Y, eltype(P),
+                             family.count, 1 + K - j)
+        row .= view(P, :, j, j+1:1+K)
+        view(P, :, j+1:1+K, j) .= row
+    end
+    return P
+end
+
+# DiagonalFamily: Q̂ᵢ joins the homogeneous coordinate and xᵢ alone,
+# [c₀ᵢ conj(b₀ᵢ); b₀ᵢ −d₀ᵢ], so the point–wall pairing is
+# Re(conj(b₀ᵢ − d₀ᵢxᵢ)yₗᵢ) and the wall–wall one −d₀ᵢRe(ȳₖᵢyₗᵢ).
+function _upperPairings!(P::AbstractArray, errors::_DiagonalErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    (; b₀, d₀) = errors
+    K = size(Y, 2)
+    K == 0 && return P
+    view(P, :, 1, 2:1+K) .= real.(conj.(b₀ .- d₀ .* x) .* Y)
+    for k in 1:K-1
+        view(P, :, 1+k, 2+k:1+K) .=
+            .-d₀ .* real.(conj.(view(Y, :, k)) .* view(Y, :, k+1:K))
+    end
+    return P
+end
+
+# ProductFamily: qᵢ = Re[conj(uᵢ(ẑ))v(ẑ)] with the two affine forms written
+# homogeneously, uᵢ(ẑ) = sᵢzᵢ + tᵢz₀ (zᵢ on the written rows) and
+# v(ẑ) = aᴴz + αz₀, so the pairing of ẑₖ and ẑₗ is
+# Re[conj(uᵢ(ẑₖ))v(ẑₗ) + conj(uᵢ(ẑₗ))v(ẑₖ)]/2: from the 1 + K inner
+# products v(ẑₖ), aᴴx + α and aᴴyₖ, and entrywise products.
+function _upperPairings!(P::AbstractArray, errors::_ProductErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    (; s, t, a, α, rows) = errors
+    K = size(Y, 2)
+    K == 0 && return P
+    v₀ = _sumOf(_innerTerm, a, x) + α                    # aᴴx + α
+    v = vec(Array(_columnSums(_innerTerm, a, Y)))        # aᴴyₖ
+    W = view(Y, rows, :)
+    view(P, :, 1, 2:1+K) .= real.(conj.(s .* view(x, rows) .+ t) .*
+                                  _deviceRow(Y, v) .+
+                                  conj.(s .* W) .* v₀) ./ 2
+    for k in 1:K-1
+        view(P, :, 1+k, 2+k:1+K) .=
+            real.(conj.(s .* view(W, :, k)) .* _deviceRow(Y, v[k+1:K]) .+
+                  conj.(s .* view(W, :, k+1:K)) .* v[k]) ./ 2
+    end
+    return P
+end
+
+# DifferenceFamily: Q̂_m = −(e_a − e_b)(e_a − e_b)ᴴ, with no constant or
+# linear part, so the pairing of ẑₖ and ẑₗ is −Re(conj(Δₖ)Δₗ) with
+# Δₖ = zₖ[a_m] − zₖ[b_m], the point's column included: the M × (1 + K)
+# differences formed once.
+function _upperPairings!(P::AbstractArray, errors::_DifferenceErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    Δ = workspaceArray(workspace, (:walls, :pairingDifferences), Y,
+                       promote_type(eltype(x), eltype(Y)), family.count,
+                       1 + K)
+    view(Δ, :, 1) .= view(x, errors.aEnds) .- view(x, errors.bEnds)
+    view(Δ, :, 2:1+K) .= view(Y, errors.aEnds, :) .- view(Y, errors.bEnds, :)
+    for k in 1:K
+        view(P, :, k, k+1:1+K) .=
+            .-real.(conj.(view(Δ, :, k)) .* view(Δ, :, k+1:1+K))
+    end
+    return P
+end
+
+# PointwiseFamily: Q̂ᵢ joins the homogeneous coordinate and the i-th
+# coordinates of the family's blocks, so the pairing of the columns zⱼ and
+# zₗ of Ẑ = [x Y] is −Re(zⱼᴴAᵢzₗ), with
+#     uᴴAᵢv = Σ_b d_{b,i} conj(u_{b,i})v_{b,i}
+#             + Σ_{(a,b)} [conj(u_{a,i})ξ_{ab,i}v_{b,i}
+#                          + conj(u_{b,i})conj(ξ_{ab,i})v_{a,i}],
+# and the point's row adds the linear part, Re(Σ_b conj(b_{b,i})y_{l,b,i}):
+# from the blocks' coordinates of Ẑ (gathered from the rows for a mixed
+# family), summed into the columns l > j of a workspace.
+function _upperPairings!(P::AbstractArray, errors::_PointwiseErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    (; B, D, pairs, Ξ) = errors
+    columns = workspaceArray(workspace, (:walls, :pointwiseColumns), Y,
+                             promote_type(eltype(x), eltype(Y)), length(x),
+                             1 + K)
+    view(columns, :, 1) .= x
+    view(columns, :, 2:1+K) .= Y
+    Z = _pointwiseCoordinates(errors, columns)
+    block(j::Integer)::AbstractMatrix = _pointwiseBlock(Z, errors, j)
+    sums = workspaceArray(workspace, (:walls, :pointwisePairings), Y,
+                          promote_type(eltype(Z), eltype(B), eltype(Ξ)),
+                          family.count, K)
+    for j in 1:K
+        W = fill!(view(sums, :, j:K), 0)          # Ẑ's columns j + 1 … 1 + K
+        for b in axes(D, 2)
+            W .-= view(D, :, b) .* conj.(view(block(b), :, j)) .*
+                  view(block(b), :, j+1:1+K)
+        end
+        for (p, (a, b)) in enumerate(pairs)
+            ξ = view(Ξ, :, p)
+            W .-= conj.(view(block(a), :, j)) .* ξ .*
+                  view(block(b), :, j+1:1+K) .+
+                  conj.(view(block(b), :, j)) .* conj.(ξ) .*
+                  view(block(a), :, j+1:1+K)
+        end
+        if j == 1
+            for b in axes(B, 2)
+                W .+= conj.(view(B, :, b)) .* view(block(b), :, 2:1+K)
+            end
+        end
+        view(P, :, j, j+1:1+K) .= real.(W)
+    end
+    return P
+end
+
+# ScalarConstraint: one constraint, H = ẐᴴQ̂Ẑ for the lifted columns
+# Ẑ = [ẑ₀ … ẑ_K] from one product with Q̂ (hMul!), on the host, its real
+# part's two triangles averaged.
+function _upperPairings!(P::AbstractArray, errors::_ScalarErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    q = errors.q
+    T = promote_type(eltype(q), eltype(x), eltype(Y))
+    n = length(x)
+    top = fill!(workspaceArray(workspace, (:walls, :scalarTop), Y, T, 1 + K),
+                0)
+    fill!(view(top, 1:1), 1)
+    body = workspaceArray(workspace, (:walls, :scalarBody), Y, T, n, 1 + K)
+    view(body, :, 1) .= x
+    view(body, :, 2:1+K) .= Y
+    Ĝ = Lifted(workspaceArray(workspace, (:walls, :scalarProductTop), Y, T,
+                              1 + K),
+               workspaceArray(workspace, (:walls, :scalarProduct), Y, T, n,
+                              1 + K))
+    hMul!(Ĝ, q, Lifted(top, body))
+    # Ẑ's top row is (1, 0, …, 0): it adds Q̂Ẑ's top row to H's first.
+    H = Array(multiply(body', Ĝ.body))
+    view(H, 1, :) .+= Array(Ĝ.top)
+    P .= _onDeviceOf(P, reshape(real.(H .+ H') ./ 2, 1, 1 + K, 1 + K))
+    return P
+end
+
+# Any other family: the polarization of its point errors. The point–wall
+# pairings from the point's column at the shifted points x ± tₗyₗ,
+# (qᵢ(x + tₗyₗ) − qᵢ(x − tₗyₗ))/(4tₗ), with tₗ = max(1, ‖x‖/‖yₗ‖), so that a
+# small field is not lost beside the point; the wall–wall ones from the unit
+# fields ŷₖ = yₖ/‖yₖ‖ and their sums, ‖yₖ‖‖yₗ‖(E(ŷₖ + ŷₗ) − E(ŷₖ) − E(ŷₗ))/2,
+# so that graded fields round at their own scales, one call of errors! per k
+# with the K − k sums (norms on the family's rows). Each rounds at ε times
+# the constraints' terms at the points it evaluates (developer notes §10).
+function _upperPairings!(P::AbstractArray, errors, family, x::AbstractVector,
+                         Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    RealT = real(eltype(Y))
+    norms = RealT.(_columnNorms(Y))
+    pointNorm = sqrt(RealT(_sumOf(abs2, x)))
+    none = workspaceArray(workspace, (:walls, :noFields), Y, eltype(Y),
+                          size(Y, 1), 0)
+    shifted = workspaceArray(workspace, (:walls, :shiftedPoint), Y,
+                             promote_type(eltype(x), eltype(Y)), length(x))
+    above = workspaceArray(workspace, (:walls, :shiftedErrors, 1), Y,
+                           eltype(P), family.count, 1)
+    below = workspaceArray(workspace, (:walls, :shiftedErrors, 2), Y,
+                           eltype(P), family.count, 1)
+    for l in 1:K
+        t = norms[l] > 0 ? max(one(RealT), pointNorm / norms[l]) : one(RealT)
+        shifted .= x .+ t .* view(Y, :, l)
+        errors(above, shifted, none)
+        shifted .= x .- t .* view(Y, :, l)
+        errors(below, shifted, none)
+        view(P, :, 1, 1+l) .= (view(above, :, 1) .- view(below, :, 1)) ./
+                              (4 * t)
+    end
+    unit = workspaceArray(workspace, (:walls, :unitFields), Y, eltype(Y),
+                          size(Y)...)
+    unit .= Y .* _deviceRow(Y, [ν > 0 ? inv(ν) : zero(RealT) for ν in norms])
+    alone = workspaceArray(workspace, (:walls, :unitErrors), Y, eltype(P),
+                           family.count, 1 + K)
+    errors(alone, x, unit)
+    for k in 1:K-1
+        m = K - k
+        sums = workspaceArray(workspace, (:walls, :unitSums), Y, eltype(Y),
+                              size(Y, 1), m)
+        sums .= view(unit, :, k:k) .+ view(unit, :, k+1:K)
+        pairs = workspaceArray(workspace, (:walls, :unitSumErrors), Y,
+                               eltype(P), family.count, 1 + m)
+        errors(pairs, x, sums)
+        view(P, :, 1+k, 2+k:1+K) .=
+            (view(pairs, :, 2:1+m) .- view(alone, :, 1+k) .-
+             view(alone, :, 2+k:1+K)) .*
+            _deviceRow(Y, norms[k] .* norms[k+1:K] ./ 2)
+    end
+    return P
+end
