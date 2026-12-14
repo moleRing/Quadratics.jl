@@ -128,9 +128,10 @@ linear algebra routines in every element type; each operation once in
 Double64 and BigFloat; and every example of the manual. It takes about an
 hour with two threads, mostly compilation.
 `QUADRATICS_EXTENDED=true` runs the extended tier (every battery in every
-element type on both kinds of array, and the full precision grids), which CI
-runs nightly. Where the Julia package server is unreachable,
-`JULIA_PKG_SERVER=""` makes Pkg use the git registry instead.
+element type on plain arrays, and in Float64 and ComplexF64 on JLArrays,
+with the full precision grids), which CI runs nightly. Where the Julia
+package server is unreachable, `JULIA_PKG_SERVER=""` makes Pkg use the git
+registry instead.
 
 The test files run alone too, each after the helpers they share
 (`test/helpers.jl`): name them as arguments,
