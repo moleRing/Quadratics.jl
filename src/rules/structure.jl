@@ -18,7 +18,11 @@
 # The rule terms of a new quadratic, checked against the layout and
 # converted: at most one per block, each parameter of its block's size and of
 # the kind its rule takes, copied in the quadratic's element type on the
-# device of `like`. Returns nothing or the terms sorted by block.
+# device of `like`. Returns nothing or the terms sorted by block. In a mixed
+# quadratic a block's size is its coordinates, a complex block's parameter
+# is stored in Complex{T} (a port parameter: the eliminations write complex
+# blocks into it), a real block takes a real rule, and an improper
+# parameter belongs to a complex block (developer notes §3 and §11).
 function _resolveRules(::Type{T}, layout::BlockLayout, rules,
                        like)::Union{Nothing, Vector{<:RuleTerm}} where {T}
     rules === nothing && return nothing
@@ -36,16 +40,42 @@ function _resolveRules(::Type{T}, layout::BlockLayout, rules,
         "at most one rule term per block; combine the rules of one block " *
         "into one rule"))
     resolved = map(terms) do term
-        m = layout.sizes[term.block]
+        mixed = isMixed(layout)
+        m = mixed ? blockSize(layout, term.block) : layout.sizes[term.block]
         parameterSize(term.ϑ) == m || throw(DimensionMismatch(
             "the rule term on block $(term.block) has a parameter of size " *
             "$(parameterSize(term.ϑ)); the block has size $m"))
-        T <: Real && _ruleEltype(term.rule) <: Complex && throw(ArgumentError(
-            "a real quadratic needs a real rule; use a complex quadratic"))
-        _checkParameterKind(term.rule, term.ϑ)
-        RuleTerm(term.block, term.rule, _parameterAs(T, term.ϑ, like))
+        complexBlock = _isComplexBlock(layout, term.block)
+        if mixed
+            complexBlock || _ruleEltype(term.rule) <: Real ||
+                throw(ArgumentError(
+                    "block $(term.block) is real and needs a real rule"))
+        else
+            T <: Real && _ruleEltype(term.rule) <: Complex &&
+                throw(ArgumentError(
+                    "a real quadratic needs a real rule; use a complex " *
+                    "quadratic"))
+        end
+        term.ϑ isa ImproperParameter && !complexBlock && throw(ArgumentError(
+            "an ImproperParameter belongs to a complex block of a mixed " *
+            "quadratic, whose operator is real-linear; block " *
+            "$(term.block) is not one"))
+        _checkParameterKind(term.rule, _properPart(term.ϑ))
+        _checkImproperPorts(term.rule, term.ϑ)
+        RuleTerm(term.block, term.rule,
+                 _parameterAs(complexBlock ? complex(T) : T, term.ϑ, like))
     end
     return sort(resolved; by = term -> term.block)
+end
+
+# An improper part over the rule's ports (empty for none).
+_checkImproperPorts(rule::RulePart, ϑ)::Nothing = nothing
+function _checkImproperPorts(rule::RulePart, ϑ::ImproperParameter)::Nothing
+    isempty(ϑ.K) || size(ϑ.K, 2) == portCount(rule) ||
+        throw(DimensionMismatch(
+            "the rule has $(portCount(rule)) ports, but the improper part is " *
+            "over $(size(ϑ.K, 2))"))
+    return nothing
 end
 
 # The parameter kind a built-in rule takes: an operator rule a
@@ -92,9 +122,12 @@ end
 
 # The structure of a quadratic's rule terms among its couplings (see
 # _RuleStructure, src/types.jl). `like` is a device array for the index
-# arrays.
-function _ruleStructure(layout::BlockLayout, couplings, rules,
-                        like)::_RuleStructure
+# arrays. A realified rule's pixel is a coordinate on two rows, its channels
+# (`_ruleChannels`), and a component that touches both touches one pixel;
+# `pairedRows` (a realification's: the plan's §14.3) marks the rows whose
+# component is proper with its pivots paired, nothing for none.
+function _ruleStructure(layout::BlockLayout, couplings, rules, like;
+                        pairedRows = nothing)::_RuleStructure
     n = _dimension(layout)
     ruleOf = zeros(Int, blockCount(layout))
     foreach(((r, term),) -> (ruleOf[term.block] = r), enumerate(rules))
@@ -124,13 +157,23 @@ function _ruleStructure(layout::BlockLayout, couplings, rules,
     componentOf(i)::Int = root[i] > 0 ? root[i] : i
 
     # What each component touches: one (rule, pixel), and the rule's ports
-    # there.
+    # there (port-channels for a realified rule), and the channel of each
+    # rule coupling's rows (one per coupling, as the realification splits
+    # them).
     touch = Dict{Int, Tuple{Int, Int}}()
     portsOf = Dict{Int, Vector{Int}}()
+    channelOf = Int[]
     for (c, r, port, block) in ruleCouplings
         x = couplings[c]
-        local₀, pixels = x.k == block ? (x.rows, x.cols) : (x.cols, x.rows)
-        for (i, pixel) in zip(local₀, pixels)
+        local₀, ruleRows = x.k == block ? (x.rows, x.cols) : (x.cols, x.rows)
+        channels = _ruleChannels(rules[r].rule)
+        channel = isempty(ruleRows) ? 1 : (first(ruleRows) - 1) % channels + 1
+        all(row -> (row - 1) % channels + 1 == channel, ruleRows) ||
+            push!(problems, "a coupling reaches both channels of the " *
+                            "realified rule on block $(rules[r].block)")
+        push!(channelOf, channel)
+        for (i, row) in zip(local₀, ruleRows)
+            pixel = (row - 1) ÷ channels + 1
             component = componentOf(layout.offsets[block] + i)
             existing = get!(touch, component, (r, pixel))
             existing == (r, pixel) || push!(problems,
@@ -141,26 +184,34 @@ function _ruleStructure(layout::BlockLayout, couplings, rules,
                                     "$(rules[existing[1]].block) and " *
                                     "$(rules[r].block)") *
                 " (only per-pixel eliminations compose)")
-            push!(get!(portsOf, component, Int[]), port)
+            push!(get!(portsOf, component, Int[]),
+                  channels * (port - 1) + channel)
         end
     end
 
     # Per rule: the coordinates of the components at each pixel, the pixel
-    # of each coordinate, and the pairs of ports that receive updates.
+    # of each coordinate, the pairs of ports (port-channels) that receive
+    # updates, and a realified rule's proper pixels.
     TI = typeof(_onDeviceOf(like, Int[]))
     TM = typeof(_onDeviceOf(like, zeros(Int, 0, 0)))
+    TB = typeof(_onDeviceOf(like, Bool[]))
     pixelOf, touching = TI[], TM[]
     portPairs = Vector{Tuple{Int, Int}}[]
+    properPixels = Union{Nothing, TB}[]
     for (r, term) in enumerate(rules)
-        m = layout.sizes[term.block]
+        channels = _ruleChannels(term.rule)
+        m = layout.sizes[term.block] ÷ channels
         lists = [Int[] for _ in 1:m]
         pixels = fill(m + 1, n)
+        proper = trues(m)
         for i in 1:n
             ruleOf[_blockOf(layout, i)] == 0 || continue
             spot = get(touch, componentOf(i), nothing)
             (spot === nothing || spot[1] != r) && continue
             push!(lists[spot[2]], i)
             pixels[i] = spot[2]
+            (pairedRows === nothing || !pairedRows[i]) &&
+                (proper[spot[2]] = false)
         end
         width = maximum(length, lists; init = 0)
         matrix = fill(n + 1, m, width)
@@ -171,10 +222,12 @@ function _ruleStructure(layout::BlockLayout, couplings, rules,
         for (component, ports) in portsOf
             touch[component][1] == r || continue
             set = Tuple(sort!(unique(ports)))
-            absorbsPorts(term.ϑ, set) || push!(problems,
+            portSet = Tuple(sort!(unique([_portOf(J, channels)
+                                          for J in set])))
+            absorbsPorts(term.ϑ, portSet) || push!(problems,
                 "the parameter of the rule on block $(term.block) " *
                 "($(nameof(typeof(term.ϑ)))) cannot absorb couplings on " *
-                "the ports $set at one pixel")
+                "the ports $portSet at one pixel")
             for (a, j) in enumerate(set), l in set[a:end]
                 push!(pairs, (j, l))
             end
@@ -182,6 +235,8 @@ function _ruleStructure(layout::BlockLayout, couplings, rules,
         push!(pixelOf, _onDeviceOf(like, pixels))
         push!(touching, _onDeviceOf(like, matrix))
         push!(portPairs, sort!(unique(pairs)))
+        push!(properPixels, channels == 1 ? nothing :
+                            _onDeviceOf(like, collect(proper)))
     end
     indices = Tuple{_Indices{TI}, _Indices{TI}}[
         (x = couplings[c];
@@ -200,9 +255,10 @@ function _ruleStructure(layout::BlockLayout, couplings, rules,
     problem = isempty(problems) ? "" :
               join(unique(problems)[1:min(end, 3)], "; ") *
               (length(unique(problems)) > 3 ? "; …" : "")
-    return _RuleStructure{TI, TM}(ruleOf, packageCouplings, ruleCouplings,
-                                  indices, pixelOf, touching, portPairs,
-                                  portGroups, problem)
+    return _RuleStructure{TI, TM, TB}(ruleOf, packageCouplings,
+                                      ruleCouplings, indices, channelOf,
+                                      pixelOf, touching, portPairs,
+                                      properPixels, portGroups, problem)
 end
 
 # The pointwise structure of the package side: the couplings between package
@@ -230,15 +286,40 @@ function Adapt.adapt_structure(to, structure::_RuleStructure
                                )::_RuleStructure
     TI = typeof(adapt(to, Int[]))
     TM = typeof(adapt(to, zeros(Int, 0, 0)))
+    TB = typeof(adapt(to, Bool[]))
     indices = Tuple{_Indices{TI}, _Indices{TI}}[
         (adapt(to, packageSide), adapt(to, pixels))
         for (packageSide, pixels) in structure.indices]
-    return _RuleStructure{TI, TM}(
+    return _RuleStructure{TI, TM, TB}(
         structure.ruleOf, structure.packageCouplings, structure.ruleCouplings,
-        indices, TI[adapt(to, pixels) for pixels in structure.pixelOf],
+        indices, structure.channelOf,
+        TI[adapt(to, pixels) for pixels in structure.pixelOf],
         TM[adapt(to, touching) for touching in structure.touching],
-        structure.portPairs, structure.portGroups, structure.problem)
+        structure.portPairs,
+        Union{Nothing, TB}[proper === nothing ? nothing : adapt(to, proper)
+                           for proper in structure.properPixels],
+        structure.portGroups, structure.problem)
 end
+
+# The structure with no proper pixels: a realification's at a call whose
+# diagonal is improper on some complex coordinate (the plan's §14.3).
+function _withoutProperPixels(structure::_RuleStructure{TI, TM, TB}
+                              )::_RuleStructure where {TI, TM, TB}
+    return _RuleStructure{TI, TM, TB}(
+        structure.ruleOf, structure.packageCouplings, structure.ruleCouplings,
+        structure.indices, structure.channelOf, structure.pixelOf,
+        structure.touching, structure.portPairs,
+        Union{Nothing, TB}[nothing for _ in structure.properPixels],
+        structure.portGroups, structure.problem)
+end
+
+# The channels of a rule's pixels: 2 for a realified rule (a complex
+# coordinate's real and imaginary rows), 1 otherwise; and the port and the
+# channel of a port-channel J = c(j − 1) + channel.
+_ruleChannels(::RulePart)::Int = 1
+_ruleChannels(::_RealifiedRule)::Int = 2
+_portOf(J::Integer, channels::Integer)::Int = (J - 1) ÷ channels + 1
+_channelOf(J::Integer, channels::Integer)::Int = (J - 1) % channels + 1
 
 # The block of a coordinate of the flat x.
 _blockOf(layout::BlockLayout, i::Integer)::Int =

@@ -40,9 +40,6 @@ oracle for the mixed path.
 """
 function realified(q::Quadratic{T})::Quadratic where {T}
     (T <: Real || isMixed(q)) && return q
-    q.rules === nothing || throw(ArgumentError(
-        "rule parts on a mixed quadratic are not supported yet; q has rule " *
-        "parts"))
     RealT = real(T)
     layout = _fieldLayout(q)
     b = q.b === nothing ? nothing :
@@ -64,10 +61,17 @@ function realified(q::Quadratic{T})::Quadratic where {T}
     couplings = q.couplings === nothing ? nothing :
                 [_coupling(x.k, x.l, x.rows, x.cols, copy(x.ξ), x.globalRows,
                            x.globalCols, x.ports) for x in q.couplings]
-    pointwise = _mixedStructure(layout, groups, couplings)
-    return Quadratic{RealT}(_GivenParts(), layout, copy(q.labels), q.c, b, D,
-                            offsets, groups, couplings, pointwise, nothing,
-                            nothing)
+    # The rules are shared, their parameters copied (complex blocks keep
+    # them in Complex{RealT}).
+    rules = q.rules === nothing ? nothing :
+            [RuleTerm(term.block, term.rule, copy(term.ϑ))
+             for term in q.rules]
+    labels = copy(q.labels)
+    (; pointwise, ruleStructure) = _quadraticStructures(
+        layout, labels, groups, couplings, rules, _deviceArray(q))
+    return Quadratic{RealT}(_GivenParts(), layout, labels, q.c, b, D,
+                            offsets, groups, couplings, pointwise, rules,
+                            ruleStructure)
 end
 
 # =============================================================================
@@ -86,19 +90,19 @@ function _mixedParts(::Type{T}, n::Integer, b, D, lowRank, blockSizes, fields,
     T <: Real || throw(ArgumentError(
         "a mixed quadratic has a real element type, its vectors being " *
         "realified; got $T (give $(real(T)))"))
-    rules === nothing || throw(ArgumentError(
-        "rule parts on a mixed quadratic are not supported yet"))
     n >= 0 || throw(ArgumentError("the dimension n must be nonnegative"))
     layout = _mixedLayout(n, blockSizes, fields)
     labels = _checkLabels(labels, blockCount(layout))
-    like = _meetingArray("Quadratic", b, D, lowRank, couplings)
+    like = _meetingArray("Quadratic", b, D, lowRank, couplings, rules)
     b === nothing || (b = _rowsVector(T, layout, b, like, "b"))
     D, offsets = _mixedDiagonal(T, layout, D, like)
     lowRank = _mixedGroups(T, layout, lowRank, like)
     couplings = _mixedCouplings(T, layout, couplings, like)
-    pointwise = _mixedStructure(layout, lowRank, couplings)
+    rules = _resolveRules(T, layout, rules, like)
+    (; pointwise, ruleStructure) =
+        _quadraticStructures(layout, labels, lowRank, couplings, rules, like)
     return (; layout, labels, b, D, offsets, lowRank, couplings, pointwise,
-            rules = nothing, ruleStructure = nothing)
+            rules, ruleStructure)
 end
 
 # =============================================================================
@@ -112,17 +116,19 @@ end
 # on one support merge, as a constructor merges them; a coupling becomes
 # the real couplings between the rows it joins, their values made from ξ
 # and their patterns and the pointwise structure those of the quadratic's
-# `_MixedStructure`. Any other quadratic is its own. A mixed quadratic has
-# no rule parts (refused where they could enter, and here again, since the
-# realification would drop them).
+# `_MixedStructure`; a rule term on a complex block becomes the realified
+# rule (src/rules/realified.jl) with its parameter as an ImproperParameter
+# (shared, its improper part empty unless the term has one), real ones stay
+# as they are, and the rule structure is the realification's, with no
+# proper pixels at a call whose diagonal is improper on a complex coordinate
+# (the plan's §14.3). Any other quadratic is its own.
 function _realification(q::Quadratic{T})::Quadratic{T} where {T}
     isMixed(q) || return q
-    q.rules === nothing || throw(ArgumentError(
-        "rule parts of a mixed quadratic are not supported yet"))
     couplings, pointwise = _realifiedCouplings(q)
+    rules, ruleStructure = _realifiedRules(q)
     return Quadratic{T}(_GivenParts(), _rowsLayout(q.layout), q.labels, q.c,
                         q.b, q.D, q.offsets, _realifiedGroups(q), couplings,
-                        pointwise, nothing, nothing)
+                        pointwise, rules, ruleStructure)
 end
 
 # =============================================================================
@@ -304,9 +310,6 @@ function _placeMixedCoupling(::Type{T}, layout::BlockLayout,
                              x::PointwiseCoupling)::PointwiseCoupling where {T}
     (x.k < x.l) || throw(ArgumentError(
         "a stored coupling has k < l; got ($(x.k), $(x.l))"))
-    _isPlain(x) || throw(ArgumentError(
-        "couplings to a rule's ports need rule parts, which a mixed " *
-        "quadratic does not support yet"))
     _checkCouplingMaps(x.rows, x.cols, length(x.ξ))
     K = blockCount(layout)
     x.l <= K || throw(ArgumentError(
@@ -334,29 +337,92 @@ end
 # The realification's structure
 # -----------------------------------------------------------------------------
 
-# The structure of the realification of a mixed quadratic with couplings
-# (nothing without): the patterns of the realified couplings, each from the
-# coupling it comes from, and the pointwise structure of the realification,
-# for its couplings and the supports of its factor groups (one group per
-# support, `_realifiedSupports`). Built from patterns alone.
-function _mixedStructure(layout::BlockLayout, groups, couplings
-                         )::Union{Nothing, _MixedStructure}
-    couplings === nothing && return nothing
+# The structure of the realification of a mixed quadratic with couplings or
+# rule parts (nothing without): the patterns of the realified couplings,
+# each from the coupling it comes from (split by rows where a coupling
+# reaches a complex rule, so that each has one channel of it), the
+# pointwise structure of the realification's package side, for its
+# couplings and the supports of its factor groups (one group per support,
+# `_realifiedSupports`), and the rule structure of the realification, its
+# complex rules realified (`_realifiedTerms`), with the rows whose
+# eliminations are proper (`_pairedRows`). Built from patterns alone; `like`
+# is a device array for the rule structure's index arrays.
+function _mixedStructure(layout::BlockLayout, groups, couplings,
+                         rules = nothing,
+                         like = nothing)::Union{Nothing, _MixedStructure}
+    couplings === nothing && rules === nothing && return nothing
     rowsLayout = _rowsLayout(layout)
-    like = first(couplings).ξ
+    ruleOf = zeros(Int, blockCount(layout))
+    foreach(((r, term),) -> (ruleOf[term.block] = r),
+            enumerate(something(rules, ())))
     patterns = _RealifiedCoupling[]
-    for (source, x) in enumerate(couplings)
-        for (r, c, part) in _realifiedPatterns(layout, x)
+    for (source, x) in enumerate(something(couplings, ()))
+        reachesRule = ruleOf[x.k] > 0 || ruleOf[x.l] > 0
+        for (r, c, part) in _realifiedPatterns(layout, x; split = reachesRule)
             push!(patterns,
                   _RealifiedCoupling(source, part, x.k, x.l, r, c,
                                      _globalIndices(rowsLayout, x.k, x.l, r,
-                                                    c, like)...))
+                                                    c, first(couplings).ξ)...,
+                                     x.ports))
         end
     end
     supports = [(; support) for support in _realifiedSupports(groups)]
-    return _MixedStructure(patterns,
-                           _pointwiseStructure(rowsLayout, patterns, supports,
-                                               like))
+    pointwise = couplings === nothing ? nothing :
+                _realifiedPointwise(rowsLayout, patterns, supports, ruleOf,
+                                    first(couplings).ξ)
+    ruleStructure = rules === nothing ? nothing :
+        _ruleStructure(rowsLayout, patterns, _realifiedTerms(layout, rules),
+                       like === nothing ? Int[] : like;
+                       pairedRows = _pairedRows(layout, couplings, ruleOf))
+    return _MixedStructure(patterns, pointwise, ruleStructure)
+end
+
+# The pointwise structure of a realification's package side: of every
+# realified coupling without rule parts; with them, of the couplings between
+# package blocks, the others standing in with empty maps so that every index
+# still names a coupling of the realification (as `_packagePointwise`);
+# nothing without package couplings.
+function _realifiedPointwise(rowsLayout::BlockLayout, patterns, supports,
+                             ruleOf::Vector{Int},
+                             like)::Union{Nothing, PointwiseStructure}
+    all(iszero, ruleOf) &&
+        return _pointwiseStructure(rowsLayout, patterns, supports, like)
+    package = [ruleOf[t.k] == 0 && ruleOf[t.l] == 0 for t in patterns]
+    any(package) || return nothing
+    standIns = [package[c] ? t : (k = t.k, l = t.l, rows = Int[],
+                                  cols = Int[])
+                for (c, t) in enumerate(patterns)]
+    return _pointwiseStructure(rowsLayout, standIns, supports, like)
+end
+
+# The rule terms of a realification as its rule structure sees them: a
+# complex rule on a complex block realified (two channels per pixel), its
+# parameter as it is (the structure reads only which ports it absorbs).
+_realifiedTerms(layout::BlockLayout, rules::Vector)::Vector{RuleTerm} =
+    [_isComplexBlock(layout, term.block) ?
+     RuleTerm(term.block, _RealifiedRule(term.rule), term.ϑ) : term
+     for term in rules]
+
+# The realified rows whose component's pivots are paired, with proper
+# eliminations into a rule (the plan's §14.3): the rows of complex
+# coordinates of package blocks that no package coupling touches.
+function _pairedRows(layout::BlockLayout, couplings,
+                     ruleOf::Vector{Int})::BitVector
+    paired = falses(_dimension(layout))
+    for k in _allBlocks(layout)
+        (_isComplexBlock(layout, k) && ruleOf[k] == 0) &&
+            (paired[blockRange(layout, k)] .= true)
+    end
+    for x in something(couplings, ())
+        (ruleOf[x.k] == 0 && ruleOf[x.l] == 0) || continue
+        for (block, coordinates) in ((x.k, x.rows), (x.l, x.cols))
+            _isComplexBlock(layout, block) || continue
+            first₀ = layout.offsets[block]
+            paired[first₀ .+ 2 .* coordinates .- 1] .= false
+            paired[first₀ .+ 2 .* coordinates] .= false
+        end
+    end
+    return paired
 end
 
 # The real couplings that a coupling of a mixed quadratic becomes on the
@@ -372,14 +438,20 @@ end
 # - from a complex block to a real one, a on (Re i, j) and b on (Im i, j);
 # - between real blocks, the coupling itself (:same).
 #
-# Each as (rows, columns, part) within the blocks' rows.
-function _realifiedPatterns(layout::BlockLayout, x::PointwiseCoupling
+# Each as (rows, columns, part) within the blocks' rows. With `split` (a
+# coupling that reaches a complex rule), the two between complex blocks are
+# split by rows, four couplings of one channel each on either side.
+function _realifiedPatterns(layout::BlockLayout, x::PointwiseCoupling;
+                            split::Bool = false
                             )::Vector{Tuple{Vector{Int}, Vector{Int}, Symbol}}
     re(i)::Vector{Int} = 2 .* i .- 1
     im(i)::Vector{Int} = 2 .* i
     r, c = x.rows, x.cols
     complexK, complexL = _isComplexBlock(layout, x.k),
                          _isComplexBlock(layout, x.l)
+    complexK && complexL && split &&
+        return [(re(r), re(c), :re), (im(r), im(c), :re),
+                (re(r), im(c), :negIm), (im(r), re(c), :im)]
     complexK && complexL &&
         return [(vcat(re(r), im(r)), vcat(re(c), im(c)), :reRe),
                 (vcat(re(r), im(r)), vcat(im(c), re(c)), :twist)]
@@ -469,9 +541,44 @@ function _realifiedCouplings(q::Quadratic)::Tuple
     structure = q.pointwise::_MixedStructure
     couplings = [_coupling(t.k, t.l, t.rows, t.cols,
                            _realifiedValues(q.couplings[t.source].ξ, t.part),
-                           t.globalRows, t.globalCols, (1, 1))
+                           t.globalRows, t.globalCols, t.ports)
                  for t in structure.couplings]
     return couplings, structure.pointwise
+end
+
+# The rule terms of the realification and its rule structure: (nothing,
+# nothing) without rule parts. A term on a complex block becomes the
+# realified rule with its parameter as an ImproperParameter, the term's own
+# shared; the structure has no proper pixels at a call whose diagonal is
+# improper on a complex coordinate (`_properDiagonal`).
+function _realifiedRules(q::Quadratic)::Tuple
+    q.rules === nothing && return nothing, nothing
+    structure = q.pointwise::_MixedStructure
+    like = _typedPrototype(q)
+    terms = [_isComplexBlock(q.layout, term.block) ?
+             RuleTerm(term.block, _RealifiedRule(term.rule),
+                      term.ϑ isa ImproperParameter ? term.ϑ :
+                      _withoutImproper(term.ϑ,
+                                       _complexArrayLike(term.ϑ, like))) :
+             term
+             for term in q.rules]
+    ruleStructure = _properDiagonal(q) ? structure.rules :
+                    _withoutProperPixels(structure.rules)
+    return terms, ruleStructure
+end
+
+# Whether the diagonal is equal on the two rows of every complex coordinate
+# (a weight of |z|², proper): what the proper eliminations into a realified
+# rule need (the plan's §14.3).
+function _properDiagonal(q::Quadratic)::Bool
+    q.D === nothing && return true
+    d = q.D.diag
+    for (_, rows, isComplex) in _fieldRuns(q.layout, nothing)
+        isComplex || continue
+        any(_rowView(d, rows[1:2:end]) .!= _rowView(d, rows[2:2:end])) &&
+            return false
+    end
+    return true
 end
 
 # The border of a block plan (`blockPlan(q; border)`) as the realification's
@@ -551,14 +658,15 @@ _pointwiseOf(q::Quadratic)::Union{Nothing, PointwiseStructure} =
     _pointwiseOf(q.pointwise)
 _pointwiseOf(structure::Union{Nothing, PointwiseStructure}
              )::Union{Nothing, PointwiseStructure} = structure
-_pointwiseOf(structure::_MixedStructure)::PointwiseStructure =
-    structure.pointwise
+_pointwiseOf(structure::_MixedStructure
+             )::Union{Nothing, PointwiseStructure} = structure.pointwise
 
 # Index sets move to the device of the values, as a PointwiseStructure's do.
 Adapt.adapt_structure(to, t::_RealifiedCoupling)::_RealifiedCoupling =
     _RealifiedCoupling(t.source, t.part, t.k, t.l, t.rows, t.cols,
-                       adapt(to, t.globalRows), adapt(to, t.globalCols))
+                       adapt(to, t.globalRows), adapt(to, t.globalCols),
+                       t.ports)
 Adapt.adapt_structure(to, structure::_MixedStructure)::_MixedStructure =
     _MixedStructure(_RealifiedCoupling[adapt(to, t)
                                        for t in structure.couplings],
-                    adapt(to, structure.pointwise))
+                    adapt(to, structure.pointwise), adapt(to, structure.rules))

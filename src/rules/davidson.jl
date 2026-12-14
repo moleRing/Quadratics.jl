@@ -797,8 +797,8 @@ end
 function _ownParameters(q::Quadratic)::Vector
     return map(q.rules) do term
         ϑ = copy(term.ϑ)
-        q.D === nothing ||
-            absorb!(ϑ, 1, 1, q.D.diag[blockRange(q.layout, term.block)])
+        q.D === nothing || _absorbDiagonal!(
+            ϑ, term.rule, q.D.diag[blockRange(q.layout, term.block)])
         ϑ
     end
 end

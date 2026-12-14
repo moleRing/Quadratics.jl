@@ -565,8 +565,6 @@ function _checkTermKind(q::Quadratic, layout::BlockLayout)::Nothing
     isMixed(q) && !isMixed(layout) && throw(ArgumentError(
         "a mixed quadratic is summed into a container without fields; give " *
         "the container's fields"))
-    isMixed(layout) && q.rules !== nothing && throw(ArgumentError(
-        "rule parts in a mixed sum are not supported yet"))
     return nothing
 end
 
@@ -764,8 +762,10 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     _sumGroups!(dest.lowRank, α, plan, aliased)
     _sumCouplings!(dest.couplings, α, plan)
     for (term, (_, members)) in zip(something(dest.rules, ()), plan.rules)
-        if _freshParameter(term.ϑ, T)
-            ϑ = _parameterAs(T, _ruleTerm(plan.terms, first(members)).ϑ,
+        # A complex block of a mixed sum keeps its parameter in Complex{T}.
+        Tb = _isComplexBlock(dest.layout, term.block) ? complex(T) : T
+        if _freshParameter(term.ϑ, Tb)
+            ϑ = _parameterAs(Tb, _ruleTerm(plan.terms, first(members)).ϑ,
                              nothing)
             _copyParameter!(term.ϑ, _combineMembers!(ϑ, α, plan, members))
         else
@@ -1174,6 +1174,8 @@ end
     typeof(ϑ.weight) != real(T)
 (_freshParameter(ϑ::PortParameter, ::Type{T})::Bool) where {T} =
     eltype(ϑ.blocks) != T
+(_freshParameter(ϑ::ImproperParameter, ::Type{T})::Bool) where {T} =
+    _freshParameter(ϑ.proper, T)
 _freshParameter(ϑ, ::Type)::Bool = false
 
 # A built-in parameter's values copied into one of its kind (another element
@@ -1186,6 +1188,13 @@ function _copyParameter!(dest::DiagonalParameter,
 end
 _copyParameter!(dest::PortParameter, ϑ::PortParameter)::PortParameter =
     (copyto!(dest.blocks, ϑ.blocks); dest)
+function _copyParameter!(dest::ImproperParameter,
+                         ϑ::ImproperParameter)::ImproperParameter
+    _copyParameter!(dest.proper, ϑ.proper)
+    dest.K = size(dest.K) == size(ϑ.K) ? copyto!(dest.K, ϑ.K) :
+                                         _copyAs(eltype(dest.K), ϑ.K, dest.K)
+    return dest
+end
 
 # The rule terms of the sum: on each block the shared rule with the
 # parameter Σₜ αₜϑₜ, formed in the sum's element type T.
@@ -1194,16 +1203,27 @@ function _sumRules(α, plan::SumPlan,
     isempty(plan.rules) && return nothing
     return map(plan.rules) do (block, members)
         lead = _ruleTerm(plan.terms, first(members))
-        ϑ = _parameterAs(T, lead.ϑ, nothing)
+        # A complex block of a mixed sum keeps its parameter in Complex{T}.
+        ϑ = _parameterAs(_isComplexBlock(plan.layout, block) ? complex(T) : T,
+                         lead.ϑ, nothing)
         RuleTerm(block, lead.rule, _combineMembers!(ϑ, α, plan, members))
     end
 end
 
 # ϑ = Σₜ αₜϑₜ over the members (term, rule term) of a rule part of the sum,
-# by the parameter's own combineParameters!; returns ϑ.
+# by the parameter's own combineParameters!; returns ϑ. Where a member's
+# parameter is improper (a complex block of a mixed sum), all are combined
+# as improper ones, those without an improper part with an empty one, and ϑ
+# returned as one.
 function _combineMembers!(ϑ, α, plan::SumPlan, members)::Any
-    combineParameters!(ϑ, [α[t] for (t, _) in members],
-                       [_ruleTerm(plan.terms, member).ϑ for member in members])
+    sources = [_ruleTerm(plan.terms, member).ϑ for member in members]
+    if any(source -> source isa ImproperParameter, sources)
+        ϑ isa ImproperParameter ||
+            (ϑ = _withoutImproper(ϑ, _complexArrayLike(ϑ, nothing)))
+        sources = [source isa ImproperParameter ? source :
+                   _withoutImproper(source, ϑ.K) for source in sources]
+    end
+    combineParameters!(ϑ, [α[t] for (t, _) in members], sources)
     return ϑ
 end
 

@@ -161,7 +161,7 @@ function _rulePreconditioners(q::Quadratic)::Vector
     return map(q.rules) do term
         rows = blockRange(q.layout, term.block)
         ϑ = copy(term.ϑ)
-        q.D === nothing || absorb!(ϑ, 1, 1, q.D.diag[rows])
+        q.D === nothing || _absorbDiagonal!(ϑ, term.rule, q.D.diag[rows])
         (rows, rulePreconditioner(term.rule, ϑ, zero(real(eltype(q)))))
     end
 end

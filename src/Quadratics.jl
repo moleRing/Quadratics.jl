@@ -51,6 +51,7 @@ include("mixed.jl")                  # mixed real and complex quadratics
 include("rules/interface.jl")       # rule parts: the interface,
 include("rules/structure.jl")       # how they meet the other parts,
 include("rules/products.jl")        # their products in the operations,
+include("rules/realified.jl")       # complex rules on mixed quadratics,
 include("rules/reference.jl")       # the reference rules
 include("placement.jl")
 include("pointwise.jl")
@@ -93,8 +94,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal  src/quadratic.jl
 #   PointwiseCoupling                                     src/blocks.jl
 #   RuleTerm and the built-in rules' parameters           src/rules/interface.jl
+#   ImproperParameter                                     src/rules/realified.jl
 @compat public Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal,
-               PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter
+               PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter,
+               ImproperParameter
 
 # Rule parts: operators known only through their own code, and what a rule
 # provides (required: applyRule!, or applyOperator! for an OperatorRule, or
@@ -102,15 +105,18 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 # traits: rulePreconditioner, ruleFactorization with ruleInertia and
 # perturbedPivots, the norm bounds), the parameter's protocol (parameterSize,
 # absorbsPorts, absorb!, combineParameters!; optional: parameterArrays), the
-# reference rules, and the structured errors.
+# reference rules, and the structured errors; for complex rules on mixed
+# quadratics, the trait of rules that factor improper parameters.
 #   the interface                                         src/rules/interface.jl
+#   hasImproperFactorization                              src/rules/realified.jl
 #   DenseRule, DensePortRule                              src/rules/reference.jl
 @compat public RulePart, OperatorRule, PortRule, RuleParameter
 @compat public applyRule!, applyOperator!, portCount, applyPort!,
                applyPortAdjoint!, rulePreconditioner, hasRuleFactorization,
                ruleFactorization, ruleInertia, perturbedPivots, backwardError,
                operatorNormBound, operatorDiagonal, portNormBound,
-               ruleNormBound, ruleWitnesses, portDiagonal, portColumnNorms
+               ruleNormBound, ruleWitnesses, portDiagonal, portColumnNorms,
+               hasImproperFactorization
 @compat public parameterSize, absorbsPorts, absorb!, combineParameters!,
                parameterArrays
 @compat public DenseRule, DensePortRule, RuleCouplingError,

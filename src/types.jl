@@ -345,6 +345,36 @@ struct PortParameter{T<:Number, TA<:AbstractArray{T, 3}} <: RuleParameter
 end
 
 """
+    ImproperParameter(ϑ, K)
+    ImproperParameter(ϑ)                  # no improper part
+
+A rule parameter with an improper part (developer notes §11): the rule's own
+parameter ϑ, its proper part, and per pixel i a complex symmetric r × r block
+Kᵢ over the rule's r ports, `K` an m × r × r array with K[i, :, :] = Kᵢ
+(empty for none), so that the rule's form gains Re Σⱼₗ (Lⱼx)ᵀ Kⱼₗ (Lₗx)
+and its operator Σⱼₗ Lⱼᴴ (conj(Kⱼₗ) ∘ conj(Lₗx)), with Kⱼₗ = K[:, j, l] as
+a diagonal and L₁ = I: an operator that is real-linear, not complex-linear, and
+self-adjoint for the real inner product Re⟨x, y⟩. It arises where the direct
+methods eliminate a mixed quadratic's real coordinates into a complex rule
+(a real density coupled to the Green function's port; developer notes §3),
+and it reaches a rule only if the rule asks for it,
+[`hasImproperFactorization`](@ref): its [`ruleFactorization`](@ref) and
+[`rulePreconditioner`](@ref) then receive it, as FDFD's augmented system,
+realified, can factor it. Fields: `proper` and `K`.
+"""
+mutable struct ImproperParameter{P, TK<:AbstractArray{<:Complex, 3}} <:
+               RuleParameter
+    const proper::P
+    K::TK
+    # Internal: the fields as given, K possibly empty (none written yet).
+    # `ImproperParameter(ϑ, K)` (src/rules/realified.jl) checks and copies.
+    function ImproperParameter{P, TK}(proper, K)::ImproperParameter{P, TK} where
+                                     {P, TK<:AbstractArray{<:Complex, 3}}
+        return new{P, TK}(proper, K)
+    end
+end
+
+"""
     RuleTerm(block, rule, ϑ)
 
 A rule part of a quadratic: the rule `rule` (a [`RulePart`](@ref)) with its
@@ -397,26 +427,33 @@ end
 # (one side on a rule, as (coupling, rule, port, the package side is block k)),
 # and those between two rules; for each of the rules' couplings, `indices`
 # holds its package side's coordinates in the flat x and its rule side's
-# pixels, as index sets on the device. For each rule: `pixelOf`, the pixel of
-# the rule
-# that each coordinate's package component touches (a device vector over the
-# flat x, the sentinel m + 1 where none), `touching`, the coordinates of the
-# components that touch each pixel (a device m × w index matrix, padded with
-# the sentinel n + 1), and `portPairs`, the pairs (j, l), j ≤ l, of ports that
-# one component touches at one pixel: the entries of ϑ that eliminations
-# update. `portGroups` holds the rules' couplings on ports j ≥ 2 grouped by
-# (rule, port), in that order: (rule, port, their positions in
-# `ruleCouplings`), which the products read. `problem` is empty when the
-# parts compose for the direct methods (developer notes §11), and otherwise
-# says why not.
-struct _RuleStructure{TI, TM}
+# rows, as index sets on the device, and `channelOf` the channel of its rule
+# side's rows (1 but for a realified rule, whose pixel is a complex
+# coordinate on two rows, the channels 1 and 2: the plan's §14.2). For each
+# rule: `pixelOf`, the pixel of the rule that each coordinate's package
+# component touches (a device vector over the flat x, the sentinel m + 1
+# where none), `touching`, the coordinates of the components that touch each
+# pixel (a device m × w index matrix, padded with the sentinel n + 1),
+# `portPairs`, the pairs (J, L), J ≤ L, of port-channels (the ports
+# themselves for a rule of one channel) that one component touches at one
+# pixel: the entries of ϑ that eliminations update, and for a realified rule
+# `properPixels`, where every component that touches the pixel is proper
+# (complex, with its pivots paired: §14.3; a device Bool vector over the
+# pixels), nothing otherwise. `portGroups` holds the rules' couplings on
+# ports j ≥ 2 grouped by (rule, port), in that order: (rule, port, their
+# positions in `ruleCouplings`), which the products read. `problem` is empty
+# when the parts compose for the direct methods (developer notes §11), and
+# otherwise says why not.
+struct _RuleStructure{TI, TM, TB}
     ruleOf::Vector{Int}
     packageCouplings::Vector{Int}
     ruleCouplings::Vector{NTuple{4, Int}}
     indices::Vector{Tuple{_Indices{TI}, _Indices{TI}}}
+    channelOf::Vector{Int}
     pixelOf::Vector{TI}
     touching::Vector{TM}
     portPairs::Vector{Vector{Tuple{Int, Int}}}
+    properPixels::Vector{Union{Nothing, TB}}
     portGroups::Vector{Tuple{Int, Int, Vector{Int}}}
     problem::String
 end
@@ -497,6 +534,48 @@ struct _DiagonalPreconditioner{TV<:AbstractVector}
 end
 
 struct _IdentityPreconditioner end
+
+# Internal: a complex rule on a complex block of a mixed quadratic, as the
+# real rule of the quadratic's realification on the block's 2m interleaved
+# rows (src/rules/realified.jl; the plan's §14.1): its products gather the
+# complex coordinates of the rows, apply the rule (with the improper part of
+# an ImproperParameter, its parameter there), and write back real and
+# imaginary parts; its ports are the rule's, realified, and its norms,
+# preconditioner, factorization and witnesses the rule's, through the same
+# views. A pixel is a complex coordinate, its two rows the channels of the
+# closure (src/rules/structure.jl).
+struct _RealifiedRule{R<:RulePart} <: RulePart
+    rule::R
+end
+
+# Internal: what a realified rule's preconditioner and factorization return,
+# the rule's own applied through the complex coordinates of the rows; a
+# factorization at a proper parameter counts in complex dimensions, which
+# `doubled` converts (R3: a proper piece counts twice), and one at an
+# improper parameter (`hasImproperFactorization`) in real dimensions.
+struct _RealifiedPreconditioner{M}
+    inner::M
+end
+
+struct _RealifiedFactorization{F}
+    inner::F
+    doubled::Bool
+end
+
+# Internal: the reference rules' factorization and preconditioners at an
+# ImproperParameter (src/rules/reference.jl), from the dense realified
+# matrix on the interleaved rows, applied to complex vectors through their
+# realified rows: a real-linear solve. `inner` is a _DenseFactorization or a
+# _SpectralPreconditioner of the realified matrix; the diagonal one scales
+# real and imaginary parts apart.
+struct _WidelyLinear{F}
+    inner::F
+end
+
+struct _WidelyLinearDiagonal{TV<:AbstractVector}
+    inverseRe::TV
+    inverseIm::TV
+end
 
 """
     RuleReport
@@ -731,9 +810,10 @@ const ComplexQuadratic{RealT} = Quadratic{Complex{RealT}, RealT}
 # A real coupling of a mixed quadratic's realification, between the rows of
 # blocks k < l (a one-to-one map, as a PointwiseCoupling's): its rows and
 # columns in the blocks and on the rows layout (index sets on the device of
-# the values), and where its values come from, the coupling `source` of the
-# quadratic and the `part` of its ξ (`_realifiedValues`). Built with the
-# quadratic, as its coupling patterns are; src/mixed.jl.
+# the values), where its values come from, the coupling `source` of the
+# quadratic and the `part` of its ξ (`_realifiedValues`), and the source's
+# ports (a coupling to a rule's port j). Built with the quadratic, as its
+# coupling patterns are; src/mixed.jl.
 struct _RealifiedCoupling{TG}
     source::Int
     part::Symbol
@@ -743,16 +823,21 @@ struct _RealifiedCoupling{TG}
     cols::Vector{Int}
     globalRows::TG
     globalCols::TG
+    ports::Tuple{Int, Int}
 end
 
-# The structure of a mixed quadratic's realification with couplings, held as
-# the quadratic's `pointwise`: the realified couplings' patterns and the
-# pointwise structure of the realification, built with the quadratic from
-# its coupling patterns and the supports of its factor groups. Holds no
+# The structure of a mixed quadratic's realification with couplings or rule
+# parts, held as the quadratic's `pointwise`: the realified couplings'
+# patterns, the pointwise structure of the realification's package side
+# (nothing without package couplings), and the rule structure of the
+# realification (nothing without rule parts), whose rules are the realified
+# ones (src/rules/realified.jl), built with the quadratic from its coupling
+# patterns, the supports of its factor groups and its rule terms. Holds no
 # numbers; src/mixed.jl.
-struct _MixedStructure{TP}
+struct _MixedStructure{TP, TR}
     couplings::Vector{_RealifiedCoupling}
     pointwise::TP
+    rules::TR
 end
 
 # =============================================================================

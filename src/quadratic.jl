@@ -444,10 +444,13 @@ function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
                             adapt(indices, x.globalCols), x.ports))
                  for (ξ, x) in zip(ξs, q.couplings)]
     rules = rules === nothing ? nothing :
-            [RuleTerm(term.block, term.rule, _parameterAs(T, term.ϑ, like))
+            [RuleTerm(term.block, term.rule,
+                      _parameterAs(_isComplexBlock(q.layout, term.block) ?
+                                   complex(T) : T, term.ϑ, like))
              for term in rules]
     pointwise = q.pointwise === nothing ? nothing :
-                adapt(_adaptorOf(first(couplings).ξ), q.pointwise)
+                adapt(_adaptorOf(couplings === nothing ? like :
+                                 first(couplings).ξ), q.pointwise)
     ruleStructure = (q.ruleStructure === nothing || like === nothing) ?
                     q.ruleStructure : adapt(_adaptorOf(like), q.ruleStructure)
     return Quadratic{T}(q, q.c, b, D, lowRank, couplings, offsets, rules;
@@ -1162,11 +1165,19 @@ end
 # touch rule blocks out.
 function _quadraticStructures(layout::BlockLayout, labels::Matrix{Symbol},
                               lowRank, couplings, rules, like)::NamedTuple
-    # A mixed quadratic's: its realification's (src/mixed.jl).
-    isMixed(layout) &&
-        return (; pointwise = _mixedStructure(layout, lowRank, couplings),
-                ruleStructure = nothing)
     _checkPorts(layout, couplings, rules)
+    # A mixed quadratic's: its realification's (src/mixed.jl), and the rule
+    # structure of its coordinates, which its own products read.
+    if isMixed(layout)
+        rules === nothing ||
+            foreach(term -> (labels[term.block, term.block] = :rule), rules)
+        ruleStructure = rules === nothing ? nothing :
+            _ruleStructure(_coordinateLayout(layout), couplings, rules,
+                           like === nothing ? Int[] : like)
+        return (; pointwise = _mixedStructure(layout, lowRank, couplings,
+                                              rules, like),
+                ruleStructure)
+    end
     if rules === nothing
         pointwise = couplings === nothing ? nothing :
                     _pointwiseStructure(layout, couplings, lowRank,

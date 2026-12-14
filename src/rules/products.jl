@@ -11,6 +11,7 @@
 function _applyRules!(out::AbstractVecOrMat, q::Quadratic,
                       V::AbstractVecOrMat, α::Real = true)::AbstractVecOrMat
     q.rules === nothing && return out
+    isMixed(q) && return _applyMixedRules!(out, q, V, α)
     T = promote_type(eltype(out), eltype(V))
     for term in q.rules
         rows = blockRange(q.layout, term.block)
@@ -22,19 +23,49 @@ function _applyRules!(out::AbstractVecOrMat, q::Quadratic,
     return out
 end
 
-# Σⱼ fⱼᴴR_qfⱼ over the columns of F (or a vector), real.
+# The same for a mixed quadratic, whose rules act on the coordinates of
+# their blocks (complex on complex blocks; an improper parameter's part
+# with them, `_widelyLinearProduct!`) and whose port couplings join
+# coordinates: V's coordinates gathered, the products formed on them, and
+# their real and imaginary parts written back to the rows, the real part
+# alone on real blocks (Π, developer notes §3).
+function _applyMixedRules!(out::AbstractVecOrMat, q::Quadratic,
+                           V::AbstractVecOrMat,
+                           α::Real)::AbstractVecOrMat
+    layout = _coordinateLayout(q.layout)
+    Z = _gatherCoordinates(V, q.layout, nothing)
+    W = fill!(similar(Z), 0)
+    for term in q.rules
+        rows = blockRange(layout, term.block)
+        Zb = _ruleRows(Z, rows)
+        _rowView(W, rows) .+= α .* _widelyLinearProduct!(similar(Zb),
+                                                         term.rule, term.ϑ,
+                                                         Zb)
+    end
+    _applyPortCouplings!(W, q, Z, α; layout)
+    _addRealified!(out, q.layout, nothing, W, true)
+    return out
+end
+
+# Σⱼ fⱼᴴR_qfⱼ over the columns of F (or a vector), real. A mixed
+# quadratic's on the coordinates of F, as its products (`_applyMixedRules!`):
+# Re⟨f, R f⟩ is the form of an improper parameter as of any other.
 function _ruleEnergy(q::Quadratic, F::AbstractVecOrMat)::Real
     energy = zero(real(promote_type(eltype(q), eltype(F))))
     q.rules === nothing && return energy
+    layout = isMixed(q) ? _coordinateLayout(q.layout) : q.layout
+    isMixed(q) && (F = _gatherCoordinates(F, q.layout, nothing))
     for term in q.rules
-        Fb = _ruleRows(F, blockRange(q.layout, term.block))
-        Y = _applied(applyRule!,
+        Fb = _ruleRows(F, blockRange(layout, term.block))
+        Y = isMixed(q) ?
+            _widelyLinearProduct!(similar(Fb), term.rule, term.ϑ, Fb) :
+            _applied(applyRule!,
                      similar(Fb, promote_type(eltype(q), eltype(F))),
                      term.rule, term.ϑ, Fb)
         energy += real(_sumOf(_innerTerm, Fb, Y))
     end
     for (r, j, couplings) in _portCouplingGroups(q)
-        Z = _portValues(q, r, j, F)
+        Z = _portValues(q, r, j, F; layout)
         for c in couplings
             (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
             Fp, Zp = _rowView(F, packageSide), _rowView(Z, pixels)
@@ -67,11 +98,10 @@ function _rulesNormBound(q::Quadratic{T}, ruleNorms = nothing;
         norms === nothing && (norms = _keptRuleNorms(q))
         ruleNorms = _ruleNorms(q, norms)
     end
-    like = _typedPrototype(q)
     bound = sum(ruleNorms; init = zero(RealT))
     for (r, j, couplings) in _portCouplingGroups(q)
         term = q.rules[r]
-        normL = RealT(_portNorm(term.rule, term.ϑ, j, like,
+        normL = RealT(_portNorm(term.rule, term.ϑ, j, _ruleLike(q, term),
                                 norms === nothing ? nothing : norms[r]))
         for c in couplings
             coupling = q.couplings[q.ruleStructure.ruleCouplings[c][1]]
@@ -90,8 +120,7 @@ function _ruleNorms(q::Quadratic{T},
                     norms = nothing)::Vector{real(T)} where {T}
     RealT = real(T)
     q.rules === nothing && return RealT[]
-    like = _typedPrototype(q)
-    return RealT[RealT(_ruleNormBound(term.rule, term.ϑ, like,
+    return RealT[RealT(_ruleNormBound(term.rule, term.ϑ, _ruleLike(q, term),
                                       norms === nothing ? nothing : norms[r]))
                  for (r, term) in enumerate(q.rules)]
 end
@@ -102,11 +131,18 @@ end
 function _keptRuleNorms(q::Quadratic;
                         everyWeight::Bool = false)::Vector{_RuleNorms}
     q.rules === nothing && return _RuleNorms[]
-    like = _typedPrototype(q)
     ports = _couplingPorts(q)
-    return [_RuleNorms(term.rule, term.ϑ, like, ports[r]; everyWeight)
+    return [_RuleNorms(term.rule, term.ϑ, _ruleLike(q, term), ports[r];
+                       everyWeight)
             for (r, term) in enumerate(q.rules)]
 end
+
+# An array like the vectors that a rule term's products take, for its
+# norms' estimates: the quadratic's, but complex on a complex block of a
+# mixed quadratic.
+_ruleLike(q::Quadratic, term::RuleTerm)::AbstractArray =
+    _isComplexBlock(q.layout, term.block) ?
+    _complexArrayLike(term.ϑ, _typedPrototype(q)) : _typedPrototype(q)
 
 # The ports j ≥ 2 of each rule term that carry couplings, in term order.
 function _couplingPorts(q::Quadratic)::Vector{Vector{Int}}
@@ -129,9 +165,13 @@ end
 # Whether `ruleNormBound(rule, ϑ)` is a bound: a rule's own is, by the
 # interface's contract; the package's (`_packageNormBound`) is for the
 # built-in kinds at a parameter of their kind where the rule gives ‖R₀‖ (or
-# its weight is zero) or every port's norm, and an estimate is not.
-_ruleBounded(rule::RulePart, ϑ)::Bool =
-    !_genericNormBound(rule, ϑ) || _packageBounded(rule, ϑ)
+# its weight is zero) or every port's norm, and an estimate is not. At an
+# improper parameter, the proper part's must be, and with an improper part
+# every port's norm (`_improperBounded`).
+function _ruleBounded(rule::RulePart, ϑ)::Bool
+    ϑ isa ImproperParameter && return _improperBounded(rule, ϑ)
+    return !_genericNormBound(rule, ϑ) || _packageBounded(rule, ϑ)
+end
 
 _packageBounded(rule::RulePart, ϑ)::Bool = false
 _packageBounded(rule::OperatorRule, ϑ::DiagonalParameter)::Bool =
@@ -177,11 +217,13 @@ end
 # adjoint's input Y[pixels] += conj(a) V[package] (collision-free within a
 # coupling, one coupling after another), and out_b += α LⱼᴴY.
 function _applyPortCouplings!(out::AbstractVecOrMat, q::Quadratic,
-                              V::AbstractVecOrMat, α::Real)::AbstractVecOrMat
+                              V::AbstractVecOrMat, α::Real;
+                              layout::BlockLayout = q.layout
+                              )::AbstractVecOrMat
     for (r, j, couplings) in _portCouplingGroups(q)
         term = q.rules[r]
-        rows = blockRange(q.layout, term.block)
-        Z = _portValues(q, r, j, V)
+        rows = blockRange(layout, term.block)
+        Z = _portValues(q, r, j, V; layout)
         Y = fill!(similar(Z), 0)
         for c in couplings
             (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
@@ -208,11 +250,12 @@ _portCouplingGroups(q::Quadratic)::Vector{Tuple{Int, Int, Vector{Int}}} =
 const _NO_PORT_GROUPS = Tuple{Int, Int, Vector{Int}}[]      # never written
 
 # The values LⱼF_b of port j of rule r for the columns of F (over the flat
-# x), m × k (or m).
+# x, or a mixed quadratic's coordinates with their `layout`), m × k (or m).
 function _portValues(q::Quadratic, r::Integer, j::Integer,
-                     F::AbstractVecOrMat)::AbstractVecOrMat
+                     F::AbstractVecOrMat;
+                     layout::BlockLayout = q.layout)::AbstractVecOrMat
     term = q.rules[r]
-    Fb = _ruleRows(F, blockRange(q.layout, term.block))
+    Fb = _ruleRows(F, blockRange(layout, term.block))
     T = promote_type(eltype(q), eltype(F))
     return _applied(applyPort!, similar(Fb, T), term.rule, j, Fb)
 end

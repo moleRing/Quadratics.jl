@@ -1387,13 +1387,13 @@ function _lagrangianRuleNorms(objective::Quadratic,
                               )::IdDict{RulePart, _RuleNorms}
     # Each rule beside its first term, with the ports that carry couplings
     # in any of the quadratics.
-    terms = IdDict{RulePart, Tuple{Any, AbstractVector, Vector{Int}}}()
+    terms = IdDict{RulePart, Tuple{Any, AbstractArray, Vector{Int}}}()
     for q in Iterators.flatten(((objective,), firsts))
         q.rules === nothing && continue
         ports = _couplingPorts(q)
         for (r, term) in enumerate(q.rules)
             ϑ, like, coupled = get(terms, term.rule,
-                                   (term.ϑ, _typedPrototype(q), Int[]))
+                                   (term.ϑ, _ruleLike(q, term), Int[]))
             terms[term.rule] = (ϑ, like, union(coupled, ports[r]))
         end
     end
@@ -1410,14 +1410,22 @@ function _keptNorms(L::Lagrangian, q::Quadratic)::Vector{_RuleNorms}
     q.rules === nothing && return _RuleNorms[]
     return [get(() -> _RuleNorms(nothing, Union{Nothing, Real}[
                           nothing for _ in 2:portCount(term.rule)]),
-                L.ruleNorms, term.rule) for term in q.rules]
+                L.ruleNorms, _keptRule(term.rule)) for term in q.rules]
 end
+
+# The rule whose norms a term's rule reads: a realified rule's, the complex
+# rule it wraps (a mixed slot's realification is made at each assembly,
+# its rules with it; the Lagrangian keeps the norms of the rules its
+# quadratics hold).
+_keptRule(rule::RulePart)::RulePart = rule
+_keptRule(rule::_RealifiedRule)::RulePart = rule.rule
 
 # normBound(q) of a quadratic of the Lagrangian (its objective, an instance,
 # a compressed constraint or an evaluation slot's sum), its rules' norms read
-# from the Lagrangian's kept ones: the same value bit for bit.
+# from the Lagrangian's kept ones: the same value bit for bit. A mixed one's
+# through its realification, as normBound's.
 _keptNormBound(L::Lagrangian, q::Quadratic)::Real =
-    isMixed(q) ? normBound(q) :      # no rule parts, through its realification
+    isMixed(q) ? _keptNormBound(L, _realification(q)) :
                  _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q))
 
 # normBound of an evaluation slot's quadratic likewise, its factored term
