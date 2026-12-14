@@ -57,6 +57,7 @@ end
 # coordinates eliminated into it): the dense realified matrix, factored and
 # preconditioned as the proper one is, applied through the realified rows.
 hasImproperFactorization(rule::DenseRule)::Bool = rule.factorization
+hasImproperPreconditioner(::DenseRule)::Bool = true
 
 ruleFactorization(rule::DenseRule, ϑ::ImproperParameter,
                   σ::Real)::_WidelyLinear =
@@ -150,6 +151,7 @@ function rulePreconditioner(rule::DensePortRule, ϑ::PortParameter,
 end
 
 hasImproperFactorization(rule::DensePortRule)::Bool = rule.factorization
+hasImproperPreconditioner(::DensePortRule)::Bool = true
 
 ruleFactorization(rule::DensePortRule, ϑ::ImproperParameter,
                   σ::Real)::_WidelyLinear =

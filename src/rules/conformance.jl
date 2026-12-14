@@ -57,12 +57,13 @@ bit-identity harness (developer notes §11). The checks:
   the real inner product, its products against the dense realification of
   R(ϑ)x + Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)) from the rule's dense products and
   ports (m ≤ `denseLimit`), linear in (ϑ, K), and its norm bound.
-- `:improperPreconditioner`, `:improperFactorization`, `:improperInertia`,
-  `:improperPerturbedPivots` (with [`hasImproperFactorization`](@ref)): the
-  preconditioner at the improper parameter (symmetric, positive definite and
-  a fixed linear map, on realified vectors), and the factorization there:
-  the residual of its solves, its inertia in real dimensions against the
-  dense count, and no perturbed pivots.
+- `:improperPreconditioner` (with [`hasImproperPreconditioner`](@ref)): the
+  preconditioner at the improper parameter, symmetric, positive definite and
+  a fixed linear map on realified vectors.
+- `:improperFactorization`, `:improperInertia`, `:improperPerturbedPivots`
+  (with [`hasImproperFactorization`](@ref)): the factorization at the
+  improper parameter: the residual of its solves, its inertia in real
+  dimensions against the dense count, and no perturbed pivots.
 - `:mixedProducts`, `:mixedSolve`, `:mixedCounts`, `:mixedEigen`,
   `:mixedShiftInvert` (a complex rule, m ≤ `denseLimit`): the rule at the
   improper parameter on the complex block of a mixed quadratic, beside a
@@ -402,8 +403,9 @@ end
 # The checks of a complex rule on mixed layouts: the rule as a complex block
 # of a mixed quadratic's realification takes it (`_RealifiedRule`), at an
 # improper parameter, against the dense realified operator built from the
-# rule's own products and ports; with `hasImproperFactorization`, its
-# preconditioner and factorization there; and the rule on the complex block
+# rule's own products and ports; its preconditioner there with
+# `hasImproperPreconditioner`, and its factorization with
+# `hasImproperFactorization`; and the rule on the complex block
 # of a mixed quadratic (`_checkMixedCoupled!`). K is the improper part, a
 # random one on the port pairs ϑ absorbs when nothing.
 function _checkRealified!(record, guarded, rule::RulePart, ϑ, K, ϑ₂,
@@ -469,7 +471,7 @@ function _checkRealified!(record, guarded, rule::RulePart, ϑ, K, ϑ₂,
                estimated ? RealT(Inf) : tolerance,
                estimated ? "an estimate (the rule gives no bounds)" : "")
     end
-    if hasImproperFactorization(rule)
+    if hasImproperPreconditioner(rule)
         M = rulePreconditioner(ρ, improper, σ)
         precondition(Z) = (out = similar(Z); ldiv!(out, M, Z); out)
         P = random(8)
@@ -488,6 +490,8 @@ function _checkRealified!(record, guarded, rule::RulePart, ϑ, K, ϑ₂,
                "smallest ⟨x, M⁻¹x⟩/(‖x‖‖M⁻¹x‖) = $(positivity); " *
                "symmetry $(symmetry), linearity $(linearity), the same " *
                "twice to $(fixed)")
+    end
+    if hasImproperFactorization(rule)
         F = ruleFactorization(ρ, improper, σ)
         Z = similar(X)
         ldiv!(Z, F, X)

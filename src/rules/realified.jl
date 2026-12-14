@@ -95,19 +95,36 @@ end
 """
     hasImproperFactorization(rule)
 
-Whether the rule's [`ruleFactorization`](@ref) and
-[`rulePreconditioner`](@ref) accept an [`ImproperParameter`](@ref): a
-trait, `false` by default. The factorization then factors the realified
-operator, real-linear on the rule's complex block: `ldiv!` solves
-R(ϑ)x + Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)) − σx = b for complex vectors, and
-[`ruleInertia`](@ref) counts in real dimensions (summing to 2m). A rule that
-can factor its form only at proper parameters leaves it `false`: a mixed
-quadratic's direct methods then solve its block by MINRES where the reduced
-parameter is improper, and count only where it is proper (developer notes
-§11). FDFD's augmented system, realified, factors improper parameters; the
-reference rules do, from their dense realified matrices.
+Whether the rule's [`ruleFactorization`](@ref) accepts an
+[`ImproperParameter`](@ref): a trait, `false` by default. The factorization
+then factors the realified operator, real-linear on the rule's complex
+block: `ldiv!` solves R(ϑ)x + Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)) − σx = b for
+complex vectors, and [`ruleInertia`](@ref) counts in real dimensions
+(summing to 2m). A rule that can factor its form only at proper parameters
+leaves it `false`: a mixed quadratic's direct methods then solve its block
+by MINRES where the reduced parameter is improper, and count only where it
+is proper (developer notes §11). FDFD's augmented system, realified,
+factors improper parameters; the reference rules do, from their dense
+realified matrices, when they factor at all.
 """
 hasImproperFactorization(::RulePart)::Bool = false
+
+"""
+    hasImproperPreconditioner(rule)
+
+Whether the rule's [`rulePreconditioner`](@ref) accepts an
+[`ImproperParameter`](@ref): a trait, [`hasImproperFactorization`](@ref)
+by default. The preconditioner then approximates |R̂ − σ|⁻¹ for the
+realified operator R̂ of the improper parameter, as a positive definite map
+on complex vectors (`ldiv!`, real-linear: positive definite for the real
+inner product Re⟨x, y⟩). Without it, MINRES on the rule's block at an
+improper parameter is preconditioned at the proper part, which ignores K:
+a rule known by its products alone (a volume integral's) with a strong
+preconditioner may give one that sees K (developer notes §11). The
+reference rules do, for each of their preconditioners.
+"""
+hasImproperPreconditioner(rule::RulePart)::Bool =
+    hasImproperFactorization(rule)
 
 # The parameter converted to a quadratic's element type T (complex parts
 # in Complex{real(T)}), as a copy on the device of `like`, as `_parameterAs`
@@ -241,6 +258,8 @@ end
 hasRuleFactorization(ρ::_RealifiedRule)::Bool = hasRuleFactorization(ρ.rule)
 hasImproperFactorization(ρ::_RealifiedRule)::Bool =
     hasImproperFactorization(ρ.rule)
+hasImproperPreconditioner(ρ::_RealifiedRule)::Bool =
+    hasImproperPreconditioner(ρ.rule)
 
 # The rule's factorization at a proper parameter, counted twice (R3), or its
 # realified one at an improper parameter, for a rule that gives it.
@@ -257,11 +276,11 @@ function ruleFactorization(ρ::_RealifiedRule, ϑ,
 end
 
 # The rule's preconditioner, at the proper part of an improper parameter
-# unless the rule takes improper ones: complex-linear and positive definite,
-# so positive definite for the real inner product, as MINRES needs.
+# unless the rule takes improper ones (`hasImproperPreconditioner`):
+# positive definite for the real inner product, as MINRES needs.
 function rulePreconditioner(ρ::_RealifiedRule, ϑ,
                             σ)::_RealifiedPreconditioner
-    improper = hasImproperFactorization(ρ.rule) && !_isProper(ϑ)
+    improper = hasImproperPreconditioner(ρ.rule) && !_isProper(ϑ)
     return _RealifiedPreconditioner(
         rulePreconditioner(ρ.rule, improper ? ϑ : _properPart(ϑ), σ))
 end

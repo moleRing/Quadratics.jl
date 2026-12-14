@@ -106,9 +106,10 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 # perturbedPivots, the norm bounds), the parameter's protocol (parameterSize,
 # absorbsPorts, absorb!, combineParameters!; optional: parameterArrays), the
 # reference rules, and the structured errors; for complex rules on mixed
-# quadratics, the trait of rules that factor improper parameters.
+# quadratics, the traits of rules that factor and precondition improper
+# parameters.
 #   the interface                                         src/rules/interface.jl
-#   hasImproperFactorization                              src/rules/realified.jl
+#   hasImproperFactorization, hasImproperPreconditioner   src/rules/realified.jl
 #   DenseRule, DensePortRule                              src/rules/reference.jl
 @compat public RulePart, OperatorRule, PortRule, RuleParameter
 @compat public applyRule!, applyOperator!, portCount, applyPort!,
@@ -116,7 +117,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                ruleFactorization, ruleInertia, perturbedPivots, backwardError,
                operatorNormBound, operatorDiagonal, portNormBound,
                ruleNormBound, ruleWitnesses, portDiagonal, portColumnNorms,
-               hasImproperFactorization
+               hasImproperFactorization, hasImproperPreconditioner
 @compat public parameterSize, absorbsPorts, absorb!, combineParameters!,
                parameterArrays
 @compat public DenseRule, DensePortRule, RuleCouplingError,

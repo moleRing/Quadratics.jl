@@ -347,7 +347,7 @@ The hierarchy's barriers (`docs/plans/multiplierHierarchy.md`) form a second tra
 ## 7. Open questions
 
 - **How the types carry a part's field.** Per-part element types (real parts real, complex parts complex), or complex data held in interleaved real arrays and reinterpreted, the same bytes. The second keeps one storage type per quadratic; the first keeps today's complex arrays as they are.
-- **MINRES at an improper parameter.** A preconditioner built at $\boldsymbol\Theta$ ignores $\mathbf K$. Near the wall, where the density's elimination is strongest, the iteration counts may grow: to measure on the photonic toy before deciding whether `rulePreconditioner` needs an improper argument.
+- **MINRES at an improper parameter** (answered 2026-12-14). A preconditioner built at $\boldsymbol\Theta$ ignores $\mathbf K$: measured on the photonic shape, a spectral one took 9 to 26 iterations near the wall where the one at the improper parameter took 1 or 2, while a diagonal one took about as many either way. `rulePreconditioner` takes an `ImproperParameter` where `hasImproperPreconditioner` says so (developer notes §11).
 - **The real-side route without a factorization.** Each product of $\mathbf S(\sigma)$ needs a solve with the rule block. With a factorization (FDFD, or a proper complex one) that is cheap; with MINRES inside (Gila) it is the cost of the route. Whether a package-side variant of `TwoPathDavidson`, the Rayleigh functional of $\mathbf S(\sigma)$ on a real density basis, pays near weakly split pairs is to be measured.
 - **What $\mathbf J$ without copies gains** on real problems: it cannot lose (R7), so this is a measurement, not a decision.
 - **The envelope's bound $M_{i}$** for RF problems (§9).
@@ -518,7 +518,7 @@ In order; each leaves the package releasable, with one-field quadratics bit for 
 - A rule of either field sits on a complex block, its parameter stored in $\mathbb C$ (a real rule there acts on the complex coordinates); a real block takes a real rule.
 - The improper part of a real coordinate's elimination is $`-\bar a^{2}/(2d)`$, with $a$ the coupling as seen from the rule's side: §14.2's $`-\xi^{2}/(2d)`$ holds for one orientation of the coupling only.
 - A stored $\mathbf K$ is never dropped: the eliminations' part is accumulated apart, zeroed at proper pixels, then added.
-- `hasImproperFactorization` covers the rule's preconditioner too: a rule without it is preconditioned at the proper part.
+- A rule says by `hasImproperPreconditioner` (by default `hasImproperFactorization`) whether its preconditioner takes improper parameters, and is preconditioned at the proper part otherwise: §7's question, measured (developer notes §11).
 - `checkRule` runs a complex rule as a mixed quadratic takes it, and the tests run the photonic shape in both forms, the reference's random data with rules (`randomMixedData(…; rules = true)`) and a stress campaign with them.
 
 **Not built**, in the order of §6, each recorded with what it needs:

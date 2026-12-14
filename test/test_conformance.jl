@@ -34,6 +34,7 @@ failed(report) = Set(check.name for check in report.checks if !check.passed)
         # parameter, and beside a real block in a mixed quadratic.
         if T <: Complex
             @test :realifiedProducts in names && :mixedSolve in names
+            @test :improperPreconditioner in names
             @test (:improperFactorization in names) == factorization
             @test (:mixedCounts in names) == factorization
         end
@@ -156,6 +157,27 @@ Quadratics.ruleFactorization(rule::IgnoresImproperRule, ϑ, σ) =
 Quadratics.rulePreconditioner(rule::IgnoresImproperRule, ϑ, σ) =
     rulePreconditioner(rule.inner, Quadratics._properPart(ϑ), σ)
 
+# A rule known by its products whose preconditioner at improper parameters
+# is negative definite.
+struct NegativeImproperRule{TR} <: PortRule
+    inner::TR
+end
+Quadratics.portCount(rule::NegativeImproperRule) = portCount(rule.inner)
+Quadratics.applyPort!(Y, rule::NegativeImproperRule, j, X) =
+    Quadratics.applyPort!(Y, rule.inner, j, X)
+Quadratics.applyPortAdjoint!(Y, rule::NegativeImproperRule, j, X) =
+    Quadratics.applyPortAdjoint!(Y, rule.inner, j, X)
+Quadratics.hasImproperPreconditioner(::NegativeImproperRule) = true
+struct NegatedPreconditioner{TM}
+    inner::TM
+end
+LinearAlgebra.ldiv!(Y, M::NegatedPreconditioner, X) =
+    (ldiv!(Y, M.inner, X); Y .*= -1)
+Quadratics.rulePreconditioner(rule::NegativeImproperRule, ϑ, σ) =
+    ϑ isa ImproperParameter ?
+    NegatedPreconditioner(rulePreconditioner(rule.inner, ϑ, σ)) :
+    rulePreconditioner(rule.inner, ϑ, σ)
+
 # A norm bound below the norm.
 struct SmallBoundRule{TM} <: OperatorRule
     R₀::TM
@@ -193,6 +215,10 @@ EXTENDED && @testset "conformance kit: broken rules fail their checks" begin
     @test [:improperFactorization, :improperInertia] ⊆
           failed(checkRule(IgnoresImproperRule(port), cϑ))
     @test checkRule(ProperOnlyRule(port), cϑ).passed
+    # A rule known by its products may precondition improper parameters
+    # (hasImproperPreconditioner), and the kit checks that preconditioner.
+    @test :improperPreconditioner in
+          failed(checkRule(NegativeImproperRule(port), cϑ))
     # The minimal interface (products only) passes, with an estimated norm.
     report = checkRule(ProductsOnlyRule(R₀), ϑ)
     @test report.passed

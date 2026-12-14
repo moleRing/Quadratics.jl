@@ -1301,9 +1301,9 @@ What the direct methods do with the rule block then follows what the rule provid
 
 - a factorization of the improper form too, `hasImproperFactorization(rule) = true`, its `ruleFactorization(rule, ϑ::ImproperParameter, σ)` solving the realified system for complex vectors and counting in real dimensions (as FDFD's system can, realified; the reference rules do): every method, exact solves and counts included;
 - a factorization of the complex form only: exact solves and counts (doubled) where the reduced parameter is proper, and elsewhere MINRES in its place, where the counting methods refuse with a `RuleUnsupportedError` naming the methods that work;
-- products only, as a volume integral's operator: MINRES with the rule's preconditioner at the proper part, and the checks from products (§7.3).
+- products only, as a volume integral's operator: MINRES with the rule's preconditioner, and the checks from products (§7.3).
 
-`rulePreconditioner(rule, ϑ::ImproperParameter, σ)` is the rule's at `ϑ.proper` unless it factors improper parameters, and `checkRule` runs a complex rule through all of this (§7.4).
+MINRES preconditions the rule's block at the improper parameter itself where `hasImproperPreconditioner(rule)` (by default `hasImproperFactorization(rule)`; the reference rules' is `true`) says that `rulePreconditioner(rule, ϑ::ImproperParameter, σ)` takes one, and at `ϑ.proper` otherwise, which ignores $\mathbf{K}$: a strong preconditioner of your own may then take many more iterations near the wall (developer notes §11). `checkRule` runs a complex rule through all of this (§7.4).
 
 ```julia
 Gc = [0.0 0.2im 0.0; 0.2im 0.0 0.2im; 0.0 0.2im 0.0]   # complex symmetric
@@ -1324,6 +1324,7 @@ Af = Matrix(Quad.applyA(qf, Matrix(1.0I, 9, 9)))   # the realified A
 Quad.solve(qf).x ≈ Af \ ones(9)               # true: factored
 Quad.definiteCheck(qf).λ ≈ eigmin(Symmetric(Af))   # true: counted
 vie = Quad.DensePortRule(Gc; factorization = false)   # products only
+Quad.hasImproperPreconditioner(vie)           # true: MINRES sees K
 qv = photonic(vie, Quad.PortParameter(θ))
 rv = Quad.solve(qv)
 rv.x ≈ Af \ ones(9), rv.negativeCount         # (true, nothing): MINRES
@@ -1387,4 +1388,4 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `RuleTerm`, `RuleCouplingError` | §7.2 |
 | `TwoPathDavidson`, `ShiftInvertDavidson`, `CertifiedDavidson`, `FilteredCertificate`, `filteredCertificate`, `CertificateReport`, `RuleUnsupportedError` | §7.3 |
 | `checkRule`, `RuleReport` | §7.4 |
-| `ImproperParameter`, `hasImproperFactorization` | §7.6 |
+| `ImproperParameter`, `hasImproperFactorization`, `hasImproperPreconditioner` | §7.6 |
