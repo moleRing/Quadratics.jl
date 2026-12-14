@@ -2,7 +2,7 @@
 
 *Split on 2026-12-14 from the plan of 2026-12-13, "Mixed real and complex quadratics, and the multiplier hierarchy" (its §11), whose first part is `docs/plans/mixedFields.md`; section numbers below refer to that plan.*
 
-*Against PR #25 at head `2df1443`, the evening of 2026-12-13. Status: plan; nothing is built.*
+*Against PR #25 at head `2df1443`, the evening of 2026-12-13. Status: plan; H3 is built (2026-12-14), the rest is not.*
 
 **The name.** The Shor bound is level one: the plain Lagrange dual of the QCQP, which photonic duality bounds already are. The climb above it is the **multiplier hierarchy**: its lifted constraints promote each constraint's Lagrange multiplier from a number to a low-degree polynomial in the field.
 
@@ -44,11 +44,7 @@
 - On the channelled block, retiring a channel deletes its rows and columns of every $\boldsymbol\Psi_{j}$, its homogenizing scalar, and the families written on it; at the Lagrangian, their multipliers and the wall sources' rows go with it.
 - Schur elimination keeps counts by Haynsworth's additivity, as `absorb!` does.
 
-**H3. Cross terms per constraint.**
-
-- The family protocol reports point errors per constraint (`errors!`) but cross pairings only as the $K\times K$ maxima over constraints, $`\max_{i}\lvert\mathrm{Re}\,\mathbf y_{k}^{\dagger}\mathbf A_{i}\mathbf y_{l}\rvert`$, which the barrier model packs by; for rule families they come from polarizing `errors!` (developer notes §10).
-- Choosing directions by lock-in needs the arrays over constraints, point–wall $\mathrm{Re}(\mathbf x^{\dagger}\mathbf A_{i}\mathbf y_{k})$ and wall–wall $\mathrm{Re}(\mathbf y_{k}^{\dagger}\mathbf A_{i}\mathbf y_{l})$, accurate where they are small. Polarization subtracts two numbers of order $\lVert\mathbf y\rVert^{2}$: right for packing, which wants the largest pairs, not for steering small ones to zero.
-- Proposed: an optional family function, `pairings!(P, x, Y)`, writing those arrays, in closed form for the built-in families (as `crossPairings!` has) and for rule families from each column's forward port values ($K + 1$ port products) and pixelwise sums per region.
+**H3. Cross terms per constraint.** Built on 2026-12-14: the family protocol's optional fifth function `pairings!(P, x, Y)` and the Lagrangian's `pairings!(P, L, k, f)`, the point–wall and wall–wall pairings of the moment's columns with each underlying constraint, in closed form for the built-in families and by a scaled polarization of `errors!` otherwise. Its convention, closed forms and precision are in the developer notes (§10, "Pairings per constraint"). What it leaves to the rule families is their own function, from each column's forward port values ($K + 1$ port products) and pixelwise sums per region, as proposed here.
 
 **H4. Consistency along dense directions, and the scaling of full level two.**
 

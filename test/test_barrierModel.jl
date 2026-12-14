@@ -1,9 +1,11 @@
-# Tests for the wall sources' recombination, Grams, Ritz pairs and cross
-# pairings (src/qcqp/walls.jl) and the barrier model (src/qcqp/barrierModel.jl).
-# References: dense Rayleigh–Ritz, the dense moment Z = YYᴴ, fresh solves with
-# the recombined sources, the underlying constraints' quadratic parts formed
-# one by one, and a dual program's default loop whose certified bracket must
-# contain an SDP optimum computed independently by a dense log barrier.
+# Tests for the wall sources' recombination, Grams, Ritz pairs, cross
+# pairings and pairings per constraint (src/qcqp/walls.jl) and the barrier
+# model (src/qcqp/barrierModel.jl). References: dense Rayleigh–Ritz, the
+# dense moment Z = YYᴴ, fresh solves with the recombined sources, the
+# underlying constraints' quadratic parts formed one by one and their
+# homogeneous matrices formed densely in BigFloat (densePairings), and a dual
+# program's default loop whose certified bracket must contain an SDP optimum
+# computed independently by a dense log barrier.
 # Helpers (rnd, BACKENDS, levelOne, binaryFamily, solved!, …) come from
 # helpers.jl; internal names are reached as Quadratics._name.
 
@@ -473,6 +475,218 @@ end
     # It moves with the family (adapt) and survives embedding.
     @test Quadratics.adapt(Array, family).crossPairings! === own
     @test embed(L, [n, 2], [1]).families[1].crossPairings! === own
+end
+
+# The underlying constraints of a built-in family, each a quadratic on the
+# family's own blocks built from the family's data, the reference of the
+# pairings with densePairings (a ScalarConstraint's is its quadratic).
+function underlyingConstraints(family)
+    errors = adapt(Array, family.errors!)
+    R = family.representative
+    n, sizes, T = R.n, R.layout.sizes, eltype(R)
+    unit(i) = T.(1:n .== i)
+    if family isa DiagonalFamily
+        return [Quadratic{T}(n; c = errors.c₀[i], b = errors.b₀[i] .* unit(i),
+                             D = errors.d₀[i] .* real.(unit(i)))
+                for i in 1:family.count]
+    elseif family isa ProductFamily
+        return [Quadratic{T}(n; blockSizes = sizes, lowRank = LowRank(
+                    [((conj(errors.s[i]) .* unit(errors.rows[i]), errors.t[i]),
+                      (errors.a, errors.α))]; weights = [-1]))
+                for i in 1:family.count]
+    elseif family isa DifferenceFamily
+        a, b = Array(errors.aEnds), Array(errors.bEnds)
+        return [Quadratic{T}(n; blockSizes = sizes,
+                             lowRank = LowRank(unit(a[m]) .- unit(b[m])))
+                for m in 1:family.count]
+    end
+    return [adapt(Array, errors.q)]
+end
+
+# Point errors that no closed form knows: a built-in family's function behind
+# a wrapper, so that the family's pairings come from the polarization.
+struct OpaqueErrors{F}
+    errors::F
+end
+(e::OpaqueErrors)(E, x, Y) = e.errors(E, x, Y)
+Adapt.@adapt_structure OpaqueErrors
+
+@testset "pairings!: the closed forms against the underlying constraints \
+          formed densely, and the polarization ($(B.name), $T)" for B in
+                                                                   BACKENDS,
+                                                               T in B.eltypes
+    rng = Xoshiro(531)
+    RealT = real(T)
+    n, K = 7, 3
+    s = Float64.(rand(rng, 1:40, n))
+    objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0,
+                                   u = 5.0)
+    # Level one, and a diagonal and a product family of random data (complex
+    # where T is), at multiplier zero.
+    families = ConstraintFamily[
+        families;
+        DiagonalFamily(rnd(rng, RealT, n), rnd(rng, T, n), rnd(rng, RealT, n);
+                       label = :equality);
+        ProductFamily(rnd(rng, T, n), rnd(rng, T, n), rnd(rng, T, n),
+                      rnd(rng, T); label = :equality)]
+    sources, μ = [rnd(rng, T, n) for _ in 1:K], 0.1 .+ 0.3 .* rand(rng, K)
+    function build(families)
+        built = Lagrangian(B.to(objective), families;
+                           multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001,
+                                          0, 0],
+                           evalSlots = 2, wallCapacity = K)
+        foreach(k -> addWallSource!(built, B.to(sources[k]); μ = μ[k]), 1:K)
+        solved!(built, 1)
+        return built
+    end
+    L = build(families)
+    x, Y = Array(moments(L, 1)[1]), scaledFields(L, 1)
+    tol = 1e2 * eps(RealT)
+    for f in eachindex(families)
+        family = L.families[f]
+        count = family.count
+        P = Array(pairings!(B.to(zeros(RealT, count, 1 + K, 1 + K)), L, 1, f))
+        reference, terms = exactly(
+            () -> densePairings(underlyingConstraints(family), x, Y), T)
+        # Each pairing to rounding relative to the terms it sums.
+        @test all(abs.(big.(P) .- reference) .<= tol .* terms)
+        # Symmetric, with the point errors on its diagonal, to the bit.
+        @test P == permutedims(P, (1, 3, 2))
+        E = Array(errors!(B.to(zeros(RealT, count, 1 + K)), L, 1, f))
+        @test all(k -> P[:, k, k] == E[:, k], 1:1+K)
+        # The wall–wall block's largest magnitudes are the cross pairings.
+        cross = crossPairings!(zeros(RealT, K, K), L, 1, f)
+        @test dropdims(maximum(abs, P[:, 2:end, 2:end]; dims = 1);
+                       dims = 1) ≈ cross rtol = tol atol = tol * maximum(cross)
+        # The polarization of the point errors, which a family without a
+        # closed form takes, against the same reference: it rounds at the
+        # constraints' terms at the points it evaluates.
+        xf, Yf = Quadratics._familyRows(L, f, moments(L, 1)[1],
+                                        B.to(Matrix{T}(Y)), L.workspaces[1])
+        polarized = Array(Quadratics._pairings!(
+            B.to(zeros(RealT, count, 1 + K, 1 + K)),
+            (E, x, Y) -> family.errors!(E, x, Y), family, xf, Yf,
+            Workspace()))
+        @test all(abs.(big.(polarized) .- reference) .<=
+                  1e3 * eps(RealT) .* maximum(terms; dims = (2, 3)))
+        @test polarized == permutedims(polarized, (1, 3, 2)) &&
+              all(k -> polarized[:, k, k] == E[:, k], 1:1+K)
+        # At fields a millionth of these, as a barrier's late in a solve,
+        # the scaled polarization still rounds near each pairing's own terms
+        # (an unscaled one loses about 10¹⁰ of them).
+        small = RealT(1e-6) .* Y
+        xs, Ys = Quadratics._familyRows(L, f, moments(L, 1)[1],
+                                        B.to(Matrix{T}(small)),
+                                        L.workspaces[1])
+        tiny = Array(Quadratics._pairings!(
+            B.to(zeros(RealT, count, 1 + K, 1 + K)),
+            (E, x, Y) -> family.errors!(E, x, Y), family, xs, Ys,
+            Workspace()))
+        reference, terms = exactly(
+            () -> densePairings(underlyingConstraints(family), x, small), T)
+        @test all(abs.(big.(tiny) .- reference) .<= 1e3 * eps(RealT) .* terms)
+    end
+
+    # A family of its own without a pairings! function takes the
+    # polarization through the Lagrangian.
+    opaque = [ConstraintFamily(family.representative, family.update!,
+                               family.combine!, OpaqueErrors(family.errors!);
+                               count = family.count, label = family.label,
+                               fixedColumns = family.fixedColumns)
+              for family in families[[1:5; 7:8]]]
+    Lo = build(ConstraintFamily[opaque[1:5]; families[6]; opaque[6:7]])
+    xo, Yo = Array(moments(Lo, 1)[1]), scaledFields(Lo, 1)
+    for f in [1:5; 7:8]
+        count = Lo.families[f].count
+        P = Array(pairings!(B.to(zeros(RealT, count, 1 + K, 1 + K)), Lo, 1, f))
+        reference, terms = exactly(
+            () -> densePairings(underlyingConstraints(L.families[f]), xo, Yo),
+            T)
+        @test all(abs.(big.(P) .- reference) .<=
+                  1e3 * eps(RealT) .* maximum(terms; dims = (2, 3)))
+    end
+
+    # Given fields and a given point: the pairings at the factor [x′ Y′].
+    fields, point = rnd(rng, T, n, 2), x .+ rnd(rng, T, n)
+    for f in eachindex(families)
+        count = L.families[f].count
+        P = Array(pairings!(B.to(zeros(RealT, count, 3, 3)), L, 1, f;
+                            fields = B.to(fields), point = B.to(point)))
+        reference, terms = exactly(
+            () -> densePairings(underlyingConstraints(L.families[f]), point,
+                                fields), T)
+        @test all(abs.(big.(P) .- reference) .<= tol .* terms)
+        E = Array(errors!(B.to(zeros(RealT, count, 3)), L, 1, f;
+                          fields = B.to(fields), point = B.to(point)))
+        @test all(k -> P[:, k, k] == E[:, k], 1:3)
+    end
+
+    # A P on the other device receives a copy of the same bits.
+    P = Array(pairings!(B.to(zeros(RealT, 7, 4, 4)), L, 1, 2))
+    if B.name == "CPU"
+        jlArraysHold(T) && @test Array(pairings!(adapt(JLArray,
+                                                       zeros(RealT, 7, 4, 4)),
+                                                 L, 1, 2)) == P
+    else
+        @test pairings!(zeros(RealT, 7, 4, 4), L, 1, 2) == P
+    end
+    # Checks: the size of P, the fields' rows, the point's length, the stage.
+    @test_throws DimensionMismatch pairings!(B.to(zeros(RealT, 7, 4, 3)), L,
+                                             1, 1)
+    @test_throws DimensionMismatch pairings!(B.to(zeros(RealT, 7, 4)), L, 1, 1)
+    @test_throws DimensionMismatch pairings!(B.to(zeros(RealT, 7, 3, 3)), L,
+                                             1, 1;
+                                             fields = B.to(zeros(T, n + 1, 2)))
+    @test_throws DimensionMismatch pairings!(B.to(zeros(RealT, 7, 4, 4)), L,
+                                             1, 1;
+                                             point = B.to(zeros(T, n + 1)))
+    @test_throws StaleEvalSlotError pairings!(B.to(zeros(RealT, 7, 4, 4)), L,
+                                              2, 1)
+end
+
+@testset "a family's own pairings! is the one called, and gives \
+          crossPairings!" begin
+    n = 5
+    calls = Ref(0)
+    function own(P, x, Y)
+        calls[] += 1
+        fill!(P, 7.0)
+        P[:, 2, 3] .= P[:, 3, 2] .= -9.0
+        return P
+    end
+    base = binaryFamily(Float64, n)
+    family = ConstraintFamily(base.representative, base.update!, base.combine!,
+                              base.errors!; count = n, label = :equality,
+                              pairings = own)
+    @test family.pairings! === own && family.crossPairings! === nothing
+    s = Float64.(1:n)
+    L = Lagrangian(subsetSumObjective(Float64, s, 7.0), family;
+                   multipliers = [5.0], wallCapacity = 2)
+    addWallSource!(L, ones(n))
+    addWallSource!(L, Float64.(1:n))
+    solved!(L, 1)
+    P = pairings!(zeros(n, 3, 3), L, 1, 1)
+    @test calls[] == 1 && P[:, 1, 1] == fill(7.0, n) &&
+          P[:, 2, 3] == fill(-9.0, n)
+    # Without a crossPairings! of its own, the cross pairings are the
+    # largest magnitudes of its wall–wall block; with one, that one.
+    @test crossPairings!(zeros(2, 2), L, 1, 1) == [7.0 9.0; 9.0 7.0] &&
+          calls[] == 2
+    both = ConstraintFamily(base.representative, base.update!, base.combine!,
+                            base.errors!; count = n, label = :equality,
+                            crossPairings = (P, x, Y) -> fill!(P, 1.0),
+                            pairings = own)
+    Lb = Lagrangian(subsetSumObjective(Float64, s, 7.0), both;
+                    multipliers = [5.0], wallCapacity = 2)
+    addWallSource!(Lb, ones(n))
+    solved!(Lb, 1)
+    @test crossPairings!(zeros(1, 1), Lb, 1, 1) == ones(1, 1) && calls[] == 2
+    # It moves with the family (adapt), survives embedding, and is kept
+    # where a Lagrangian converts its families to its element type.
+    @test L.families[1].pairings! === own
+    @test Quadratics.adapt(Array, family).pairings! === own
+    @test embed(L, [n, 2], [1]).families[1].pairings! === own
+    @test Quadratics._familyInEltype(Float32, family).pairings! === own
 end
 
 @testset "the weighted cross Grams from the terms' sum, with instances and \

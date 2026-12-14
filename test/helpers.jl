@@ -265,6 +265,28 @@ function relativeError(x, reference)
                    difference / norm(reference))
 end
 
+# The pairings of the moment's columns ẑ₀ = (1, x) and ẑₖ = (0, yₖ), the
+# columns of Y, with underlying constraints given as quadratics, densely:
+# Re(ẑₖᴴQ̂ᵢẑₗ) from each constraint's dense homogeneous matrix
+# (denseHomogeneous) by explicit products in BigFloat, and the magnitude of
+# each pairing's terms, |ẑₖ|ᵀM̂ᵢ|ẑₗ| with M̂ᵢ the magnitudes of Q̂ᵢ's entries'
+# terms. Returns (P, M), each count × (1 + K) × (1 + K), as pairings! lays
+# them out.
+function densePairings(constraints, x, Y)
+    K = size(Y, 2)
+    W = eltype(x) <: Complex || eltype(Y) <: Complex ? Complex{BigFloat} :
+                                                         BigFloat
+    Ẑ = [one(W) zeros(W, 1, K); W.(Array(x)) W.(Array(Y))]
+    P = zeros(BigFloat, length(constraints), 1 + K, 1 + K)
+    M = zeros(BigFloat, length(constraints), 1 + K, 1 + K)
+    for (i, q) in enumerate(constraints)
+        Q̂, M̂ = denseHomogeneous(q)
+        P[i, :, :] .= real.(Ẑ' * Q̂ * Ẑ)
+        M[i, :, :] .= abs.(Ẑ)' * M̂ * abs.(Ẑ)
+    end
+    return P, M
+end
+
 # =============================================================================
 # Instances
 # =============================================================================
@@ -379,7 +401,8 @@ const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
 using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
     DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates,
     assemble!,
-    certificates, gradient!, errors!, hessian!, hessianTimes!, setMultipliers!,
+    certificates, gradient!, errors!, pairings!, hessian!, hessianTimes!,
+    setMultipliers!,
     hessianColumns!, directionQuadratic!,
     updateRepresentative!, compress!, addWallSource!, removeWallSource!,
     setWallMagnitudes!, accept!, currentEvalSlot, quadratic, moments,

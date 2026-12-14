@@ -888,6 +888,23 @@ end
                                    Workspace())
         @test closed ≈ polarized rtol = 1e3 * eps(RealT) atol =
             1e3 * eps(RealT) * maximum(closed)
+        # The pairings of the columns of [x Y] with each underlying
+        # constraint: the closed form against the constraints formed densely
+        # on the whole layout, symmetric with the point errors on its
+        # diagonal, and the polarization of the point errors.
+        P = Array(Quadratics._familyPairings!(B.to(zeros(RealT, M, 3, 3)),
+                                              family, B.to(x[rows]),
+                                              B.to(Y[rows, :]), Workspace()))
+        exact, terms = exactly(() -> densePairings(reference, x, Y), T)
+        @test all(abs.(big.(P) .- exact) .<= 1e2 * eps(RealT) .* terms)
+        @test P == permutedims(P, (1, 3, 2)) &&
+              all(k -> P[:, k, k] == Ehost[:, k], 1:3)
+        polar = Quadratics._pairings!(B.to(zeros(RealT, M, 3, 3)),
+                                      (E, x, Y) -> family.errors!(E, x, Y),
+                                      family, B.to(x[rows]), B.to(Y[rows, :]),
+                                      Workspace())
+        @test all(abs.(big.(Array(polar)) .- exact) .<=
+                  1e3 * eps(RealT) .* maximum(terms; dims = (2, 3)))
     end
 end
 
@@ -3379,7 +3396,10 @@ end
         H = hessian!(zeros(real(T), 12, 12), L, 2; workspace = 2)
         Hv = hessianTimes!(zeros(real(T), 12), L, 2, collect(real(T), 1:12))
         E = errors!(to(zeros(real(T), n, 3)), L, 2, 2)
-        return (; c, checks, g, H, Hv, E = Array(E),
+        # The pairings of a family of each built-in structure.
+        P = [Array(pairings!(to(zeros(real(T), L.families[f].count, 3, 3)),
+                             L, 2, f)) for f in (1, 2, 6)]
+        return (; c, checks, g, H, Hv, E = Array(E), P,
                 x = Array(moments(L, 2)[1]), label = definiteness(L, 2))
     end
     host = life(identity)
@@ -3399,6 +3419,8 @@ end
           host.H *
           ifelse.(vcat(trues(6), [true, false, true, false, false, false]),
                   collect(RealT, 1:12), zero(RealT)) rtol = 1e3 * eps(RealT)
+    @test all(P -> P == permutedims(P, (1, 3, 2)), host.P) &&
+          all(k -> host.P[2][:, k, k] == host.E[:, k], 1:3)
     if T in (Float64, ComplexF64)
         device = life(q -> adapt(JLArray, q))
         # On the scale of the terms: the gap and the point errors can cancel far
@@ -3416,6 +3438,9 @@ end
         @test device.H ≈ host.H rtol = 1e-10
         @test device.Hv ≈ host.Hv rtol = 1e-10
         @test device.E ≈ host.E rtol = 1e-12
+        for (Pd, Ph) in zip(device.P, host.P)
+            @test Pd ≈ Ph rtol = 1e-12 atol = 1e-12 * maximum(abs, Ph)
+        end
         @test device.x ≈ host.x rtol = 1e-12
         @test device.label === host.label
     end

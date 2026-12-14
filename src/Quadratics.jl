@@ -180,10 +180,11 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                gradient!, errors!, hessian!, hessianTimes!, HessianReport,
                hessianColumns!, directionQuadratic!
 #   the wall sources recombined without a solve, their Grams and Ritz pairs,
-#   and the fields' cross pairings with the underlying constraints
+#   the fields' cross pairings with the underlying constraints, and the
+#   moment's columns paired with each of them
 #                                                         src/qcqp/walls.jl
 @compat public recombineWallSources!, wallGrams, wallRitz, wallRitzVectors,
-               slotCrossGram, crossPairings!
+               slotCrossGram, crossPairings!, pairings!
 #   the barrier model, an option of the Lagrangian: a memory of wall
 #   directions on the host, the sources as combinations of it, its response
 #   to a wall, and the operations that keep the barrier accurate and of low
