@@ -458,13 +458,28 @@ function hardMixedData(rng, data, scale)
         rules = rules))
 end
 
+# The data with D equal on the two rows of each complex coordinate: a pair
+# with a complex coordinate then takes the phases (developer notes §5),
+# where unequal rows make the realification fall back to the plain
+# structure.
+function properRows(data)
+    data.DRows === nothing && return data
+    DRows = copy(data.DRows)
+    for rows in mixedLayout(data).rows
+        length(rows) == 2 && (DRows[rows[2]] = DRows[rows[1]])
+    end
+    return merge(data, (DRows = DRows,))
+end
+
 # The operations and the solvers of a mixed quadratic against the
 # reference's realified homogeneous matrix (denseMixed), which is built from
 # the data alone, and its exact spectrum: as for one field, with a second
 # quadratic on the same blocks for the sum and the trace inner product.
+# Every other seed with parts on the rows keeps D proper (`properRows`).
 function mixedStressProbe(seed; scale = 1.0)
     rng = Xoshiro(seed)
     data = hardMixedData(rng, randomMixedData(rng; rows = isodd(seed)), scale)
+    seed % 4 == 1 && (data = properRows(data))
     q = mixedQuadratic(data)
     Q, M = denseMixed(data)
     findings = StressFinding[]
