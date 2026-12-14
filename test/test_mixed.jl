@@ -822,16 +822,19 @@ end
     @test c.certified
 
     # The dense Lagrangian: each piece's homogeneous matrix, realified, on
-    # the rows of its blocks (ρ is rows 1:3 and p rows 4:9 of x).
+    # the rows of its blocks (ρ is rows 1:3 and p rows 4:9 of x), and the
+    # magnitudes of the sum's terms.
     pieces, Q = Any[], zeros(BigFloat, 10, 10)
+    magnitudes = zeros(BigFloat, 10, 10)
     function add!(q, λᵢ, rows)
-        P, _ = denseHomogeneous(isMixed(q) ? Quadratics._realification(q) :
+        P, M = denseHomogeneous(isMixed(q) ? Quadratics._realification(q) :
                                 realified(q))
         indices = vcat(1, 1 .+ rows)
         piece = zeros(BigFloat, 10, 10)
         piece[indices, indices] .= P
         push!(pieces, piece)
         Q .+= big(λᵢ) .* piece
+        magnitudes[indices, indices] .+= abs(big(λᵢ)) .* M
     end
     add!(adapt(Array, L.objective), 1, 1:9)
     add!(adapt(Array, L.representatives[1]), λ[1], 1:3)
@@ -839,16 +842,29 @@ end
     add!(adapt(Array, L.representatives[3]), λ[3], 1:9)
     add!(adapt(Array, L.representatives[4]), λ[4], 1:9)
     add!(adapt(Array, L.representatives[5]), λ[5], 1:9)
+    # The slot's quadratic is the sum across the fields, entry by entry, to
+    # the rounding of its assembly (six terms).
+    slot, _ = denseHomogeneous(Quadratics._realification(
+        adapt(Array, quadratic(L, 1))))
+    @test all(abs.(slot - Q) .<= 8 * eps(T) .* magnitudes)
+    # The dual of the sum, the Lagrangian's: the rounding allowance covers
+    # the assembly's rounding, which moves it only to second order (developer
+    # notes §1, "Rounding").
     A, b = -Q[2:end, 2:end], Q[2:end, 1]
-    xExact = A \ b
-    D = real(Q[1, 1]) + dot(b, xExact)
+    D = real(Q[1, 1]) + dot(b, A \ b)
     x, Ŷ = moments(L, 1)
     @test c.rawDual - D <= c.dualRounding && D <= c.dual
+    # The displacement bounds the distance from the slot's own x⊛, which the
+    # assembly's rounding moves by up to κ times it: the exact solution of
+    # the slot's quadratic, from its stored parts.
+    xExact = slot[2:end, 2:end] \ -slot[2:end, 1]
     @test norm(big.(Array(x)) - xExact) <= c.displacement
-    # Refined in the extended precision, on the host: the bounds hold too.
+    # Refined in the extended precision, on the host: the bounds hold too,
+    # and are no looser.
     refined = certificates(L, 1; refine = true)
     @test D <= refined.dual &&
           norm(big.(Array(x)) - xExact) <= refined.displacement
+    @test refined.displacement <= c.displacement
     # g = Σᵢ eᵢ for each family (each representative's weights are ones).
     layout = length(L.representatives) + length(L.compressed)
     g = gradient!(zeros(T, layout), L, 1)
