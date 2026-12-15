@@ -311,10 +311,14 @@ function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
             # border (CVᴴQ₁, Λ) of the projected problem.
             border = deflation === nothing ? nothing :
                      (Array(multiply(CV', deflation[1])), deflation[2])
-            kept = width == 1 ? method.restartSize :
-                   clamp((method.basisSize - 2 * size(directions, 2)) ÷ 2,
-                         1, method.restartSize)
-            V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ, kept; border)
+            # Under the complex span each kept vector brings its multiple by
+            # i: at most `room` of them, so that the expansion fits (at
+            # least one).
+            room = width == 1 ? typemax(Int) :
+                   max((method.basisSize - 2 * size(directions, 2)) ÷ 2, 1)
+            V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ,
+                                     min(method.restartSize, room);
+                                     border, room)
         end
         V, AV, formed = _expanded(q, side, V, AV, directions)
         if formed == 0
@@ -901,10 +905,11 @@ end
 # orthonormalized, keep c in the basis, which the eigenvectors of T(θ)
 # without its border need not (developer notes §11); with a cluster, r − 1
 # more, since as many of the lowest are the cluster's own vectors, with
-# nothing on the rule side. Under the complex span, the complex span of the
-# kept vectors (`_spanRestarted`).
+# nothing on the rule side. At most `room` vectors are kept in all; under
+# the complex span, the complex span of the kept vectors
+# (`_spanRestarted`).
 function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize;
-                          border = nothing)::Tuple
+                          border = nothing, room::Int = typemax(Int))::Tuple
     M = H - θ * I - (size(Z, 1) == 0 ? zero(H) : Array(multiply(CV', Z)))
     k = size(M, 1)
     if border === nothing
@@ -915,7 +920,7 @@ function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize;
         M = _borderedProjection(M, b, Λ, θ)
         _, vectors = hermitianEigen((M + M') / 2)
         keep = _orthonormalize(
-            vectors[1:k, 1:min(restartSize + length(Λ) - 1, k)])
+            vectors[1:k, 1:min(restartSize + length(Λ) - 1, k, room)])
     end
     V isa _ComplexSpan && return _spanRestarted(V, keep), nothing
     keep = _onDeviceOf(V, keep)
@@ -965,10 +970,11 @@ _hasComplexSpan(q::Quadratic)::Bool =
 # `_hasComplexSpan`), so that the span's copies need no commutator (`Δ` of
 # `_ComplexSpan`): A's diagonal equal on the two rows of each coordinate
 # there, and every factor group of the realified form there (exactly,
-# `_groupCommutes`). The plain couplings between complex blocks commute with
-# i by construction (`_realifiedPatterns`), and the port couplings carry the
-# ports' values; an improper diagonal or a real group on a complex rule
-# block (developer notes §3) does not commute.
+# `_groupCommutes`). Couplings take no part: between rule blocks they are
+# refused (`_checkComposable`), and one between a rule block and the
+# package reaches only the package rows from embed(x), which are formed for
+# iP as for P. An improper diagonal or a real group on a complex rule block
+# (developer notes §3) does not commute.
 function _commutesWithJ(q::Quadratic, side)::Bool
     if q.D !== nothing
         d = _denseRows(q.D.diag, side.rules)

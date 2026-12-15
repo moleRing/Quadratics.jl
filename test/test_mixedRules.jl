@@ -297,8 +297,16 @@ end
     U = zeros(3m, 1)
     U[1:2m, 1] .= randn(rng, 2m) ./ sqrt(2m)
     groupsRows = [(U = U, C = fill(0.25, 1, 1), support = [1, 2])]
+    # Real groups of two columns on the rule block alone: one of them, and
+    # one of a complex group's realified form, [w Jw] with the core 0.25I.
+    W = randn(rng, 2m, 2) ./ sqrt(2m)
+    W[:, 2] .= vec(permutedims(hcat(-W[2:2:end, 1], W[1:2:end, 1])))
+    groups(U) = [(U = U, C = [0.25 0.1; 0.1 0.25], support = [1])]
+    formed = [(U = W, C = [0.25 0.0; 0.0 0.25], support = [1])]
     variants = (data, merge(data, (; DRows)), merge(data, (; groupsRows)),
-                merge(data, (; DRows, groupsRows)))
+                merge(data, (; DRows, groupsRows)),
+                merge(data, (; groupsRows = groups(randn(rng, 2m, 2) ./ 4))),
+                merge(data, (; groupsRows = formed)))
     # The realified rows of complex coordinates, and a rule-side block
     # embedded in the rows of A (the rule block's are 1:2m), in BigFloat.
     rows(Z) = (Z = big.(Array(Z)); X = zeros(BigFloat, 2size(Z, 1), size(Z, 2));
@@ -314,12 +322,29 @@ end
             R, TwoPathDavidson(T), Workspace()).rules)
         @test Array(side.rules) == 1:2m && Quadratics._hasComplexSpan(R)
         commutes = Quadratics._commutesWithJ(R, side)
-        @test commutes == (v == 1)
+        @test commutes == (v in (1, 6))
         A, _, λ = denseProblem(variant)
         scale = Float64(norm(A))
-        (v == 1 || v == 4) || continue
-        # The products of two primaries, against the dense A.
+        # The commutator itself, zero to rounding exactly where the parts
+        # are found to commute.
         N = Quadratics._orthonormalize(B.to(rnd(rng, Complex{T}, m, 2)))
+        Δ = Array(last(Quadratics._spanProducts(R, side, N, false)))
+        @test commutes ? norm(Δ) <= tol * scale : norm(Δ) > sqrt(tol) * scale
+        # A span's stored products against the dense A: AP and CP of P, CiP
+        # of iP, and Δ the rest of iP's rule rows, zero to rounding where it
+        # is not kept.
+        function agrees(S)
+            P = Array(S.P)
+            AP, AiP = A * embedded(rows(P)), A * embedded(rows(im .* P))
+            rest = AiP[1:2m, :] - rows(im .* Array(S.AP))
+            return norm(rows(S.AP) - AP[1:2m, :]) <= tol * scale &&
+                   norm(Array(S.CP) - AP[2m+1:end, :]) <= tol * scale &&
+                   norm(Array(S.CiP) - AiP[2m+1:end, :]) <= tol * scale &&
+                   norm(S.Δ === nothing ? rest : rows(S.Δ) - rest) <=
+                   tol * scale
+        end
+        v in (1, 4, 6) || continue
+        # The products of two primaries, against the dense A.
         resetPortCounts!(rule)
         AP, CP, CiP, Δ = Quadratics._spanProducts(R, side, N, commutes)
         @test portCounts(rule) == (2, 2)
@@ -348,7 +373,7 @@ end
         S, _, formed = Quadratics._expanded(R, side, S, nothing, directions)
         @test formed == 2 && size(S.P, 2) == 4 && portCounts(rule) == (2, 2)
         P = Array(S.P)
-        @test norm(P' * P - I) <= 100 * eps(T)
+        @test norm(P' * P - I) <= 100 * eps(T) && agrees(S)
         basis = hcat(rows(P), rows(im .* P))         # [P iP], orthonormal
         AB = A * embedded(basis)
         H, CV = Quadratics._projection(S, nothing, side)
@@ -373,6 +398,26 @@ end
         H₂, CV₂ = Quadratics._projection(S₂, nothing, side)
         @test norm(H₂ - basis₂' * AB₂[1:2m, :]) <= tol * scale
         @test norm(Array(CV₂) - AB₂[2m+1:end, :]) <= tol * scale
+        @test agrees(S₂)
+        c₂ = normalize(randn(rng, 4))
+        u, Au = Quadratics._combination(R, side, S₂, nothing, T.(c₂))
+        @test norm(vec(Array(Au)) - AB₂ * c₂) <= tol * scale
+        # A deflated restart with a cluster of three package vectors keeps
+        # its four vectors and two of the cluster's, unless `room` caps them:
+        # each brings its multiple by i under the span.
+        if v == 1
+            S₅, _ = Quadratics._spanStart(
+                R, side, Quadratics._orthonormalize(B.to(rnd(rng, T, 2m, 5))))
+            H₅, CV₅ = Quadratics._projection(S₅, nothing, side)
+            Q₁ = Matrix(qr(randn(rng, m, 3)).Q)
+            border = (T.(Array(CV₅)' * Q₁), T.(sort(randn(rng, 3))))
+            Z = B.to(T.(1e-3 .* randn(rng, m, 10)))
+            restarted(room) = Quadratics._searchDimension(first(
+                Quadratics._davidsonRestart(S₅, nothing, (H₅ + H₅') / 2,
+                                            CV₅, Z, zero(T), 4; border,
+                                            room)))
+            @test restarted(2) == 4 && restarted(typemax(Int)) > 8
+        end
         # The method, with the span and without it, and restarted with it.
         λmin, width = minimum(λ), Float64(maximum(abs, λ))
         for (complexSpan, basisSize) in ((false, 30), (true, 30), (true, 10))
