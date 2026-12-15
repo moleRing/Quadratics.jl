@@ -514,11 +514,11 @@ ruled = Quad.Quadratic(4; D = ones(4), blockSizes = [2, 2],
 try Quad.evaluate(ruled, ones(4)) catch err; err isa Quad.RuleUndefinedError end   # true
 ```
 
-### 4.4 Placement: `place`, `weightedSum` into a container, `embed`
+### 4.4 Placement: `place`, `weightedSum` into a container, `embed`, `retract`
 
 A term is built on its own blocks and placed into a larger container: `place(q, into)` makes block $k$ of $q$ block `into[k]` of the container (lazily, a `PlacedQuadratic`), and `weightedSum(α, terms; blockSizes)` sums plain and placed terms on the layout `blockSizes`.
 Directions and offsets are copied into their new rows exactly, nothing is padded, and equal supports and coupling patterns merge.
-`embed(q, blockSizes, into)` is the one-term case.
+`embed(q, blockSizes, into)` is the one-term case, and `retract(q, blocks; at)` its inverse: the quadratic on the blocks `blocks` alone (block $k$ of it is block `blocks[k]` of $q$), the others fixed at zero, or at their values in `at`, a vector over $q$'s rows. Their parts' values go into $c$, the couplings to them into $\mathbf{b}$ and a factor group's measurements of them into its offsets, so that the group stays factored; without `at` nothing else is formed, and `extract(embed(q, blockSizes, into), into)` is $q$ again, bit for bit as a sum stores it.
 
 ```julia
 onY = Quad.place(objective, [2])              # the objective on block 2
@@ -529,6 +529,9 @@ container = Quad.weightedSum([1.0, 1.0],
 only(container.lowRank).support               # [2]
 Quad.evaluate(container, [0.0, 0.0, 1.0, 0.0, 1.0])   # −0 − 2 = -2.0
 Quad.embed(objective, [2, 3], [2]).layout.sizes        # [2, 3]
+Quad.evaluate(Quad.retract(container, [2]), [1.0, 0.0, 1.0])   # -2.0
+Quad.evaluate(Quad.retract(container, [2]; at = ones(5)),
+              [1.0, 0.0, 1.0])                # -4.0: block 1 at (1, 1)
 ```
 
 - **!** `into` must be injective, and each placed block must have the size of its target block; the sizes are checked when the sum is formed, not by `place`.
@@ -848,7 +851,8 @@ The wall sources change only right-hand sides, never $`\mathbf{A}_{\boldsymbol{\
 - `recombineWallSources!(L, T)`: the sources $\mathbf{W} = \hat{\mathbf{W}}\mathrm{diag}(\boldsymbol{\mu})$ become $\mathbf{W}\mathbf{T}$ ($K\times K'$), and every solved slot's fields follow without a solve, since $`\mathbf{A}_{\boldsymbol{\lambda}}(\hat{\mathbf{Y}}\mathbf{T}) = \hat{\mathbf{W}}\mathbf{T}`$: the slots keep their stages and labels, a unitary $\mathbf{T}$ changes no certificate beyond rounding, and a general one gives what a solve with $\mathbf{W}\mathbf{T}$ gives (a field whose residual the recombination raised above `refineFactor` $= 16$ times the fields' before, where a column of $\mathbf{W}\mathbf{T}$ cancels, refined by one solve);
 - `setBarrier!(L, options)`: give the Lagrangian a barrier model, or remove it (`nothing`), §6.6;
 - `accept!(L, k)`: make slot $k$ current (only an index changes);
-- `embed(L, blockSizes, into; fields, objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables; with `fields` a mixed layout, each block of `L` onto a block of its field (a complex `L`'s onto complex blocks, its wall directions realified).
+- `embed(L, blockSizes, into; fields, objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables; with `fields` a mixed layout, each block of `L` onto a block of its field (a complex `L`'s onto complex blocks, its wall directions realified);
+- `retract(L, blocks; objective, families, evalSlots, wallSources, …)`: its inverse, as when moments leave: the objective retracted (§4.4; `objective = retract(L.objective, blocks; at)` fixes the others at a point), the families whose blocks are all kept (or those named) with their multipliers, and the wall sources' rows on the blocks kept, a direction with weight elsewhere renormalized and its magnitude multiplied by the norm of what remains.
 
 ```julia
 before = Quad.certificates(L, 1).rawDual
@@ -870,6 +874,8 @@ Quad.setWallMagnitudes!(L, [0.01])             # no new solve needed
 Quad.accept!(L, 2); Quad.currentEvalSlot(L)    # 2
 bigger = Quad.embed(L, [3, 2], [1])            # an auxiliary block of 2
 Quad.multipliers(bigger, 1) == Quad.multipliers(L, 1)    # true
+smaller = Quad.retract(bigger, [1])            # embed's inverse
+Quad.multipliers(smaller, 1) == Quad.multipliers(L, 1)   # true
 Quad.removeWallSource!(L, 1); size(first(Quad.wallSources(L)), 2)   # 0
 Quad.wallCapacity(L)                           # 2: the room for sources
 Quad.growWalls!(L, 4); Quad.wallCapacity(L)    # 4: grown, the fields kept
@@ -1377,7 +1383,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `isMixed`, `blockField`, `blockSize`, `realified`, `coordinates`, `complexView` | §4.6 |
 | `PointwiseCoupling`, `PointwiseStructure`, `PointwiseFactorization` | §4.2 |
 | `RuleUndefinedError` | §4.3, §8 |
-| `place`, `PlacedQuadratic`, `embed` | §4.4 |
+| `place`, `PlacedQuadratic`, `embed`, `retract` | §4.4, §6.5 |
 | `blockPlan`, `BlockPlan` | §4.5, §6.2 |
 | `Workspace`, `workspaceArray` | §5.1 |
 | `solve!`, `definiteCheck!` | §5.2 |

@@ -66,7 +66,7 @@ Results stay realified, and a conversion function gives their complex view.
 | | barrier | size | kind |
 |---|---|---|---|
 | H1 | the Green function between blocks | L | a channelled (Kronecker) rule: the lifted fields as channels of one rule block, with per-pixel parameter $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$ |
-| H2 | a Lagrangian grows but never shrinks | M | extracting a sub-quadratic; fixing or Schur-eliminating auxiliaries |
+| H2 | a Lagrangian grows but never shrinks | M | the retraction, the inverse of embedding: a sub-quadratic, its auxiliaries fixed or Schur-eliminated; built on 2026-12-15 but for Schur elimination (`retract`, developer notes §4) |
 | H3 | no cross terms per constraint | S | an optional family function for point–wall and wall–wall pairings, in closed form: built on 2026-12-14 (`pairings!`, developer notes §10) |
 | H4 | consistency along dense directions; the scaling of full level two | S | families of one's own; the scaling is planned in `docs/plans/blockDecomposition.md` |
 
@@ -340,7 +340,7 @@ Each stage leaves the package releasable, with one-field quadratics bit for bit.
 The hierarchy's barriers (`docs/plans/multiplierHierarchy.md`) form a second track, independent of the stages above except where noted.
 
 8. **Cross terms per constraint** (H3): small and independent, and the first one needed, since the playground's lock-in experiments on subset sum can use it at once. Built on 2026-12-14 (`pairings!`; developer notes §10, "Pairings per constraint"), the pointwise family's closed form with it.
-9. **Shrinking** (H2): extracting a sub-quadratic, fixing and Schur-eliminating auxiliaries, and the Lagrangian's inverse of `embed`.
+9. **Retraction** (H2): a sub-quadratic, its auxiliaries fixed or Schur-eliminated, and the Lagrangian's inverse of `embed`. Built on 2026-12-15 but for Schur elimination (developer notes §4, "Retraction").
 10. **The channelled rule** (H1), after stage 3, with the improper slot $\mathbf K$ in its parameter from the start.
 11. **Consistency along dense directions** (H4), on the channelled block. The scaling of full level two follows `docs/plans/blockDecomposition.md`.
 
@@ -555,4 +555,4 @@ In order; each leaves the package releasable, with one-field quadratics bit for 
 **Not built**, in the order of §6, each recorded with what it needs:
 
 - **Task 11, stages 5 to 7**: $\mathbf S(\sigma)$ certified by products beyond `ruleSchurLimit` (§8), and $\mathbf J$-copies in `ShiftInvertDavidson`'s projections and the Krylov methods (R7); the FDFD rule itself, its augmented system realified and factored with a true inertia, a rule with `hasImproperFactorization` that the package takes as it is (§8; developer notes §11, "The routes"): an interface the reference rules already serve, with nothing in the package to change for it; the measured options of stage 7, and with them a workspace for the realified rule's products and preconditioner, which allocate their gathers today (developer notes §9, "Rules on mixed layouts").
-- **The multiplier hierarchy's H1, H2 and H4** (`docs/plans/multiplierHierarchy.md`; H3 is built): the channelled rule after stage 3, shrinking a Lagrangian (the inverse of `embed`), and the consistency families along dense directions.
+- **The multiplier hierarchy's H1 and H4** (`docs/plans/multiplierHierarchy.md`; H3 is built, and H2 but for Schur elimination, developer notes §4, "Retraction"): the channelled rule after stage 3, and the consistency families along dense directions.

@@ -2,7 +2,7 @@
 
 *Split on 2026-12-14 from the plan of 2026-12-13, "Mixed real and complex quadratics, and the multiplier hierarchy" (its §11), whose first part is `docs/plans/mixedFields.md`; section numbers below refer to that plan.*
 
-*Against PR #25 at head `2df1443`, the evening of 2026-12-13. Status: plan; H3 is built (2026-12-14), the rest is not.*
+*Against PR #25 at head `2df1443`, the evening of 2026-12-13. Status: plan; H3 is built (2026-12-14), and H2 but for Schur elimination (2026-12-15); the rest is not.*
 
 **The name.** The Shor bound is level one: the plain Lagrange dual of the QCQP, which photonic duality bounds already are. The climb above it is the **multiplier hierarchy**: its lifted constraints promote each constraint's Lagrange multiplier from a number to a low-degree polynomial in the field.
 
@@ -39,10 +39,11 @@
 
 **H2. A Lagrangian grows but never shrinks.**
 
-- `embed` (developer notes §10) places a Lagrangian into a larger layout as new moments enter. Its inverse is postponed (developer notes §3): extracting a sub-quadratic, and fixing or Schur-eliminating a block of auxiliaries.
+- `embed` (developer notes §10) places a Lagrangian into a larger layout as new moments enter. Its inverse, the retraction, was postponed (developer notes §3): a sub-quadratic, with a block of auxiliaries fixed or Schur-eliminated.
 - An adaptive loop needs both directions: retiring a direction whose lifted multipliers stay at zero, or freezing one at its moment value, keeps $m$ small.
 - On the channelled block, retiring a channel deletes its rows and columns of every $\boldsymbol\Psi_{j}$, its homogenizing scalar, and the families written on it; at the Lagrangian, their multipliers and the wall sources' rows go with it.
 - Schur elimination keeps counts by Haynsworth's additivity, as `absorb!` does.
+- **Built**, the retraction, on 2026-12-15 (developer notes §4, "Retraction", and §10): `retract(q, blocks; at)`, a quadratic on some of its blocks with the others fixed at zero or at a point (their values into $c$, the couplings to them into $\mathbf b$, a group's measurements of them into its offsets), and `retract(L, blocks; …)`, the inverse of `embed`, which drops the families on the blocks that leave with their multipliers and keeps the wall sources' rows on the blocks kept. Retiring a moment's block is extracting the others; freezing it, the same with its objective fixed at its moment value. Schur elimination is not built: in a Lagrangian it is the solve's work, the block's part moving with the multipliers (the notes give the reasons).
 
 **H3. Cross terms per constraint.** Built on 2026-12-14: the family protocol's optional fifth function `pairings!(P, x, Y)` and the Lagrangian's `pairings!(P, L, k, f)`, the point–wall and wall–wall pairings of the moment's columns with each underlying constraint, in closed form for the built-in families and by a scaled polarization of `errors!` otherwise. Its convention, closed forms and precision are in the developer notes (§10, "Pairings per constraint"). What it leaves to the rule families is their own function, from each column's forward port values ($K + 1$ port products) and pixelwise sums per region, as proposed here.
 
