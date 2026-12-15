@@ -404,11 +404,16 @@ function _embeddedProducts(q::Quadratic{T}, side,
 end
 
 # out = (A − the rule terms)·V: the products without any rule term's R(ϑ)
-# (the couplings on rule ports stay), for the coupling blocks C and Cᴴ.
+# (the couplings on rule ports stay), for the coupling blocks C and Cᴴ. A V
+# zero on the rule side (`ruleRows = false`) or on the package side
+# (`packageRows = false`) spares the port products that would form zeros
+# (`_applyPortCouplings!`).
 function _productWithoutRules!(out::AbstractVecOrMat, q::Quadratic,
-                               V::AbstractVecOrMat)::AbstractVecOrMat
+                               V::AbstractVecOrMat; ruleRows::Bool = true,
+                               packageRows::Bool = true)::AbstractVecOrMat
     _applyStored!(out, q, V)
-    _applyPortCouplings!(out, q, V, true)
+    _applyPortCouplings!(out, q, V, true; forward = ruleRows,
+                         adjoint = packageRows)
     return out
 end
 
@@ -700,7 +705,7 @@ function _completedVector(q::Quadratic{T}, side, V, AV, c, y;
         uy = fill!(similar(u), 0)
         _rowView(uy, side.package) .= y
         u .+= uy
-        Au .+= _productWithoutRules!(similar(u), q, uy)
+        Au .+= _productWithoutRules!(similar(u), q, uy; ruleRows = false)
     end
     unit || return u, Au
     ν = norm(u)
@@ -830,7 +835,9 @@ function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
                              )::Union{Nothing, AbstractMatrix} where {T}
     X = fill!(similar(t, T, q.n, size(t, 2)), 0)
     _rowView(X, side.rules) .= t
-    CHt = _denseRows(_productWithoutRules!(similar(X), q, X), side.package)
+    CHt = _denseRows(_productWithoutRules!(similar(X), q, X;
+                                           packageRows = false),
+                     side.package)
     # Deflated, the package's part off Q₁: P⊥(Q̃ − θ)⁻¹P⊥ (θ may be λ₁).
     if deflation !== nothing
         Q₁, _, Qy, Qsystems = deflation
@@ -845,7 +852,8 @@ function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
         (Z .-= multiply(deflation[1], multiply(deflation[1]', Z)))
     Y = fill!(similar(X), 0)
     _rowView(Y, side.package) .= Z
-    return copy(_denseRows(_productWithoutRules!(similar(Y), q, Y),
+    return copy(_denseRows(_productWithoutRules!(similar(Y), q, Y;
+                                                 ruleRows = false),
                            side.rules))
 end
 

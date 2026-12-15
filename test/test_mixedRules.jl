@@ -242,6 +242,38 @@ end
     end
 end
 
+# The photonic shape's products with the rule's port 2, counted
+# (`PortCounting`), with a stored improper part: on the mixed quadratic's
+# coordinates and on its realification's rows alike, a product with A takes
+# one with the port and one with its adjoint per column, the density's
+# coupling sharing them with the rule's own, and an energy one with the port
+# alone (developer notes §11, "Port values shared"); against the dense
+# reference.
+@testset "port values shared on mixed layouts ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    rng = MersenneTwister(406)
+    data = photonicData(rng, 5; improper = true)
+    counted = Ref{Any}(nothing)
+    q = B.to(mixedQuadratic(data, T;
+                            wrap = rule -> (counted[] = PortCounting(rule))))
+    rule = counted[]
+    Q, M = denseMixed(data)
+    A = -Q[2:end, 2:end]
+    X = rnd(rng, T, q.n, 3)
+    x̂ = vcat(1, big.(X[:, 1]))
+    for structure in (q, Quadratics._realification(q))
+        resetPortCounts!(rule)
+        product = BigFloat.(Array(applyA(structure, B.to(X))))
+        @test norm(product - A * X) <= tol * Float64(norm(A)) * norm(X)
+        @test portCounts(rule) == (3, 3)
+        resetPortCounts!(rule)
+        @test within(evaluate(structure, B.to(X[:, 1])), dot(x̂, Q * x̂);
+                     atol = tol * sum(abs.(x̂) .* (M * abs.(x̂))))
+        @test portCounts(rule) == (1, 0)
+    end
+end
+
 # =============================================================================
 # The complex-path oracle with rules
 # =============================================================================

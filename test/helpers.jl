@@ -713,6 +713,42 @@ Adapt.adapt_structure(to, rule::ProperOnlyRule) =
 denseRule(rule::ProperOnlyRule, ϑ, W = nothing) = denseRule(rule.inner, ϑ, W)
 portMatrix(rule::ProperOnlyRule, j, W = nothing) = portMatrix(rule.inner, j, W)
 
+# A port rule that counts the columns of its products with its ports j ≥ 2
+# (`forward`) and with their adjoints (`adjoint`), around another: what the
+# products and energies of a quadratic spend on the ports (`portCounts`
+# reads them, `resetPortCounts!` zeroes them). Copies and moves share the
+# counts.
+struct PortCounting{TR} <: PortRule
+    inner::TR
+    forward::Base.RefValue{Int}
+    adjoint::Base.RefValue{Int}
+end
+PortCounting(rule) = PortCounting(rule, Ref(0), Ref(0))
+Quadratics.portCount(rule::PortCounting) = portCount(rule.inner)
+function Quadratics.applyPort!(Y, rule::PortCounting, j, X)
+    rule.forward[] += size(X, 2)
+    return Quadratics.applyPort!(Y, rule.inner, j, X)
+end
+function Quadratics.applyPortAdjoint!(Y, rule::PortCounting, j, X)
+    rule.adjoint[] += size(X, 2)
+    return Quadratics.applyPortAdjoint!(Y, rule.inner, j, X)
+end
+Quadratics.portNormBound(rule::PortCounting, j::Integer) =
+    Quadratics.portNormBound(rule.inner, j)
+Quadratics.hasRuleFactorization(rule::PortCounting) =
+    hasRuleFactorization(rule.inner)
+Quadratics.ruleFactorization(rule::PortCounting, ϑ, σ) =
+    ruleFactorization(rule.inner, ϑ, σ)
+Quadratics.rulePreconditioner(rule::PortCounting, ϑ, σ) =
+    rulePreconditioner(rule.inner, ϑ, σ)
+Adapt.adapt_structure(to, rule::PortCounting) =
+    PortCounting(adapt(to, rule.inner), rule.forward, rule.adjoint)
+denseRule(rule::PortCounting, ϑ, W = nothing) = denseRule(rule.inner, ϑ, W)
+portMatrix(rule::PortCounting, j, W = nothing) = portMatrix(rule.inner, j, W)
+resetPortCounts!(rule::PortCounting) =
+    (rule.forward[] = rule.adjoint[] = 0; rule)
+portCounts(rule::PortCounting) = (rule.forward[], rule.adjoint[])
+
 # The shapes the coupled methods meet (see ruleQuadratic above).
 const RULE_SHAPES = [
     (kind = :operator, n₄ = 0, pairs = false, groups = true),
