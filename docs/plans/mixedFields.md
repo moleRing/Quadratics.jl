@@ -547,10 +547,10 @@ In order; each leaves the package releasable, with one-field quadratics bit for 
 
 **Built** after midnight, R7's second step, $\mathbf J$ without copies in `TwoPathDavidson` (developer notes §11, "J without copies"), with these decisions.
 
-- R7's space, $`\boldsymbol\Pi(\mathrm{span}_{\mathbb C}\mathbf V)`$, is a real basis closed under $\mathbf J$: each new column's copy joins it with a product derived from the column's rule product and ports' values, so the Rayleigh–Ritz and the residuals stay the real method's, and the copies cost the stored parts' products alone.
-- Only where every rule block is complex, where $`\mathbf J^{2} = -\mathbf I`$ and the copies' errors add without compounding; a copy within `spanKeep` (0.1) of the basis is dropped, so that a derived product is rounded at most ten times as much as a formed one.
-- On by default (`complexSpan`): measured, it never took more products, and took up to 22% fewer. Inert, and the method bit for bit the real one, elsewhere.
-- `ShiftInvertDavidson`'s projections and the Krylov methods keep their real spans (R7's explicit copies there are not built).
+- R7's space, $`\boldsymbol\Pi(\mathrm{span}_{\mathbb C}\mathbf V)`$, is the real span of complex primaries $\mathbf P$, orthonormal over $\mathbb C$ on the rule side's coordinates, and of $i\mathbf P$, which is not stored: its products are derived from the primaries' rule products and ports' values, with the package rows kept, and the stored parts' commutator with $i$ where it is not zero. The Rayleigh–Ritz problem stays real, of twice the primaries' order, since the package side is real-linear, and the residuals stay the real method's.
+- Only where every rule block is complex and every rule's own parameter proper. A first build stored the copies in a real basis, dropping a copy within `spanKeep` (0.1) of it so that a derived product was rounded at most ten times as much as a formed one; the implicit span replaced it the same day, with the same spaces, about half the memory, and no product scaled.
+- On by default (`complexSpan`): measured on the photonic shape, it took fewer products in 17 runs of 24, as many in 6 and one more in one, up to 22% fewer. Inert, and the method bit for bit the real one, elsewhere.
+- `ShiftInvertDavidson`'s projections and the Krylov methods keep their real spans (R7's copies there are not built; what they would need is in the developer notes, §11, "J without copies").
 
 **Not built**, in the order of §6, each recorded with what it needs:
 

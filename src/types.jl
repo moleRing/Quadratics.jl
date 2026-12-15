@@ -1491,11 +1491,9 @@ struct TwoPathDavidson <: EigenMethod
     smallDiagonal::Float64
     coreTolerance::Float64
     pointwise::PointwiseFactorization
-    # Rayleigh–Ritz over the basis's complex span where every rule block is
-    # complex (plan R7: J without copies), and the share of a J-copy outside
-    # the basis below which the span drops it.
+    # Rayleigh–Ritz over the complex span of the basis where every rule
+    # block is complex (plan R7: J without copies).
     complexSpan::Bool
-    spanKeep::Float64
     function TwoPathDavidson(tolerance::Real, maxIterations::Integer,
                              blockSize::Integer, basisSize::Integer,
                              restartSize::Integer, paths::Symbol,
@@ -1506,8 +1504,7 @@ struct TwoPathDavidson <: EigenMethod
                              ownWeight::Real, marginResolution::Real,
                              smallDiagonal::Real, coreTolerance::Real,
                              pointwise::PointwiseFactorization,
-                             complexSpan::Bool = true, spanKeep::Real = 0.1
-                             )::TwoPathDavidson
+                             complexSpan::Bool = true)::TwoPathDavidson
         _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
                           newtonSteps, deflatedNewtonSteps, packageTolerance,
                           poleMargin, smallDiagonal, coreTolerance)
@@ -1522,14 +1519,31 @@ struct TwoPathDavidson <: EigenMethod
         isnan(ownWeight) && throw(ArgumentError("ownWeight is NaN"))
         0 <= marginResolution < 1 || throw(ArgumentError(
             "need 0 ≤ marginResolution < 1; got $marginResolution"))
-        0 < spanKeep <= 1 || throw(ArgumentError(
-            "need 0 < spanKeep ≤ 1; got $spanKeep"))
         return new(tolerance, maxIterations, blockSize, basisSize,
                    restartSize, paths, couplingCorrection, newtonTolerance,
                    newtonSteps, deflatedNewtonSteps, packageTolerance,
                    poleMargin, ownWeight, marginResolution, smallDiagonal,
-                   coreTolerance, pointwise, complexSpan, spanKeep)
+                   coreTolerance, pointwise, complexSpan)
     end
+end
+
+# The search space of TwoPathDavidson under its complex span (developer notes
+# §11, "J without copies"): the real span of P and iP on the rule side, for
+# primaries P with orthonormal complex columns on its coordinates (PᴴP = I,
+# so that the realified [P iP] is orthonormal), of real dimension twice
+# theirs. Its products with A are kept for P alone: AP, the rule rows of
+# A·embed(P) on the coordinates (complex), and CP, its package rows; of the
+# copies iP only CiP, the package rows of A·embed(iP), since their rule rows
+# are i·AP + Δ, with Δ nothing where the stored parts commute with i on the
+# rule side, and otherwise the product of their commutator,
+# S(iP) − iS(P) (complex). Built and used in src/rules/davidson.jl.
+struct _ComplexSpan{TP <: AbstractMatrix, TC <: AbstractMatrix,
+                    TΔ <: Union{Nothing, AbstractMatrix}}
+    P::TP
+    AP::TP
+    CP::TC
+    CiP::TC
+    Δ::TΔ
 end
 
 # The filtered certificate as the certifying stage of CertifiedDavidson: the

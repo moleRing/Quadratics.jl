@@ -275,71 +275,116 @@ end
 end
 
 # J without copies (TwoPathDavidson's `complexSpan`, developer notes §11):
-# with a rule that counts its port products, the start (a column whose copy
-# is in the span forms no product), an expansion (orthonormal, closed under
-# J, its derived products against the dense A; one product with the port
-# and one with its adjoint per new column, none for the copies), and the
-# method with the span and without it, restarted too, its λ against the
-# dense λ_min; inert where a rule's own parameter is improper or a real
-# rule block lies beside, the method there the real one bit for bit.
+# the real span of complex primaries P and their multiples by i, with a rule
+# that counts its port products. Whether the stored parts commute with i on
+# the rule block (not with an improper diagonal or a real group there); the
+# span's products (one port product and one adjoint per primary, none for
+# iP), its projected matrices and combinations against the dense A, with
+# the stored parts' commutator Δ where they do not commute; the start (a
+# column and its multiple by i make one primary), an expansion (of two
+# directions related by i one is kept) and a restart (the kept vectors and
+# their multiples by i stay); the method with the span and without it,
+# restarted too, its λ against the dense λ_min; inert where a rule's own
+# parameter is improper or a real rule block lies beside, the method there
+# the real one bit for bit.
 @testset "J without copies ($(B.name), $T)" for B in BACKENDS,
                                                    T in mixedTypes(B)
     tol = tolerance(T)
     rng = MersenneTwister(408)
-    data = photonicData(rng, 6; shift = 0.6)
-    counted = Ref{Any}(nothing)
-    q = B.to(mixedQuadratic(data, T; factorization = false,
-                            wrap = rule -> (counted[] = PortCounting(rule))))
-    rule = counted[]
-    R = Quadratics._realification(q)
-    systems = Quadratics._ShiftedSystems(R, TwoPathDavidson(T), Workspace())
-    side = Quadratics._ruleSide(R, systems.rules)
-    @test Array(side.rules) == 1:12
-    J = Quadratics._spanRows(R, side)
-    @test J == [(1:2:11, 2:2:12)]
-    X = B.to(rnd(rng, T, side.nx, 3))
-    JX = Quadratics._applyJ(J, X)
-    @test Array(Quadratics._applyJ(J, JX)) == -Array(X)     # J² = −I there
-    resetPortCounts!(rule)
-    AX, AJX = Quadratics._spanProducts(R, side, J, X)
-    @test portCounts(rule) == (3, 3)
-    A, _, λ = denseProblem(data)
-    embedded(Y) = (E = zeros(BigFloat, R.n, size(Y, 2));
-                   E[1:12, :] .= Array(Y); E)
-    for (derived, Y) in ((AX, X), (AJX, JX))
-        @test norm(BigFloat.(Array(derived)) - A * embedded(Y)) <=
-              tol * Float64(norm(A)) * norm(Array(Y))
+    m = 6
+    data = photonicData(rng, m; shift = 0.6)
+    DRows = vcat(0.3 .* randn(rng, 2m), zeros(m))      # improper on block 1
+    U = zeros(3m, 1)
+    U[1:2m, 1] .= randn(rng, 2m) ./ sqrt(2m)
+    groupsRows = [(U = U, C = fill(0.25, 1, 1), support = [1, 2])]
+    variants = (data, merge(data, (; DRows)), merge(data, (; groupsRows)),
+                merge(data, (; DRows, groupsRows)))
+    # The realified rows of complex coordinates, and a rule-side block
+    # embedded in the rows of A (the rule block's are 1:2m), in BigFloat.
+    rows(Z) = (Z = big.(Array(Z)); X = zeros(BigFloat, 2size(Z, 1), size(Z, 2));
+               X[1:2:end, :] .= real.(Z); X[2:2:end, :] .= imag.(Z); X)
+    embedded(X) = vcat(X, zeros(BigFloat, m, size(X, 2)))
+    for (v, variant) in enumerate(variants)
+        counted = Ref{Any}(nothing)
+        q = B.to(mixedQuadratic(variant, T; factorization = false,
+                                wrap = r -> (counted[] = PortCounting(r))))
+        rule = counted[]
+        R = Quadratics._realification(q)
+        side = Quadratics._ruleSide(R, Quadratics._ShiftedSystems(
+            R, TwoPathDavidson(T), Workspace()).rules)
+        @test Array(side.rules) == 1:2m && Quadratics._hasComplexSpan(R)
+        commutes = Quadratics._commutesWithJ(R, side)
+        @test commutes == (v == 1)
+        A, _, λ = denseProblem(variant)
+        scale = Float64(norm(A))
+        (v == 1 || v == 4) || continue
+        # The products of two primaries, against the dense A.
+        N = Quadratics._orthonormalize(B.to(rnd(rng, Complex{T}, m, 2)))
+        resetPortCounts!(rule)
+        AP, CP, CiP, Δ = Quadratics._spanProducts(R, side, N, commutes)
+        @test portCounts(rule) == (2, 2)
+        dense, denseI = A * embedded(rows(N)), A * embedded(rows(im .* N))
+        @test norm(rows(AP) - dense[1:2m, :]) <= tol * scale
+        @test norm(Array(CP) - dense[2m+1:end, :]) <= tol * scale
+        @test norm(Array(CiP) - denseI[2m+1:end, :]) <= tol * scale
+        @test commutes ? Δ === nothing :
+              norm(rows(Δ) - (denseI[1:2m, :] - rows(im .* AP))) <=
+              tol * scale
+        # The start: a column and its multiple by i make one primary.
+        x = Quadratics._orthonormalize(B.to(rnd(rng, T, 2m, 1)))
+        resetPortCounts!(rule)
+        ix = B.to(T.(rows(im .* Quadratics._complexRows(x))))
+        S, formed = Quadratics._spanStart(R, side, hcat(x, ix))
+        @test formed == 1 && size(S.P, 2) == 1 && portCounts(rule) == (1, 1)
+        S, formed = Quadratics._spanStart(
+            R, side, Quadratics._orthonormalize(B.to(rnd(rng, T, 2m, 2))))
+        @test formed == 2 && Quadratics._searchDimension(S) == 4
+        # An expansion by two directions and the first's multiple by i: two
+        # primaries, orthonormal, the products the dense A's.
+        d = rnd(rng, T, 2m, 2)
+        directions = B.to(hcat(d, T.(rows(im .* Quadratics._complexRows(
+            d[:, 1:1])))))
+        resetPortCounts!(rule)
+        S, _, formed = Quadratics._expanded(R, side, S, nothing, directions)
+        @test formed == 2 && size(S.P, 2) == 4 && portCounts(rule) == (2, 2)
+        P = Array(S.P)
+        @test norm(P' * P - I) <= 100 * eps(T)
+        basis = hcat(rows(P), rows(im .* P))         # [P iP], orthonormal
+        AB = A * embedded(basis)
+        H, CV = Quadratics._projection(S, nothing, side)
+        @test norm(H - basis' * AB[1:2m, :]) <= tol * scale
+        @test norm(Array(CV) - AB[2m+1:end, :]) <= tol * scale
+        c = normalize(randn(rng, 8))
+        u, Au = Quadratics._combination(R, side, S, nothing, T.(c))
+        @test norm(vec(Array(u)) - vec(embedded(basis * c))) <= tol
+        @test norm(vec(Array(Au)) - AB * c) <= tol * scale
+        # A restart from three coefficient vectors, the third the second's
+        # multiple by i: their complex span, two primaries, holding them.
+        keep = Matrix(qr(randn(rng, 8, 2)).Q)
+        keep = hcat(keep, vcat(-keep[5:8, 2], keep[1:4, 2]))
+        S₂ = Quadratics._spanRestarted(S, T.(keep))
+        @test size(S₂.P, 2) == 2
+        P₂ = Array(S₂.P)
+        basis₂ = hcat(rows(P₂), rows(im .* P₂))
+        @test norm(P₂' * P₂ - I) <= 100 * eps(T)
+        kept = basis * keep
+        @test norm(kept - basis₂ * (basis₂' * kept)) <= 100 * eps(T)
+        AB₂ = A * embedded(basis₂)
+        H₂, CV₂ = Quadratics._projection(S₂, nothing, side)
+        @test norm(H₂ - basis₂' * AB₂[1:2m, :]) <= tol * scale
+        @test norm(Array(CV₂) - AB₂[2m+1:end, :]) <= tol * scale
+        # The method, with the span and without it, and restarted with it.
+        λmin, width = minimum(λ), Float64(maximum(abs, λ))
+        for (complexSpan, basisSize) in ((false, 30), (true, 30), (true, 10))
+            check = definiteCheck(q; method = TwoPathDavidson(
+                T; tolerance = 1e-10, complexSpan, basisSize),
+                rng = Xoshiro(5))
+            @test within(check.λ, λmin; atol = 1e-7 * width)
+            @test check.status === :converged && check.residual <= 1e-9
+        end
     end
-    # The start: a column whose copy is there forms no product.
-    v = Quadratics._orthonormalize(B.to(rnd(rng, T, side.nx, 1)))
-    resetPortCounts!(rule)
-    basis, _, formed = Quadratics._spanStart(
-        R, side, J, hcat(v, Quadratics._applyJ(J, v)), 0.1)
-    @test formed == 1 && size(basis, 2) == 2 && portCounts(rule) == (1, 1)
-    start = Quadratics._orthonormalize(B.to(rnd(rng, T, side.nx, 2)))
-    basis, products, formed = Quadratics._spanStart(R, side, J, start, 0.1)
-    @test formed == 2 && size(basis, 2) == 4
-    # An expansion: orthonormal, closed under J, its products the dense A's.
-    new = Quadratics._orthonormalAgainst(basis, B.to(rnd(rng, T, side.nx, 2)))
-    resetPortCounts!(rule)
-    V, AV = Quadratics._spanExpanded(R, side, J, basis, products, new, 0.1)
-    @test size(V, 2) == 8 && portCounts(rule) == (2, 2)
-    Vh, JV = Array(V), Array(Quadratics._applyJ(J, V))
-    @test norm(Vh' * Vh - I) <= 100 * eps(T)
-    @test norm(JV - Vh * (Vh' * JV)) <= 100 * eps(T)
-    @test norm(BigFloat.(Array(AV)) - A * embedded(V)) <=
-          tol * Float64(norm(A))
-    # The method, with the span and without it, and restarted with it.
-    λmin, width = minimum(λ), Float64(maximum(abs, λ))
-    for (complexSpan, basisSize) in ((false, 30), (true, 30), (true, 10))
-        check = definiteCheck(q; method = TwoPathDavidson(
-            T; tolerance = 1e-10, complexSpan, basisSize), rng = Xoshiro(5))
-        @test within(check.λ, λmin; atol = 1e-7 * width)
-        @test check.status === :converged && check.residual <= 1e-9
-    end
-    @test_throws ArgumentError TwoPathDavidson(T; spanKeep = 0)
-    # A stored improper part (the rule's products do not commute with J), and
-    # a real rule block beside the complex one (J² ≠ −I there).
+    # A rule's own parameter improper (its products do not commute with i),
+    # and a real rule block beside the complex one (i is not defined there).
     improper = photonicData(rng, 6; shift = 0.6, improper = true)
     m₃ = 4
     Θ₃ = zeros(m₃, 2, 2)
@@ -355,10 +400,7 @@ end
                                     K = nothing)]))
     for inert in (improper, beside)
         qi = B.to(mixedQuadratic(inert, T; factorization = false))
-        Ri = Quadratics._realification(qi)
-        sidei = Quadratics._ruleSide(Ri, Quadratics._ShiftedSystems(
-            Ri, TwoPathDavidson(T), Workspace()).rules)
-        @test Quadratics._spanRows(Ri, sidei) === nothing
+        @test !Quadratics._hasComplexSpan(Quadratics._realification(qi))
         plain, spanned = (definiteCheck(qi; method = TwoPathDavidson(
                               T; tolerance = 1e-10, complexSpan),
                                         rng = Xoshiro(5))
