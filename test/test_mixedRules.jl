@@ -450,7 +450,8 @@ end
                               T; tolerance = 1e-10, complexSpan),
                                         rng = Xoshiro(5))
                           for complexSpan in (false, true))
-        @test plain.λ === spanned.λ && Array(plain.w) == Array(spanned.w)
+        @test isequal(plain.λ, spanned.λ) &&
+              isequal(Array(plain.w), Array(spanned.w))
     end
 end
 
