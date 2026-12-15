@@ -65,7 +65,7 @@ Results stay realified, and a conversion function gives their complex view.
 
 | | barrier | size | kind |
 |---|---|---|---|
-| H1 | the Green function between blocks | L | a channelled (Kronecker) rule: the lifted fields as channels of one rule block, with per-pixel parameter $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$ |
+| H1 | the Green function between blocks | L | a (Kronecker) rule over variable fields: $\mathbf x$ and the lifted fields held by one rule block, with per-pixel parameter $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$ |
 | H2 | a Lagrangian grows but never shrinks | M | the retraction, the inverse of embedding: a sub-quadratic, its auxiliaries fixed or Schur-eliminated; built on 2026-12-15 but for Schur elimination (`retract`, developer notes §4) |
 | H3 | no cross terms per constraint | S | an optional family function for point–wall and wall–wall pairings, in closed form: built on 2026-12-14 (`pairings!`, developer notes §10) |
 | H4 | consistency along dense directions; the scaling of full level two | S | families of one's own; the scaling is planned in `docs/plans/blockDecomposition.md` |
@@ -341,8 +341,8 @@ The hierarchy's barriers (`docs/plans/multiplierHierarchy.md`) form a second tra
 
 8. **Cross terms per constraint** (H3): small and independent, and the first one needed, since the playground's lock-in experiments on subset sum can use it at once. Built on 2026-12-14 (`pairings!`; developer notes §10, "Pairings per constraint"), the pointwise family's closed form with it.
 9. **Retraction** (H2): a sub-quadratic, its auxiliaries fixed or Schur-eliminated, and the Lagrangian's inverse of `embed`. Built on 2026-12-15 but for Schur elimination (developer notes §4, "Retraction").
-10. **The channelled rule** (H1), after stage 3, with the improper slot $\mathbf K$ in its parameter from the start.
-11. **Consistency along dense directions** (H4), on the channelled block. The scaling of full level two follows `docs/plans/blockDecomposition.md`.
+10. **The rule over variable fields** (H1), after stage 3, with the improper slot $\mathbf K$ in its parameter from the start.
+11. **Consistency along dense directions** (H4), on the block of variable fields. The scaling of full level two follows `docs/plans/blockDecomposition.md`.
 
 ## 7. Open questions
 
@@ -351,7 +351,7 @@ The hierarchy's barriers (`docs/plans/multiplierHierarchy.md`) form a second tra
 - **The real-side route without a factorization.** Each product of $\mathbf S(\sigma)$ needs a solve with the rule block. With a factorization (FDFD, or a proper complex one) that is cheap; with MINRES inside (Gila) it is the cost of the route. Whether a package-side variant of `TwoPathDavidson`, the Rayleigh functional of $\mathbf S(\sigma)$ on a real density basis, pays near weakly split pairs is to be measured.
 - **What $\mathbf J$ without copies gains** on real problems: it cannot lose (R7), so this is a measurement, not a decision.
 - **The envelope's bound $M_{i}$** for RF problems (§9).
-- **The rule preconditioner at a channelled parameter** (H1). Its per-pixel blocks, of order $(m+1)r$, couple the channels. Whether the photonic preconditioners extend from $r\times r$ blocks as they stand, or need the structure $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$, is to be checked.
+- **The rule preconditioner at a parameter over variable fields** (H1). Its per-pixel blocks, of order $(m+1)r$, couple the variable fields. Whether the photonic preconditioners extend from $r\times r$ blocks as they stand, or need the structure $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$, is to be checked.
 - **Which pairings select directions** (H3): point–wall, wall–wall or both, to be measured in the playground; `pairings!` gives both (P's first row and the block below it), so the measurement fixes the selection, not the interface.
 
 Closed later on 2026-12-13: interleaving (R1); natural storage, with the split order as notation only (R2); counts by field (R3); the `form` keyword for improper data (R2); $\mathbf J$ without copies (R7); the complex relaxation, dropped (§8); and, that evening, the name of the hierarchy (`docs/plans/multiplierHierarchy.md`).
@@ -554,5 +554,5 @@ In order; each leaves the package releasable, with one-field quadratics bit for 
 
 **Not built**, in the order of §6, each recorded with what it needs:
 
-- **Task 11, stages 5 to 7**: $\mathbf S(\sigma)$ certified by products beyond `ruleSchurLimit` (§8), and $\mathbf J$-copies in `ShiftInvertDavidson`'s projections and the Krylov methods (R7); the FDFD rule itself, its augmented system realified and factored with a true inertia, a rule with `hasImproperFactorization` that the package takes as it is (§8; developer notes §11, "The routes"): an interface the reference rules already serve, with nothing in the package to change for it; the measured options of stage 7, and with them a workspace for the realified rule's products and preconditioner, which allocate their gathers today (developer notes §9, "Rules on mixed layouts").
-- **The multiplier hierarchy's H1 and H4** (`docs/plans/multiplierHierarchy.md`; H3 is built, and H2 but for Schur elimination, developer notes §4, "Retraction"): the channelled rule after stage 3, and the consistency families along dense directions.
+- **Task 11, stages 5 to 7**: $\mathbf S(\sigma)$ certified by products beyond `ruleSchurLimit` (§8), and $\mathbf J$-copies in `ShiftInvertDavidson`'s projections and the Krylov methods (R7; what they would need is in the developer notes, §11, "J without copies"); the FDFD rule itself, its augmented system realified and factored with a true inertia, a rule with `hasImproperFactorization` that the package takes as it is (§8; developer notes §11, "The routes"): an interface the reference rules already serve, with nothing in the package to change for it; the measured options of stage 7, and with them a workspace for the realified rule's products and preconditioner, which allocate their gathers today (developer notes §9, "Rules on mixed layouts").
+- **The multiplier hierarchy's H1 and H4** (`docs/plans/multiplierHierarchy.md`; H3 is built, and H2 but for Schur elimination, developer notes §4, "Retraction"): the rule over variable fields after stage 3, and the consistency families along dense directions.
