@@ -256,10 +256,13 @@ function _ruleStructure(layout::BlockLayout, couplings, rules, like;
     problem = isempty(problems) ? "" :
               join(unique(problems)[1:min(end, 3)], "; ") *
               (length(unique(problems)) > 3 ? "; …" : "")
+    paired = pairedRows === nothing ? nothing :
+             _onDeviceOf(like, collect(pairedRows))
     return _RuleStructure{TI, TM, TB}(ruleOf, packageCouplings,
                                       ruleCouplings, indices, channelOf,
                                       pixelOf, touching, portPairs,
-                                      properPixels, portGroups, problem)
+                                      properPixels, paired, portGroups,
+                                      problem)
 end
 
 # The pointwise structure of the package side: the couplings between package
@@ -299,18 +302,21 @@ function Adapt.adapt_structure(to, structure::_RuleStructure
         structure.portPairs,
         Union{Nothing, TB}[proper === nothing ? nothing : adapt(to, proper)
                            for proper in structure.properPixels],
+        structure.pairedRows === nothing ? nothing :
+                                           adapt(to, structure.pairedRows),
         structure.portGroups, structure.problem)
 end
 
-# The structure with no proper pixels: a realification's at a call whose
-# diagonal is improper on some complex coordinate (developer notes §11).
+# The structure with no proper pixels and no paired rows: a realification's
+# at a call whose diagonal is improper on some complex coordinate (developer
+# notes §11).
 function _withoutProperPixels(structure::_RuleStructure{TI, TM, TB}
                               )::_RuleStructure where {TI, TM, TB}
     return _RuleStructure{TI, TM, TB}(
         structure.ruleOf, structure.packageCouplings, structure.ruleCouplings,
         structure.indices, structure.channelOf, structure.pixelOf,
         structure.touching, structure.portPairs,
-        Union{Nothing, TB}[nothing for _ in structure.properPixels],
+        Union{Nothing, TB}[nothing for _ in structure.properPixels], nothing,
         structure.portGroups, structure.problem)
 end
 

@@ -1621,7 +1621,8 @@ _sameSetup(a::DirectSolve, b::DirectSolve)::Bool =
     a.coreTolerance == b.coreTolerance &&
     a.pointwise == b.pointwise &&
     a.ruleTolerance == b.ruleTolerance &&
-    a.ruleIterations == b.ruleIterations
+    a.ruleIterations == b.ruleIterations &&
+    a.ruleSchurLimit == b.ruleSchurLimit
 
 # What a direct definite check of the solved evaluation slot starts from:
 # its kept setup's (`_setupCheckStart`), or nothing.

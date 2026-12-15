@@ -606,6 +606,21 @@ function _realifiedValues(ξ::AbstractVector, part::Symbol)::AbstractVector
     return values
 end
 
+# Whether the values of a coupling's two realified couplings between
+# complex blocks, :reRe and :twist, have the realified form exactly (the
+# halves of :reRe equal, those of :twist opposite), and the coupling's
+# values read back from them (new, on their device).
+function _isRealifiedTwin(reRe::AbstractVector, twist::AbstractVector)::Bool
+    m = length(reRe) ÷ 2
+    return all(view(reRe, 1:m) .== view(reRe, m+1:2m)) &&
+           all(view(twist, 1:m) .== .-view(twist, m+1:2m))
+end
+function _complexValues(reRe::AbstractVector,
+                        twist::AbstractVector)::AbstractVector
+    m = length(reRe) ÷ 2
+    return complex.(view(reRe, 1:m), view(twist, m+1:2m))
+end
+
 # The supports of the realification's factor groups: one group per support,
 # in order of first appearance among the quadratic's.
 _realifiedSupports(::Nothing)::Vector{Vector{Int}} = Vector{Int}[]
@@ -656,6 +671,37 @@ function _realifiedGroup(layout::BlockLayout, group::LowRank)::LowRank
     view(CR, r+1:2r, 1:r) .= imag.(C)
     view(CR, r+1:2r, r+1:2r) .= real.(C)
     return LowRank{T}(_GivenParts(), UR, βR, CR, group.support)
+end
+
+# Whether a real factor group has the form of a complex group on complex
+# blocks realified (`_realifiedGroup`), exactly: 2r columns on interleaved
+# rows, the last r those of iU where the first r are U's, and the core
+# [Re C  −Im C; Im C  Re C]. A block plan's proper chunk reads such a group
+# back into its field (`_complexGroup`, src/blockPlan.jl).
+function _isRealifiedGroup(group::LowRank)::Bool
+    U, C = group.U, group.C
+    n, columns = size(U)
+    (iseven(n) && iseven(columns)) || return false
+    r = columns ÷ 2
+    reRows, imRows = 1:2:n, 2:2:n
+    return all(view(U, reRows, r+1:columns) .== .-view(U, imRows, 1:r)) &&
+           all(view(U, imRows, r+1:columns) .== view(U, reRows, 1:r)) &&
+           all(view(C, r+1:columns, r+1:columns) .== view(C, 1:r, 1:r)) &&
+           all(view(C, 1:r, r+1:columns) .== .-view(C, r+1:columns, 1:r))
+end
+
+# The complex group whose realification a realified group is
+# (`_isRealifiedGroup`), on `support`: U from the rows Re and Im of the
+# first r columns, β and C from their halves (new arrays, on the group's
+# device).
+function _complexGroup(group::LowRank{T},
+                       support::Vector{Int})::LowRank{Complex{T}} where {T}
+    U, β, C = group.U, group.β, group.C
+    n, r = size(U, 1), size(U, 2) ÷ 2
+    return LowRank{Complex{T}}(
+        _GivenParts(), complex.(view(U, 1:2:n, 1:r), view(U, 2:2:n, 1:r)),
+        complex.(view(β, 1:r), view(β, r+1:2r)),
+        complex.(view(C, 1:r, 1:r), view(C, r+1:2r, 1:r)), support)
 end
 
 # The couplings of the realification, their values made from the

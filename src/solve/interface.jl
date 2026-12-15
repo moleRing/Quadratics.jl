@@ -71,9 +71,12 @@ function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve")
     # A mixed quadratic is solved on its realification (src/mixed.jl), whose
-    # vectors are its own.
-    isMixed(q) &&
-        return solve(_realification(q); method, workspace, deflation, plan)
+    # vectors are its own, by q's plan (`_mixedPlan`: its chunks' lenses).
+    if isMixed(q)
+        R = _realification(q)
+        return solve(R; method, workspace, deflation,
+                     plan = _mixedPlan(q, R, plan, method))
+    end
     deflation = _checkDeflation(q, deflation, "solve")
     return _solve!(method, q, similar(_prototype(q), eltype(q), q.n),
                    nothing, workspace; deflation, plan)
@@ -88,8 +91,11 @@ function solve(q::Quadratic, W::AbstractVecOrMat;
     size(W, 1) == q.n || throw(DimensionMismatch(
         "W has $(size(W, 1)) rows; expected n = $(q.n)"))
     _checkRealified(q, W)
-    isMixed(q) &&
-        return solve(_realification(q), W; method, workspace, deflation, plan)
+    if isMixed(q)
+        R = _realification(q)
+        return solve(R, W; method, workspace, deflation,
+                     plan = _mixedPlan(q, R, plan, method))
+    end
     W = _matchDevice(_deviceArray(q), W, "solve", "W")
     deflation = _checkDeflation(q, deflation, "solve")
     return _solve!(method, q,
@@ -129,9 +135,11 @@ function solve!(x::AbstractVector, q::Quadratic;
                 deflation::Union{Nothing, AbstractVecOrMat} = nothing,
                 plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve!")
-    isMixed(q) &&
-        return solve!(x, _realification(q); method, workspace, deflation,
-                      plan)
+    if isMixed(q)
+        R = _realification(q)
+        return solve!(x, R; method, workspace, deflation,
+                      plan = _mixedPlan(q, R, plan, method))
+    end
     _checkSolution(q, x, nothing, "x")
     _checkUnaliased(q, nothing, x)
     deflation = _checkDeflation(q, deflation, "solve!")
@@ -146,9 +154,12 @@ function solve!(Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat;
                 deflation::Union{Nothing, AbstractVecOrMat} = nothing,
                 plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve!")
-    isMixed(q) && (_checkRealified(q, W);
-                   return solve!(Y, _realification(q), W; method, workspace,
-                                 deflation, plan))
+    if isMixed(q)
+        _checkRealified(q, W)
+        R = _realification(q)
+        return solve!(Y, R, W; method, workspace, deflation,
+                      plan = _mixedPlan(q, R, plan, method))
+    end
     _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, Y)
     W = _matchDevice(_deviceArray(q), W, "solve!", "W")
@@ -166,9 +177,12 @@ function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
                 plan::Union{Nothing, BlockPlan} = nothing
                 )::Tuple{SolveResult, SolveResult}
     _checkRules(q, "solve!")
-    isMixed(q) && (_checkRealified(q, W);
-                   return solve!(x, Y, _realification(q), W; method,
-                                 workspace, deflation, plan))
+    if isMixed(q)
+        _checkRealified(q, W)
+        R = _realification(q)
+        return solve!(x, Y, R, W; method, workspace, deflation,
+                      plan = _mixedPlan(q, R, plan, method))
+    end
     _checkSolution(q, x, nothing, "x")
     _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, x, Y)
@@ -212,8 +226,11 @@ function definiteCheck(q::Quadratic;
                        workspace::Workspace = Workspace(),
                        plan::Union{Nothing, BlockPlan} = nothing
                        )::EigenResult
-    isMixed(q) && return definiteCheck(_realification(q); method, warmStart,
-                                       rng, workspace, plan)
+    if isMixed(q)
+        R = _realification(q)
+        return definiteCheck(R; method, warmStart, rng, workspace,
+                             plan = _mixedPlan(q, R, plan, method))
+    end
     return _checkedDefiniteCheck(q, method, warmStart, rng, workspace, nothing;
                                  plan)
 end
@@ -234,8 +251,11 @@ function definiteCheck!(w::AbstractVector, q::Quadratic;
                         workspace::Workspace = Workspace(),
                         plan::Union{Nothing, BlockPlan} = nothing
                         )::EigenResult
-    isMixed(q) && return definiteCheck!(w, _realification(q); method,
-                                        warmStart, rng, workspace, plan)
+    if isMixed(q)
+        R = _realification(q)
+        return definiteCheck!(w, R; method, warmStart, rng, workspace,
+                              plan = _mixedPlan(q, R, plan, method))
+    end
     return _definiteCheckInto!(w, q, method, warmStart, rng, workspace,
                                nothing; plan)
 end

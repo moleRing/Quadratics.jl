@@ -41,7 +41,6 @@ function _ruleShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
                              )::_ShiftedSystems where {T}
     RealT = real(T)
     _checkComposable(q, "the direct methods")
-    _checkCountable(q, method)
     pairs = q.pointwise === nothing ? nothing : _pairEigen(q, workspace)
     onPairs = q.pointwise === nothing ? nothing :
               _groupsOnPairs(q, pairs, workspace)
@@ -59,6 +58,7 @@ function _ruleShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
     coreRank = Ref(-1)
     base = _ruleBase(q, method, workspace, pairs, onPairs, normA, scale,
                      factorizationError, coreRank, norms)
+    _checkCountable(q, method, base)
     return _ShiftedSystems(q, method, workspace, pairs, onPairs, nothing,
                            normA, scale, dMax, factorizationError, coreRank,
                            base, plan)
@@ -66,7 +66,8 @@ end
 
 # What does not depend on the shift: the rule rows and their mask, the
 # coupling vectors, the rule blocks' rows of D, the package's compression
-# when it holds at every shift, and the rules' kept norms `norms`.
+# when it holds at every shift, the rules' kept norms `norms`, and the rows
+# that keep reduced parameters proper (`_forcedRows`).
 function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
                    onPairs, normA, scale, factorizationError, coreRank,
                    norms::Vector{_RuleNorms})::_RuleBase where {T}
@@ -106,7 +107,8 @@ function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
         coreRank[] = length(compressed.Λhost)
         fixedPackage = (factor, compressed)
     end
-    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage, norms)
+    return _RuleBase(rows, mask, G, columnOf, diagonals, fixedPackage, norms,
+                     _forcedRows(q))
 end
 
 # The compression of q's factor groups beside the package's diagonal (in the
@@ -179,7 +181,9 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
     (; q) = systems
     base = systems.rules
     T, RealT = eltype(q), real(eltype(q))
-    part = _partition(compressed, σᵦ, _packageThreshold(systems))
+    forced = _forcedAt(systems)
+    part = _partition(compressed, σᵦ, _packageThreshold(systems);
+                      forced = forced === nothing ? nothing : forced.rows)
     package = _borderedSystem(compressed, σᵦ, part, workspace)
     n = q.n
     s, p = length(part.S), length(compressed.Λhost)
@@ -206,7 +210,9 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
         channels = _ruleChannels(term.rule)
         columns, ports = _ruleColumns(base, r)
         K = q.ruleStructure.touching[r]
-        ϑ = _reducedParameter(q, base, r, Vpad, inverse)
+        ϑ = _reducedParameter(q, base, r, Vpad, inverse;
+                              keptProper = forced !== nothing &&
+                                           forced.rules[r])
         F = _factorsAt(term.rule, ϑ) ?
             ruleFactorization(term.rule, ϑ, σ) :
             _krylovRuleSolve(term.rule, ϑ, σ, systems.method,
@@ -324,9 +330,11 @@ end
 # factor basis and the padded inverse diagonal (0 on S and the rule rows).
 # For a realified rule the updates are per pair of port-channels, converted
 # per pair of ports into ΔΘ and ΔK (`_absorbChannelPairs!`), ΔK dropped at
-# the proper pixels (developer notes §11, "Properness is structural").
+# the proper pixels (developer notes §11, "Properness is structural"), and at
+# every pixel where `keptProper`: the forced rows (`_forcedRows`) are in the
+# small set, so every elimination left is proper.
 function _reducedParameter(q::Quadratic, base::_RuleBase, r::Integer, Vpad,
-                           inverse)::Any
+                           inverse; keptProper::Bool = false)::Any
     term = q.rules[r]
     columns, ports = _ruleColumns(base, r)
     K = q.ruleStructure.touching[r]
@@ -344,7 +352,9 @@ function _reducedParameter(q::Quadratic, base::_RuleBase, r::Integer, Vpad,
         return ϑ
     end
     return _absorbChannelPairs!(ϑ, term.rule, q.ruleStructure.portPairs[r],
-                                update, q.ruleStructure.properPixels[r])
+                                update,
+                                keptProper ? true :
+                                q.ruleStructure.properPixels[r])
 end
 
 # The reduced parameters of every rule block at the shift σ, without the
@@ -455,35 +465,50 @@ end
 # =============================================================================
 
 # The counting methods (DirectEigen, InertiaCount) need every rule's
-# factorization: throws for a rule without one, which the direct solve takes
-# through MINRES instead (src/rules/iterative.jl). Called wherever shifted
-# systems are built for a method, from the quadratic or from a solve's.
-function _checkCountable(q::Quadratic, method)::Nothing
+# factorization at its reduced parameter: throws for a rule without one,
+# which the direct solve takes through MINRES instead
+# (src/rules/iterative.jl), and for a complex rule that factors proper
+# parameters only where its reduced parameter is improper and the forced
+# rows (`_forcedRows`) cannot keep it proper, or would exceed the method's
+# ruleSchurLimit. Called wherever shifted systems are built for a method,
+# with their base, from the quadratic or from a solve's.
+function _checkCountable(q::Quadratic, method, base::_RuleBase)::Nothing
     method isa Union{DirectEigen, InertiaCount} || return nothing
+    forced = base.forced
+    products = "check definiteness by products: SplitLanczos and " *
+               "PreconditionedLanczos bound λ_min below, TwoPathDavidson " *
+               "finds a negative eigenvalue"
     for (r, term) in enumerate(q.rules)
-        hasRuleFactorization(term.rule) && !_factorsEverywhere(q, r) &&
-            throw(RuleUnsupportedError(
-                nameof(typeof(method)) |> string,
-                "the complex rule on block $(term.block) " *
-                "($(_ruleName(term.rule))) factors proper " *
-                "parameters only (hasImproperFactorization is false), and " *
-                "the direct methods eliminate real coordinates or improper " *
-                "data into it, so its reduced parameter is improper; the " *
-                "counts need a factorization there. Solve with DirectSolve " *
-                "(it solves the rule block by MINRES there), and check " *
-                "definiteness by products: SplitLanczos and " *
-                "PreconditionedLanczos bound λ_min below, TwoPathDavidson " *
-                "finds a negative eigenvalue"))
         hasRuleFactorization(term.rule) || throw(RuleUnsupportedError(
             nameof(typeof(method)) |> string,
             "the rule on block $(term.block) " *
             "($(_ruleName(term.rule))) provides no factorization; the " *
             "direct counts need one. Solve with DirectSolve (it then " *
             "eliminates the package side and solves the rule block by " *
-            "preconditioned MINRES), and check definiteness by products: " *
-            "SplitLanczos and PreconditionedLanczos bound λ_min below, " *
-            "TwoPathDavidson finds a negative eigenvalue but certifies no " *
+            "preconditioned MINRES), and $products but certifies no " *
             "definiteness"))
+        _factorsEverywhere(q, r) && continue
+        kept = forced !== nothing && forced.rules[r]
+        kept && forced.count <= method.ruleSchurLimit && continue
+        throw(RuleUnsupportedError(
+            nameof(typeof(method)) |> string,
+            "the complex rule on block $(term.block) " *
+            "($(_ruleName(term.rule))) factors proper parameters only " *
+            "(hasImproperFactorization is false), and " *
+            (kept ?
+             "real coordinates, or complex ones whose eliminations are " *
+             "improper, touch it: to keep its reduced parameter proper the " *
+             "counts keep their rows in the dense bordered system, " *
+             "$(forced.count) of them with those of any other such rule, " *
+             "above ruleSchurLimit = $(method.ruleSchurLimit). Raise " *
+             "ruleSchurLimit to count (a dense system of that order and " *
+             "more), or $products" :
+             "its own parameter or its block's diagonal is improper (an " *
+             "improper part, or a diagonal that differs between a pixel's " *
+             "two rows), so its reduced parameter is improper at every " *
+             "shift; the counts need a factorization there. Solve with " *
+             "DirectSolve (it solves the rule block by MINRES there), and " *
+             products)))
     end
     return nothing
 end
@@ -678,6 +703,79 @@ function _factorsEverywhere(q::Quadratic, r::Integer)::Bool
     return proper !== nothing && _isProper(term.ϑ) && all(proper)
 end
 
+# The package rows that keep the reduced parameters of q's rules proper
+# (developer notes §11, "Counts at an improper reduced parameter"). For each
+# rule that factors proper parameters only and that the eliminations can
+# make improper (`_keptProper`), the rows of the components that touch it
+# and are not proper (`pairedRows`; every touching row where the structure
+# pairs none): eliminated, they put an improper part into ϑ_eff; in the
+# small set S they enter the dense system B instead, and every elimination
+# left is proper. Nothing where no rule needs them; otherwise
+# (; rows, count, rules), the rows as a device mask over the flat x, their
+# number, and the rules they keep proper (a host Bool vector).
+function _forcedRows(q::Quadratic)::Union{Nothing, NamedTuple}
+    q.rules === nothing && return nothing
+    structure = q.ruleStructure
+    kept = [_keptProper(q, r) for r in eachindex(q.rules)]
+    any(kept) || return nothing
+    rows = fill!(similar(_prototype(q), Bool, q.n), false)
+    for r in findall(kept)
+        pixels = size(structure.touching[r], 1)
+        if structure.pairedRows === nothing
+            rows .|= structure.pixelOf[r] .<= pixels
+        else
+            rows .|= (structure.pixelOf[r] .<= pixels) .&
+                     .!structure.pairedRows
+        end
+    end
+    return (; rows, count = count(rows), rules = kept)
+end
+
+# Whether rule term r of a realification factors proper parameters only, its
+# reduced parameter can be improper (`_factorsEverywhere`), and the forced
+# rows can keep it proper: its own parameter is proper, and so is its
+# block's diagonal (equal on each pixel's two rows), which the eliminations
+# do not reach.
+function _keptProper(q::Quadratic, r::Integer)::Bool
+    term = q.rules[r]
+    (term.rule isa _RealifiedRule && hasRuleFactorization(term.rule) &&
+     !hasImproperFactorization(term.rule) && !_factorsEverywhere(q, r) &&
+     _isProper(term.ϑ)) || return false
+    q.D === nothing && return true
+    d = _rowView(q.D.diag, blockRange(q.layout, term.block))
+    return all(_rowView(d, 1:2:length(d)) .== _rowView(d, 2:2:length(d)))
+end
+
+# The forced rows of a call (`_RuleBase.forced`) where its method's
+# ruleSchurLimit admits them, nothing otherwise: the direct methods have the
+# option, and the others (the Davidson methods' systems) force none.
+function _forcedAt(systems::_ShiftedSystems)::Union{Nothing, NamedTuple}
+    forced = systems.rules.forced
+    (forced === nothing ||
+     forced.count > _ruleSchurLimit(systems.method)) && return nothing
+    return forced
+end
+
+# A method's ruleSchurLimit (see DirectSolve), 0 for a method without one.
+_ruleSchurLimit(method)::Int = 0
+_ruleSchurLimit(method::Union{DirectSolve, DirectEigen, InertiaCount})::Int =
+    method.ruleSchurLimit
+
+# Whether the direct counts of q (plain, or a realification) serve every
+# rule at the ruleSchurLimit `limit`: each rule factors at every reduced
+# parameter the eliminations give it (`_factorsEverywhere`), or the forced
+# rows `forced` (`_forcedRows`, formed here unless given) keep it proper
+# within the limit.
+function _countsServe(q::Quadratic, limit::Integer,
+                      forced = _forcedRows(q))::Bool
+    q.rules === nothing && return true
+    return all(eachindex(q.rules)) do r
+        hasRuleFactorization(q.rules[r].rule) || return false
+        _factorsEverywhere(q, r) && return true
+        return forced !== nothing && forced.rules[r] && forced.count <= limit
+    end
+end
+
 # D's rows on a rule block absorbed into its parameter, on port 1: for a
 # realified rule their mean on each coordinate's two rows into the rule's
 # own parameter, and half their difference, where any, into the improper
@@ -702,9 +800,10 @@ end
 #     ΔΘ = ((s_rr + s_ii) + i(s_ir − s_ri))/2   into the rule's parameter,
 #     ΔK = ((s_rr − s_ii) − i(s_ri + s_ir))/2   into the improper part,
 #
-# ΔK dropped at the proper pixels (`proper`; nothing for none), where the
-# eliminations are J-commuting and ΔK their rounding (developer notes §11,
-# "The improper part" and "Properness is structural"). Returns ϑ.
+# ΔK dropped at the proper pixels (`proper`; nothing for none, true for
+# all), where the eliminations are J-commuting and ΔK their rounding
+# (developer notes §11, "The improper part" and "Properness is structural").
+# Returns ϑ.
 function _absorbChannelPairs!(ϑ::ImproperParameter, rule::_RealifiedRule,
                               pairs::Vector{Tuple{Int, Int}}, update,
                               proper)::ImproperParameter
@@ -724,6 +823,7 @@ function _absorbChannelPairs!(ϑ::ImproperParameter, rule::_RealifiedRule,
                          something(ri, zero₀), something(ir, zero₀)
         ΔΘ = complex.(rr .+ ii, ir .- ri) ./ 2
         absorb!(ϑ, j, l, j == l ? real.(ΔΘ) : ΔΘ)
+        proper === true && continue
         if improper === nothing
             improper = fill!(similar(ΔΘ, length(ΔΘ), r, r), 0)
         end

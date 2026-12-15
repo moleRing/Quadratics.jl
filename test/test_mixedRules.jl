@@ -265,54 +265,144 @@ end
 # A rule that factors proper parameters only
 # =============================================================================
 
+# A rule that factors proper parameters only beside a real density: the
+# density's rows join the small set (`ruleSchurLimit`), so the rule's
+# reduced parameter stays proper and factors, and every direct method
+# counts, the solve exact (developer notes §11, "Counts at an improper
+# reduced parameter"). With a limit below their number they are eliminated:
+# the solve takes MINRES on the rule's block and the counts refuse, naming
+# the limit. The counts at shifts between the dense eigenvalues, against
+# them, and at both a definite and an indefinite rule block.
 @testset "a rule that factors proper parameters only, on mixed layouts \
           ($(B.name))" for B in BACKENDS
-    rng = MersenneTwister(41)
-    data = photonicData(rng, 5; shift = 2.0)
-    A, ℓ, λ = denseProblem(data)
-    q = B.to(mixedQuadratic(data; wrap = ProperOnlyRule))
-    # The density's eliminations make the reduced parameter improper: the
-    # solves take MINRES on the rule's block, and the counting methods
-    # refuse, naming the rule and the methods that work.
-    stationary = A \ ℓ
-    @test norm(BigFloat.(Array(solve(q).x)) - stationary) <=
-          1e-10 * norm(stationary)
-    err = try definiteCheck(q; method = DirectEigen()) catch caught; caught end
-    @test err isa RuleUnsupportedError
-    message = sprint(showerror, err)
-    @test occursin("ProperOnlyRule", message) &&
-          occursin("SplitLanczos", message)
-    inverted = definiteCheck(q; method = ShiftInvertDavidson(
-        tolerance = 1e-10))
-    @test inverted.λ ≈ Float64(minimum(λ)) rtol = 1e-7
-    @test !isfinite(inverted.bracket[1])
-    # The default check takes the composite here, from products, where the
-    # counts would refuse (until the review it took DirectEigen and threw).
-    λmin, width = Float64(minimum(λ)), Float64(maximum(abs, λ))
-    @test Quadratics._defaultEigenMethod(q) isa CertifiedDavidson
-    default = definiteCheck(q)
-    @test within(default.λ, λmin; atol = 1e-7 * width)
-    @test default.bracket[1] <= λmin + 1e-9 * width
+    for (c, shift) in enumerate((2.0, -0.5))
+        rng = MersenneTwister(40 + c)
+        data = photonicData(rng, 5; shift)
+        A, ℓ, λ = denseProblem(data)
+        λmin, width = Float64(minimum(λ)), Float64(maximum(abs, λ))
+        κ = Float64(maximum(abs, λ) / minimum(abs, λ))
+        q = B.to(mixedQuadratic(data; wrap = ProperOnlyRule))
+        R = Quadratics._realification(q)
+        forced = Quadratics._forcedRows(R)
+        @test forced.count == 5 && forced.rules == [true]
+        @test Array(forced.rows) == vcat(falses(10), trues(5))
+        stationary = A \ ℓ
+        exact = solve(q; method = DirectSolve(statusCounts = true))
+        @test norm(BigFloat.(Array(exact.x)) - stationary) <=
+              100 * eps() * κ * norm(stationary)
+        @test exact.negativeCount == count(<(0), λ)
+        @test exact.status === (λmin > 0 ? :converged : :notConcave)
+        check = definiteCheck(q; method = DirectEigen())
+        @test within(check.λ, λmin; atol = 1e-13 * width)
+        @test check.bracket[1] <= λmin + 1e-13 * width &&
+              check.bracket[2] >= λmin - 1e-13 * width
+        @test check.negativeCount == count(<(0), λ)
+        @test definiteCheck(q; method = InertiaCount()).status ===
+              (λmin > 0 ? :definite : :notConcave)
+        systems = Quadratics._ShiftedSystems(R, InertiaCount(), Workspace())
+        values = sort(Float64.(λ))
+        shifts = vcat(values[1] - 1, (values[1:end-1] .+ values[2:end]) ./ 2,
+                      values[end] + 1)
+        @test all(σ -> Quadratics._countBelow(systems, σ) ==
+                       count(<(σ), λ), shifts)
+        @test Quadratics._defaultEigenMethod(q) isa DirectEigen
+        # Below their number the density is eliminated: MINRES, no counts.
+        err = try
+            definiteCheck(q; method = DirectEigen(ruleSchurLimit = 4))
+        catch caught
+            caught
+        end
+        @test err isa RuleUnsupportedError
+        message = sprint(showerror, err)
+        @test occursin("ProperOnlyRule", message) &&
+              occursin("ruleSchurLimit = 4", message) &&
+              occursin("SplitLanczos", message)
+        minres = solve(q; method = DirectSolve(statusCounts = true,
+                                               ruleSchurLimit = 4))
+        @test minres.negativeCount === nothing
+        @test norm(BigFloat.(Array(minres.x)) - stationary) <=
+              1e-10 * norm(stationary)
+    end
     # A diagonal that differs between a complex coordinate's two rows makes
-    # the rule's parameter improper by itself, with no real coordinate.
+    # the rule's parameter improper by itself, with no real coordinate: no
+    # rows keep it proper, whatever the limit.
+    rng = MersenneTwister(41)
     complexData = photonicData(rng, 4; shift = 2.0, density = :complex)
     rows = 2 * sum(complexData.sizes)
     DRows = zeros(rows)
     DRows[1] = 0.25                   # the real row of the rule's pixel 1
     skewed = merge(complexData, (DRows = DRows,))
     qs = B.to(mixedQuadratic(skewed; wrap = ProperOnlyRule))
-    @test_throws RuleUnsupportedError definiteCheck(qs;
-                                                    method = DirectEigen())
+    @test Quadratics._forcedRows(Quadratics._realification(qs)) === nothing
+    err = try definiteCheck(qs; method = DirectEigen()) catch caught; caught end
+    @test err isa RuleUnsupportedError &&
+          occursin("its block's diagonal is improper", sprint(showerror, err))
     @test Quadratics._defaultEigenMethod(qs) isa CertifiedDavidson
     As, ℓs, _ = denseProblem(skewed)
     @test norm(BigFloat.(Array(solve(qs).x)) - As \ ℓs) <=
           1e-10 * norm(As \ ℓs)
-    # Without it the same quadratic counts.
+    # Without it the same quadratic counts, with no rows forced.
     qp = B.to(mixedQuadratic(complexData; wrap = ProperOnlyRule))
     _, _, λp = denseProblem(complexData)
+    @test Quadratics._forcedRows(Quadratics._realification(qp)) === nothing
     @test Quadratics._defaultEigenMethod(qp) isa DirectEigen
     @test within(definiteCheck(qp; method = DirectEigen()).λ,
                  Float64(minimum(λp)); atol = 1e-10)
+    # A stored improper part makes the rule's own parameter improper: refused
+    # at any limit, solved by MINRES.
+    improper = photonicData(rng, 4; shift = 2.0, improper = true)
+    qi = B.to(mixedQuadratic(improper; wrap = ProperOnlyRule))
+    @test Quadratics._forcedRows(Quadratics._realification(qi)) === nothing
+    @test_throws RuleUnsupportedError definiteCheck(
+        qi; method = DirectEigen(ruleSchurLimit = 10^6))
+    Ai, ℓi, _ = denseProblem(improper)
+    @test norm(BigFloat.(Array(solve(qi).x)) - Ai \ ℓi) <=
+          1e-10 * norm(Ai \ ℓi)
+end
+
+# Each pixel touched by a proper component (a complex–complex pair, blocks 2
+# and 3, block 3 on the rule's port 2, its pivots paired by the phases) and
+# an improper one (a real density, block 4, on port 2 too): the density's
+# rows alone join the small set, and the pair's eliminations stay proper
+# beside them. The plain realification pairs no pivots: every row that
+# touches the rule joins it there, with the same counts. In the reference's
+# format.
+function mixedPixelData(rng, m)
+    data = phasedRuleData(rng, m)
+    density = (k = 1, l = 4, rows = collect(1:m), cols = collect(1:m),
+               ξ = 0.5 .* randn(rng, ComplexF64, m), ports = (2, 1))
+    return merge(data, (sizes = [m, m, m, m],
+                        fields = [:complex, :complex, :complex, :real],
+                        b = vcat(data.b, complex.(randn(rng, m))),
+                        D = vcat(data.D, 1 .+ rand(rng, m)),
+                        couplings = vcat(data.couplings, [density])))
+end
+
+@testset "a pixel with a proper and an improper component \
+          ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    m = 4
+    data = mixedPixelData(MersenneTwister(77), m)
+    A, ℓ, λ = denseProblem(data)
+    λmin, width = minimum(λ), Float64(maximum(abs, λ))
+    stationary = A \ ℓ
+    q = B.to(mixedQuadratic(data, T; wrap = ProperOnlyRule))
+    R = Quadratics._realification(q)
+    plain = Quadratics._realification(q; phases = false)
+    @test Quadratics._forcedRows(R).count == m
+    @test Array(Quadratics._forcedRows(R).rows) ==
+          vcat(falses(6m), trues(m))
+    @test Quadratics._forcedRows(plain).count == 5m
+    x = BigFloat.(Array(solve(q).x))
+    @test norm(x - stationary) <= sqrt(tol) * norm(stationary)
+    counted = solve(q; method = DirectSolve(T; statusCounts = true))
+    @test counted.negativeCount == count(<(0), λ)
+    for structure in (q, plain)
+        check = definiteCheck(structure; method = DirectEigen(T))
+        @test within(check.λ, λmin; atol = sqrt(tol) * width)
+        @test check.bracket[1] <= λmin + sqrt(tol) * width
+        @test check.negativeCount == count(<(0), λ)
+    end
 end
 
 # =============================================================================
@@ -364,13 +454,14 @@ end
         e = definiteCheck(q; method = DirectEigen(T))
         @test within(e.λ, minimum(λ); atol = sqrt(tol) * width)
         @test e.bracket[1] <= minimum(λ) + sqrt(tol) * width
-        if wrap === ProperOnlyRule
-            @test_throws RuleUnsupportedError definiteCheck(
-                plain; method = DirectEigen(T))
-        else
-            @test within(definiteCheck(plain; method = DirectEigen(T)).λ,
-                         e.λ; atol = sqrt(tol) * width)
-        end
+        # The plain realification pairs no pivots, so a rule that factors
+        # proper parameters only keeps its reduced parameter proper by the
+        # pairs' rows in the small set, and counts the same.
+        @test within(definiteCheck(plain; method = DirectEigen(T)).λ,
+                     e.λ; atol = sqrt(tol) * width)
+        @test Quadratics._forcedRows(R) === nothing
+        wrap === ProperOnlyRule &&
+            @test Quadratics._forcedRows(plain).count == 20
     end
 end
 
@@ -595,9 +686,10 @@ end
 # The Lagrangian's default check, chosen before any slot exists: DirectEigen
 # where the rule on the complex block factors improper parameters, and the
 # composite where it factors proper parameters only (a slot's eliminations
-# of the real block make its parameter improper, where the counts refuse)
-# or is known by its products. The composite then checks a slot where
-# DirectEigen would refuse.
+# of the real block make its parameter improper, and the rows that keep it
+# proper are not known before a slot is assembled) or is known by its
+# products. A slot's DirectEigen counts with the real block's rows in the
+# small set, and refuses with a ruleSchurLimit below their number.
 @testset "a mixed rule Lagrangian's default definite check" begin
     methods = map(((true, identity), (true, ProperOnlyRule),
                    (false, identity))) do (factorization, wrap)
@@ -617,7 +709,8 @@ end
     end
     λmin = eigmin(Symmetric(-homogeneousMatrix(quadratic(grouped, 1))[
         2:end, 2:end]))
+    @test definiteCheck!(ruled, 1; method = DirectEigen()).λ ≈ λmin rtol = 1e-12
     @test_throws RuleUnsupportedError definiteCheck!(
-        ruled, 1; method = DirectEigen())
+        ruled, 1; method = DirectEigen(ruleSchurLimit = 3))
     @test definiteCheck!(ruled, 1).λ ≈ λmin rtol = 1e-7
 end

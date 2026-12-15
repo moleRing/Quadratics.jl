@@ -427,6 +427,292 @@ end
     x = solve(q).x
     @test norm(solve(q; plan).x - x) <= 1e-12 * norm(x)
     @test definiteCheck(q; plan).λ ≈ definiteCheck(q).λ
+    # Chunk {4} is proper (a complex block and one complex group), and runs
+    # as a complex quadratic beside the border (the testset below).
+    @test [chunk.lens !== nothing for chunk in plan.chunks] ==
+          [chunk.blocks == [4] for chunk in plan.chunks]
+end
+
+# Five chunks, one of each kind (developer notes §6, "Mixed chunks"): the
+# complex blocks 1 and 2 joined in pairs with a complex group on both
+# (proper, with phase-normalized pairs); the complex blocks 3 and 4 in
+# pairs and block 4 paired with the real block 5 (mixed, with phases); the
+# real blocks 6 and 7, coupled, with a group on their rows; the complex
+# block 8 with a complex group (proper); and the complex block 9 with a
+# complex group and a real one on its rows (improper). In the reference's
+# format.
+function chunkData(rng, T)
+    C = complex(T)
+    hermitian(r) = (G = rnd(rng, C, r, r); (G + G') / 2)
+    couplings = [
+        (k = 1, l = 2, rows = [1, 2, 4], cols = [3, 1, 2],
+         ξ = C[0.3 - 0.2im, -0.1im, 0.25]),
+        (k = 3, l = 4, rows = [1, 3], cols = [2, 1], ξ = C[0.2 + 0.3im, -0.4]),
+        (k = 4, l = 5, rows = [2], cols = [3], ξ = C[0.1 - 0.35im]),
+        (k = 6, l = 7, rows = [1, 2], cols = [2, 1], ξ = T[0.3, -0.2])]
+    groups = [(U = rnd(rng, C, 7, 2), β = rnd(rng, C, 2), C = hermitian(2),
+               support = [1, 2]),
+              (U = rnd(rng, C, 3, 1), β = rnd(rng, C, 1), C = hermitian(1),
+               support = [3]),
+              (U = rnd(rng, C, 4, 2), β = rnd(rng, C, 2), C = hermitian(2),
+               support = [8]),
+              (U = rnd(rng, C, 2, 1), β = rnd(rng, C, 1), C = hermitian(1),
+               support = [9])]
+    groupsRows = [(U = rnd(rng, T, 5, 1), β = rnd(rng, T, 1),
+                   C = ones(T, 1, 1), support = [6, 7]),
+                  (U = rnd(rng, T, 4, 1), β = rnd(rng, T, 1),
+                   C = -ones(T, 1, 1), support = [9])]
+    return (sizes = [4, 3, 3, 2, 3, 3, 2, 4, 2],
+            fields = [:complex, :complex, :complex, :complex, :real, :real,
+                      :real, :complex, :complex],
+            c = T(1 // 2), bRows = rnd(rng, T, 44), D = rnd(rng, T, 26),
+            groups, groupsRows, couplings)
+end
+
+# The chunks' lenses, the quadratics a call makes of them, and the block
+# path's counts, λ_min and solves against the reference; then a diagonal
+# improper on a pair of chunk 1, and the guards: a plain real quadratic of
+# the realification's pattern, its values realified and not, given complex
+# columns, and a complex quadratic of that pattern.
+@testset "block plans of mixed quadratics: phases and proper chunks \
+          ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
+    tol = tolerance(T)
+    rng = Xoshiro(29)
+    data = chunkData(rng, T)
+    q = B.to(mixedQuadratic(data, T))
+    n = q.n
+    plan = blockPlan(q; path = :blocks)
+    @test [chunk.blocks for chunk in plan.chunks] ==
+          [[1, 2], [3, 4, 5], [6, 7], [8], [9]]
+    phased(chunk) = chunk.lens !== nothing && chunk.lens.phased !== nothing
+    proper(chunk) = chunk.lens !== nothing && chunk.lens.complex !== nothing
+    @test phased.(plan.chunks) == [true, true, false, false, false]
+    @test proper.(plan.chunks) == [true, false, false, true, false]
+    # A call's chunks: the proper ones complex, the mixed one with its
+    # phases, which its own pairs hold whatever the others'.
+    R = Quadratics._realification(q)
+    quadratics = first(Quadratics._chunkQuadratics(R, plan))
+    @test [eltype(x) <: Complex for x in quadratics] ==
+          [true, false, false, true, false]
+    @test Quadratics._phaseNormalized(quadratics[2])
+
+    # Counts at shifts between eigenvalues (a constant shift keeps every
+    # chunk proper; a proper chunk's eigenvalues are double, so the shifts
+    # lie between distinct ones), λ_min and its bracket, against the
+    # spectrum.
+    Q, _ = denseMixed(data)
+    λ = jacobiEigenvalues(-Q[2:end, 2:end])
+    width = maximum(abs, λ)
+    splits = [i for i in 1:n-1 if λ[i+1] - λ[i] > width / 1000]
+    for σ in (λ[1] - 1,
+              ((λ[i] + λ[i+1]) / 2 for i in splits[[1, end ÷ 2, end]])...)
+        shifted = B.to(mixedQuadratic(merge(data, (DRows = fill(-T(σ), n),)),
+                                      T))
+        planned = blockPlan(shifted; path = :blocks)
+        @test definiteCheck(shifted; method = InertiaCount(T),
+                            plan = planned).negativeCount == count(<(σ), λ)
+        @test solve(shifted; method = DirectSolve(T; statusCounts = true),
+                    plan = planned).negativeCount == count(<(σ), λ)
+    end
+    e = definiteCheck(q; method = DirectEigen(T), plan)
+    @test within(e.λ, λ[1]; atol = tol * width)
+    @test e.bracket[1] <= λ[1] + tol * width &&
+          λ[1] <= e.bracket[2] + tol * width
+    @test (B.name == "CPU" || e.w isa B.array) && eltype(e.w) == T
+    @test within(norm(e.w), one(T); atol = tol) && e.residual <= tol
+    # The proper chunks' ranks doubled: the whole path's realified rank (the
+    # complex groups' 2 + 1 + 2 + 1 columns twice, and the real groups' 2).
+    whole = definiteCheck(q; method = DirectEigen(T),
+                          plan = blockPlan(q; path = :whole))
+    @test e.coreRank == whole.coreRank == 14
+
+    # Solves at a definite point, against the reference.
+    shift = ceil(Float64(max(0, -λ[1]))) + 1                   # exact in T
+    definite = merge(data, (DRows = fill(T(shift), n),))
+    qd = B.to(mixedQuadratic(definite, T))
+    Qd, _ = denseMixed(definite)
+    Ad, W = -Qd[2:end, 2:end], rnd(rng, T, n, 2)
+    stationary, fields = Ad \ Qd[2:end, 1], Ad \ big.(W)
+    κ = (λ[end] + shift) / (λ[1] + shift)
+    planned = blockPlan(qd; path = :blocks)
+    result = solve(qd; plan = planned)
+    @test result.status == :converged && result.factorizationError <= tol
+    @test (B.name == "CPU" || result.x isa B.array) && eltype(result.x) == T
+    @test norm(BigFloat.(Array(result.x)) - stationary) <=
+          κ * tol * norm(stationary)
+    @test result.coreRank == 14
+    Y = solve(qd, B.to(W); plan = planned).x
+    @test norm(BigFloat.(Array(Y)) - fields) <= κ * tol * norm(fields)
+    # A direct method's call without a plan makes q's, with its lenses
+    # (`_mixedPlan`), and gives the results of q's plan given, bit for bit;
+    # the methods that read no plan are given none.
+    Rq = Quadratics._realification(qd)
+    made = Quadratics._mixedPlan(qd, Rq, nothing, DirectSolve(T))
+    auto = blockPlan(qd)
+    @test [(chunk.blocks, chunk.path, chunk.lens !== nothing)
+           for chunk in made.chunks] ==
+          [(chunk.blocks, chunk.path, chunk.lens !== nothing)
+           for chunk in auto.chunks]
+    @test Quadratics._mixedPlan(qd, Rq, nothing,
+                                ConjugateGradient(T)) === nothing
+    @test Quadratics._mixedPlan(qd, Rq, planned, DirectSolve(T)) === planned
+    @test Array(solve(qd).x) == Array(solve(qd; plan = auto).x)
+    @test definiteCheck(qd; method = DirectEigen(T)).λ ==
+          definiteCheck(qd; method = DirectEigen(T), plan = auto).λ
+
+    # A diagonal unequal on the rows of a coordinate of chunk 1, paired: the
+    # chunk is realified, without its phases, and the results stay.
+    rows = fill(T(shift), n)
+    rows[1] += T(1 // 4)
+    improper = merge(data, (DRows = rows,))
+    qi = B.to(mixedQuadratic(improper, T))
+    Ri = Quadratics._realification(qi)
+    chunks = first(Quadratics._chunkQuadratics(Ri, planned))
+    @test [eltype(x) <: Complex for x in chunks] ==
+          [false, false, false, true, false]
+    @test !Quadratics._phaseNormalized(chunks[1]) &&
+          Quadratics._phaseNormalized(chunks[2])
+    Qi, _ = denseMixed(improper)
+    exact = -Qi[2:end, 2:end] \ Qi[2:end, 1]
+    @test norm(BigFloat.(Array(solve(qi; plan = planned).x)) - exact) <=
+          κ * tol * norm(exact)
+
+    # A plain real quadratic of the realification's pattern: with its
+    # values, the plan's lenses apply and solve as for qd; with the iU half
+    # of a group's column moved, or one :twist entry, they do not, and the
+    # results are its own (its whole path's).
+    Rd = Quadratics._realification(qd)
+    function plain(; U = nothing, ξ = nothing)
+        groups = [LowRank(g === Rd.lowRank[1] && U !== nothing ? U : g.U,
+                          g.β, g.C; support = g.support) for g in Rd.lowRank]
+        couplings = [PointwiseCoupling(x.k, x.l, x.rows, x.cols,
+                                       i == 2 && ξ !== nothing ? ξ : x.ξ)
+                     for (i, x) in enumerate(Rd.couplings)]
+        return Quadratic{T}(n; b = Rd.b, D = Rd.D, lowRank = groups,
+                            couplings, blockSizes = Rd.layout.sizes,
+                            completeSquares = false)
+    end
+    callTypes(p) = [eltype(x) <: Complex
+                    for x in first(Quadratics._chunkQuadratics(p, planned))]
+    P = plain()
+    @test callTypes(P) == [true, false, false, true, false]
+    @test norm(Array(solve(P; plan = planned).x) - Array(result.x)) <=
+          κ * tol * norm(stationary)
+    # Complex columns of a real quadratic: their real and imaginary parts.
+    Wc = rnd(rng, complex(T), n, 2)
+    Yc = solve(P, B.to(Wc); plan = planned).x
+    @test (B.name == "CPU" || Yc isa B.array) && eltype(Yc) == complex(T)
+    exactC = Ad \ (big.(real.(Wc)) + im * big.(imag.(Wc)))
+    @test norm(Complex{BigFloat}.(Array(Yc)) - exactC) <=
+          κ * tol * norm(exactC)
+    U = Array(Rd.lowRank[1].U)
+    U[1, 3] += T(1 // 8)
+    ξ = Array(Rd.couplings[2].ξ)
+    ξ[1] += T(1 // 16)
+    for moved in (plain(; U = B.to(U)), plain(; ξ = B.to(ξ)))
+        @test callTypes(moved) == [false, false, false, true, false]
+        own = solve(moved; plan = blockPlan(moved; path = :whole)).x
+        @test norm(Array(solve(moved; plan = planned).x) - Array(own)) <=
+              κ * tol * norm(Array(own))
+    end
+    complexPattern = Quadratic{complex(T)}(
+        n; D = Diagonal(Array(Rd.D.diag)),
+        lowRank = [LowRank(complex(T).(Array(g.U)), complex(T).(Array(g.β)),
+                           Array(g.C); support = g.support)
+                   for g in Rd.lowRank],
+        couplings = [PointwiseCoupling(x.k, x.l, x.rows, x.cols,
+                                       complex(T).(Array(x.ξ)))
+                     for x in Rd.couplings],
+        blockSizes = Rd.layout.sizes)
+    @test_throws ArgumentError solve(complexPattern; plan = planned)
+end
+
+# A mixed Lagrangian of three chunks: the complex blocks 1 and 2 coupled,
+# each with a complex group (proper, with phases), the real block 3 with a
+# real group, and the complex block 4 with nothing but its family (proper);
+# a binary family on every block. With `border`, the objective has a
+# complex group over every block, its plan's border, which leaves block 4
+# loose.
+function mixedChunkedLagrangian(rng, T, to; path, border = false)
+    C = complex(T)
+    groups = [LowRank(rnd(rng, C, 4, 2), rnd(rng, C, 2),
+                      -T[1.0 0.2; 0.2 0.5]; support = [1]),
+              LowRank(rnd(rng, C, 4, 1), rnd(rng, C, 1), -ones(T, 1, 1);
+                      support = [2]),
+              LowRank(rnd(rng, T, 4, 1), rnd(rng, T, 1), -ones(T, 1, 1);
+                      support = [3])]
+    border && push!(groups, LowRank(rnd(rng, C, 15, 1) ./ 4, rnd(rng, C, 1),
+                                    -ones(T, 1, 1)))
+    objective = Quadratic{T}(
+        26; lowRank = groups, D = T.(-rand(rng, 15) ./ 10), b = rnd(rng, T, 26),
+        couplings = [PointwiseCoupling(1, 2, rnd(rng, C, 4) ./ 4)],
+        blockSizes = [4, 4, 4, 3],
+        fields = [:complex, :complex, :real, :complex])
+    families = (binaryFamily(C, 4; into = [1]), binaryFamily(C, 4; into = [2]),
+                binaryFamily(T, 4; into = [3]), binaryFamily(C, 3; into = [4]))
+    return Lagrangian(to(objective), families; multipliers = fill(T(20), 4),
+                      wallCapacity = 3, blockPath = path)
+end
+
+@testset "a mixed Lagrangian by chunks, proper ones complex \
+          ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
+    # Its solves, moments, Hessian, checks and certificates against the
+    # whole path's, with and without a border; the proper chunks' quadratics
+    # complex in the kept setup.
+    for border in (false, true)
+        byChunks = mixedChunkedLagrangian(Xoshiro(31), T, B.to;
+                                          path = :blocks, border)
+        whole = mixedChunkedLagrangian(Xoshiro(31), T, B.to; path = :whole,
+                                       border)
+        plan = blockPlan(byChunks)
+        @test [chunk.blocks for chunk in plan.chunks] ==
+              (border ? [[1, 2], [3]] : [[1, 2], [3], [4]])
+        @test plan.border == (border ? [4] : Int[])
+        W = rnd(Xoshiro(3), T, 26, 2)
+        for L in (byChunks, whole)
+            foreach(k -> addWallSource!(L, B.to(W[:, k]); μ = T(1 // 5)),
+                    1:2)
+            assemble!(L, 1)
+        end
+        results = solve!(byChunks, 1), solve!(whole, 1)
+        setup = byChunks.evalSlots[1].setup
+        @test setup isa Quadratics._ChunkedSetup
+        @test [eltype(x) <: Complex for x in setup.quadratics] ==
+              (border ? [true, false] : [true, false, true])
+        (x, Y), (xWhole, YWhole) = moments(byChunks, 1), moments(whole, 1)
+        @test B.name == "CPU" || x isa B.array
+        @test relativeError(Array(x), Array(xWhole)) <= 100 * ε(T)
+        @test relativeError(Array(Y), Array(YWhole)) <= 100 * ε(T)
+        for (chunked, reference) in zip(results...)
+            @test chunked.status === reference.status === :converged
+            @test chunked.negativeCount == reference.negativeCount == 0
+            @test chunked.coreRank == reference.coreRank
+            @test chunked.residual <= 100 * ε(T)
+        end
+        H, HWhole = (hessian!(zeros(T, 8, 8), L, 1) for L in (byChunks, whole))
+        @test norm(H - HWhole) <= 100 * ε(T) * norm(HWhole)
+        # A slot's solve of complex columns, which a proper chunk takes as
+        # their real and imaginary parts.
+        G = B.to(rnd(Xoshiro(4), complex(T), 26, 2))
+        solved, reference = (solve!(B.to(zeros(complex(T), 26, 2)), L, 1, G)
+                             for L in (byChunks, whole))
+        @test solved.status === reference.status === :converged
+        @test relativeError(Array(solved.x), Array(reference.x)) <=
+              100 * ε(T)
+        for method in (DirectEigen(T), InertiaCount(T))
+            check, reference = (definiteCheck!(L, 1; method)
+                                for L in (byChunks, whole))
+            @test check.status === reference.status
+            @test check.negativeCount == reference.negativeCount == 0
+            @test check.coreRank == reference.coreRank
+            method isa DirectEigen &&
+                @test within(check.λ, reference.λ;
+                             atol = 100 * ε(T) * abs(reference.λ))
+        end
+        c, cWhole = certificates(byChunks, 1), certificates(whole, 1)
+        @test c.certified && cWhole.certified
+        @test within(c.dual, cWhole.dual; atol = 100 * ε(T) * abs(cWhole.dual))
+    end
 end
 
 # =============================================================================

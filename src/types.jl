@@ -438,11 +438,13 @@ end
 # channel) that one component touches at one pixel: the entries of ϑ that
 # eliminations update, and for a realified rule `properPixels`, where every
 # component that touches the pixel is proper (complex, with its pivots paired; a
-# device Bool vector over the pixels), nothing otherwise. `portGroups` holds the
-# rules' couplings on ports j ≥ 2 grouped by (rule, port), in that order: (rule,
-# port, their positions in `ruleCouplings`), which the products read. `problem`
-# is empty when the parts compose for the direct methods (developer notes §11),
-# and otherwise says why not.
+# device Bool vector over the pixels), nothing otherwise, and `pairedRows`,
+# the rows of the flat x whose component is proper (a device Bool vector, or
+# nothing for none). `portGroups` holds the rules' couplings on ports j ≥ 2
+# grouped by (rule, port), in that order: (rule, port, their positions in
+# `ruleCouplings`), which the products read. `problem` is empty when the parts
+# compose for the direct methods (developer notes §11), and otherwise says why
+# not.
 struct _RuleStructure{TI, TM, TB}
     ruleOf::Vector{Int}
     packageCouplings::Vector{Int}
@@ -453,6 +455,7 @@ struct _RuleStructure{TI, TM, TB}
     touching::Vector{TM}
     portPairs::Vector{Vector{Tuple{Int, Int}}}
     properPixels::Vector{Union{Nothing, TB}}
+    pairedRows::Union{Nothing, TB}
     portGroups::Vector{Tuple{Int, Int, Vector{Int}}}
     problem::String
 end
@@ -1142,12 +1145,34 @@ end
 # 8. Block plans (src/blockPlan.jl)
 # =============================================================================
 
+# The lens of a chunk of a mixed quadratic's block plan, which is the plan of
+# its realification (src/blockPlan.jl, developer notes §6, "Mixed chunks"):
+# the pointwise structure of the chunk's realified couplings with their
+# phase-normalized pairs (`phased`; nothing where the chunk has none), and
+# for a proper chunk (complex blocks, complex groups and couplings) the
+# template of the complex quadratic whose realification it is (`complex`;
+# nothing for any other chunk), with the rows Re and Im of the chunk's
+# coordinates among the whole quadratic's (device index sets; nothing for a
+# chunk that is not proper); and `twins`, the places among the chunk's
+# couplings of the realified couplings of its complex–complex couplings,
+# each (reRe, twist) pair named by its first. Each call takes them where the
+# values have the realified form exactly (`_chunkQuadratic`).
+struct _ChunkLens
+    phased::Union{Nothing, PointwiseStructure}
+    complex::Union{Nothing, Quadratic}
+    reRows::Any
+    imRows::Any
+    twins::Vector{Int}
+end
+
 # A chunk of a block plan: its blocks (sorted), the factor groups and
 # couplings that lie on them (indices into the quadratic's), an estimate of
 # its work (`_chunkWork`) and its path (:whole or :blocks); for the block
 # path, the template of its quadratic (the chunk's layout, labels and
 # pointwise structure, which the quadratic of the chunk at each call shares)
-# and its rows in the flat x, as a device index set (src/blockPlan.jl).
+# and its rows in the flat x, as a device index set; and for a chunk of a
+# mixed quadratic's plan with phase-normalized pairs or proper, its lens
+# (nothing otherwise; src/blockPlan.jl).
 struct _PlanChunk
     blocks::Vector{Int}
     groups::Vector{Int}
@@ -1156,6 +1181,7 @@ struct _PlanChunk
     path::Symbol
     template::Union{Nothing, Quadratic}
     rows::Any
+    lens::Union{Nothing, _ChunkLens}
 end
 
 """
@@ -1206,6 +1232,11 @@ How [`solve`](@ref) applies A⁻¹: [`DirectSolve`](@ref) or
 """
 abstract type SolveMethod end
 
+# The default of the direct methods' `ruleSchurLimit` (src/solve/methods.jl):
+# the largest order of the dense Schur complement on the package coordinates
+# that keep a rule's reduced parameter proper (developer notes §11).
+const _RULE_SCHUR_LIMIT = 2048
+
 # The options of the direct solve. Constructor, defaults and documentation:
 # src/solve/methods.jl.
 struct DirectSolve <: SolveMethod
@@ -1221,19 +1252,25 @@ struct DirectSolve <: SolveMethod
     ruleTolerance::Float64
     ruleIterations::Int
     ruleRefinementSteps::Int
+    # With a rule that factors proper parameters only: the most package
+    # coordinates that join the small set to keep its reduced parameter
+    # proper (src/rules/coupled.jl).
+    ruleSchurLimit::Int
     function DirectSolve(smallDiagonal::Real, coreTolerance::Real,
                          singularTolerance::Real, refinementSteps::Integer,
                          pointwise::PointwiseFactorization,
                          statusCounts::Bool = true,
                          ruleTolerance::Real = sqrt(eps(Float64)),
                          ruleIterations::Integer = 1000,
-                         ruleRefinementSteps::Integer = 10)::DirectSolve
+                         ruleRefinementSteps::Integer = 10,
+                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
+                         )::DirectSolve
         _checkNonnegative(; smallDiagonal, coreTolerance, singularTolerance,
                           refinementSteps, ruleTolerance, ruleIterations,
-                          ruleRefinementSteps)
+                          ruleRefinementSteps, ruleSchurLimit)
         return new(smallDiagonal, coreTolerance, singularTolerance,
                    refinementSteps, pointwise, statusCounts, ruleTolerance,
-                   ruleIterations, ruleRefinementSteps)
+                   ruleIterations, ruleRefinementSteps, ruleSchurLimit)
     end
 end
 
@@ -1322,14 +1359,17 @@ struct DirectEigen <: EigenMethod
     smallDiagonal::Float64
     coreTolerance::Float64
     pointwise::PointwiseFactorization
+    ruleSchurLimit::Int                 # as DirectSolve's
     function DirectEigen(tolerance::Real, maxBisections::Integer,
                          inverseIterations::Integer, smallDiagonal::Real,
                          coreTolerance::Real,
-                         pointwise::PointwiseFactorization)::DirectEigen
+                         pointwise::PointwiseFactorization,
+                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
+                         )::DirectEigen
         _checkNonnegative(; tolerance, maxBisections, inverseIterations,
-                          smallDiagonal, coreTolerance)
+                          smallDiagonal, coreTolerance, ruleSchurLimit)
         return new(tolerance, maxBisections, inverseIterations,
-                   smallDiagonal, coreTolerance, pointwise)
+                   smallDiagonal, coreTolerance, pointwise, ruleSchurLimit)
     end
 end
 
@@ -1606,11 +1646,16 @@ struct InertiaCount <: EigenMethod
     smallDiagonal::Float64
     coreTolerance::Float64
     pointwise::PointwiseFactorization
+    ruleSchurLimit::Int                 # as DirectSolve's
     function InertiaCount(singularTolerance::Real, smallDiagonal::Real,
                           coreTolerance::Real,
-                          pointwise::PointwiseFactorization)::InertiaCount
-        _checkNonnegative(; singularTolerance, smallDiagonal, coreTolerance)
-        return new(singularTolerance, smallDiagonal, coreTolerance, pointwise)
+                          pointwise::PointwiseFactorization,
+                          ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
+                          )::InertiaCount
+        _checkNonnegative(; singularTolerance, smallDiagonal, coreTolerance,
+                          ruleSchurLimit)
+        return new(singularTolerance, smallDiagonal, coreTolerance, pointwise,
+                   ruleSchurLimit)
     end
 end
 
@@ -1722,9 +1767,10 @@ struct _Compressed{RealT, TD, TP, TG, TL, TGU, TR}
 end
 
 # The split of the coordinates into the small set S, |dᵢ − center| ≤
-# threshold, and the rest S̄, with what the bordered systems need of S on the
-# host. One partition serves every shift σ with |dᵢ − σ| bounded away from
-# zero on S̄.
+# threshold (with rule parts also the rows that keep a rule's reduced
+# parameter proper, src/rules/coupled.jl), and the rest S̄, with what the
+# bordered systems need of S on the host. One partition serves every shift σ
+# with |dᵢ − σ| bounded away from zero on S̄.
 struct _Partition{TM, TS, T, RealT}
     small::TM                # the mask of S
     S::TS                    # the indices of S
@@ -1778,9 +1824,13 @@ end
 # (columns of `couplingColumns`, their (rule, port) in `columnOf`); the
 # rule blocks' rows of D (nothing without D); the package side's
 # factorization and compression when they hold at every shift (no couplings
-# among package blocks, or pairs only: (factor or nothing, compressed)); and
+# among package blocks, or pairs only: (factor or nothing, compressed));
 # each rule term's norms that no parameter changes (`_RuleNorms`), for its
-# norm at every shift's reduced parameter.
+# norm at every shift's reduced parameter; and the package coordinates that
+# join the small set where a method's `ruleSchurLimit` allows it
+# (`_forcedRows`): nothing where no rule needs them, and otherwise
+# (; rows, count, rules), the device mask of the rows, their number, and the
+# rules whose reduced parameters they keep proper.
 struct _RuleBase{TM, TG, TD, TF}
     rows::Vector{UnitRange{Int}}
     mask::TM
@@ -1789,6 +1839,7 @@ struct _RuleBase{TM, TG, TD, TF}
     diagonals::TD
     fixedPackage::TF
     norms::Vector{_RuleNorms}
+    forced::Union{Nothing, NamedTuple}
 end
 
 # Internal: one rule block in a coupled bordered system at a shift: the rule

@@ -414,10 +414,13 @@ function _bracketFloor(systems::_ShiftedSystems)::Real
 end
 
 # Whether the solves at a shift count: no rule parts, or every rule factored
-# (whether its factorization perturbed pivots is known only once built).
+# (whether its factorization perturbed pivots is known only once built),
+# where the systems' method forces rows (`_countsServe`; the Davidson
+# methods force none).
 _countable(systems::_ShiftedSystems)::Bool =
     systems.rules === nothing ||
-    all(r -> _factorsEverywhere(systems.q, r), eachindex(systems.q.rules))
+    _countsServe(systems.q, _ruleSchurLimit(systems.method),
+                 systems.rules.forced)
 
 # The rules' factorizations one count takes: one per rule with rule parts,
 # none without (a count is then a bordered system, or a factorization of the
