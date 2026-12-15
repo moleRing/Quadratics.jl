@@ -21,7 +21,7 @@
                     newtonTolerance, newtonSteps, deflatedNewtonSteps,
                     packageTolerance, poleMargin, ownWeight,
                     marginResolution, smallDiagonal, coreTolerance,
-                    pointwise)
+                    pointwise, complexSpan, spanKeep)
 
 The minimum eigenvalue of A and its eigenvector for a quadratic with rule
 parts, from the rules' products and preconditioners alone (developer notes
@@ -81,6 +81,21 @@ and `ruleVector`, the pair's vector (unit): beside the eigenvector, a start
 for the check of a nearby quadratic (`warmStart = [w ruleVector]`, in a dual
 loop), whose verification it shortens.
 
+On a mixed quadratic whose rule blocks are all complex, `complexSpan`
+takes the Rayleigh–Ritz value over the basis's complex span: each new
+column's multiple by i (its J-copy, J the realified i) joins the basis, its
+product derived from the column's at no rule product of its own (a rule's
+products commute with J at its own parameter, and its ports' values too),
+so that the space doubles where the rule products do not. Restarts keep
+the kept vectors' copies, keeping fewer vectors where their copies would
+overflow `basisSize`, and the start forms products only for the columns
+that add to the span (a complex rule's witnesses come as pairs v, iv). A
+copy with less than `spanKeep` of it outside the basis is dropped, so that
+a kept copy's product is rounded at most 1/`spanKeep` times as much as a
+formed one (developer notes §11, "J without copies"). It needs every rule's
+own parameter proper, and is inert elsewhere: the method is then the real
+one, bit for bit.
+
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on
 ‖Aw − λw‖/‖A‖), `maxIterations = 200` (outer iterations), `blockSize = 2`
 (the start, from the warm start's rule rows, the rules' witnesses and random
@@ -98,7 +113,8 @@ A's diagonal), whichever is larger); `ownWeight = tolerance` (a negative
 value never verifies) and `marginResolution = 0.1` (0 resolves the pair to
 the tolerance); and the options of the package's direct solves,
 `smallDiagonal = √ε`, `coreTolerance = 100ε` and
-`pointwise = PointwiseFactorization()`.
+`pointwise = PointwiseFactorization()`; `complexSpan = true` and
+`spanKeep = 0.1`.
 """
 TwoPathDavidson(T::Type{<:Number} = Float64;
                 tolerance = eps(real(T))^(2 / 3), maxIterations = 200,
@@ -109,12 +125,13 @@ TwoPathDavidson(T::Type{<:Number} = Float64;
                 poleMargin = 1e-6, ownWeight = tolerance,
                 marginResolution = 0.1, smallDiagonal = sqrt(eps(real(T))),
                 coreTolerance = 100 * eps(real(T)),
-                pointwise = PointwiseFactorization())::TwoPathDavidson =
+                pointwise = PointwiseFactorization(),
+                complexSpan = true, spanKeep = 0.1)::TwoPathDavidson =
     TwoPathDavidson(tolerance, maxIterations, blockSize, basisSize,
                     restartSize, paths, couplingCorrection, newtonTolerance,
                     newtonSteps, deflatedNewtonSteps, packageTolerance,
                     poleMargin, ownWeight, marginResolution, smallDiagonal,
-                    coreTolerance, pointwise)
+                    coreTolerance, pointwise, complexSpan, spanKeep)
 
 _definiteCheck(method::TwoPathDavidson, q::Quadratic, warmStart, rng,
                workspace::Workspace)::EigenResult =
@@ -149,8 +166,15 @@ function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
     # they depend on no shift.
     own = method.paths in (:both, :blockwise) ? _ownParameters(q) : nothing
     V = _davidsonStart(q, side, method.blockSize, warmStart, rng)
-    AV = _embeddedProducts(q, side, V)
-    products = size(V, 2)
+    # J on the rule side where its blocks are all complex, the basis then
+    # spanning complex combinations (`complexSpan`); nothing otherwise.
+    J = method.complexSpan ? _spanRows(q, side) : nothing
+    if J === nothing
+        AV = _embeddedProducts(q, side, V)
+        products = size(V, 2)
+    else
+        V, AV, products = _spanStart(q, side, J, V, method.spanKeep)
+    end
     θ = RealT(Inf)
     # A certified lower bound on λ_min(Q) (count 0 there), found once when an
     # upper bound lies in the package's spectrum: Newton starts there, below
@@ -273,13 +297,19 @@ function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         directions = _davidsonDirections(method, q, systems, side, Qsystems,
                                          Qy, rx, θ, own, workspace;
                                          deflation)
-        if size(V, 2) + size(directions, 2) > method.basisSize
+        # A column's J-copy joins it under the complex span, and a kept
+        # vector's at a restart, which keeps fewer vectors where their
+        # copies and the expansion would overflow the basis.
+        width = J === nothing ? 1 : 2
+        if size(V, 2) + width * size(directions, 2) > method.basisSize
             # Deflated, the restart keeps the Ritz vector through the
             # border (CVᴴQ₁, Λ) of the projected problem.
             border = deflation === nothing ? nothing :
                      (Array(multiply(CV', deflation[1])), deflation[2])
-            V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ,
-                                     method.restartSize; border)
+            kept = J === nothing ? method.restartSize :
+                   clamp((method.basisSize - 2 * size(directions, 2)) ÷ 2,
+                         1, method.restartSize)
+            V, AV = _davidsonRestart(V, AV, H, CVr, Zr, θ, kept; border, J)
         end
         # Its further passes: none at the default tolerances; in Float32
         # below its resolution one on 54 to 70% of the expansions, never two
@@ -289,8 +319,9 @@ function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
             status = :stagnated
             break
         end
-        V = hcat(V, new)
-        AV = hcat(AV, _embeddedProducts(q, side, new))
+        V, AV = J === nothing ?
+                (hcat(V, new), hcat(AV, _embeddedProducts(q, side, new))) :
+                _spanExpanded(q, side, J, V, AV, new, method.spanKeep)
         products += size(new, 2)
     end
     Aw = applyA(q, best)
@@ -867,7 +898,7 @@ end
 # more, since as many of the lowest are the cluster's own vectors, with
 # nothing on the rule side.
 function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize;
-                          border = nothing)::Tuple
+                          border = nothing, J = nothing)::Tuple
     M = H - θ * I - (size(Z, 1) == 0 ? zero(H) : Array(multiply(CV', Z)))
     k = size(M, 1)
     if border === nothing
@@ -880,8 +911,180 @@ function _davidsonRestart(V, AV, H, CV, Z, θ, restartSize;
         keep = _orthonormalize(
             vectors[1:k, 1:min(restartSize + length(Λ) - 1, k)])
     end
+    # Under the complex span, with the kept vectors' J-copies: the basis is
+    # closed under J but for the copies it dropped, so that V (VᴴJV) c is
+    # J V c projected onto it, and the copies and their products are
+    # combinations of the basis's, with no product.
+    J === nothing ||
+        (keep = _orthonormalize(hcat(keep, Array(multiply(
+             V', _applyJ(J, V))) * keep)))
     keep = _onDeviceOf(V, keep)
     return multiply(V, keep), multiply(AV, keep)
+end
+
+# J on the rule side (developer notes §11, "J without copies"): the pairs
+# (Re rows, Im rows) of each rule block's positions in the rule side, where
+# J maps (re, im) to (−im, re), where every rule block is complex and every
+# rule's own parameter proper; nothing otherwise. A rule at an improper
+# parameter does not commute with J, and beside a real rule block, where J
+# is zero, J² ≠ −I: a copy's copy would leave the span, and the copies'
+# errors could compound (`_spanExpanded`).
+function _spanRows(q::Quadratic, side)::Union{Nothing, Vector}
+    pairs = Tuple{StepRange{Int, Int}, StepRange{Int, Int}}[]
+    for (r, term) in enumerate(q.rules)
+        (term.rule isa _RealifiedRule && _isProper(term.ϑ)) || return nothing
+        p = side.positions[r]
+        push!(pairs, (first(p):2:last(p), first(p)+1:2:last(p)))
+    end
+    return isempty(pairs) ? nothing : pairs
+end
+
+# J X for a rule-side block X (`_spanRows`).
+function _applyJ(J::Vector, X::AbstractMatrix)::AbstractMatrix
+    Y = fill!(similar(X), 0)
+    for (re, im) in J
+        view(Y, re, :) .= .-view(X, im, :)
+        view(Y, im, :) .= view(X, re, :)
+    end
+    return Y
+end
+
+# The basis V, closed under J with its products AV, expanded by `new`
+# (orthonormal and orthogonal to V) and by new's J-copies orthonormalized
+# against both, with their products: one rule product per column of new
+# (`_spanProducts`). A copy is kept where at least `share` of it lies
+# outside the basis. Its own product is as accurate as a formed one (J is
+# exact), and it is orthogonal to a basis closed under J (bᵀJn = −(Jb)ᵀn
+# = 0, J² = −I), so that its orthogonalization reads new's products, and
+# the basis's only through the copies dropped before; its normalization
+# multiplies its error by at most 1/share. A kept copy's error is thus
+# within 1/share of a formed product's, plus the basis's own through the
+# dropped copies: the errors add over a run, and do not compound.
+function _spanExpanded(q::Quadratic, side, J::Vector, V::AbstractMatrix,
+                       AV::AbstractMatrix, new::AbstractMatrix,
+                       share::Real)::Tuple
+    Anew, AJ = _spanProducts(q, side, J, new)
+    B, AB = hcat(V, new), hcat(AV, Anew)
+    W, AW = _applyJ(J, new), AJ
+    for pass in 1:2
+        C = multiply(B', W)
+        W = W .- multiply(B, C)
+        AW = AW .- multiply(AB, C)
+    end
+    W, AW = _trackedOrthonormalize(W, AW, share)
+    return hcat(B, W), hcat(AB, AW)
+end
+
+# The start block V (orthonormal) as a basis closed under J, with its
+# products and the number of products formed: its columns one at a time,
+# each joining with its copy (`_spanExpanded`) where at least `share` of it
+# lies outside the span of those before it, so that a column already there
+# forms no product (a complex rule's witnesses come as pairs v and iv,
+# `ruleWitnesses`).
+function _spanStart(q::Quadratic{T}, side, J::Vector, V::AbstractMatrix,
+                    share::Real)::Tuple where {T}
+    basis = V[:, 1:0]
+    products = _zerosLike(_prototype(q), T, q.n, 0)
+    formed = 0
+    for k in 1:size(V, 2)
+        v = V[:, k:k]
+        for pass in 1:2
+            v = v .- multiply(basis, multiply(basis', v))
+        end
+        ν = norm(v)
+        ν >= share || continue
+        basis, products = _spanExpanded(q, side, J, basis, products,
+                                        v ./ ν, share)
+        formed += 1
+    end
+    return basis, products, formed
+end
+
+# A·embed(X) and A·embed(J X) for a rule-side block X, from one rule product
+# per column of X: every rule block is complex (`_spanRows`), where
+# R̂(Jx) = J R̂x at the rule's own parameter, proper, and its port couplings'
+# outputs read its ports' values, Lⱼ(Jx) = J Lⱼx; embed(X) is zero on the
+# package rows, so that no coupling's adjoint has an input. The stored
+# parts' products are formed for both.
+function _spanProducts(q::Quadratic{T}, side, J::Vector,
+                       X::AbstractMatrix)::Tuple where {T}
+    k = size(X, 2)
+    E = fill!(similar(X, T, q.n, 2k), 0)
+    _rowView(E, side.rules) .= hcat(X, _applyJ(J, X))
+    out = _applyStored!(similar(E), q, E)
+    outX, outJ = view(out, :, 1:k), view(out, :, k+1:2k)
+    EX = E[:, 1:k]
+    for (r, term) in enumerate(q.rules)
+        rows = blockRange(q.layout, term.block)
+        Y, values = _productAndPortValues(q, r, _ruleRows(EX, rows))
+        _rowView(outX, rows) .+= _realifiedRows(Y)
+        _rowView(outJ, rows) .+= _realifiedRows(im .* Y)
+        for (rule, j, couplings) in _portCouplingGroups(q)
+            rule == r || continue
+            _addCouplingOutputs!(outX, q, couplings,
+                                 _realifiedRows(values[j]))
+            _addCouplingOutputs!(outJ, q, couplings,
+                                 _realifiedRows(im .* values[j]))
+        end
+    end
+    return copy(outX), copy(outJ)
+end
+
+# Rule term r's product with Xb, its complex block's rows, on the complex
+# coordinates at the rule's own parameter, and the values of its ports that
+# have couplings (a Dict by port): from one set of port values where the
+# package forms the product (`_portProductWith!`), and otherwise the rule's
+# own product and a product with each such port.
+function _productAndPortValues(q::Quadratic, r::Integer,
+                               Xb::AbstractMatrix)::Tuple
+    term = q.rules[r]
+    rule = term.rule.rule
+    ϑ = first(_portParts(term.ϑ))
+    X = _complexRows(Xb)
+    values = Dict{Int, AbstractMatrix}()
+    if _formsPortProduct(term, Xb, eltype(Xb))
+        Y = _portProductWith!(similar(X), rule, ϑ, nothing, X,
+                              (j, W, Zj) -> (values[j] = Zj; nothing))
+        return Y, values
+    end
+    Y = _applied(applyRule!, similar(X), rule, ϑ, X)
+    for (rule₀, j, _) in _portCouplingGroups(q)
+        rule₀ == r || continue
+        values[j] = _applied(applyPort!, similar(X), rule, j, X)
+    end
+    return Y, values
+end
+
+# out[package] += a Z[pixels] for each of `couplings`, port couplings of one
+# rule port whose values are Z (as their pixels index them).
+function _addCouplingOutputs!(out::AbstractMatrix, q::Quadratic,
+                              couplings::Vector{Int},
+                              Z::AbstractMatrix)::AbstractMatrix
+    for c in couplings
+        (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
+        if conjugated                              # a = conj(ξ)
+            _rowView(out, packageSide) .+= conj.(ξ) .* _rowView(Z, pixels)
+        else                                       # a = ξ
+            _rowView(out, packageSide) .+= ξ .* _rowView(Z, pixels)
+        end
+    end
+    return out
+end
+
+# W and its products AW orthonormalized by the same maps (two passes of the
+# Gram matrix's eigendecomposition), keeping the directions in which W
+# holds at least `share`: the maps multiply AW's rounding by at most
+# 1/share.
+function _trackedOrthonormalize(W::AbstractMatrix, AW::AbstractMatrix,
+                                share::Real)::Tuple
+    for pass in 1:2
+        size(W, 2) == 0 && break
+        σ, vectors = hermitianEigen(Array(multiply(W', W)))
+        kept = findall(>(pass == 1 ? share^2 : 1 / 2), σ)
+        maps = _onDeviceOf(W, vectors[:, kept] ./ transpose(sqrt.(σ[kept])))
+        W, AW = multiply(W, maps), multiply(AW, maps)
+    end
+    return W, AW
 end
 
 # The largest backward error of the factorizations the method used: the

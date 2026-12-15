@@ -1491,6 +1491,11 @@ struct TwoPathDavidson <: EigenMethod
     smallDiagonal::Float64
     coreTolerance::Float64
     pointwise::PointwiseFactorization
+    # Rayleigh–Ritz over the basis's complex span where every rule block is
+    # complex (plan R7: J without copies), and the share of a J-copy outside
+    # the basis below which the span drops it.
+    complexSpan::Bool
+    spanKeep::Float64
     function TwoPathDavidson(tolerance::Real, maxIterations::Integer,
                              blockSize::Integer, basisSize::Integer,
                              restartSize::Integer, paths::Symbol,
@@ -1500,7 +1505,8 @@ struct TwoPathDavidson <: EigenMethod
                              packageTolerance::Real, poleMargin::Real,
                              ownWeight::Real, marginResolution::Real,
                              smallDiagonal::Real, coreTolerance::Real,
-                             pointwise::PointwiseFactorization
+                             pointwise::PointwiseFactorization,
+                             complexSpan::Bool = true, spanKeep::Real = 0.1
                              )::TwoPathDavidson
         _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
                           newtonSteps, deflatedNewtonSteps, packageTolerance,
@@ -1516,11 +1522,13 @@ struct TwoPathDavidson <: EigenMethod
         isnan(ownWeight) && throw(ArgumentError("ownWeight is NaN"))
         0 <= marginResolution < 1 || throw(ArgumentError(
             "need 0 ≤ marginResolution < 1; got $marginResolution"))
+        0 < spanKeep <= 1 || throw(ArgumentError(
+            "need 0 < spanKeep ≤ 1; got $spanKeep"))
         return new(tolerance, maxIterations, blockSize, basisSize,
                    restartSize, paths, couplingCorrection, newtonTolerance,
                    newtonSteps, deflatedNewtonSteps, packageTolerance,
                    poleMargin, ownWeight, marginResolution, smallDiagonal,
-                   coreTolerance, pointwise)
+                   coreTolerance, pointwise, complexSpan, spanKeep)
     end
 end
 
