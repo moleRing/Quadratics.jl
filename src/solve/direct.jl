@@ -457,7 +457,7 @@ function _ShiftedSystems(systems::_ShiftedSystems, method,
     (; q, pairs, onPairs, fixed, normA, scale, dMax, rules, plan) = systems
     # A solve's systems hold a rule without a factorization by MINRES,
     # which counts nothing: refused as from the quadratic.
-    rules === nothing || _checkCountable(q, method)
+    rules === nothing || _checkCountable(q, method, rules)
     held = fixed !== nothing ? fixed :
            rules !== nothing ? rules.fixedPackage : nothing
     factorizationError, coreRank =

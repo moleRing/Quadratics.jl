@@ -185,8 +185,9 @@ end
 # rule, and then CertifiedDavidson. definiteCheck(q) asks of q: a rule
 # known only by its products, or on a mixed quadratic a complex block's
 # rule that factors proper parameters only where the realification's
-# reduced parameter is improper (§11, "The routes"; the test of
-# `_checkCountable`).
+# reduced parameter is improper and the forced rows cannot keep it proper
+# within DirectEigen's ruleSchurLimit (§11, "The routes" and "Counts at an
+# improper reduced parameter"; the test of `_checkCountable`).
 _defaultEigenMethod(q::Quadratic)::EigenMethod =
     _countsFail(q) ? CertifiedDavidson(eltype(q)) : DirectEigen(eltype(q))
 
@@ -194,7 +195,10 @@ _defaultEigenMethod(q::Quadratic)::EigenMethod =
 # before any slot exists: a rule known only by its products, or one that
 # factors proper parameters only on a complex block of a mixed objective's
 # layout, where a slot's eliminations (the objective's couplings beside a
-# family's rule) can leave its parameter improper, whatever the pixels.
+# family's rule) can leave its parameter improper, whatever the pixels, and
+# the rows that would keep it proper are not known before a slot is
+# assembled (a Lagrangian given DirectEigen counts within its
+# ruleSchurLimit).
 function _defaultEigenMethod(objective::Quadratic{T},
                              families::AbstractVector)::EigenMethod where {T}
     placed = Any[(objective, nothing)]
@@ -217,7 +221,8 @@ end
 # Whether the direct counts of q fail for one of its rules: one without a
 # factorization, or on a mixed quadratic a complex block's rule that factors
 # proper parameters only, at a realification whose reduced parameter there
-# may be improper (`_factorsEverywhere`).
+# may be improper (`_factorsEverywhere`) and the forced rows cannot keep it
+# proper within the default ruleSchurLimit (`_countsServe`).
 function _countsFail(q::Quadratic)::Bool
     q.rules === nothing && return false
     any(term -> !hasRuleFactorization(term.rule), q.rules) && return true
@@ -225,6 +230,6 @@ function _countsFail(q::Quadratic)::Bool
      any(term -> _isComplexBlock(q.layout, term.block) &&
                  !hasImproperFactorization(term.rule), q.rules)) ||
         return false
-    R = _realification(q)
-    return !all(r -> _factorsEverywhere(R, r), eachindex(R.rules))
+    return !_countsServe(_realification(q),
+                         DirectEigen(eltype(q)).ruleSchurLimit)
 end

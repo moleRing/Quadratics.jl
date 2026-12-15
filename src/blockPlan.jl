@@ -60,7 +60,10 @@ more than two such groups meet) or the factor groups to set aside, by their
 indices in q's groups, used as given wherever they split the structure (an
 empty vector: no border). A mixed quadratic's plan is its realification's
 (developer notes §3): `border` names q's groups, and the plan's are the
-realification's, one per support.
+realification's, one per support. Its chunks keep their phase-normalized
+pairs, and a chunk whose blocks are complex and whose groups are complex
+runs as the complex quadratic it realifies, its counts doubled (developer
+notes §6, "Mixed chunks"); such a plan serves real quadratics.
 
 Pass the plan to [`solve`](@ref), [`solve!`](@ref) and
 [`definiteCheck`](@ref) as `plan`; a call without one makes one with
@@ -74,9 +77,9 @@ function blockPlan(q::Quadratic; path::Symbol = :auto,
     path in (:auto, :whole, :blocks, :grouped) || throw(ArgumentError(
         "path must be :auto, :whole, :blocks or :grouped; got :$path"))
     # A mixed quadratic's plan is its realification's, whose groups are one
-    # per support (src/mixed.jl).
-    isMixed(q) && return blockPlan(_realification(q); path,
-                                   border = _realifiedBorder(q, border))
+    # per support (src/mixed.jl), each chunk of the block path with its lens
+    # (`_mixedBlockPlan`).
+    isMixed(q) && return _mixedBlockPlan(q, _realification(q); path, border)
     path in (:blocks, :grouped) && q.rules !== nothing && throw(ArgumentError(
         "a quadratic with rule parts cannot take the block path: its " *
         "chunks would need the rule's couplings across them; use :whole"))
@@ -172,7 +175,8 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
                      blockPlan(quadratics[c]; path = :whole); scales)
     end
     if !bordered
-        negativeCount = sum(setup.negativeCount for setup in setups)
+        negativeCount = sum(_realDimension(plan.chunks[c], quadratics[c]) *
+                            setups[c].negativeCount for c in eachindex(setups))
         statuses = [setup.status for setup in setups]
         status = !method.statusCounts ? :converged :
                  negativeCount > 0 ?
@@ -182,7 +186,7 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
                                     scales, negativeCount, status, nothing,
                                     nothing)
     end
-    border = _borderParts(q, plan, method, scales)
+    border = _borderParts(q, plan, method, scales, quadratics)
     shift = _borderedShift(border, quadratics, plan, method, scales,
                            zero(RealT), c -> setups[c].systems,
                            _subWorkspace(workspace, :border), workspaces;
@@ -215,12 +219,15 @@ _setupNormA(setup::_ChunkedSetup)::Real = setup.scales.normA
 _setupFactorizationError(setup::_ChunkedSetup)::Float64 =
     maximum(_setupFactorizationError, setup.setups; init = 0.0)
 _setupCoreRank(setup::_ChunkedSetup)::Int =
-    sum(_setupCoreRank, setup.setups; init = 0) +
+    sum(c -> _realDimension(setup.plan.chunks[c], setup.quadratics[c]) *
+             _setupCoreRank(setup.setups[c]), eachindex(setup.setups);
+        init = 0) +
     (setup.border === nothing ? 0 :
      length(setup.border.compressed.Λhost))
 _setupInexact(setup::_ChunkedSetup)::Bool = false
 _setupEltype(setup::_ChunkedSetup, E::AbstractArray)::Type =
-    mapreduce(chunk -> _setupEltype(chunk, E), promote_type, setup.setups;
+    mapreduce(c -> _chunkEltype(setup, c, E), promote_type,
+              eachindex(setup.setups);
               init = setup.border === nothing ? eltype(E) :
                      _solveEltype(setup.border.compressed, E))
 
@@ -243,22 +250,64 @@ function _setupSolve!(X::AbstractMatrix, setup::_ChunkedSetup, q::Quadratic,
                       rhs::AbstractMatrix, offsets::Bool,
                       workspace::Workspace)::AbstractMatrix
     (; plan, quadratics, setups, workspaces) = setup
+    # A proper chunk takes real columns (`_chunkIn`): complex ones of a real
+    # quadratic are solved as their real and imaginary parts (the offsets of
+    # solve(q) come with q's linear part, real).
+    eltype(rhs) <: Complex && eltype(q) <: Real && _hasProperChunk(setup) &&
+        return _complexColumnsSolve!(X, setup, q, rhs, offsets, workspace)
     setup.border === nothing ||
         return _composedSolve!(X, setup.shift, setup.border, quadratics, plan,
                                q, rhs, offsets, workspaces, workspace)
     _inRuns(plan) do c
-        rows, chunkSetup, chunkWorkspace = plan.chunks[c].rows, setups[c],
-                                           workspaces[c]
-        chunkRhs = _chunkRows(chunkWorkspace, :chunkRhs, rhs, rows)
+        chunk, chunkSetup, chunkWorkspace = plan.chunks[c], setups[c],
+                                            workspaces[c]
+        chunkRhs = _chunkIn(chunkWorkspace, :chunkRhs, rhs, chunk,
+                            quadratics[c])
         chunkX = _scratch(chunkWorkspace, :chunkSolution, chunkRhs,
                           _setupEltype(chunkSetup, chunkRhs), size(chunkRhs)...)
         _setupSolve!(chunkX, chunkSetup, quadratics[c], chunkRhs, offsets,
                      chunkWorkspace)
-        view(X, rows, :) .= chunkX
+        _chunkOut!(X, chunk, quadratics[c], chunkX)
         nothing
     end
     return X
 end
+
+# The solve of complex columns through a chunked setup of a real quadratic
+# with proper chunks: their real parts (with the offsets, which are real)
+# and their imaginary parts, each as real columns, recombined into X.
+function _complexColumnsSolve!(X::AbstractMatrix, setup::_ChunkedSetup,
+                               q::Quadratic, rhs::AbstractMatrix,
+                               offsets::Bool,
+                               workspace::Workspace)::AbstractMatrix
+    re, imaginary = real.(rhs), imag.(rhs)
+    Xre = similar(re, _setupEltype(setup, re), size(re)...)
+    Xim = similar(re, _setupEltype(setup, re), size(re)...)
+    _setupSolve!(Xre, setup, q, re, offsets, workspace)
+    _setupSolve!(Xim, setup, q, imaginary, false, workspace)
+    X .= complex.(Xre, Xim)
+    return X
+end
+
+# The same for the split solve: Z = A⁻¹C for complex columns C of a real
+# quadratic, as their real and imaginary parts (`_splitSolve!`).
+function _complexColumnsSplitSolve!(Z::AbstractMatrix, setup::_ChunkedSetup,
+                                    q::Quadratic, C::AbstractMatrix,
+                                    workspace::Workspace)::AbstractMatrix
+    re, imaginary = real.(C), imag.(C)
+    Zre = similar(re, real(eltype(Z)), size(re)...)
+    Zim = similar(re, real(eltype(Z)), size(re)...)
+    _splitSolve!(Zre, setup, q, re, workspace; overwrite = true)
+    _splitSolve!(Zim, setup, q, imaginary, workspace; overwrite = true)
+    Z .= complex.(Zre, Zim)
+    return Z
+end
+
+# Whether a chunked setup has a proper chunk (`_runsComplex`), which takes
+# real columns only.
+_hasProperChunk(setup::_ChunkedSetup)::Bool =
+    any(c -> _runsComplex(setup.plan.chunks[c], setup.quadratics[c]),
+        eachindex(setup.quadratics))
 
 # =============================================================================
 # The block path: the definite checks
@@ -285,12 +334,15 @@ function _chunkedCheck(method::InertiaCount, q::Quadratic{T}, plan::BlockPlan,
     chunks = _inRuns(plan) do c
         systems = _chunkSystems(method, quadratics, scales, runWorkspace[c], c,
                                 kept)
+        # A proper chunk counts in complex dimensions, each two real ones.
+        dimension = _realDimension(plan.chunks[c], quadratics[c])
         # A = 0 counts nothing (below); a window of zero, asked with
         # singularTolerance = 0, still counts.
-        above = iszero(scales.dMax) ? 0 : _countBelow(systems, window)
-        below = above > 0 ? _countBelow(systems, -window) : 0
+        above = iszero(scales.dMax) ? 0 :
+                dimension * _countBelow(systems, window)
+        below = above > 0 ? dimension * _countBelow(systems, -window) : 0
         (; above, below, error = systems.factorizationError[],
-         rank = max(systems.coreRank[], 0))
+         rank = dimension * max(systems.coreRank[], 0))
     end
     factorizationError = maximum(chunk -> chunk.error, chunks)
     coreRank = sum(chunk -> chunk.rank, chunks)
@@ -337,11 +389,14 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
     runWorkspace = _runWorkspaces(plan, workspace)
     systemsOf(c) = _chunkSystems(method, quadratics, scales, runWorkspace[c],
                                  c, kept)
+    # A proper chunk's counts and ranks are in complex dimensions.
+    dimension = [_realDimension(plan.chunks[c], quadratics[c])
+                 for c in eachindex(quadratics)]
     first₀ = _inRuns(plan) do c
         systems = systemsOf(c)
         (; bracket = _initialBracket(systems),
          error = systems.factorizationError[],
-         rank = max(systems.coreRank[], 0))
+         rank = dimension[c] * max(systems.coreRank[], 0))
     end
     brackets = [chunk.bracket for chunk in first₀]
     tolerance = RealT(method.tolerance)
@@ -349,32 +404,47 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
     margin = 2 * tolerance * max(abs(highest), scales.dMax)
     candidate = [first(bracket) <= highest + margin for bracket in brackets]
     step = tolerance * scales.dMax
+    # A chunk not bisected gives its count at 0, and its rank and backward
+    # error read after the count, which factors and compresses where the
+    # bracket did not.
     results = _inRuns(plan) do c
-        !candidate[c] && first(brackets[c]) - step > 0 && return 0
+        !candidate[c] && first(brackets[c]) - step > 0 &&
+            return (; count = 0, rank = first₀[c].rank,
+                    error = first₀[c].error)
         systems = systemsOf(c)
-        candidate[c] ||                 # not bisected: only its count at 0
-            return _countBelow(systems, zero(RealT))
+        if !candidate[c]
+            count = _countBelow(systems, zero(RealT))
+            return (; count, rank = dimension[c] * max(systems.coreRank[], 0),
+                    error = systems.factorizationError[])
+        end
         return _definiteCheck(method, quadratics[c], nothing,
                               Xoshiro(seeds[c]), runWorkspace[c], systems)
     end
     checked = findall(candidate)
     best = checked[argmin([results[c].λ for c in checked])]
     chosen = results[best]
-    w = fill!(similar(_prototype(q), eltype(chosen.w), q.n), 0)
-    view(w, plan.chunks[best].rows) .= chosen.w
+    # (Real for a proper chunk's complex eigenvector, realified.)
+    w = fill!(similar(_prototype(q), eltype(q) <: Real ?
+                                     real(eltype(chosen.w)) :
+                                     eltype(chosen.w), q.n), 0)
+    _chunkOut!(w, plan.chunks[best], quadratics[best], chosen.w)
     lo = min(minimum(c -> results[c].bracket[1], checked),
              minimum(c -> first(brackets[c]), findall(!, candidate);
                      init = RealT(Inf)))
     hi = minimum(c -> results[c].bracket[2], checked)
-    negativeCount = sum(c -> candidate[c] ? results[c].negativeCount :
-                                            results[c], eachindex(results))
+    negativeCount = sum(c -> dimension[c] *
+                             (candidate[c] ? results[c].negativeCount :
+                                             results[c].count),
+                        eachindex(results))
     status = all(c -> results[c].status === :converged, checked) ?
              :converged : :maxIterations
     factorizationError = max(maximum(chunk -> chunk.error, first₀),
-                             maximum(c -> results[c].factorizationError,
-                                     checked))
-    coreRank = sum(c -> candidate[c] ? results[c].coreRank : first₀[c].rank,
-                   eachindex(results))
+                             maximum(c -> candidate[c] ?
+                                          results[c].factorizationError :
+                                          results[c].error,
+                                     eachindex(results)))
+    coreRank = sum(c -> candidate[c] ? dimension[c] * results[c].coreRank :
+                                       results[c].rank, eachindex(results))
     residual = _eigenResidual(q, w, chosen.λ, scales.normA)
     return EigenResult(chosen.λ, w, residual, status,
                        sum(c -> results[c].iterations, checked),
@@ -401,18 +471,23 @@ end
 function _splitSolve!(Z::AbstractMatrix, setup::_ChunkedSetup, q::Quadratic,
                       C::AbstractMatrix, workspace::Workspace;
                       overwrite::Bool = false)::AbstractMatrix
+    # Complex columns of a real quadratic as their real and imaginary parts,
+    # as in `_setupSolve!` (a slot's solve!(Z, L, k, G) takes any columns).
+    eltype(C) <: Complex && eltype(q) <: Real && _hasProperChunk(setup) &&
+        return _complexColumnsSplitSolve!(Z, setup, q, C, workspace)
     setup.border === nothing ||
         return _composedSplitSolve!(Z, setup, q, C, workspace)
     (; plan, quadratics, setups) = setup
     runWorkspace = _runWorkspaces(plan, workspace)
     _inRuns(plan) do c
-        rows, chunkWorkspace = plan.chunks[c].rows, runWorkspace[c]
-        chunkC = _chunkRows(chunkWorkspace, :splitRows, C, rows)
-        chunkZ = _scratch(chunkWorkspace, :splitSolution, chunkC, eltype(Z),
+        chunk, chunkWorkspace = plan.chunks[c], runWorkspace[c]
+        chunkC = _chunkIn(chunkWorkspace, :splitRows, C, chunk, quadratics[c])
+        chunkZ = _scratch(chunkWorkspace, :splitSolution, chunkC,
+                          _chunkSide(chunk, quadratics[c], eltype(Z)),
                           size(chunkC)...)
         _splitSolve!(chunkZ, setups[c], quadratics[c], chunkC, chunkWorkspace;
                      overwrite = true)
-        view(Z, rows, :) .= chunkZ
+        _chunkOut!(Z, chunk, quadratics[c], chunkZ)
         nothing
     end
     return Z
@@ -428,8 +503,8 @@ function _energySums(setup::_ChunkedSetup, q::Quadratic{T}, G::AbstractMatrix,
     runWorkspace = _runWorkspaces(plan, workspace)
     parts = _inRuns(plan) do c
         chunkWorkspace = runWorkspace[c]
-        chunkG = _chunkRows(chunkWorkspace, :hessianRows, G,
-                            plan.chunks[c].rows)
+        chunkG = _chunkIn(chunkWorkspace, :hessianRows, G, plan.chunks[c],
+                          quadratics[c])
         nonzero = vec(Array(any(!iszero, chunkG; dims = 1)))
         active = [i for i in 1:m if any(nonzero[k*m+i] for k in 0:K)]
         isempty(active) && return (; active, sums = nothing)
@@ -527,12 +602,14 @@ end
 # The border at this call: the border groups compressed in x, where they
 # cross the chunks (whose factor bases are their own), with the whole
 # quadratic's scales; for each chunk the compressed border groups that reach
-# it, their columns in Λ_b and their rows on its coordinates (on the device);
-# and the mask of the loose coordinates. The groups' blocks are walked once,
-# each to its chunk, so that a group over every block costs its blocks and
-# not the blocks for every chunk.
+# it, their columns in Λ_b and their rows on its coordinates (on the device;
+# a proper chunk's quadratic of `quadratics` at this call takes them as
+# complex coordinates, `_onChunkSide`); and the mask of the loose
+# coordinates. The groups' blocks are walked once, each to its chunk, so
+# that a group over every block costs its blocks and not the blocks for
+# every chunk.
 function _borderParts(q::Quadratic{T}, plan::BlockPlan, method,
-                      scales::NamedTuple)::_Border where {T}
+                      scales::NamedTuple, quadratics)::_Border where {T}
     RealT = real(T)
     layout = q.layout
     groups = q.lowRank[plan.border]
@@ -565,8 +642,9 @@ function _borderParts(q::Quadratic{T}, plan::BlockPlan, method,
         push!(reaching, reach)
         push!(columns, cols)
         push!(rows, isempty(reach) ? nothing :
-                    _borderRows(layout, compressed, reach, meetings[c],
-                                chunk.blocks))
+                    _onChunkSide(_borderRows(layout, compressed, reach,
+                                             meetings[c], chunk.blocks),
+                                 chunk, quadratics[c]))
     end
     loose = fill!(similar(_prototype(q), Bool, q.n), false)
     for k in plan.loose
@@ -636,7 +714,8 @@ function _borderedShift(border::_Border, quadratics, plan::BlockPlan, method,
         else
             at(c)
         end
-        count = _inertiaCount(compressed, system)
+        count = _realDimension(plan.chunks[c], quadratics[c]) *
+                _inertiaCount(compressed, system)
         rows = border.rows[c]
         rows === nothing && return (; structure = (factor, compressed, system),
                                     count, X = nothing, ok = true)
@@ -655,7 +734,11 @@ function _borderedShift(border::_Border, quadratics, plan::BlockPlan, method,
         (; structure = (factor, compressed, system), count, X, ok)
     end
     all(part -> part.ok, parts) || return nothing
+    # (A proper chunk's Ũ_b,cᴴX_c in complex coordinates, whose real part is
+    # the realified one.)
     terms = [part.X === nothing ? nothing :
+             _runsComplex(plan.chunks[c], quadratics[c]) ?
+             real.(Array(multiply(border.rows[c]', part.X))) :
              Array(multiply(border.rows[c]', part.X))
              for (c, part) in enumerate(parts)]
     # (Not `system` or `count`, which the tasks above would share.)
@@ -747,15 +830,15 @@ function _composedSolve!(X::AbstractMatrix, shift::_BorderedShift,
     # before it is written (a new X of BigFloat holds undefined entries).
     X .= system.inverseDiagonal .* rhs
     _inRuns(plan) do c
-        rows, ws = plan.chunks[c].rows, workspaces[c]
+        chunk, ws = plan.chunks[c], workspaces[c]
         factor, chunkCompressed, chunkSystem = shift.chunks[c]
-        chunkRhs = _chunkRows(ws, :chunkRhs, rhs, rows)
+        chunkRhs = _chunkIn(ws, :chunkRhs, rhs, chunk, quadratics[c])
         chunkX = _scratch(ws, :chunkSolution, chunkRhs,
                           _shiftedEltype(factor, chunkCompressed, chunkRhs),
                           size(chunkRhs)...)
         _shiftedSolve!(chunkX, factor, chunkCompressed, chunkSystem,
                        quadratics[c], chunkRhs, offsets, ws)
-        view(X, rows, :) .= chunkX
+        _chunkOut!(X, chunk, quadratics[c], chunkX)
         nothing
     end
     S = system.S
@@ -780,8 +863,13 @@ function _composedSolve!(X::AbstractMatrix, shift::_BorderedShift,
         for (c, chunk) in enumerate(plan.chunks)
             Xc = shift.X[c]
             Xc === nothing && continue
-            view(X, chunk.rows, :) .-=
-                multiply(Xc, _onDeviceOf(Xc, η[border.columns[c], :]))
+            ηc = η[border.columns[c], :]
+            _runsComplex(chunk, quadratics[c]) ||
+                (view(X, chunk.rows, :) .-= multiply(Xc, _onDeviceOf(Xc, ηc));
+                 continue)
+            _chunkOut!(X, chunk, quadratics[c],
+                       multiply(Xc, _onDeviceOf(Xc, eltype(Xc).(ηc)));
+                       subtract = true)
         end
     end
     m > 0 && (view(X, S, :) .+= _onDeviceOf(X, solution[1:m, :]))
@@ -817,8 +905,15 @@ function _composedSplit(setup::_ChunkedSetup, C::AbstractMatrix,
     for (c, chunk) in enumerate(plan.chunks)
         Xc = shift.X[c]
         Xc === nothing && continue
-        rhs[m .+ border.columns[c], :] .-=
-            Array(multiply(Xc', view(C, chunk.rows, :)))
+        # (A proper chunk's in complex coordinates, X_cᴴC_c's real part the
+        # realified product.)
+        _runsComplex(chunk, setup.quadratics[c]) ||
+            (rhs[m .+ border.columns[c], :] .-=
+                 Array(multiply(Xc', view(C, chunk.rows, :)));
+             continue)
+        Cc = _chunkIn(workspace, (:borderSplit, :chunkRows), C, chunk,
+                      setup.quadratics[c])
+        rhs[m .+ border.columns[c], :] .-= real.(Array(multiply(Xc', Cc)))
     end
     solution = m + p == 0 ? rhs : _smallSolve(system, rhs)
     xS, η = solution[1:m, :], solution[m+1:m+p, :]
@@ -843,13 +938,14 @@ function _composedSplitSolve!(Z::AbstractMatrix, setup::_ChunkedSetup,
     Z .= shift.system.inverseDiagonal .* C′
     runWorkspace = _runWorkspaces(plan, workspace)
     _inRuns(plan) do c
-        rows, chunkWorkspace = plan.chunks[c].rows, runWorkspace[c]
-        chunkC = _chunkRows(chunkWorkspace, :splitRows, C′, rows)
-        chunkZ = _scratch(chunkWorkspace, :splitSolution, chunkC, eltype(Z),
+        chunk, chunkWorkspace = plan.chunks[c], runWorkspace[c]
+        chunkC = _chunkIn(chunkWorkspace, :splitRows, C′, chunk, quadratics[c])
+        chunkZ = _scratch(chunkWorkspace, :splitSolution, chunkC,
+                          _chunkSide(chunk, quadratics[c], eltype(Z)),
                           size(chunkC)...)
         _splitSolve!(chunkZ, setups[c], quadratics[c], chunkC, chunkWorkspace;
                      overwrite = true)
-        view(Z, rows, :) .= chunkZ
+        _chunkOut!(Z, chunk, quadratics[c], chunkZ)
         nothing
     end
     isempty(shift.system.S) ||
@@ -883,15 +979,25 @@ function _composedEnergySums(setup::_ChunkedSetup, q::Quadratic{T},
     weightSign .= abs.(system.inverseDiagonal)
     runWorkspace = _runWorkspaces(plan, workspace)
     parts = _inRuns(plan) do c
-        rows, chunkWorkspace = plan.chunks[c].rows, runWorkspace[c]
-        chunkG = _chunkRows(chunkWorkspace, :hessianRows, P, rows)
+        chunk, chunkWorkspace = plan.chunks[c], runWorkspace[c]
+        chunkG = _chunkIn(chunkWorkspace, :hessianRows, P, chunk,
+                          quadratics[c])
         split = _energySplit!(setups[c], quadratics[c], chunkG,
                               chunkWorkspace, :hessian; overwrite = true)
-        view(P, rows, :) .= split.P
-        view(WP, rows, :) .= split.WP
-        view(weightSign, rows) .= abs.(setups[c].system.inverseDiagonal)
-        (; xS = split.xS, η = split.η, dS = setups[c].partition.dS,
-         Λ = setups[c].compressed.Λhost)
+        _chunkOut!(P, chunk, quadratics[c], split.P)
+        _chunkOut!(WP, chunk, quadratics[c], split.WP)
+        _chunkOut!(weightSign, chunk, quadratics[c],
+                   abs.(setups[c].system.inverseDiagonal); weights = true)
+        dS, Λ = setups[c].partition.dS, setups[c].compressed.Λhost
+        _runsComplex(chunk, quadratics[c]) ||
+            return (; split.xS, split.η, dS, Λ)
+        # A proper chunk's coordinates realified, so that the stacks stay
+        # real: each complex entry its real and imaginary parts, with its
+        # weight on both (the Gram matrices below are then the realified
+        # ones, the real parts of the complex).
+        return (; xS = vcat(real.(split.xS), imag.(split.xS)),
+                η = vcat(real.(split.η), imag.(split.η)), dS = vcat(dS, dS),
+                Λ = vcat(Λ, Λ))
     end
     xStack = reduce(vcat, (part.xS for part in parts); init = xS)
     dStack = reduce(vcat, (part.dS for part in parts);
@@ -954,7 +1060,7 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
     RealT = real(T)
     quadratics, scales = _chunkParts(q, plan, kept)
     border = kept === nothing || kept.border === nothing ?
-             _borderParts(q, plan, method, scales) : kept.border
+             _borderParts(q, plan, method, scales, quadratics) : kept.border
     workspaces = [_subWorkspace(workspace, (:borderChunk, c))
                   for c in eachindex(plan.chunks)]
     systems = _inRuns(plan) do c
@@ -981,7 +1087,9 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
     factorizationError()::Float64 = max(
         maximum(s -> s.factorizationError[], systems; init = 0.0),
         whole[] === nothing ? 0.0 : whole[].factorizationError[])
-    coreRank()::Int = sum(s -> max(s.coreRank[], 0), systems; init = 0) +
+    coreRank()::Int = sum(c -> _realDimension(plan.chunks[c], quadratics[c]) *
+                               max(systems[c].coreRank[], 0),
+                          eachindex(systems); init = 0) +
                       length(border.compressed.Λhost)
     if method isa InertiaCount
         if iszero(scales.dMax)               # A = 0: every eigenvalue is zero
@@ -1163,6 +1271,94 @@ function _chunkRows(workspace::Workspace, role, A::AbstractMatrix,
     out = _scratch(workspace, role, A, eltype(A), length(rows), size(A, 2))
     out .= view(A, rows, :)
     return out
+end
+
+# -----------------------------------------------------------------------------
+# Proper chunks at a call (developer notes §6, "Mixed chunks")
+# -----------------------------------------------------------------------------
+#
+# A proper chunk's quadratic Q at a call is complex (`_properChunk`), and the
+# whole quadratic, its realification, real: its arrays cross between the
+# whole's rows and Q's coordinates (`_chunkIn`, `_chunkOut!`), and its
+# counts and ranks are in complex dimensions, each two real ones (R3,
+# `_realDimension`). A plan with lenses serves real quadratics
+# (`_checkPlan`), so a chunk with a lens whose quadratic is complex is a
+# proper one.
+
+# Whether Q, the quadratic of `chunk` at this call, is a proper chunk's.
+_runsComplex(chunk::_PlanChunk, Q::Quadratic)::Bool =
+    chunk.lens !== nothing && eltype(Q) <: Complex
+
+# The real dimensions of each of a chunk's coordinates at this call: two for
+# a proper chunk's, one otherwise.
+_realDimension(chunk::_PlanChunk, Q::Quadratic)::Int =
+    _runsComplex(chunk, Q) ? 2 : 1
+
+# The rows of A (on the whole quadratic's rows) on a chunk, as its quadratic
+# Q at this call takes them, in workspace storage under `role`: a proper
+# chunk's complex coordinates, from the rows Re and Im of each (A real,
+# `_setupSolve!` splits complex columns), and otherwise the rows
+# (`_chunkRows`).
+function _chunkIn(workspace::Workspace, role, A::AbstractMatrix,
+                  chunk::_PlanChunk, Q::Quadratic)::AbstractMatrix
+    _runsComplex(chunk, Q) || return _chunkRows(workspace, role, A, chunk.rows)
+    eltype(A) <: Real ||
+        error("internal: a proper chunk takes real columns")
+    (; reRows, imRows) = chunk.lens
+    out = _scratch(workspace, role, A, Complex{eltype(A)}, length(reRows),
+                   size(A, 2))
+    out .= complex.(view(A, reRows, :), view(A, imRows, :))
+    return out
+end
+
+# X's rows on a chunk from Y, an array of the chunk's quadratic Q at this
+# call (`_chunkIn`'s inverse): a proper chunk's complex coordinates
+# realified, and otherwise Y on the rows; subtracted with `subtract`. With
+# `weights`, Y is a weight per coordinate, on both rows of a proper chunk's.
+function _chunkOut!(X::AbstractVecOrMat, chunk::_PlanChunk, Q::Quadratic,
+                    Y::AbstractVecOrMat; subtract::Bool = false,
+                    weights::Bool = false)::Nothing
+    if !_runsComplex(chunk, Q)
+        subtract ? (_rowView(X, chunk.rows) .-= Y) :
+                   (_rowView(X, chunk.rows) .= Y)
+        return nothing
+    end
+    (; reRows, imRows) = chunk.lens
+    re, imaginary = weights ? (Y, Y) : (real.(Y), imag.(Y))
+    if subtract
+        _rowView(X, reRows) .-= re
+        _rowView(X, imRows) .-= imaginary
+    else
+        _rowView(X, reRows) .= re
+        _rowView(X, imRows) .= imaginary
+    end
+    return nothing
+end
+
+# An array in a chunk's stacking (the rows of its blocks in order) as the
+# chunk's quadratic Q at this call takes it: a proper chunk's complex
+# coordinates (its rows Re and Im interleaved), and otherwise itself.
+_onChunkSide(B::AbstractMatrix, chunk::_PlanChunk,
+             Q::Quadratic)::AbstractMatrix =
+    !_runsComplex(chunk, Q) ? B :
+    complex.(view(B, 1:2:size(B, 1), :), view(B, 2:2:size(B, 1), :))
+
+# The element type on a chunk's side of an array of element type T on the
+# whole quadratic's rows: complex for a proper chunk's coordinates.
+(_chunkSide(chunk::_PlanChunk, Q::Quadratic, ::Type{T})::Type) where {T} =
+    _runsComplex(chunk, Q) ? Complex{real(T)} : T
+
+# The element type on the whole quadratic's rows of chunk c's solve with the
+# right-hand side E: a proper chunk's complex solve, realified, is real
+# there.
+function _chunkEltype(setup::_ChunkedSetup, c::Integer,
+                      E::AbstractArray)::Type
+    chunk, Q, chunkSetup = setup.plan.chunks[c], setup.quadratics[c],
+                           setup.setups[c]
+    _runsComplex(chunk, Q) || return _setupEltype(chunkSetup, E)
+    S = _shiftedEltype(chunkSetup.factor, chunkSetup.compressed,
+                       Complex{real(eltype(E))})
+    return promote_type(real(S), eltype(E))
 end
 
 # A support as a sorted list of blocks (`nothing`: every block).
@@ -1444,7 +1640,7 @@ _wholeChunk(q::Quadratic, supports)::_PlanChunk =
                collect(eachindex(q.couplings)),
                _chunkWork(q.n, q.lowRank === nothing ? 0 :
                                     sum(g -> size(g.U, 2), q.lowRank)),
-               :whole, nothing, nothing)
+               :whole, nothing, nothing, nothing)
 
 # The chunks of the components for the block path: each block's place in
 # its component, and the groups and couplings of each component, in one pass
@@ -1509,7 +1705,7 @@ function _blockChunk(q::Quadratic{T}, blocks::Vector{Int},
     rank = isempty(groups) ? 0 : sum(g -> size(q.lowRank[g].U, 2), groups)
     return _PlanChunk(blocks, groups, couplings,
                       _chunkWork(length(rows), rank), :blocks, template,
-                      _indexSet(_prototype(q), rows))
+                      _indexSet(_prototype(q), rows), nothing)
 end
 
 # An estimate of a chunk's work in a direct call, in units of about a
@@ -1585,9 +1781,18 @@ end
 # The quadratic of a chunk at this call: the template's structure with q's
 # values on the chunk, sharing q's arrays (the groups' U, β and C, the
 # couplings' ξ) and gathering its diagonal. Without linear part, offsets or
-# constant: the solves take their right-hand sides from q.
+# constant: the solves take their right-hand sides from q. A chunk with a
+# lens (that of a mixed quadratic's plan, q its realification) is the
+# complex quadratic whose realification it is where it is proper and q's
+# values on it have the realified form exactly (`_properChunk`), and
+# otherwise takes the structure of its phase-normalized pairs where the
+# diagonal holds them and its complex couplings are realified exactly
+# (developer notes §6, "Mixed chunks").
 function _chunkQuadratic(q::Quadratic{T},
                          chunk::_PlanChunk)::Quadratic where {T}
+    lens = chunk.lens
+    lens === nothing || lens.complex === nothing ||
+        !_isRealifiedChunk(q, chunk) || return _properChunk(q, chunk)
     template = chunk.template
     D = q.D === nothing ? nothing : Diagonal(q.D.diag[chunk.rows])
     lowRank = template.lowRank === nothing ? nothing :
@@ -1599,8 +1804,189 @@ function _chunkQuadratic(q::Quadratic{T},
                            q.couplings[i].ξ, planned.globalRows,
                            planned.globalCols, planned.ports)
                  for (i, planned) in zip(chunk.couplings, template.couplings)]
+    phased = lens === nothing ? nothing : lens.phased
+    pointwise = phased !== nothing && _phasesHold(phased.phases, D) &&
+                _twinsRealified(q, chunk) ? phased : template.pointwise
     return Quadratic{T}(template, zero(real(T)), nothing, D, lowRank,
-                        couplings, nothing, nothing)
+                        couplings, nothing, nothing; pointwise)
+end
+
+# A proper chunk's quadratic at this call: the complex quadratic whose
+# realification q is on the chunk (`_isRealifiedChunk`), the lens's
+# template with q's values read back into their field (`_complexGroup`,
+# `_complexValues`), its diagonal from the rows Re.
+function _properChunk(q::Quadratic{T},
+                      chunk::_PlanChunk)::Quadratic where {T}
+    lens = chunk.lens
+    template = lens.complex
+    D = q.D === nothing ? nothing : Diagonal(q.D.diag[lens.reRows])
+    lowRank = template.lowRank === nothing ? nothing :
+              [_complexGroup(q.lowRank[g], planned.support)
+               for (g, planned) in zip(chunk.groups, template.lowRank)]
+    couplings = template.couplings === nothing ? nothing :
+                [_coupling(planned.k, planned.l, planned.rows, planned.cols,
+                           _complexValues(q.couplings[chunk.couplings[p]].ξ,
+                                          q.couplings[chunk.couplings[p+1]].ξ),
+                           planned.globalRows, planned.globalCols,
+                           planned.ports)
+                 for (p, planned) in zip(lens.twins, template.couplings)]
+    return Quadratic{Complex{T}}(template, zero(T), nothing, D, lowRank,
+                                 couplings, nothing, nothing)
+end
+
+# Whether q's values on a proper chunk are the realification of complex
+# ones, exactly: its diagonal equal on the rows Re and Im of each
+# coordinate, each factor group a realified complex one
+# (`_isRealifiedGroup`), and each pair of realified couplings the twins of
+# a complex coupling (`_isRealifiedTwin`). Always so for a realification;
+# the checks keep the lens from a real quadratic of the same pattern that
+# is not one.
+function _isRealifiedChunk(q::Quadratic, chunk::_PlanChunk)::Bool
+    lens = chunk.lens
+    q.D === nothing ||
+        all(view(q.D.diag, lens.reRows) .== view(q.D.diag, lens.imRows)) ||
+        return false
+    all(g -> _isRealifiedGroup(q.lowRank[g]), chunk.groups) || return false
+    return _twinsRealified(q, chunk)
+end
+
+# Whether each pair of the chunk's realified couplings that comes from one
+# complex coupling (`lens.twins`) has the realified form exactly.
+_twinsRealified(q::Quadratic, chunk::_PlanChunk)::Bool =
+    all(p -> _isRealifiedTwin(q.couplings[chunk.couplings[p]].ξ,
+                              q.couplings[chunk.couplings[p+1]].ξ),
+        chunk.lens.twins)
+
+# The plan of a mixed quadratic q with realification R: R's plan, each chunk
+# of the block path with its lens where it has one (`_chunkLens`).
+# The plan of a mixed quadratic q (`blockPlan(q)`) from its realification R:
+# R's plan, each chunk of the block path with its lens (`_withLenses`).
+_mixedBlockPlan(q::Quadratic, R::Quadratic; path::Symbol = :auto,
+                border::Union{Symbol, AbstractVector{<:Integer}} = :auto
+                )::BlockPlan =
+    _withLenses(blockPlan(R; path, border = _realifiedBorder(q, border)), q, R)
+
+# The plan of a call on a mixed quadratic q that runs on its realification
+# R: the plan given, and for the methods that read one (the direct
+# methods) the plan `blockPlan(q)` makes where none is, with its chunks'
+# lenses; nothing for the others, which ignore it.
+_mixedPlan(q::Quadratic, R::Quadratic, plan::Union{Nothing, BlockPlan},
+           method)::Union{Nothing, BlockPlan} =
+    plan !== nothing ||
+    !(method isa Union{DirectSolve, DirectEigen, InertiaCount}) ? plan :
+    _mixedBlockPlan(q, R)
+
+function _withLenses(plan::BlockPlan, q::Quadratic, R::Quadratic)::BlockPlan
+    chunks = [chunk.path === :blocks ?
+              _PlanChunk(chunk.blocks, chunk.groups, chunk.couplings,
+                         chunk.work, chunk.path, chunk.template, chunk.rows,
+                         _chunkLens(q, R, chunk)) : chunk
+              for chunk in plan.chunks]
+    return BlockPlan(plan.layout, plan.supports, plan.closures, plan.pairs,
+                     chunks, plan.runs, plan.border, plan.loose)
+end
+
+# The lens of a chunk of the block path of R's plan, R the realification of
+# the mixed quadratic q (developer notes §6, "Mixed chunks"): the places of
+# the twins among its couplings, from the realification's patterns; the
+# pointwise structure of its realified couplings with their
+# phase-normalized pairs, made as q's own is (`_mixedStructure`) from q's
+# couplings on the chunk, whose realified patterns are the template's in
+# the template's order (checked); and, where every block of the chunk is
+# complex and each of its groups is one complex group of q's, realified,
+# the template of the complex quadratic whose realification the chunk is
+# (`_complexTemplate`). Nothing for a chunk with neither.
+function _chunkLens(q::Quadratic{T}, R::Quadratic{T},
+                    chunk::_PlanChunk)::Union{Nothing, _ChunkLens} where {T}
+    layout, blocks, template = q.layout, chunk.blocks, chunk.template
+    structure = q.pointwise isa _MixedStructure ? q.pointwise : nothing
+    patterns = structure === nothing ? _RealifiedCoupling[] :
+               structure.couplings[chunk.couplings]
+    twins = [p for (p, t) in enumerate(patterns) if t.part === :reRe]
+    all(p -> patterns[p+1].part === :twist &&
+             patterns[p+1].source == patterns[p].source, twins) ||
+        error("internal: a coupling's realified twins are not adjacent")
+    local₀ = zeros(Int, blockCount(layout))
+    local₀[blocks] .= eachindex(blocks)
+    sources = unique(t.source for t in patterns)
+    phased = nothing
+    if !isempty(sources)
+        couplings = [_coupling(local₀[x.k], local₀[x.l], x.rows, x.cols, x.ξ,
+                               nothing, nothing, x.ports)
+                     for x in q.couplings[sources]]
+        mixed = _mixedStructure(
+            BlockLayout([blockSize(layout, k) for k in blocks];
+                        fields = layout.fields[blocks]),
+            template.lowRank, couplings)
+        [(t.k, t.l, t.rows, t.cols) for t in mixed.couplings] ==
+            [(x.k, x.l, x.rows, x.cols) for x in template.couplings] ||
+            error("internal: a chunk's realified couplings are not its " *
+                  "template's")
+        pointwise = mixed.pointwise
+        pointwise !== nothing && pointwise.phases !== nothing &&
+            (phased = pointwise)
+    end
+    proper = all(k -> _isComplexBlock(layout, k), blocks) &&
+             2 * length(twins) == length(patterns) &&
+             all(g -> _isComplexSupport(q, R.lowRank[g].support), chunk.groups)
+    phased === nothing && !proper && return nothing
+    rows = _globalRows(R.layout, blocks)
+    reRows, imRows = proper ?
+        (_indexSet(_prototype(R), rows[1:2:end]),
+         _indexSet(_prototype(R), rows[2:2:end])) : (nothing, nothing)
+    lens = _ChunkLens(phased, nothing, reRows, imRows, twins)
+    proper || return lens
+    return _ChunkLens(phased, _complexTemplate(q, R, chunk, lens), reRows,
+                      imRows, twins)
+end
+
+# Whether q's groups on a support are one complex group: what a proper
+# chunk's realified group must come from (a real group on a complex block,
+# alone or merged with a complex one there, is improper).
+function _isComplexSupport(q::Quadratic, support)::Bool
+    groups = filter(group -> group.support == support, q.lowRank)
+    return length(groups) == 1 && eltype(only(groups)) <: Complex
+end
+
+# The template of a proper chunk's complex quadratic (`_chunkLens`): made as
+# each call makes the chunk's quadratic (`_properChunk`), from R's values at
+# the plan's making, on the chunk's blocks of their coordinates, with the
+# coordinates of q's couplings in the order of the lens's twins; its groups
+# and couplings kept in that order by the constructor (checked). Only its
+# structure is used.
+function _complexTemplate(q::Quadratic{T}, R::Quadratic{T},
+                          chunk::_PlanChunk,
+                          lens::_ChunkLens)::Quadratic where {T}
+    layout, blocks, template = q.layout, chunk.blocks, chunk.template
+    structure = q.pointwise isa _MixedStructure ? q.pointwise : nothing
+    local₀ = zeros(Int, blockCount(layout))
+    local₀[blocks] .= eachindex(blocks)
+    lowRank = template.lowRank === nothing ? nothing :
+              [_complexGroup(R.lowRank[g], planned.support)
+               for (g, planned) in zip(chunk.groups, template.lowRank)]
+    couplings = isempty(lens.twins) ? nothing :
+        map(lens.twins) do p
+            i = chunk.couplings[p]
+            x = q.couplings[structure.couplings[i].source]
+            PointwiseCoupling(local₀[x.k], local₀[x.l], x.rows, x.cols,
+                              _complexValues(R.couplings[i].ξ,
+                                             R.couplings[i+1].ξ);
+                              ports = x.ports)
+        end
+    D = R.D === nothing ? nothing : Diagonal(R.D.diag[lens.reRows])
+    complexQ = Quadratic{Complex{T}}(
+        sum(k -> blockSize(layout, k), blocks); D, lowRank,
+        blockSizes = [blockSize(layout, k) for k in blocks], couplings,
+        completeSquares = false)
+    lowRank === nothing ||
+        [group.support for group in complexQ.lowRank] ==
+        [group.support for group in lowRank] ||
+        error("internal: a proper chunk's template reordered its groups")
+    couplings === nothing ||
+        [(x.k, x.l, x.rows, x.cols) for x in complexQ.couplings] ==
+        [(x.k, x.l, x.rows, x.cols) for x in couplings] ||
+        error("internal: a proper chunk's template reordered its couplings")
+    return complexQ
 end
 
 # The whole quadratic's scales from its chunks' factored norms, for every
@@ -1654,6 +2040,12 @@ function _checkPlan(plan::BlockPlan, q::Quadratic)::Nothing
         "one for this quadratic with blockPlan(q)"))
     plan.chunks[1].path === :blocks && q.rules !== nothing &&
         throw(ArgumentError("a block plan's chunks cannot hold rule parts"))
+    eltype(q) <: Complex &&
+        any(chunk -> chunk.lens !== nothing, plan.chunks) &&
+        throw(ArgumentError(
+            "the block plan was made for a mixed quadratic, whose " *
+            "realification is real; make one for this quadratic with " *
+            "blockPlan(q)"))
     return nothing
 end
 

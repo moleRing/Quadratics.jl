@@ -102,10 +102,16 @@ function _weightedGram(compressed::_Compressed, work)::Matrix
     return G
 end
 
+# The partition at `center` (the shifted diagonal's zero): the small set S
+# of the coordinates with |dᵢ − center| ≤ threshold, and those of `forced`
+# (a device mask, or nothing: the rows that keep a rule's reduced parameter
+# proper, src/rules/coupled.jl), with U's rows on S.
 function _partition(compressed::_Compressed{RealT}, center::Real,
-                    threshold::Real)::_Partition where {RealT}
+                    threshold::Real; forced = nothing
+                    )::_Partition where {RealT}
     (; d) = compressed
     small = abs.(d .- RealT(center)) .<= threshold
+    forced === nothing || (small .|= forced)
     S = findall(small)
     isempty(S) && return _Partition(small, S,
                                     zeros(eltype(compressed.prototype), 0,

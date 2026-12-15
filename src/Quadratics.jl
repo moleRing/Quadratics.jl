@@ -139,9 +139,9 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 @compat public evaluate, pair, constantTerm, linearTerm
 
 # Combination: weighted sums (Lagrangians) and their plans, scaling, placement
-# into a larger set of blocks.                             src/placement.jl
+# into a larger set of blocks and retraction from one.     src/placement.jl
 @compat public weightedSum, weightedSum!, sumPlan, SumPlan, scale, scale!,
-               place, PlacedQuadratic, embed
+               place, PlacedQuadratic, embed, retract
 
 # Solving with A and checking its definiteness, with certificates.
 #   solve(!), definiteCheck(!), the methods, their results src/solve/
@@ -170,7 +170,8 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   the families and the built-in structures              src/qcqp/families.jl
 #   the type, its accessors (blockPlan(L) among them, public above), the
 #   operations on its shared state, and embedding it into a larger layout
-#   (embed, above)                                        src/qcqp/lagrangian.jl
+#   and retracting it from one (embed and retract, above)
+#                                                         src/qcqp/lagrangian.jl
 #   the operations on an evaluation slot: those below, and the methods of
 #   solve! and definiteCheck! (public above) for a slot, with
 #   solve!(Z, L, k, G) for a caller's right-hand sides    src/qcqp/evalSlots.jl

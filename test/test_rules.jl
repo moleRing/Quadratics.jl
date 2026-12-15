@@ -233,6 +233,46 @@ end
     end
 end
 
+# A port rule's products with its ports, counted (`PortCounting`): a product
+# with A takes one with port 2 and one with its adjoint per column, the
+# coupling on port 2 sharing them with the rule's own (until 2026-12-14 it
+# took as many again, its adjoint's input zero for a vector on the rule's
+# block alone), and an energy one with port 2 alone (it took one with the
+# adjoint too, and the coupling one more with the port); the results against
+# the dense reference.
+@testset "port values shared by a rule and its port couplings: \
+          $(B.name), $T" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(405)
+    m, n₂ = 6, 4
+    rule = PortCounting(DensePortRule(0.5 .* rnd(rng, T, m, m)))
+    qc = Quadratic{T}(m + n₂; c = randn(rng), b = rnd(rng, T, m + n₂),
+                      D = real(T).(1 .+ rand(rng, m + n₂)),
+                      couplings = PointwiseCoupling(
+                          2, 1, 1:n₂, 1:n₂, 0.5 .* rnd(rng, T, n₂);
+                          ports = (1, 2)),
+                      blockSizes = [m, n₂],
+                      rules = RuleTerm(1, rule,
+                                       PortParameter(randomPortBlocks(
+                                           rng, T, m, 2))))
+    q = B.to(qc)
+    A = denseRuleA(qc)
+    X = rnd(rng, T, m + n₂, 3)
+    X[m+1:end, 2] .= 0                  # a column on the rule's block alone
+    resetPortCounts!(rule)
+    @test Array(applyA(q, B.to(X))) ≈ A * X rtol = tolerance(T)
+    @test portCounts(rule) == (3, 3)
+    x = rnd(rng, T, m + n₂)
+    value = real(denseHomogeneous(qc)[1][1, 1]) +
+            2 * real(dot(denseLinear(qc), x)) - real(dot(x, A * x))
+    resetPortCounts!(rule)
+    @test agree(evaluate(q, B.to(x)), value, norm(A) * (1 + norm(x))^2, T)
+    @test portCounts(rule) == (1, 0)
+    resetPortCounts!(rule)
+    @test agree(pair(q, B.to(x), B.to(X)), value - real(tr(X' * A * X)),
+                norm(A) * (1 + norm(x) + norm(X))^2, T)
+    @test portCounts(rule) == (4, 0)
+end
+
 # =============================================================================
 # Weighted sums and placement
 # =============================================================================

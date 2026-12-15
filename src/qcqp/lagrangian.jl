@@ -828,9 +828,178 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
     return E
 end
 
+"""
+    retract(L, blocks; objective, families, evalSlots = all,
+            wallSources = all, wallCapacity, workspaces, solveMethod,
+            eigenMethod, blockPath, barrier)
+
+The Lagrangian `L` on the blocks `blocks` alone, as when moments leave: the
+inverse of [`embed`](@ref)`(L, blockSizes, into)`. Block k of the result is
+block `blocks[k]` of L (distinct blocks, in any order, each with its field).
+Carried over:
+
+- the objective, [`retract`](@ref)`(L.objective, blocks)`, the other blocks
+  fixed at zero; or `objective`, a quadratic on the blocks kept, in its
+  stead (`retract(L.objective, blocks; at)` fixes them at a point);
+- the families `families`, indices of L's, each on blocks kept (by default
+  every family of L that is), its placement mapped to them, with its
+  instances' current representatives, its stores and their folds; the
+  others are dropped with their multipliers;
+- the multipliers of the evaluation slots `evalSlots`, those of the families
+  carried, as `embed` carries them;
+- the wall sources `wallSources`, indices of L's, each direction's rows on
+  the blocks kept, renormalized where it has weight elsewhere and its
+  magnitude multiplied by the norm of what remains, so that the source μŵ on
+  the blocks kept is kept to rounding, and kept to the last bit where it has
+  no weight elsewhere; a source with no weight on the blocks kept is refused;
+- the methods, the number of workspaces, the path of the block plan and the
+  barrier model's options, unless given, as `embed` carries them, the
+  memory's capacity at most the rows kept.
+
+The element type and device are the objective's, L's by default, as for
+`embed`. `retract(embed(L, blockSizes, into; families), into)` has L's
+families, multipliers and wall sources, and its objective as a sum stores
+it, bit for bit, where embedding keeps L's kind: a complex L embedded among
+real blocks becomes mixed, and its retraction stays mixed.
+"""
+function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
+                 objective::Quadratic = retract(L.objective, blocks),
+                 families::AbstractVector{<:Integer} =
+                     _familiesWithin(L, blocks),
+                 evalSlots::AbstractVector{<:Integer} = eachindex(L.evalSlots),
+                 wallSources::AbstractVector{<:Integer} = eachindex(L.μ),
+                 wallCapacity::Integer =
+                     max(size(L.Ŵ, 2), length(wallSources)),
+                 workspaces::Integer = length(L.workspaces),
+                 solveMethod::SolveMethod = L.solveMethod,
+                 eigenMethod::EigenMethod = L.eigenMethod,
+                 blockPath::Symbol = L.blockPath,
+                 barrier::Union{Nothing, BarrierOptions} =
+                     _retractedBarrier(L, objective.n)
+                 )::Lagrangian where {T, RealT}
+    old = L.objective.layout
+    K, kept = blockCount(old), collect(Int, blocks)
+    (!isempty(kept) && all(k -> 1 <= k <= K, kept) && allunique(kept)) ||
+        throw(ArgumentError(
+            "blocks = $kept are not distinct blocks among the $K of L"))
+    layout = BlockLayout(_Rows(), old.sizes[kept],
+                         isMixed(old) ? old.fields[kept] : nothing)
+    objective.layout == layout || throw(DimensionMismatch(
+        "the objective has the layout $(objective.layout); the blocks kept " *
+        "make $layout"))
+    map = zeros(Int, K)
+    map[kept] = eachindex(kept)
+    F = length(L.families)
+    (all(f -> 1 <= f <= F, families) && allunique(families)) ||
+        throw(ArgumentError(
+            "families = $families are not distinct families among the $F " *
+            "of L"))
+    for f in families
+        all(k -> map[k] > 0, L.into[f]) || throw(ArgumentError(
+            "family $f is on the blocks $(L.into[f]), not all of them kept"))
+    end
+    isempty(evalSlots) && throw(ArgumentError(
+        "retract carries at least one evaluation slot"))
+    foreach(k -> _evalSlot(L, k), evalSlots)
+    all(k -> 1 <= k <= length(L.μ), wallSources) ||
+        throw(BoundsError(L.μ, wallSources))
+    wallCapacity >= length(wallSources) || throw(ArgumentError(
+        "wallCapacity = $wallCapacity has no room for the " *
+        "$(length(wallSources)) wall sources carried"))
+
+    # The families carried, placed on the blocks kept, each with its first
+    # instance's current representative.
+    carried = [ConstraintFamily(_representative(L, f), family.update!,
+                                family.combine!, family.errors!, family.count,
+                                map[L.into[f]], family.label,
+                                family.fixedColumns, family.crossPairings!,
+                                family.pairings!)
+               for (f, family) in zip(families, L.families[families])]
+    M = length(L.representatives)
+    seed = L.evalSlots[first(evalSlots)].multipliers
+    E = Lagrangian(objective, carried;
+                   multipliers = seed[L.offsets[families] .+ 1],
+                   instances = L.instances[families],
+                   stores = L.stores[families],
+                   evalSlots = length(evalSlots), workspaces, wallCapacity,
+                   solveMethod, eigenMethod, blockPath)
+    # The other instances, the stores and their folds, before the
+    # multipliers that use them, converted and moved as embed does.
+    TE, like = eltype(objective), _deviceArray(objective)
+    carry(q::Quadratic)::Quadratic =
+        _asEltype(_familyEltype(TE, layout, q), _movedTo(like, q))
+    for (g, f) in enumerate(families)
+        for i in 2:L.instances[f]
+            from, to = L.offsets[f] + i, E.offsets[g] + i
+            E.representatives[to] = carry(L.representatives[from])
+            E.written[to] = L.written[from]
+        end
+        for j in 1:L.stores[f]
+            from, to = L.storeOffsets[f] + j, E.storeOffsets[g] + j
+            L.compressed[from] === nothing ||
+                (E.compressed[to] = carry(L.compressed[from]))
+            E.folded[to] = L.folded[from]
+        end
+    end
+    # Each carried slot's λ and ν of the families carried.
+    λ = reduce(vcat, (L.offsets[f] .+ (1:L.instances[f]) for f in families);
+               init = Int[])
+    ν = reduce(vcat, (M .+ L.storeOffsets[f] .+ (1:L.stores[f])
+                      for f in families); init = Int[])
+    for (j, k) in enumerate(evalSlots)
+        m = L.evalSlots[k].multipliers
+        setMultipliers!(E, j, vcat(m[λ], m[ν]))
+    end
+    E.current = something(findfirst(==(L.current), evalSlots), 1)
+    # The directions' rows on the blocks kept, on E's device and in its
+    # element type; renormalized only where they had weight elsewhere.
+    others = setdiff(1:K, kept)
+    for (j, k) in enumerate(wallSources)
+        for b in kept
+            view(E.Ŵ, blockRange(layout, map[b]), j) .=
+                _movedTo(E.Ŵ, view(L.Ŵ, blockRange(old, b), k))
+        end
+        μ = L.μ[k]
+        if any(b -> _maxAbs(_reducible(view(L.Ŵ, blockRange(old, b), k))) > 0,
+               others)
+            # The norm of what remains, from the rows scaled by their largest
+            # entry, so that weight far below one neither underflows nor
+            # loses its bits.
+            column = view(E.Ŵ, :, j:j)
+            a = _maxAbs(_reducible(column))
+            a > 0 || throw(ArgumentError(
+                "wall source $k has no weight on the blocks kept; leave it " *
+                "out of wallSources"))
+            scaled = column ./ a
+            ν = only(_columnNorms(scaled))
+            column .= scaled ./ ν
+            μ *= a * ν
+        end
+        push!(E.μ, μ)
+    end
+    E.wallChanges += 1
+    barrier === nothing || setBarrier!(E, barrier)
+    return E
+end
+
 # =============================================================================
 # Helpers
 # =============================================================================
+
+# The families of L whose blocks are all among `blocks` (retract's default).
+_familiesWithin(L::Lagrangian, blocks::AbstractVector{<:Integer}
+                )::Vector{Int} =
+    [f for f in eachindex(L.families) if all(in(blocks), L.into[f])]
+
+# The barrier options that `retract` carries by default: L's, as `embed`
+# carries them, with the memory's capacity at most the n rows kept
+# (`setBarrier!` asks for no more).
+function _retractedBarrier(L::Lagrangian,
+                           n::Integer)::Union{Nothing, BarrierOptions}
+    options = _carriedBarrier(L)
+    (options === nothing || options.memoryCapacity <= n) && return options
+    return _withFields(options; memoryCapacity = n)
+end
 
 function _evalSlot(L::Lagrangian, evalSlot::Integer)::_EvalSlot
     1 <= evalSlot <= length(L.evalSlots) ||

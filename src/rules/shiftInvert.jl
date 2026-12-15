@@ -23,7 +23,8 @@
                         basisSize, restartSize, innerIterations,
                         innerTolerance, borderIterations, borderTolerance,
                         gapFraction, resolution, reshift, minimumMargin,
-                        smallDiagonal, coreTolerance, pointwise, startMethod)
+                        smallDiagonal, coreTolerance, pointwise, startMethod,
+                        ruleSchurLimit)
 
 Experimental: kept until its use case, the factored regime on a real
 problem, decides (developer notes §11, "The group's call").
@@ -82,8 +83,13 @@ expansion: at most `innerIterations`, stopping once its residual falls by
 `borderTolerance = innerTolerance` (the border's MINRES at each shift),
 `gapFraction = 0.1`, `resolution = 0.5`, `reshift = 0.5`,
 `minimumMargin = 1e-6`, and the options of the package's direct solves,
-`smallDiagonal = √ε`, `coreTolerance = 100ε` and
-`pointwise = PointwiseFactorization()`.
+`smallDiagonal = √ε`, `coreTolerance = 100ε`,
+`pointwise = PointwiseFactorization()` and `ruleSchurLimit = 2048`: on a
+mixed quadratic, a complex rule that factors proper parameters only is
+factored at its shifts beside real coordinates as in
+[`DirectEigen`](@ref), their rows kept in the dense bordered system up to
+that many, so that its solves are exact and count there; beyond it they
+are MINRES's, and the bracket is (−Inf, λ).
 
 `products` counts the products with A, the start's, and the products with a
 rule block inside MINRES and in the error checks of the rule's solves (one
@@ -110,13 +116,14 @@ ShiftInvertDavidson(T::Type{<:Number} = Float64;
                     pointwise = PointwiseFactorization(),
                     startMethod = TwoPathDavidson(
                         T; tolerance = max(1e-6, tolerance), paths = :reduced,
-                        smallDiagonal, coreTolerance, pointwise)
+                        smallDiagonal, coreTolerance, pointwise),
+                    ruleSchurLimit = _RULE_SCHUR_LIMIT
                     )::ShiftInvertDavidson =
     ShiftInvertDavidson(tolerance, maxIterations, blockSize, basisSize,
                         restartSize, innerIterations, innerTolerance,
                         borderIterations, borderTolerance, gapFraction,
                         resolution, reshift, minimumMargin, smallDiagonal,
-                        coreTolerance, pointwise, startMethod)
+                        coreTolerance, pointwise, startMethod, ruleSchurLimit)
 
 function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
                         warmStart, rng,
@@ -414,10 +421,12 @@ function _bracketFloor(systems::_ShiftedSystems)::Real
 end
 
 # Whether the solves at a shift count: no rule parts, or every rule factored
-# (whether its factorization perturbed pivots is known only once built).
+# (whether its factorization perturbed pivots is known only once built),
+# with the rows the method's ruleSchurLimit forces (`_countsServe`).
 _countable(systems::_ShiftedSystems)::Bool =
     systems.rules === nothing ||
-    all(r -> _factorsEverywhere(systems.q, r), eachindex(systems.q.rules))
+    _countsServe(systems.q, _ruleSchurLimit(systems.method),
+                 systems.rules.forced)
 
 # The rules' factorizations one count takes: one per rule with rule parts,
 # none without (a count is then a bordered system, or a factorization of the

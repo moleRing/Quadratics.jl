@@ -7,7 +7,8 @@
 
 """
     DirectSolve(T = Float64; smallDiagonal, coreTolerance, singularTolerance,
-                refinementSteps, pointwise, statusCounts)
+                refinementSteps, pointwise, statusCounts, ruleTolerance,
+                ruleIterations, ruleRefinementSteps, ruleSchurLimit)
 
 The direct solve (developer notes §6). The core C is compressed to an
 invertible diagonal Λ₊; the coordinates whose diagonal entry is not small are
@@ -75,6 +76,15 @@ system.
   true residual. Such a solve has no counts: `negativeCount` is `nothing` and
   the status is `:converged` once the residual is at most `ruleTolerance`,
   `:maxIterations` otherwise.
+- `ruleSchurLimit = 2048`: on a mixed quadratic, a complex rule that factors
+  proper parameters only ([`hasImproperFactorization`](@ref) false) keeps
+  its reduced parameter proper where real coordinates (or complex ones whose
+  pivots are not paired) touch it: their rows join the small set instead of
+  being eliminated into it, so that the rule factors and the solve counts,
+  up to this many rows, each adding one to the order of the dense bordered
+  system. Beyond it they are eliminated, and the rule block is solved by
+  MINRES as above (developer notes §11, "Counts at an improper reduced
+  parameter").
 
 The elimination is accurate unless the right-hand side forces cancellation
 between D⁻¹rhs and the factored correction: a right-hand side along a
@@ -86,10 +96,11 @@ DirectSolve(T::Type{<:Number} = Float64; smallDiagonal = sqrt(eps(real(T))),
             singularTolerance = 100 * eps(real(T)), refinementSteps = 1,
             pointwise = PointwiseFactorization(),
             statusCounts = true, ruleTolerance = sqrt(eps(real(T))),
-            ruleIterations = 1000, ruleRefinementSteps = 10)::DirectSolve =
+            ruleIterations = 1000, ruleRefinementSteps = 10,
+            ruleSchurLimit = _RULE_SCHUR_LIMIT)::DirectSolve =
     DirectSolve(smallDiagonal, coreTolerance, singularTolerance,
                 refinementSteps, pointwise, statusCounts, ruleTolerance,
-                ruleIterations, ruleRefinementSteps)
+                ruleIterations, ruleRefinementSteps, ruleSchurLimit)
 
 """
     ConjugateGradient(T = Float64; tolerance, maxIterations,
@@ -160,7 +171,7 @@ ConjugateGradient(T::Type{<:Number} = Float64;
 
 """
     DirectEigen(T = Float64; tolerance, maxBisections, inverseIterations,
-                smallDiagonal, coreTolerance, pointwise)
+                smallDiagonal, coreTolerance, pointwise, ruleSchurLimit)
 
 The direct eigenvalue method (developer notes §6): Haynsworth inertia counts,
 `count(σ)` the number of eigenvalues of A below the shift σ, from the same
@@ -188,6 +199,9 @@ Defaults for the precision of `T` (ε = `eps(real(T))`, d_max as in
   P − σ = T D_T Tᴴ and runs in its factor basis; the bracket starts from
   Gershgorin's bound for D + Ξ, and inverse iteration maps its iterates back,
   w = T⁻ᴴw_T, with the residual on the raw q.
+- `ruleSchurLimit = 2048`: as in `DirectSolve`; at a complex rule that
+  factors proper parameters only, the counts need the rows it keeps proper
+  in the small set, and refuse beyond it.
 
 Where the couplings form components larger than pairs, so that every count
 is a new factorization, bisection is accelerated by Rayleigh quotient
@@ -203,9 +217,11 @@ function DirectEigen(T::Type{<:Number} = Float64; tolerance = 4 * eps(real(T)),
                      inverseIterations = 3,
                      smallDiagonal = sqrt(eps(real(T))),
                      coreTolerance = 100 * eps(real(T)),
-                     pointwise = PointwiseFactorization())::DirectEigen
+                     pointwise = PointwiseFactorization(),
+                     ruleSchurLimit = _RULE_SCHUR_LIMIT)::DirectEigen
     return DirectEigen(tolerance, maxBisections, inverseIterations,
-                       smallDiagonal, coreTolerance, pointwise)
+                       smallDiagonal, coreTolerance, pointwise,
+                       ruleSchurLimit)
 end
 
 """
@@ -319,7 +335,7 @@ PreconditionedLanczos(T::Type{<:Number} = Float64; blockSize = 2,
 
 """
     InertiaCount(T = Float64; singularTolerance, smallDiagonal, coreTolerance,
-                 pointwise)
+                 pointwise, ruleSchurLimit)
 
 The definite check by inertia counts alone: the classification that
 [`DirectSolve`](@ref) makes for its status, without the solve, and the
@@ -341,15 +357,18 @@ is
   tolerance (A = 0 counts here too);
 
 and its bracket says the same in numbers. Defaults, with ε = `eps(real(T))`:
-`singularTolerance = 100ε`, `smallDiagonal = √ε` and `coreTolerance = 100ε`,
-as in `DirectSolve`, and `pointwise = PointwiseFactorization()`.
+`singularTolerance = 100ε`, `smallDiagonal = √ε`, `coreTolerance = 100ε` and
+`ruleSchurLimit = 2048`, as in `DirectSolve` and [`DirectEigen`](@ref), and
+`pointwise = PointwiseFactorization()`.
 """
 InertiaCount(T::Type{<:Number} = Float64;
              singularTolerance = 100 * eps(real(T)),
              smallDiagonal = sqrt(eps(real(T))),
              coreTolerance = 100 * eps(real(T)),
-             pointwise = PointwiseFactorization())::InertiaCount =
-    InertiaCount(singularTolerance, smallDiagonal, coreTolerance, pointwise)
+             pointwise = PointwiseFactorization(),
+             ruleSchurLimit = _RULE_SCHUR_LIMIT)::InertiaCount =
+    InertiaCount(singularTolerance, smallDiagonal, coreTolerance, pointwise,
+                 ruleSchurLimit)
 
 # The result of a method without counts of its own beyond its fields: the
 # details empty.

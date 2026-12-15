@@ -7,19 +7,28 @@
 # out += α·R_q·V for a vector or a matrix V over the flat x, R_q the rule
 # operator of q: each term's R(ϑ) on its block, and every coupling on a rule's
 # port j ≥ 2, A[package, (j, pixel)] = a, which needs the port's values LⱼV
-# and its adjoint.
+# and its adjoint. A term whose product the package forms from its ports'
+# values shares them with its port couplings (`_sharedPortProduct!`): one
+# product with each port and one with its adjoint per column, where the term
+# and its couplings took two of each.
 function _applyRules!(out::AbstractVecOrMat, q::Quadratic,
                       V::AbstractVecOrMat, α::Real = true)::AbstractVecOrMat
     q.rules === nothing && return out
     isMixed(q) && return _applyMixedRules!(out, q, V, α)
     T = promote_type(eltype(out), eltype(V))
-    for term in q.rules
+    shared = falses(length(q.rules))
+    for (r, term) in enumerate(q.rules)
         rows = blockRange(q.layout, term.block)
         Vb = _ruleRows(V, rows)
+        if _sharesPortValues(q, r, Vb, T)
+            shared[r] = true
+            _sharedPortProduct!(out, q, r, V, Vb, α)
+            continue
+        end
         Y = _applied(applyRule!, similar(Vb, T), term.rule, term.ϑ, Vb)
         _rowView(out, rows) .+= α .* Y
     end
-    _applyPortCouplings!(out, q, V, α)
+    _applyPortCouplings!(out, q, V, α; skip = shared)
     return out
 end
 
@@ -35,28 +44,46 @@ function _applyMixedRules!(out::AbstractVecOrMat, q::Quadratic,
     layout = _coordinateLayout(q.layout)
     Z = _gatherCoordinates(V, q.layout, nothing)
     W = fill!(similar(Z), 0)
-    for term in q.rules
+    shared = falses(length(q.rules))
+    for (r, term) in enumerate(q.rules)
         rows = blockRange(layout, term.block)
         Zb = _ruleRows(Z, rows)
+        if _sharesPortValues(q, r, Zb, eltype(Zb))
+            shared[r] = true
+            _sharedPortProduct!(W, q, r, Z, Zb, α; layout)
+            continue
+        end
         _rowView(W, rows) .+= α .* _widelyLinearProduct!(similar(Zb),
                                                          term.rule, term.ϑ,
                                                          Zb)
     end
-    _applyPortCouplings!(W, q, Z, α; layout)
+    _applyPortCouplings!(W, q, Z, α; layout, skip = shared)
     _addRealified!(out, q.layout, nothing, W, true)
     return out
 end
 
 # Σⱼ fⱼᴴR_qfⱼ over the columns of F (or a vector), real. A mixed
 # quadratic's on the coordinates of F, as its products (`_applyMixedRules!`):
-# Re⟨f, R f⟩ is the form of an improper parameter as of any other.
+# Re⟨f, R f⟩ is the form of an improper parameter as of any other. A term
+# whose product the package forms from its ports' values takes its energy
+# from them alone, Σⱼ Re⟨LⱼF, Wⱼ⟩ with Wⱼ the combination port j receives,
+# and its port couplings' energies read them too (`_sharedPortEnergy`): one
+# product with each port per column, where Rf took one with each port and
+# one with its adjoint, and the couplings one more with their ports.
 function _ruleEnergy(q::Quadratic, F::AbstractVecOrMat)::Real
     energy = zero(real(promote_type(eltype(q), eltype(F))))
     q.rules === nothing && return energy
     layout = isMixed(q) ? _coordinateLayout(q.layout) : q.layout
     isMixed(q) && (F = _gatherCoordinates(F, q.layout, nothing))
-    for term in q.rules
+    shared = falses(length(q.rules))
+    for (r, term) in enumerate(q.rules)
         Fb = _ruleRows(F, blockRange(layout, term.block))
+        if _formsPortProduct(term, Fb, isMixed(q) ? eltype(Fb) :
+                             promote_type(eltype(q), eltype(F)))
+            shared[r] = true
+            energy += _sharedPortEnergy(q, r, F, Fb)
+            continue
+        end
         Y = isMixed(q) ?
             _widelyLinearProduct!(similar(Fb), term.rule, term.ϑ, Fb) :
             _applied(applyRule!,
@@ -65,14 +92,9 @@ function _ruleEnergy(q::Quadratic, F::AbstractVecOrMat)::Real
         energy += real(_sumOf(_innerTerm, Fb, Y))
     end
     for (r, j, couplings) in _portCouplingGroups(q)
-        Z = _portValues(q, r, j, F; layout)
-        for c in couplings
-            (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
-            Fp, Zp = _rowView(F, packageSide), _rowView(Z, pixels)
-            energy += 2 * real(conjugated ?
-                               _sumOf(_conjugateCouplingTerm, Fp, ξ, Zp) :
-                               _sumOf(_couplingTerm, Fp, ξ, Zp))
-        end
+        shared[r] && continue
+        energy = _addPortCouplingEnergy(energy, q, couplings, F,
+                                        _portValues(q, r, j, F; layout))
     end
     return energy
 end
@@ -80,6 +102,175 @@ end
 # conj(a) conj(ξ) b, the coupling term of an entry conj(ξ) (`_portEntries`).
 _conjugateCouplingTerm(a::Number, ξ::Number, b::Number)::Number =
     _couplingTerm(a, conj(ξ), b)
+
+# =============================================================================
+# Port values shared by a term and its port couplings
+# =============================================================================
+
+# Whether rule term r of q shares its ports' values with its port couplings
+# in the products (`_sharedPortProduct!`): it has couplings on ports j ≥ 2,
+# and the package forms its product from port values (`_formsPortProduct`),
+# for vectors like X over its block and a product in T.
+_sharesPortValues(q::Quadratic, r::Integer, X::AbstractVecOrMat,
+                  T::Type)::Bool =
+    any(group -> first(group) == r, _portCouplingGroups(q)) &&
+    _formsPortProduct(q.rules[r], X, T)
+
+# Whether the package forms rule term `term`'s product from its ports'
+# values, for vectors like X over its block and a product in T (written into
+# `similar(X, T)`, whose type the dispatch sees): a port rule at a port
+# parameter, or at an improper parameter around one, whose rule defines no
+# applyRule! of its own (`_packageProduct`; for a realified rule, its rule's
+# on the complex coordinates, which its product gathers).
+function _formsPortProduct(term::RuleTerm, X::AbstractVecOrMat,
+                           T::Type)::Bool
+    proper, _ = _portParts(term.ϑ)
+    proper isa PortParameter || return false
+    empty = ntuple(_ -> 0, ndims(X))
+    term.rule isa _RealifiedRule ||
+        return _packageProduct(similar(X, T, empty), term.rule, proper, X)
+    like = similar(X, complex(eltype(X)), empty)
+    return _packageProduct(like, term.rule.rule, proper, like)
+end
+
+# A term's own parameter and its improper part, nothing for none (absent or
+# empty).
+_portParts(ϑ)::Tuple = (ϑ, nothing)
+_portParts(ϑ::ImproperParameter)::Tuple =
+    (ϑ.proper, isempty(ϑ.K) ? nothing : ϑ.K)
+
+# out += α·(R(ϑ)V_b + rule r's port couplings·V) for a term whose product
+# the package forms (`_formsPortProduct`), with each port's values
+# Zₗ = LₗV_b formed once: port j's combination Wⱼ = Σₗ ϑⱼₗZₗ (with the
+# improper part's) and its couplings' inputs conj(a)V[package] go through one
+# product with the port's adjoint, and the couplings' outputs a·Zⱼ read the
+# values. On a realified rule's rows the values are the complex
+# coordinates', realified for its couplings, whose inputs come back complex.
+# Vb is V's rows of the block (`_ruleRows`), and `layout` V's (a mixed
+# quadratic's coordinates). The sums of `_portRuleProduct!` and
+# `_applyPortCouplings!`, in another order.
+function _sharedPortProduct!(out::AbstractVecOrMat, q::Quadratic,
+                             r::Integer, V::AbstractVecOrMat,
+                             Vb::AbstractVecOrMat, α::Real;
+                             layout::BlockLayout = q.layout
+                             )::AbstractVecOrMat
+    term = q.rules[r]
+    realified = term.rule isa _RealifiedRule
+    rule = realified ? term.rule.rule : term.rule
+    proper, K = _portParts(term.ϑ)
+    X = realified ? _complexRows(Vb) : Vb
+    T = promote_type(eltype(proper.blocks), eltype(X),
+                     K === nothing ? Bool : eltype(K))
+    Y = _portProductWith!(similar(X, T), rule, proper, K, X,
+                          (j, W, Zj) -> _addSharedCouplings!(
+                              out, W, q, r, j, Zj, V, α, realified))
+    rows = blockRange(layout, term.block)
+    _rowView(out, rows) .+= α .* (realified ? _realifiedRows(Y) : Y)
+    return out
+end
+
+# Y = R(ϑ)X for a port rule whose product the package forms, at its own
+# parameter `proper` with the improper part K (nothing for none): each
+# port's values Zₗ = LₗX formed once, and port j's combination Wⱼ through one
+# product with its adjoint after `atPort(j, Wⱼ, Zⱼ)`, which may read the
+# values and add to Wⱼ (a term's couplings, `_sharedPortProduct!`).
+function _portProductWith!(Y::AbstractVecOrMat, rule::RulePart,
+                           proper::PortParameter, K, X::AbstractVecOrMat,
+                           atPort)::AbstractVecOrMat
+    Z = [_applied(applyPort!, similar(X, eltype(Y)), rule, l, X)
+         for l in 2:portCount(rule)]
+    _portCombination!(Y, proper, X, Z, 1)
+    K === nothing || _addImproperCombination!(Y, K, X, Z, 1)
+    W = similar(Y)
+    for j in 2:portCount(rule)
+        _portCombination!(W, proper, X, Z, j)
+        K === nothing || _addImproperCombination!(W, K, X, Z, j)
+        atPort(j, W, Z[j - 1])
+        Y .+= _applied(applyPortAdjoint!, similar(W), rule, j, W)
+    end
+    return Y
+end
+
+# The port couplings of rule r on port j, with the port's values Zⱼ: their
+# outputs, out[package] += α a Zⱼ[pixels] (of the values realified, on a
+# realified rule's rows), and their adjoint's inputs conj(a)V[package] at the
+# pixels, added to W, port j's combination (on a realified rule's rows
+# gathered into complex coordinates first).
+function _addSharedCouplings!(out::AbstractVecOrMat, W::AbstractVecOrMat,
+                              q::Quadratic, r::Integer, j::Integer,
+                              Zj::AbstractVecOrMat, V::AbstractVecOrMat,
+                              α::Real, realified::Bool)::AbstractVecOrMat
+    for (rule, port, couplings) in _portCouplingGroups(q)
+        (rule == r && port == j) || continue
+        values = realified ? _realifiedRows(Zj) : Zj
+        inputs = realified ? fill!(similar(values), 0) : W
+        for c in couplings
+            (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
+            if conjugated                          # a = conj(ξ)
+                _rowView(out, packageSide) .+=
+                    α .* conj.(ξ) .* _rowView(values, pixels)
+                _rowView(inputs, pixels) .+= ξ .* _rowView(V, packageSide)
+            else                                   # a = ξ
+                _rowView(out, packageSide) .+=
+                    α .* ξ .* _rowView(values, pixels)
+                _rowView(inputs, pixels) .+=
+                    conj.(ξ) .* _rowView(V, packageSide)
+            end
+        end
+        realified && (W .+= _complexRows(inputs))
+    end
+    return out
+end
+
+# Rule term r's energy Σⱼ fⱼᴴR(ϑ)fⱼ over the columns of F, and its port
+# couplings', from its ports' values alone (`_formsPortProduct`):
+# Σⱼ Re⟨Zⱼ, Wⱼ⟩ with Z₁ = F_b, Zₗ = LₗF_b and Wⱼ = Σₗ ϑⱼₗZₗ (with the improper
+# part's), and each coupling's 2 Re⟨F[package], a Zⱼ[pixels]⟩. On a realified
+# rule's rows, on the complex coordinates: the real Re⟨x, R̂x⟩ of the rows is
+# the complex Re⟨x, R x⟩. F_b is F's rows of the block (`_ruleRows`).
+function _sharedPortEnergy(q::Quadratic, r::Integer, F::AbstractVecOrMat,
+                           Fb::AbstractVecOrMat)::Real
+    term = q.rules[r]
+    realified = term.rule isa _RealifiedRule
+    rule = realified ? term.rule.rule : term.rule
+    proper, K = _portParts(term.ϑ)
+    X = realified ? _complexRows(Fb) : Fb
+    T = promote_type(eltype(proper.blocks), eltype(X),
+                     K === nothing ? Bool : eltype(K))
+    Z = [_applied(applyPort!, similar(X, T), rule, l, X)
+         for l in 2:portCount(rule)]
+    W = similar(X, T)
+    energy = zero(real(promote_type(eltype(q), eltype(F))))
+    for j in 1:portCount(rule)
+        _portCombination!(W, proper, X, Z, j)
+        K === nothing || _addImproperCombination!(W, K, X, Z, j)
+        energy += real(_sumOf(_innerTerm, j == 1 ? X : Z[j - 1], W))
+    end
+    for (rule₀, j, couplings) in _portCouplingGroups(q)
+        rule₀ == r || continue
+        energy = _addPortCouplingEnergy(energy, q, couplings, F,
+                                        realified ?
+                                        _realifiedRows(Z[j - 1]) :
+                                        Z[j - 1])
+    end
+    return energy
+end
+
+# energy + the energy of port couplings, from their port's values Z (as the
+# couplings' pixels index them): Σ 2 Re⟨F[package], a Z[pixels]⟩, added
+# coupling by coupling.
+function _addPortCouplingEnergy(energy::Real, q::Quadratic,
+                                couplings::Vector{Int}, F::AbstractVecOrMat,
+                                Z::AbstractVecOrMat)::Real
+    for c in couplings
+        (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
+        Fp, Zp = _rowView(F, packageSide), _rowView(Z, pixels)
+        energy += 2 * real(conjugated ?
+                           _sumOf(_conjugateCouplingTerm, Fp, ξ, Zp) :
+                           _sumOf(_couplingTerm, Fp, ξ, Zp))
+    end
+    return energy
+end
 
 # A bound on ‖R_q‖₂: each term's (`ruleNorms`, `_ruleNorms(q, norms)` when
 # nothing) and each port coupling's, max|a|·‖Lⱼ‖ (its block [0 B; Bᴴ 0] has
@@ -215,31 +406,51 @@ end
 # out += α·(the port couplings)·V: for each rule port j ≥ 2 with couplings,
 # Z = LⱼV_b once, then per coupling out[package] += α a Z[pixels] and the
 # adjoint's input Y[pixels] += conj(a) V[package] (collision-free within a
-# coupling, one coupling after another), and out_b += α LⱼᴴY.
+# coupling, one coupling after another), and out_b += α LⱼᴴY. The rules
+# marked in `skip` are left out (their products shared their ports' values
+# with these couplings, `_sharedPortProduct!`). A caller whose V is zero on
+# the rule blocks' rows passes `forward = false`, and one whose V is zero on
+# the package side `adjoint = false`: the products with the ports, or with
+# their adjoints, would only form zeros.
 function _applyPortCouplings!(out::AbstractVecOrMat, q::Quadratic,
                               V::AbstractVecOrMat, α::Real;
-                              layout::BlockLayout = q.layout
-                              )::AbstractVecOrMat
+                              layout::BlockLayout = q.layout,
+                              skip = nothing, forward::Bool = true,
+                              adjoint::Bool = true)::AbstractVecOrMat
     for (r, j, couplings) in _portCouplingGroups(q)
+        skip === nothing || !skip[r] || continue
         term = q.rules[r]
         rows = blockRange(layout, term.block)
-        Z = _portValues(q, r, j, V; layout)
-        Y = fill!(similar(Z), 0)
+        Z = forward ? _portValues(q, r, j, V; layout) : nothing
+        Y = adjoint ? fill!(_portValuesLike(q, V, length(rows)), 0) : nothing
         for c in couplings
             (packageSide, pixels), ξ, conjugated = _portEntries(q, c)
             if conjugated                          # a = conj(ξ)
-                _rowView(out, packageSide) .+=
-                    α .* conj.(ξ) .* _rowView(Z, pixels)
-                _rowView(Y, pixels) .+= ξ .* _rowView(V, packageSide)
+                forward && (_rowView(out, packageSide) .+=
+                                α .* conj.(ξ) .* _rowView(Z, pixels))
+                adjoint && (_rowView(Y, pixels) .+=
+                                ξ .* _rowView(V, packageSide))
             else                                   # a = ξ
-                _rowView(out, packageSide) .+= α .* ξ .* _rowView(Z, pixels)
-                _rowView(Y, pixels) .+= conj.(ξ) .* _rowView(V, packageSide)
+                forward && (_rowView(out, packageSide) .+=
+                                α .* ξ .* _rowView(Z, pixels))
+                adjoint && (_rowView(Y, pixels) .+=
+                                conj.(ξ) .* _rowView(V, packageSide))
             end
         end
+        adjoint || continue
         product = _applied(applyPortAdjoint!, similar(Y), term.rule, j, Y)
         _rowView(out, rows) .+= α .* product
     end
     return out
+end
+
+# An array for m port values of the columns of V (a vector for a vector),
+# in the element type of V's port values (`_portValues`).
+function _portValuesLike(q::Quadratic, V::AbstractVecOrMat,
+                         m::Integer)::AbstractVecOrMat
+    T = promote_type(eltype(q), eltype(V))
+    return V isa AbstractVector ? similar(V, T, m) :
+                                  similar(V, T, m, size(V, 2))
 end
 
 # The couplings on rule ports j ≥ 2, grouped by (rule, port), in that order:
