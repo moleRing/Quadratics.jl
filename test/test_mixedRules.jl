@@ -59,6 +59,28 @@ function denseProblem(data)
     return A, Q[2:end, 1], jacobiEigenvalues(A)
 end
 
+# The field's rule (block 1) with an auxiliary pair of complex blocks, each
+# coordinate of block 3 coupled to the rule's port 2 at its pixel and to the
+# coordinate of block 2 beside it: complex–complex pairs on the package side,
+# which the phases make two real pairs of one closed form, pivots paired
+# (developer notes §5). Their eliminations into the rule are proper, so the
+# rule's pixels are, and a rule that factors proper parameters only counts;
+# the plain realification (`phases = false`) pairs no pivots there, so its
+# pixels are improper and the counting methods refuse. In the reference's
+# format.
+function phasedRuleData(rng, m)
+    data = photonicData(rng, m; shift = 0.5, density = :complex)
+    pairs = (k = 2, l = 3, rows = collect(1:m), cols = collect(1:m),
+             ξ = 0.6 .* randn(rng, ComplexF64, m))
+    toRule = (k = 1, l = 3, rows = collect(1:m), cols = collect(1:m),
+              ξ = 0.5 .* randn(rng, ComplexF64, m), ports = (2, 1))
+    return merge(data, (sizes = [m, m, m],
+                        fields = [:complex, :complex, :complex],
+                        b = vcat(data.b, randn(rng, ComplexF64, m)),
+                        D = vcat(data.D, 1 .+ rand(rng, m)),
+                        couplings = [pairs, toRule]))
+end
+
 # =============================================================================
 # Every operation against the reference
 # =============================================================================
@@ -408,28 +430,6 @@ end
 # =============================================================================
 # Phase-normalized pairs beside a rule
 # =============================================================================
-
-# The field's rule (block 1) with an auxiliary pair of complex blocks, each
-# coordinate of block 3 coupled to the rule's port 2 at its pixel and to the
-# coordinate of block 2 beside it: complex–complex pairs on the package side,
-# which the phases make two real pairs of one closed form, pivots paired
-# (developer notes §5). Their eliminations into the rule are proper, so the
-# rule's pixels are, and a rule that factors proper parameters only counts;
-# the plain realification (`phases = false`) pairs no pivots there, so its
-# pixels are improper and the counting methods refuse. In the reference's
-# format.
-function phasedRuleData(rng, m)
-    data = photonicData(rng, m; shift = 0.5, density = :complex)
-    pairs = (k = 2, l = 3, rows = collect(1:m), cols = collect(1:m),
-             ξ = 0.6 .* randn(rng, ComplexF64, m))
-    toRule = (k = 1, l = 3, rows = collect(1:m), cols = collect(1:m),
-              ξ = 0.5 .* randn(rng, ComplexF64, m), ports = (2, 1))
-    return merge(data, (sizes = [m, m, m],
-                        fields = [:complex, :complex, :complex],
-                        b = vcat(data.b, randn(rng, ComplexF64, m)),
-                        D = vcat(data.D, 1 .+ rand(rng, m)),
-                        couplings = [pairs, toRule]))
-end
 
 @testset "phase-normalized pairs beside a rule ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
