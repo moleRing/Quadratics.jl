@@ -853,12 +853,14 @@ Carried over:
   the blocks kept is kept to rounding, and kept to the last bit where it has
   no weight elsewhere; a source with no weight on the blocks kept is refused;
 - the methods, the number of workspaces, the path of the block plan and the
-  barrier model's options, unless given, as `embed` carries them.
+  barrier model's options, unless given, as `embed` carries them, the
+  memory's capacity at most the rows kept.
 
 The element type and device are the objective's, L's by default, as for
 `embed`. `retract(embed(L, blockSizes, into; families), into)` has L's
 families, multipliers and wall sources, and its objective as a sum stores
-it, bit for bit.
+it, bit for bit, where embedding keeps L's kind: a complex L embedded among
+real blocks becomes mixed, and its retraction stays mixed.
 """
 function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
                  objective::Quadratic = retract(L.objective, blocks),
@@ -873,7 +875,7 @@ function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
                  eigenMethod::EigenMethod = L.eigenMethod,
                  blockPath::Symbol = L.blockPath,
                  barrier::Union{Nothing, BarrierOptions} =
-                     _carriedBarrier(L)
+                     _retractedBarrier(L, objective.n)
                  )::Lagrangian where {T, RealT}
     old = L.objective.layout
     K, kept = blockCount(old), collect(Int, blocks)
@@ -960,12 +962,18 @@ function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
         μ = L.μ[k]
         if any(b -> _maxAbs(_reducible(view(L.Ŵ, blockRange(old, b), k))) > 0,
                others)
-            s = only(_columnNorms(view(E.Ŵ, :, j:j)))
-            s > 0 || throw(ArgumentError(
+            # The norm of what remains, from the rows scaled by their largest
+            # entry, so that weight far below one neither underflows nor
+            # loses its bits.
+            column = view(E.Ŵ, :, j:j)
+            a = _maxAbs(_reducible(column))
+            a > 0 || throw(ArgumentError(
                 "wall source $k has no weight on the blocks kept; leave it " *
                 "out of wallSources"))
-            view(E.Ŵ, :, j) ./= s
-            μ *= s
+            scaled = column ./ a
+            ν = only(_columnNorms(scaled))
+            column .= scaled ./ ν
+            μ *= a * ν
         end
         push!(E.μ, μ)
     end
@@ -982,6 +990,16 @@ end
 _familiesWithin(L::Lagrangian, blocks::AbstractVector{<:Integer}
                 )::Vector{Int} =
     [f for f in eachindex(L.families) if all(in(blocks), L.into[f])]
+
+# The barrier options that `retract` carries by default: L's, as `embed`
+# carries them, with the memory's capacity at most the n rows kept
+# (`setBarrier!` asks for no more).
+function _retractedBarrier(L::Lagrangian,
+                           n::Integer)::Union{Nothing, BarrierOptions}
+    options = _carriedBarrier(L)
+    (options === nothing || options.memoryCapacity <= n) && return options
+    return _withFields(options; memoryCapacity = n)
+end
 
 function _evalSlot(L::Lagrangian, evalSlot::Integer)::_EvalSlot
     1 <= evalSlot <= length(L.evalSlots) ||

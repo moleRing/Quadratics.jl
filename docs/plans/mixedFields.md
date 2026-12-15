@@ -65,7 +65,7 @@ Results stay realified, and a conversion function gives their complex view.
 
 | | barrier | size | kind |
 |---|---|---|---|
-| H1 | the Green function between blocks | L | a (Kronecker) rule over variable fields: $\mathbf x$ and the lifted fields held by one rule block, with per-pixel parameter $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$ |
+| H1 | the Green function between blocks | L | a (Kronecker) rule over variable fields: one rule over a block of $\mathbf x$ and one of each lifted field, with per-pixel parameter $\sum_{j}\boldsymbol\Psi_{j}\otimes\boldsymbol\Theta_{j}$ |
 | H2 | a Lagrangian grows but never shrinks | M | the retraction, the inverse of embedding: a sub-quadratic, its auxiliaries fixed or Schur-eliminated; built on 2026-12-15 but for Schur elimination (`retract`, developer notes §4) |
 | H3 | no cross terms per constraint | S | an optional family function for point–wall and wall–wall pairings, in closed form: built on 2026-12-14 (`pairings!`, developer notes §10) |
 | H4 | consistency along dense directions; the scaling of full level two | S | families of one's own; the scaling is planned in `docs/plans/blockDecomposition.md` |
@@ -342,7 +342,7 @@ The hierarchy's barriers (`docs/plans/multiplierHierarchy.md`) form a second tra
 8. **Cross terms per constraint** (H3): small and independent, and the first one needed, since the playground's lock-in experiments on subset sum can use it at once. Built on 2026-12-14 (`pairings!`; developer notes §10, "Pairings per constraint"), the pointwise family's closed form with it.
 9. **Retraction** (H2): a sub-quadratic, its auxiliaries fixed or Schur-eliminated, and the Lagrangian's inverse of `embed`. Built on 2026-12-15 but for Schur elimination (developer notes §4, "Retraction").
 10. **The rule over variable fields** (H1), after stage 3, with the improper slot $\mathbf K$ in its parameter from the start.
-11. **Consistency along dense directions** (H4), on the block of variable fields. The scaling of full level two follows `docs/plans/blockDecomposition.md`.
+11. **Consistency along dense directions** (H4), on the rule's variable fields. The scaling of full level two follows `docs/plans/blockDecomposition.md`.
 
 ## 7. Open questions
 

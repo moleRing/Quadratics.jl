@@ -518,7 +518,7 @@ try Quad.evaluate(ruled, ones(4)) catch err; err isa Quad.RuleUndefinedError end
 
 A term is built on its own blocks and placed into a larger container: `place(q, into)` makes block $k$ of $q$ block `into[k]` of the container (lazily, a `PlacedQuadratic`), and `weightedSum(α, terms; blockSizes)` sums plain and placed terms on the layout `blockSizes`.
 Directions and offsets are copied into their new rows exactly, nothing is padded, and equal supports and coupling patterns merge.
-`embed(q, blockSizes, into)` is the one-term case, and `retract(q, blocks; at)` its inverse: the quadratic on the blocks `blocks` alone (block $k$ of it is block `blocks[k]` of $q$), the others fixed at zero, or at their values in `at`, a vector over $q$'s rows. Their parts' values go into $c$, the couplings to them into $\mathbf{b}$ and a factor group's measurements of them into its offsets, so that the group stays factored; without `at` nothing else is formed, and `extract(embed(q, blockSizes, into), into)` is $q$ again, bit for bit as a sum stores it.
+`embed(q, blockSizes, into)` is the one-term case, and `retract(q, blocks; at)` its inverse: the quadratic on the blocks `blocks` alone (block $k$ of it is block `blocks[k]` of $q$), the others fixed at zero, or at their values in `at`, a vector over $q$'s rows. Their parts' values go into $c$, the couplings to them into $\mathbf{b}$ and a factor group's measurements of them into its offsets, so that the group stays factored; without `at` nothing else is formed, and `retract(embed(q, blockSizes, into), into)` is $q$ again, bit for bit as a sum stores it. Parts of the diagonal whose offsets come to agree on the blocks kept merge, as the constructor merges them.
 
 ```julia
 onY = Quad.place(objective, [2])              # the objective on block 2
@@ -852,7 +852,7 @@ The wall sources change only right-hand sides, never $`\mathbf{A}_{\boldsymbol{\
 - `setBarrier!(L, options)`: give the Lagrangian a barrier model, or remove it (`nothing`), §6.6;
 - `accept!(L, k)`: make slot $k$ current (only an index changes);
 - `embed(L, blockSizes, into; fields, objective, families, multipliers, …)`: the Lagrangian in a larger layout, as when new moments enter as auxiliary variables; with `fields` a mixed layout, each block of `L` onto a block of its field (a complex `L`'s onto complex blocks, its wall directions realified);
-- `retract(L, blocks; objective, families, evalSlots, wallSources, …)`: its inverse, as when moments leave: the objective retracted (§4.4; `objective = retract(L.objective, blocks; at)` fixes the others at a point), the families whose blocks are all kept (or those named) with their multipliers, and the wall sources' rows on the blocks kept, a direction with weight elsewhere renormalized and its magnitude multiplied by the norm of what remains.
+- `retract(L, blocks; objective, families, evalSlots, wallSources, …)`: its inverse, as when moments leave: the objective retracted (§4.4; `objective = retract(L.objective, blocks; at)` fixes the others at a point), the families whose blocks are all kept (or those named) with their multipliers, and the wall sources' rows on the blocks kept, a direction with weight elsewhere renormalized and its magnitude multiplied by the norm of what remains; the barrier model's options, if any, carried with the memory's capacity at most the rows kept.
 
 ```julia
 before = Quad.certificates(L, 1).rawDual

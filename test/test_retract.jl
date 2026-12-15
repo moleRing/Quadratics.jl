@@ -6,7 +6,8 @@
 # Q̂, of the realification for a mixed quadratic), and, for retraction after
 # embedding, the quadratic or the Lagrangian itself, bit for bit.
 
-using Quadratics: retract, isMixed, blockField, blockSize
+using Quadratics: retract, isMixed, blockField, blockSize, BarrierOptions,
+    setBarrier!, barrierBudget
 
 # Q̂ of q with the blocks not in `blocks` fixed at v (zero for nothing; v is
 # over q's rows and zero on `blocks`), on the rows of `blocks` in their
@@ -105,6 +106,12 @@ end
         q′ = retract(q, blocks; at = B.to(w))
         @test matchesReference(q′, fixedReference(q, blocks, v), T)
         @test B.name == "CPU" || q′.b isa B.array
+        # `at` on the host, for q on a device: copied to q's.
+        if B.name != "CPU"
+            q′ = retract(q, blocks; at = w)
+            @test q′.b isa B.array &&
+                  matchesReference(q′, fixedReference(q, blocks, v), T)
+        end
         # The rule goes with its block, and its parameter is a copy.
         if 1 in blocks
             term = only(q′.rules)
@@ -128,6 +135,33 @@ end
     scale!(2, retract(q, 1:K))
     @test evaluate(q, x) == value
 
+    # Parts of the diagonal whose offsets differed only on a block that
+    # leaves come to agree there, and merge as the constructor merges them.
+    RealT = real(T)
+    o = rnd(rng, T, 5)
+    d, d′ = rand(rng, RealT, 5) .+ 1, rand(rng, RealT, 5) .+ 1
+    p = B.to(Quadratic{T}(5; blockSizes = [3, 2],
+                          D = [OffsetDiagonal(d, o),
+                               OffsetDiagonal(d′, [o[1:3]; rnd(rng, T, 2)])]))
+    p′ = retract(p, [1])
+    @test length(p.offsets) == 2 && length(p′.offsets) == 1 &&
+          Array(only(p′.offsets).d) == d[1:3] .+ d′[1:3]
+    @test matchesReference(p′, fixedReference(p, [1], nothing), T)
+    # A result with no part left keeps q's device, in a zero b.
+    g = B.to(Quadratic{T}(5; blockSizes = [3, 2], completeSquares = false,
+                          lowRank = LowRank(rnd(rng, T, 3, 1), rnd(rng, T, 1),
+                                            ones(T, 1, 1); support = [1])))
+    g′ = retract(g, [2])
+    @test iszero(Array(g′.b)) && (B.name == "CPU" || g′.b isa B.array) &&
+          matchesReference(g′, fixedReference(g, [2], nothing), T)
+    # Without a linear part, and with no coupling across, values fixed leave
+    # b zero, not −0.
+    r = B.to(Quadratic{T}(5; blockSizes = [2, 2, 1],
+                          D = Diagonal(ones(RealT, 5)),
+                          couplings = PointwiseCoupling(1, 2, T[0.5, 0.25])))
+    b = Array(retract(r, [1, 2]; at = B.to(ones(T, 5))).b)
+    @test iszero(b) && !any(z -> signbit(real(z)) || signbit(imag(z)), b)
+
     # The checks.
     @test_throws ArgumentError retract(q, Int[])
     @test_throws ArgumentError retract(q, [1, 1])
@@ -136,6 +170,21 @@ end
     undefinedRule = Quadratic{T}(4; blockSizes = [2, 2],
                                  labels = [:rule :matrix; :matrix :matrix])
     @test_throws RuleUndefinedError retract(undefinedRule, [1])
+end
+
+@testset "retracting a quadratic in the high-precision tiers \
+          ($T)" for T in (EXTENDED ? () : (Double64, BigFloat))
+    rng = Xoshiro(7104)
+    q = everyPart(rng, T)
+    sizes, _, into = largerLayout(rng, q)
+    @test sameStructure(retract(embed(q, sizes, into), into), q)
+    for blocks in ([3, 1], [4, 2, 3, 1])
+        @test matchesReference(retract(q, blocks),
+                               fixedReference(q, blocks, nothing), T)
+        v, w = fixedValues(rng, q, blocks, T)
+        @test matchesReference(retract(q, blocks; at = w),
+                               fixedReference(q, blocks, v), T)
+    end
 end
 
 @testset "retracting a mixed quadratic ($(B.name), $T)" for B in BACKENDS,
@@ -178,16 +227,21 @@ end
     objective, families = levelOne(rng, T, s, floor(sum(s) / 2) + 1; l = 2.0,
                                    u = 5.0)
     F = length(families)
+    # Two instances and two stores of each family but the scalar one, the
+    # second instance of family 1 written and folded into its second store.
     L = Lagrangian(B.to(objective), families;
                    multipliers = [3.0, 0.02, 0.01, 0.03, 0.01, 0.001],
-                   evalSlots = 3, wallCapacity = 5)
+                   instances = 2, stores = 2, evalSlots = 3, wallCapacity = 5)
     foreach(μ -> addWallSource!(L, B.to(rnd(rng, T, n)); μ), (0.3, 0.2, 0.1))
     compress!(L; families = [2, 5])
     updateRepresentative!(L, 1, rand(rng, n) .+ 0.5)
+    updateRepresentative!(L, 1, rand(rng, n) .+ 0.5; instance = 2)
+    compress!(L; instances = [1 => (2 => 2)])
+    M, Mν = length(L.representatives), length(L.compressed)
     for k in 1:3
         setMultipliers!(L, k,
                         multipliers(L, k) .*
-                        (1 .+ 0.1 .* k .* [ones(F); zeros(F)]))
+                        (1 .+ 0.1 .* k .* [ones(M); zeros(Mν)]))
     end
     accept!(L, 2)
     aux = DiagonalFamily(zeros(RealT, 3), zeros(T, 3), ones(RealT, 3);
@@ -216,6 +270,31 @@ end
                    :pointErrors))
     end
 
+    # Evaluation slots chosen, in another order: their multipliers, and the
+    # current one where it is among them.
+    X = retract(E, [2]; evalSlots = [3, 2])
+    @test multipliers(X, 1) == multipliers(L, 3) &&
+          multipliers(X, 2) == multipliers(L, 2) && currentEvalSlot(X) == 2
+    @test currentEvalSlot(retract(E, [2]; evalSlots = [3])) == 1
+
+    # Every block kept, in the other order: the same Lagrangian with its
+    # blocks swapped, and so the same certificates, to rounding.
+    P = retract(E, [2, 1])
+    @test P.into == [map(b -> 3 - b, into) for into in E.into]
+    for k in 1:3
+        swapped, original = solved!(P, k), solved!(E, k)
+        @test within(swapped.dual, original.dual; rtol = tolerance(T)) &&
+              within(swapped.penalizedDual, original.penalizedDual;
+                     rtol = tolerance(T))
+    end
+
+    # Onto the auxiliary block alone, where the objective, a factor group on
+    # L's block, holds no part: the Lagrangian stays on L's device, its
+    # objective's b zero.
+    A = retract(E, [1]; wallSources = Int[])
+    @test length(A.families) == 1 && iszero(Array(A.objective.b)) &&
+          (B.name == "CPU" || A.objective.b isa B.array)
+
     # A wall source with weight on the block that leaves is renormalized,
     # μŵ kept on the block that stays; one with none there is refused.
     w = B.to(rnd(rng, T, n + 3))
@@ -230,15 +309,33 @@ end
     @test_throws ArgumentError retract(E, [2])
     @test length(wallSources(retract(E, [2]; wallSources = 1:4))[2]) == 4
 
-    # Families chosen, and the multipliers that go with them.
-    Y = retract(E, [1, 2]; families = [1, F + 1])
-    m = multipliers(E, 1)
-    M = length(E.representatives)
-    keptλ = [E.offsets[1] .+ (1:E.instances[1]);
-             E.offsets[F+1] .+ (1:E.instances[F+1])]
-    keptν = M .+ [E.storeOffsets[1] .+ (1:E.stores[1]);
-                  E.storeOffsets[F+1] .+ (1:E.stores[F+1])]
-    @test length(Y.families) == 2 && multipliers(Y, 1) == m[[keptλ; keptν]]
+    # Families chosen, in either order, and the multipliers that go with
+    # them: each family's λ, then each family's ν, in the order chosen.
+    m, ME = multipliers(E, 1), length(E.representatives)
+    λs(f) = E.offsets[f] .+ (1:E.instances[f])
+    νs(f) = ME .+ E.storeOffsets[f] .+ (1:E.stores[f])
+    for chosen in ([1, F + 1], [F + 1, 1])
+        Y = retract(E, [1, 2]; families = chosen)
+        @test length(Y.families) == 2 && Y.into == E.into[chosen] &&
+              multipliers(Y, 1) ==
+              m[[reduce(vcat, λs.(chosen)); reduce(vcat, νs.(chosen))]]
+    end
+
+    # A direction whose weight on the block kept is far below one keeps its
+    # bits; the barrier model's options are carried, the memory's capacity
+    # at most the rows kept.
+    E2 = embed(L, [3, n], [2]; families = [aux], multipliers = [1.0])
+    addWallSource!(E2, B.to([rnd(rng, T, 3); 1e-160 .* rnd(rng, T, n)]);
+                   μ = 0.4)
+    Ŵ, μ = wallSources(retract(E2, [2]))
+    ŵ = Array(wallSources(E2)[1])[:, end]
+    @test within(norm(Array(Ŵ)[:, end]), 1; rtol = tolerance(T)) &&
+          isapprox(μ[end] .* Array(Ŵ)[:, end], 0.4 .* ŵ[4:end];
+                   rtol = tolerance(T))
+    setBarrier!(E2, BarrierOptions(; budget = 1.0, memoryCapacity = n + 3))
+    X2 = retract(E2, [2]; wallCapacity = 4)
+    @test X2.barrier.configuration.memoryCapacity == n &&
+          barrierBudget(X2) == barrierBudget(E2)
 
     # The objective fixed at a point.
     v = B.to([rnd(rng, T, 3); zeros(T, n)])

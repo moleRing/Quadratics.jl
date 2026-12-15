@@ -67,9 +67,11 @@ blocks). With E the other blocks and v their values, the parts are:
   groups on E alone), formed as [`evaluate`](@ref) forms a value; at zero,
   −Σₜ oₜᴴDₜoₜ − Σ_g β_gᴴC_gβ_g over those parts.
 - b, D and the diagonal's parts: their rows on `blocks`, copied; a part on E
-  alone is dropped, and the others are not merged again. With `at`, b less
-  the products with v of the couplings between `blocks` and E, those on a
-  rule's port through the rule's port products.
+  alone is dropped, and parts whose offsets come to agree on `blocks` merge,
+  as the constructor merges them. With `at`, b less the products with v of
+  the couplings between `blocks` and E, those on a rule's port through the
+  rule's port products. A result with no part left holds a zero b, on q's
+  device.
 - Factor groups: each group's rows on `blocks`, its support and row blocks
   mapped as [`place`](@ref) maps them, and with `at` its offsets
   β + U_Eᴴv; a group on E alone is dropped, its value being in c, and groups
@@ -78,8 +80,9 @@ blocks). With E the other blocks and v their values, the parts are:
   rule terms on `blocks`, each rule shared and its parameter copied.
 
 Without `at` the parts are copies, but for c where E holds offsets or a group
-of its own; with `at` each value formed (c, b, the offsets β) is rounded once
-at the scale of its terms (developer notes §4, "Retraction").
+of its own and for parts of the diagonal that merge; with `at` each value
+formed (c, b, the offsets β) is rounded at the scale of its terms (developer
+notes §4, "Retraction").
 """
 function retract(q::Quadratic{T}, blocks::AbstractVector{<:Integer};
                  at::Union{Nothing, AbstractVector} = nothing
@@ -103,6 +106,13 @@ function retract(q::Quadratic{T}, blocks::AbstractVector{<:Integer};
     fixed = _fixedValue(q, setdiff(_allBlocks(q.layout), kept), v, like)
     c = iszero(fixed) ? q.c : q.c + fixed
     b = _fixedLinear(q, parts, v)
+    # A result with no part left holds a zero b on q's device, which keeps
+    # it there (a Lagrangian takes its device from its objective).
+    if like !== nothing && b === nothing &&
+       all(part -> getfield(parts, part) === nothing,
+           (:D, :offsets, :lowRank, :couplings, :rules))
+        b = fill!(similar(like, T, _dimension(parts.layout)), 0)
+    end
     labels = _checkLabels(nothing, length(kept))
     (; pointwise, ruleStructure) = _quadraticStructures(
         parts.layout, labels, parts.lowRank, parts.couplings, parts.rules,
@@ -1395,8 +1405,10 @@ function _keptRows(x::AbstractVector, runs::_RangePairs,
 end
 
 # The diagonal's parts on the kept blocks, their supports mapped, those with
-# none of them dropped; nothing where none is left or every offset left is
-# zero (D is then the whole diagonal part, as a quadratic stores it).
+# none of them dropped, and those whose offsets come to agree there merged
+# as the constructor and sums merge them (`_mergeOffsets!`: a quadratic keeps
+# its parts distinct); nothing where none is left or the one left has no
+# offset (D is then the whole diagonal part, as a quadratic stores it).
 function _keptOffsets(q::Quadratic, layout::BlockLayout, map::Vector{Int},
                       runs::_RangePairs)::Union{Nothing, Vector}
     q.offsets === nothing && return nothing
@@ -1406,11 +1418,13 @@ function _keptOffsets(q::Quadratic, layout::BlockLayout, map::Vector{Int},
         support = something(part.support, _allBlocks(q.layout))
         blocks = sort!([map[k] for k in support if map[k] > 0])
         isempty(blocks) && continue
-        push!(parts, OffsetDiagonal(_keptRows(part.d, runs, n),
-                                    _keptRows(part.o, runs, n),
-                                    length(blocks) == K ? nothing : blocks))
+        _mergeOffsets!(parts,
+                       OffsetDiagonal(_keptRows(part.d, runs, n),
+                                      _keptRows(part.o, runs, n),
+                                      length(blocks) == K ? nothing : blocks),
+                       layout)
     end
-    (isempty(parts) || all(part -> all(iszero, part.o), parts)) &&
+    (isempty(parts) || (length(parts) == 1 && all(iszero, only(parts).o))) &&
         return nothing
     return _vectorLike(q.offsets, parts)
 end
@@ -1542,7 +1556,8 @@ function _fixedLinear(q::Quadratic, parts::NamedTuple,
     (v === nothing || q.couplings === nothing) && return parts.b
     y = _keptRows(applyA(_couplingsAlone(q), v), parts.runs,
                   _dimension(parts.layout))
-    return parts.b === nothing ? (y .= .-y) : (parts.b .-= y)
+    return parts.b === nothing ? (y .= zero(eltype(y)) .- y) :
+                                 (parts.b .-= y)
 end
 
 # q's couplings and rule terms alone, on its layout (its parts shared): the
