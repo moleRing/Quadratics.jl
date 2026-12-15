@@ -453,6 +453,22 @@ end
         @test all(σ -> Quadratics._countBelow(systems, σ) ==
                        count(<(σ), λ), shifts)
         @test Quadratics._defaultEigenMethod(q) isa DirectEigen
+        # ShiftInvertDavidson factors the rule at its shifts too, and counts
+        # a certified bracket; below the rows' number it counts nothing, and
+        # its bracket is products'.
+        inverted = definiteCheck(q; method = ShiftInvertDavidson(
+            tolerance = 1e-10))
+        @test within(inverted.λ, λmin; atol = 1e-9 * width)
+        @test isfinite(inverted.bracket[1]) &&
+              inverted.bracket[1] <= λmin + 1e-12 * width &&
+              inverted.bracket[2] >= λmin - 1e-12 * width
+        @test inverted.details.innerIterations == 0 &&
+              inverted.details.borderIterations == 0 &&
+              inverted.details.factorizations > 0
+        limited = definiteCheck(q; method = ShiftInvertDavidson(
+            tolerance = 1e-10, ruleSchurLimit = 4))
+        @test limited.bracket[1] == -Inf && limited.details.counts == 0
+        @test within(limited.λ, λmin; atol = 1e-7 * width)
         # Below their number the density is eliminated: MINRES, no counts.
         err = try
             definiteCheck(q; method = DirectEigen(ruleSchurLimit = 4))

@@ -747,8 +747,9 @@ function _keptProper(q::Quadratic, r::Integer)::Bool
 end
 
 # The forced rows of a call (`_RuleBase.forced`) where its method's
-# ruleSchurLimit admits them, nothing otherwise: the direct methods have the
-# option, and the others (the Davidson methods' systems) force none.
+# ruleSchurLimit admits them, nothing otherwise: the direct methods and
+# ShiftInvertDavidson have the option, and the others (TwoPathDavidson's
+# systems) force none.
 function _forcedAt(systems::_ShiftedSystems)::Union{Nothing, NamedTuple}
     forced = systems.rules.forced
     (forced === nothing ||
@@ -758,7 +759,8 @@ end
 
 # A method's ruleSchurLimit (see DirectSolve), 0 for a method without one.
 _ruleSchurLimit(method)::Int = 0
-_ruleSchurLimit(method::Union{DirectSolve, DirectEigen, InertiaCount})::Int =
+_ruleSchurLimit(method::Union{DirectSolve, DirectEigen, InertiaCount,
+                              ShiftInvertDavidson})::Int =
     method.ruleSchurLimit
 
 # Whether the direct counts of q (plain, or a realification) serve every

@@ -1597,6 +1597,7 @@ struct ShiftInvertDavidson <: EigenMethod
     # The method that starts it, its vector the start of the basis (nothing:
     # a cold start).
     startMethod::Union{Nothing, EigenMethod}
+    ruleSchurLimit::Int                 # as DirectSolve's
     function ShiftInvertDavidson(tolerance::Real, maxIterations::Integer,
                                  blockSize::Integer, basisSize::Integer,
                                  restartSize::Integer,
@@ -1608,11 +1609,13 @@ struct ShiftInvertDavidson <: EigenMethod
                                  minimumMargin::Real,
                                  smallDiagonal::Real, coreTolerance::Real,
                                  pointwise::PointwiseFactorization,
-                                 startMethod::Union{Nothing, EigenMethod}
+                                 startMethod::Union{Nothing, EigenMethod},
+                                 ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
                                  )::ShiftInvertDavidson
         _checkNonnegative(; tolerance, maxIterations, innerTolerance,
                           borderTolerance, resolution, reshift,
-                          minimumMargin, smallDiagonal, coreTolerance)
+                          minimumMargin, smallDiagonal, coreTolerance,
+                          ruleSchurLimit)
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         innerIterations >= 1 && borderIterations >= 1 || throw(ArgumentError(
             "innerIterations and borderIterations must be at least 1"))
@@ -1627,7 +1630,7 @@ struct ShiftInvertDavidson <: EigenMethod
                    restartSize, innerIterations, innerTolerance,
                    borderIterations, borderTolerance, gapFraction,
                    resolution, reshift, minimumMargin, smallDiagonal,
-                   coreTolerance, pointwise, startMethod)
+                   coreTolerance, pointwise, startMethod, ruleSchurLimit)
     end
 end
 

@@ -537,7 +537,7 @@ In order; each leaves the package releasable, with one-field quadratics bit for 
 - §8's route through the lens is the coupled bordered system's own count, with the rows that would make a rule's reduced parameter improper kept in its small set: $\mathbf B$ then holds §8's $\mathbf S(\sigma)$ beside the package's small set and core, and nothing else changes.
 - The rows are those of the rule's touching components that are not proper (the realification's paired rows, which the rule structure keeps), not every component at an improper pixel: a pixel's proper components stay eliminated, their $\Delta\mathbf K$ dropped as at a proper pixel.
 - A rule whose own parameter or block diagonal is improper takes no rows: its reduced parameter is improper at every shift, and the counts refuse as before.
-- `ruleSchurLimit` (2048 by default), an option of the three direct methods, caps the rows, since $\mathbf B$ is dense: §8's "factored when the real side is small". Beyond it the counts refuse and the solve takes MINRES, as before.
+- `ruleSchurLimit` (2048 by default), an option of the three direct methods, caps the rows, since $\mathbf B$ is dense: §8's "factored when the real side is small". `ShiftInvertDavidson` took it the next night, so that its solves at its shifts are exact and count too. Beyond it the counts refuse and the solve takes MINRES, as before.
 - The default check counts where the rows fit the default limit; a Lagrangian, deciding before its slots exist, keeps the composite for such rules.
 
 **Built** the same night, R7's first step (developer notes §11, "Port values shared"), with these decisions.

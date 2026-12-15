@@ -250,15 +250,16 @@ vector and, at a confirmed fixed point, below by the confirming run's shift
 `InertiaCount` by its counts. `TwoPathDavidson` (with rule parts,
 developer notes §11) bounds λ_min only above: a negative λ labels the slot
 `:violated`, and a positive one leaves it `:unverified`;
-`ShiftInvertDavidson` does the same, unless every rule has a factorization
-(or there are no rule parts), when a closing count bounds λ_min below and the
-slot is labelled as by `DirectEigen`'s bracket. `CertifiedDavidson`, the
-default where a rule is known only by its products, bounds it below by its
-certificate (the split's, or with [`FilteredCertificate`](@ref) the
-filtered one's, which holds except with the probability that
-[`definitenessFailureProbability`](@ref) returns), and a lower end that
-does not reach above zero under a positive λ leaves the slot `:unverified`,
-as for `TwoPathDavidson`, never `:singular`.
+`ShiftInvertDavidson` does the same, unless its counts serve every rule
+(each factored, and on a mixed layout one that factors its complex form only
+within `ruleSchurLimit`; or there are no rule parts), when a closing count
+bounds λ_min below and the slot is labelled as by `DirectEigen`'s bracket.
+`CertifiedDavidson`, the default where a rule is known only by its
+products, bounds it below by its certificate (the split's, or with
+[`FilteredCertificate`](@ref) the filtered one's, which holds except with
+the probability that [`definitenessFailureProbability`](@ref) returns), and
+a lower end that does not reach above zero under a positive λ leaves the
+slot `:unverified`, as for `TwoPathDavidson`, never `:singular`.
 
 The direct methods follow the Lagrangian's block plan, as the slot's solve
 does. On a solved evaluation slot they start from the setup its direct solve
@@ -758,11 +759,11 @@ function _definitenessLabel(result::EigenResult,
     !(lower > 0) && upper > 0 && return :unverified
     return _definitenessLabel(result)
 end
-# Shift-and-invert Davidson certifies its lower end by a count when every rule
-# has a factorization and leaves it at −Inf otherwise, where a positive λ
-# leaves the slot unverified, as for the two-path method; a converged counted
-# bracket around zero is the wall, resolved to the bracket's width, and an
-# unconverged one leaves the slot unverified too.
+# Shift-and-invert Davidson certifies its lower end by a count when its counts
+# serve every rule (`_countable`) and leaves it at −Inf otherwise, where a
+# positive λ leaves the slot unverified, as for the two-path method; a
+# converged counted bracket around zero is the wall, resolved to the
+# bracket's width, and an unconverged one leaves the slot unverified too.
 function _definitenessLabel(result::EigenResult,
                             ::ShiftInvertDavidson)::Symbol
     lower, upper = result.bracket
