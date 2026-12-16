@@ -853,6 +853,138 @@ end
 end
 
 # =============================================================================
+# By products
+# =============================================================================
+
+@testset "a slot on S by products: conjugate gradients, the split \
+          certificate, the certificates and the Hessian \
+          ($(B.name), $T)" for B in BACKENDS, T in precisionTypes(B)
+    rng = Xoshiro(8209)
+    RealT = real(T)
+    n = 7
+    cg, lanczos = ConjugateGradient(T), SplitLanczos(T)
+    tolerance = cg.tolerance
+    L, objective = heldLevelOne(rng, T, B.to; n, wallCapacity = 2,
+                                solveMethod = cg, eigenMethod = lanczos)
+    addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.3)
+    addWallSource!(L, B.to(rnd(rng, T, n)); μ = 0.1)
+    assemble!(L, 1)
+    stationary, fields = solve!(L, 1)
+    ref = exactly(() -> slotReference(L, 1), T)
+    (; F, φ, condition, scale, active) = ref
+    @test ref.values[1] > 0
+    x, Ŷ = moments(L, 1)
+    @test B.name == "CPU" || (x isa B.array && parent(Ŷ) isa B.array)
+    @test stationary.status === :converged && fields.status === :converged
+    @test relativeError(x, ref.x) <= 1e3 * condition * tolerance &&
+          relativeError(Ŷ, ref.Ŷ) <= 1e3 * condition * tolerance
+    # On S, as the direct solves leave them.
+    pointTerms = Float64(maximum(abs.(F)' * abs.(ref.x) .+ abs.(φ)))
+    @test stationary.equalityError <= 100 * ε(T) * pointTerms &&
+          maximum(abs, F' * big.(Array(x)) .+ φ) <= 100 * ε(T) * pointTerms
+    @test offDirections(F, Ŷ) <= 100 * ε(T)
+
+    # The check: the split certificate of A_λ on S's directions.
+    check = definiteCheck!(L, 1)
+    λ = ref.values[1]
+    normA = normBound(quadratic(L, 1))
+    @test check.status === :converged && definiteness(L, 1) === :verified
+    @test abs(check.λ - λ) <= 10 * lanczos.lanczos.tolerance * normA
+    @test 0 < check.bracket[1] <= λ * (1 + 1e3 * ε(T)) &&
+          haskey(check.details, :split)
+    @test offDirections(F, reshape(Array(check.w), :, 1)) <= 100 * ε(T)
+
+    # The certificates bound, the correction now that of conjugate
+    # gradients' residual (by the split, with what a point off S leaves).
+    c = certificates(L, 1)
+    D = ref.D
+    @test c.certified && D <= c.dual &&
+          c.rawDual - D <= c.dualRounding + c.dualCorrection
+    @test within(c.rawDual, RealT(D);
+                 atol = 1e3 * condition * tolerance * scale)
+    @test c.dualCorrection <= 1e3 * condition * tolerance * scale
+    @test norm(big.(Array(x)) - ref.x) <= c.displacement
+    @test abs(c.energy - ref.R) <= c.energyError + 1e3 * ε(T) * ref.R
+    layout = length(multipliers(L, 1))
+    g = gradient!(zeros(RealT, layout), L, 1)
+    for i in active
+        @test abs(g[i] - ref.g[i]) <=
+              c.gradientError + 1e3 * ε(T) * (abs(ref.g[i]) + 1)
+    end
+    # Refined, by conjugate gradients on the restricted quadratic with the
+    # second solve in twice the working precision: never looser.
+    r = certificates(L, 1; refine = true)
+    @test r.refined && r.refinement isa SolveResult &&
+          r.dualCorrection <= c.dualCorrection && D <= r.dual &&
+          r.rawDual - D <= r.dualRounding + r.dualCorrection
+    @test norm(big.(Array(x)) - ref.x) <= r.displacement
+
+    # The Hessian by quadrature, its bounds certified by a count of the
+    # restricted quadratic, and without a node; its products, and a solve
+    # at the slot.
+    HScale = maximum(abs(ref.H[i, j]) for i in active, j in active)
+    H = hessian!(zeros(RealT, layout, layout), L, 1;
+                 eigenMethod = InertiaCount(T))
+    report = hessianReport(L, 1)
+    @test report.form === :quadrature && report.status === :converged &&
+          report.eigenvalueBound > 0 && report.errorBound <= tolerance
+    # The bounds are the quadrature's at the factor it is given, the
+    # slot's own, whose point and fields are conjugate gradients': the
+    # reference's Hessian there, from the slot's moment. Against the
+    # Hessian at the exact point the solve's tolerance shows.
+    atSlot = exactly(T) do
+        W = eltype(ref.A)
+        scaled = scaledFields(L, 1)
+        moment = hcat(vcat(1, W.(Array(x))),
+                      vcat(zeros(W, 1, size(scaled, 2)), W.(scaled)))
+        bodies = Dict(index => (Q̂ⱼ * moment)[2:end, :]
+                      for (index, Q̂ⱼ) in
+                          denseProgram(L, big.(multipliers(L, 1)))[2])
+        Dict((i, j) => 2 * real(tr(bodies[i]' * ref.inverse * bodies[j]))
+             for i in active, j in active)
+    end
+    rounding = 1e3 * condition * ε(T) * HScale * report.cancellation
+    @test all(abs(H[i, j] - atSlot[(i, j)]) <=
+              sqrt(report.bounds[i] * report.bounds[j]) + rounding
+              for i in active, j in active)
+    @test maximum(abs(H[i, j] - ref.H[i, j]) for i in active, j in active) <=
+          1e3 * condition * tolerance * HScale
+    plain = hessian!(zeros(RealT, layout, layout), L, 1)
+    @test hessianReport(L, 1).eigenvalueBound == 0 &&
+          maximum(abs(plain[i, j] - ref.H[i, j])
+                  for i in active, j in active) <=
+          1e3 * condition * tolerance * HScale
+    v = randn(rng, layout)
+    Hv = hessianTimes!(zeros(RealT, layout), L, 1, v)
+    expected = [i in active ? sum(ref.H[i, j] * v[j] for j in active) :
+                              zero(BigFloat) for i in 1:layout]
+    @test maximum(abs, Hv .- expected) <=
+          1e3 * condition * tolerance * HScale * norm(v)
+    G = rnd(rng, T, n, 2)
+    Z = B.to(zeros(T, n, 2))
+    solved = solve!(Z, L, 1, B.to(G))
+    @test solved.status === :converged &&
+          relativeError(Z, ref.inverse * big.(G)) <=
+          1e3 * condition * tolerance
+    @test offDirections(F, Z) <= 100 * condition * ε(T)
+
+    # The same slot of a Lagrangian of direct methods, a method given to
+    # one call: by products to the direct methods' point and eigenvalue.
+    M, _ = heldLevelOne(Xoshiro(8209), T, B.to; n, wallCapacity = 2)
+    addWallSource!(M, wallSources(L)[1][:, 1]; μ = wallSources(L)[2][1])
+    addWallSource!(M, wallSources(L)[1][:, 2]; μ = wallSources(L)[2][2])
+    assemble!(M, 1)
+    byProducts = solve!(M, 1; method = cg)
+    @test byProducts[1].status === :converged &&
+          relativeError(moments(M, 1)[1], ref.x) <=
+          1e3 * condition * tolerance
+    @test abs(definiteCheck!(M, 1; method = lanczos).λ - λ) <=
+          10 * lanczos.lanczos.tolerance * normA
+    direct = solve!(M, 1)
+    @test relativeError(moments(M, 1)[1], ref.x) <= 1e3 * condition * ε(T)
+end
+
+# =============================================================================
 # What is refused
 # =============================================================================
 
@@ -871,33 +1003,25 @@ end
     _, families = levelOne(rng, T, Float64.(1:n), 14.0; l = 2.0, u = 5.0)
     λ = [1.5, 0.3, 0.2, 0.4, 0.1, 0.05]
     held = B.to(objective)
-    # At construction: the methods that hold none.
+    # At construction: the methods made for rule parts hold none; the
+    # quadratic's own do, the direct ones and the iterative ones.
     @test refused(() -> Lagrangian(held, families; multipliers = λ,
-                                   solveMethod = ConjugateGradient(T)))
+                                   eigenMethod = TwoPathDavidson(T)))
     @test refused(() -> Lagrangian(held, families; multipliers = λ,
-                                   eigenMethod = SplitLanczos(T)))
-    @test refused(() -> Lagrangian(held, families; multipliers = λ,
-                                   eigenMethod = PreconditionedLanczos(T)))
-    @test Lagrangian(held, families; multipliers = λ,
-                     eigenMethod = InertiaCount(T)) isa Lagrangian
+                                   eigenMethod = ShiftInvertDavidson(T)))
+    for options in ((; eigenMethod = InertiaCount(T)),
+                    (; solveMethod = ConjugateGradient(T)),
+                    (; eigenMethod = PreconditionedLanczos(T)),
+                    (; eigenMethod = SplitLanczos(T)))
+        @test Lagrangian(held, families; multipliers = λ, options...) isa
+              Lagrangian
+    end
     # At a slot: a method given to one call.
     solved!(L, 1)
     definiteCheck!(L, 1)
-    layout = length(multipliers(L, 1))
-    @test refused(() -> solve!(L, 1; method = ConjugateGradient(T)))
-    @test refused(() -> definiteCheck!(L, 1; method = SplitLanczos(T)))
+    @test refused(() -> definiteCheck!(L, 1; method = TwoPathDavidson(T)))
     solved!(L, 1)
     definiteCheck!(L, 1)
-    @test refused(() -> hessian!(zeros(RealT, layout, layout), L, 1;
-                                 method = ConjugateGradient(T)))
-    @test refused(() -> hessianTimes!(zeros(RealT, layout), L, 1,
-                                      ones(layout);
-                                      method = ConjugateGradient(T)))
-    @test refused(() -> solve!(B.to(zeros(T, n, 1)), L, 1,
-                               B.to(rnd(rng, T, n, 1));
-                               method = ConjugateGradient(T)))
-    @test refused(() -> certificates(L, 1; refine = true,
-                                     refineMethod = ConjugateGradient(T)))
     @test certificates(L, 1; refine = true).refined
     # The block path: a quadratic with equalities is solved whole.
     @test length(blockPlan(L).chunks) == 1

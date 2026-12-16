@@ -1801,6 +1801,18 @@ struct EqualityProjector{TG, TM<:AbstractMatrix, TF}
     factorization::TF
 end
 
+# Internal: a quadratic held to equalities as the iterative methods take it
+# (src/solve/restricted.jl): the restricted quadratic, an ordinary one whose
+# operator is A on S's directions and σ on the equalities' span; the
+# projector onto the directions; σ; and the products with the pointwise
+# part that forming it took (one per equality).
+struct _Restricted{TQ<:Quadratic, TP<:EqualityProjector, RealT<:Real}
+    quadratic::TQ
+    projector::TP
+    σ::RealT
+    products::Int
+end
+
 # Internal: the direct methods' compressed structure and bordered systems.
 
 # A factor group with its core compressed to an invertible diagonal,

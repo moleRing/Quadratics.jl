@@ -1210,9 +1210,17 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     split = s.check === nothing ? nothing : get(s.check.details, :split,
                                                 nothing)
     if split !== nothing && !iszero(errorNorms[1])
-        dualCorrection = min(dualCorrection,
-                             RealT(only(_splitCorrection(split,
-                                                         view(E, :, 1:1)))))
+        bySplit = RealT(only(_splitCorrection(split, view(E, :, 1:1))))
+        # With equalities the split bounds the energy of the projected
+        # residual at x̃; the one at x̃_S is within ‖A‖‖Ne‖ of it, which
+        # the triangle inequality of that energy's norm adds, with what
+        # the value at x̃ misses of the one at x̃_S.
+        off === nothing ||
+            (bySplit = lower > 0 ?
+                       (sqrt(bySplit) +
+                        off.normA * off.distances[1] / sqrt(lower))^2 +
+                       off.correction : RealT(Inf))
+        dualCorrection = min(dualCorrection, bySplit)
     end
     # A field's distance from the exact one (and with ‖ŵₖ‖ = 1 its
     # energy's first-order error): its residual's part, and its own
@@ -1797,6 +1805,16 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
                             workspace::Workspace
                             )::Tuple{Matrix, HessianReport} where {T}
     RealT = real(T)
+    if _hasEqualities(q)
+        # On S: the same on the restricted quadratic, the columns on S's
+        # directions (src/solve/restricted.jl), whose energies are those
+        # of the constrained inverse.
+        restricted = _restricted(q)
+        _ontoEqualities!(G, restricted.projector, false)
+        return _quadratureHessian(restricted.quadratic, G, m, K, indices,
+                                  multipliers, method, tolerance,
+                                  eigenMethod, workspace)
+    end
     # (Its own iteration: the quadrature deflates nothing, §7.)
     setup = _cgSetup(method, q, workspace; deflate = false)
     μ = _preconditionedBound(q, setup, eigenMethod, workspace)

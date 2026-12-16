@@ -275,6 +275,10 @@ end
 _holdsEqualities(::SolveMethod)::Bool = false
 _holdsEqualities(::EigenMethod)::Bool = false
 _holdsEqualities(::Union{DirectSolve, DirectEigen, InertiaCount})::Bool = true
+# (The iterative methods, through the restricted quadratic:
+# src/solve/restricted.jl.)
+_holdsEqualities(::Union{ConjugateGradient, PreconditionedLanczos,
+                         SplitLanczos, CarriedSplit})::Bool = true
 
 # A quadratic with equalities is solved or checked by a method that holds
 # them, or refused: no method treats it as the quadratic without them.

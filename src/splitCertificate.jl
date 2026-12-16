@@ -170,6 +170,10 @@ end
 
 function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
                         rng, workspace::Workspace)::EigenResult where {T}
+    # Held to equalities: the split of the restricted quadratic
+    # (src/solve/restricted.jl), whose cluster lies on S's directions.
+    _hasEqualities(q) &&
+        return _heldCheck(method, q, warmStart, rng, workspace)
     RealT = real(T)
     normA = normBound(q)
     normA > 0 ||
@@ -259,6 +263,11 @@ end
 
 function _definiteCheck(method::CarriedSplit, q::Quadratic{T}, warmStart,
                         rng, workspace::Workspace)::EigenResult where {T}
+    # Held to equalities, the check is made afresh: the restricted
+    # quadratic's σ moves with ‖A‖, and the bound on the operator's move
+    # says nothing of it (developer notes §7, "Equalities by products").
+    _hasEqualities(q) &&
+        return _heldCheck(method.fresh, q, warmStart, rng, workspace)
     RealT = real(T)
     fresh = method.fresh
     normA = normBound(q)

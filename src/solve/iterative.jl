@@ -7,10 +7,14 @@
 # Conjugate gradients
 # =============================================================================
 
-# (A block plan is the direct methods': ignored here.)
+# (A block plan is the direct methods': ignored here. A quadratic held to
+# equalities is solved through its restricted quadratic,
+# src/solve/restricted.jl.)
 function _solve!(method::ConjugateGradient, q::Quadratic, X, W,
                  workspace::Workspace; deflation = nothing,
                  plan = nothing)::SolveResult
+    _hasEqualities(q) &&
+        return _heldSolve!(method, q, X, W, workspace; deflation)
     return _cgSolve!(X, _cgSetup(method, q, workspace; deflation), method, q,
                      W, workspace)
 end
@@ -21,6 +25,8 @@ end
 function _solveBoth!(method::ConjugateGradient, q::Quadratic, x, Y, W,
                      workspace::Workspace; deflation = nothing, plan = nothing
                      )::Tuple{SolveResult, SolveResult}
+    _hasEqualities(q) &&
+        return _heldSolveBoth!(method, q, x, Y, W, workspace; deflation)
     setup = _cgSetup(method, q, workspace; deflation)
     return _cgSolve!(x, setup, method, q, nothing, workspace),
            _cgSolve!(Y, setup, method, q, W, workspace)
@@ -599,6 +605,10 @@ end
 function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
                         warmStart, rng,
                         workspace::Workspace)::EigenResult where {T}
+    # Held to equalities: on the restricted quadratic
+    # (src/solve/restricted.jl).
+    _hasEqualities(q) &&
+        return _heldCheck(method, q, warmStart, rng, workspace)
     RealT = real(T)
     pointwiseNorm = _pointwiseNorm(q)
     # The rule terms' norms, for ‖A‖ and for the congruence at every shift,

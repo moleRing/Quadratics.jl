@@ -63,7 +63,8 @@ include("solve/compression.jl")    # their compression
 include("solve/bordered.jl")       # and bordered systems,
 include("solve/iterative.jl")      # the iterative methods,
 include("solve/hessian.jl")        # the Hessian's solves,
-include("solve/helpers.jl")        # and the helpers they share
+include("solve/helpers.jl")        # the helpers they share,
+include("solve/restricted.jl")     # and equalities by products
 include("splitCertificate.jl")       # the split certificate of λ_min
 include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,

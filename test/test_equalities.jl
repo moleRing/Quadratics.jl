@@ -259,18 +259,19 @@ end
     catch err
         err isa ArgumentError && occursin("Equalities", err.msg)
     end
+    # The solves and the checks of the quadratic's own parts hold them,
+    # the direct ones in their bordered systems and the iterative ones
+    # through the restricted quadratic (below); the methods made for rule
+    # parts do not, and refuse.
     for method in (DirectSolve(T), ConjugateGradient(T))
-        Quadratics._holdsEqualities(method) && continue
-        @test refused(() -> solve(held; method))
-        @test refused(() -> solve(held, W; method))
-        @test refused(() -> solve!(x, held; method))
-        @test refused(() -> solve!(Y, held, W; method))
-        @test refused(() -> solve!(x, Y, held, W; method))
-        @test solve(plain; method) isa Quadratics.SolveResult
+        @test Quadratics._holdsEqualities(method)
     end
     for method in (DirectEigen(T), InertiaCount(T), PreconditionedLanczos(T),
-                   SplitLanczos(T))
-        Quadratics._holdsEqualities(method) && continue
+                   SplitLanczos(T), CarriedSplit(SplitLanczos(T), nothing, 0))
+        @test Quadratics._holdsEqualities(method)
+    end
+    for method in (TwoPathDavidson(T), ShiftInvertDavidson(T))
+        @test !Quadratics._holdsEqualities(method)
         @test refused(() -> definiteCheck(held; method))
         @test refused(() -> definiteCheck!(x, held; method))
     end
@@ -281,8 +282,11 @@ end
     family = DiagonalFamily(zeros(RealT, 3), fill(T(1 // 2), 3),
                             ones(RealT, 3); label = :equality, into = [1])
     @test refused(() -> Lagrangian(held, B.to(family); multipliers = [0.3],
-                                   solveMethod = ConjugateGradient(T)))
+                                   eigenMethod = TwoPathDavidson(T)))
     @test Lagrangian(held, B.to(family); multipliers = [0.3]) isa Lagrangian
+    @test Lagrangian(held, B.to(family); multipliers = [0.3],
+                     solveMethod = ConjugateGradient(T),
+                     eigenMethod = SplitLanczos(T)) isa Lagrangian
     @test Lagrangian(plain, B.to(family); multipliers = [0.3]) isa Lagrangian
 end
 
@@ -667,4 +671,248 @@ end
     @test maximum(abs, Array(equalityErrors(q, result.x))) <= 1e3 * ε(T)
     check = definiteCheck(q; method = DirectEigen(T))
     @test abs(check.λ - ref.values[1]) <= 1e3 * ε(T) * normBound(q)
+end
+
+# -----------------------------------------------------------------------------
+# By products: the restricted quadratic, and the iterative methods on it
+# -----------------------------------------------------------------------------
+
+@testset "equalities: the restricted quadratic, A on S's directions and σ \
+          on the equalities' span ($(B.name), $T)" for B in BACKENDS,
+                                                      T in B.eltypes
+    rng = Xoshiro(8120)
+    RealT = real(T)
+    for structure in (:none, :pairs, :chain), offsets in (true, false)
+        held, _ = definiteOnS(rng, T; structure, offsets)
+        held = B.to(held)
+        restricted = Quadratics._restricted(held)
+        r = restricted.quadratic
+        @test equalityCount(r) == 0 && r.n == held.n &&
+              r.layout == held.layout && eltype(r) === T
+        @test restricted.σ == RealT(normBound(held)) &&
+              restricted.products == equalityCount(held)
+        @test B.name == "CPU" || first(r.lowRank).U isa B.array
+        ref, dense = exactly(T) do
+            heldReference(held), denseHomogeneous(r)[1]
+        end
+        (; A, b, F, φ) = ref
+        G = F' * F
+        Π = F * (G \ F')
+        P = I - Π
+        x₀ = -F * (G \ φ)
+        σ = big(restricted.σ)
+        gram = Float64(cond(ComplexF64.(G)))
+        # The operator: PAP + σΠ, to the rounding of the stored parts.
+        AS = -dense[2:end, 2:end]
+        @test norm(AS .- (P * A * P .+ σ .* Π)) <=
+              1e3 * gram * ε(T) * (norm(A) + σ)
+        # The linear part: half the gradient at z = 0 of z ↦ q(x₀ + Pz),
+        # which lies on the directions.
+        bS = dense[2:end, 1]
+        @test norm(bS .- P * (b .- A * x₀)) <=
+              1e3 * gram * ε(T) * (norm(b) + norm(A) * norm(x₀) + norm(A))
+        # So its maximizer is the maximizer over S, less x₀, and its
+        # spectrum the restriction's with σ once for each equality.
+        @test relativeError(x₀ .+ AS \ bS, onS(ref)) <=
+              1e3 * ref.condition * ε(T)
+        values = exactly(T) do
+            hermitianEigen(JuliaBackend(), (AS .+ AS') ./ 2)[1]
+        end
+        @test abs(values[1] - ref.values[1]) <=
+              1e3 * gram * ε(T) * (norm(A) + σ)
+        @test count(λ -> abs(λ - σ) <= 1e3 * gram * ε(T) * (norm(A) + σ),
+                    values) >= ref.m
+    end
+    # A factor group that the equalities do not meet is kept as it is; the
+    # others, their columns on the directions, are one group on every
+    # block with the pointwise part's.
+    apart = LowRank(rnd(rng, T, 4), T(3 // 10); support = [3])
+    q = B.to(Quadratic{T}(9; blockSizes = [3, 2, 4],
+                          D = RealT.(1 .+ rand(rng, 9)),
+                          lowRank = [apart, LowRank(rnd(rng, T, 9), zero(T)),
+                                     Equalities(rnd(rng, T, 5, 1);
+                                                support = [1, 2])]))
+    r = Quadratics._restricted(q).quadratic
+    kept = only(group for group in r.lowRank if group.support == [3])
+    given = only(group for group in q.lowRank if group.support == [3])
+    @test isequal(Array(kept.U), Array(given.U)) &&
+          isequal(Array(kept.β), Array(given.β)) &&
+          isequal(Array(kept.C), Array(given.C))
+    @test sort([(length(group.support), size(group.U, 2))
+                for group in r.lowRank]) == [(1, 1), (3, 3)]
+    # A zero operator takes σ = 1.
+    flat = B.to(Quadratic{T}(4; b = rnd(rng, T, 4),
+                             lowRank = Equalities(rnd(rng, T, 4))))
+    @test Quadratics._restricted(flat).σ == 1
+end
+
+@testset "equalities: conjugate gradients on S against the saddle-point \
+          reference ($(B.name), $T)" for B in BACKENDS, T in precisionTypes(B)
+    rng = Xoshiro(8121)
+    method = ConjugateGradient(T)
+    tolerance = method.tolerance
+    for structure in (:none, :pairs, :chain), offsets in (true, false)
+        held, plain = definiteOnS(rng, T; structure, offsets)
+        held, plain = B.to(held), B.to(plain)
+        ref = exactly(() -> heldReference(held), T)
+        (; F, φ, n, condition) = ref
+        x = onS(ref)
+        # A is indefinite, and positive definite on S's directions.
+        @test solve(plain).status === :notConcave && ref.values[1] > 0
+        result = solve(held; method)
+        @test result.status === :converged && result.iterations > 0 &&
+              result.products > equalityCount(held)
+        @test B.name == "CPU" || result.x isa B.array
+        @test relativeError(result.x, x) <= 1e3 * condition * tolerance
+        @test result.residual <= 10 * tolerance
+        # On S, as the direct solve leaves it: the equalities' own error at
+        # the size of their terms.
+        terms = Float64(maximum(abs.(F)' * abs.(x) .+ abs.(φ)))
+        @test result.equalityError <= 100 * ε(T) * terms &&
+              maximum(abs, F' * big.(Array(result.x)) .+ φ) <=
+              100 * ε(T) * terms
+        # The certificate is the error's on the directions, in BigFloat.
+        e = ref.Z' * (ref.b .- ref.A * big.(Array(result.x)))
+        @test Float64(norm(e)) <=
+              2 * result.residual * Float64(normBound(held) * norm(x) +
+                                            norm(ref.b)) +
+              1e3 * ε(T) * Float64(norm(ref.A) * norm(x) + norm(ref.b))
+
+        # The fields: K⁻¹[W; 0], on S's directions.
+        W = rnd(rng, T, n, 2)
+        fields = solve(held, B.to(W); method)
+        Y = fieldsOnS(ref, W)
+        @test fields.status === :converged &&
+              relativeError(fields.x, Y) <= 1e3 * condition * tolerance
+        @test fields.residual <= 10 * tolerance
+        fieldTerms = Float64(maximum(abs.(F)' * abs.(Y)))
+        @test fields.equalityError <= 100 * ε(T) * fieldTerms &&
+              maximum(abs, F' * big.(Array(fields.x))) <=
+              100 * ε(T) * fieldTerms
+
+        # Both from one setup, into the caller's arrays.
+        x!, Y! = B.to(zeros(T, n)), B.to(zeros(T, n, 2))
+        both = solve!(x!, Y!, held, B.to(W); method)
+        @test both[1].status === both[2].status === :converged &&
+              relativeError(x!, x) <= 1e3 * condition * tolerance &&
+              relativeError(Y!, Y) <= 1e3 * condition * tolerance
+        @test both[1].equalityError <= 100 * ε(T) * terms &&
+              both[2].equalityError <= 100 * ε(T) * fieldTerms
+        # A caller's directions, a little off S's: deflated on their parts
+        # there, to the same solutions.
+        directions = B.to(T.(ref.vectors[:, 1:2]) .+ rnd(rng, T, n, 2) ./ 50)
+        deflated = solve(held; method, deflation = directions)
+        @test deflated.status === :converged &&
+              relativeError(deflated.x, x) <= 1e3 * condition * tolerance &&
+              deflated.equalityError <= 100 * ε(T) * terms
+        deflated = solve(held, B.to(W); method, deflation = directions)
+        @test deflated.status === :converged &&
+              relativeError(deflated.x, Y) <= 1e3 * condition * tolerance
+    end
+    # Without the pin the negative coordinate is a direction of S: the
+    # solve ends on a negative curvature, with a unit direction of S on
+    # which A is negative.
+    for structure in (:none, :pairs)
+        held, _ = definiteOnS(rng, T; structure, pinned = false)
+        held = B.to(held)
+        ref = exactly(() -> heldReference(held), T)
+        result = solve(held; method)
+        @test result.status === :negativeCurvature
+        d = big.(Array(result.direction))
+        @test B.name == "CPU" || result.direction isa B.array
+        @test within(Float64(norm(d)), 1.0; rtol = 10 * ε(T)) &&
+              maximum(abs, ref.F' * d) <=
+              100 * ε(T) * maximum(abs.(ref.F)' * abs.(d)) &&
+              real(d' * ref.A * d) < 0
+    end
+end
+
+@testset "equalities: the Lanczos checks on S \
+          ($(B.name), $T)" for B in BACKENDS, T in precisionTypes(B)
+    rng = Xoshiro(8122)
+    RealT = real(T)
+    for structure in (:none, :pairs, :chain), pinned in (true, false)
+        held, _ = definiteOnS(rng, T; structure, pinned)
+        held = B.to(held)
+        ref = exactly(() -> heldReference(held), T)
+        (; A, F, Z, values) = ref
+        negative = count(<(0), values)
+        scale = normBound(held)
+        direct = definiteCheck(held; method = DirectEigen(T))
+        split = nothing
+        for method in (PreconditionedLanczos(T), SplitLanczos(T))
+            check = definiteCheck(held; method)
+            resolution = max(method isa SplitLanczos ?
+                             method.lanczos.tolerance : method.tolerance,
+                             ε(T))
+            @test check.status === :converged && check.λ isa RealT
+            # The eigenvalue of A on S's directions, in the bracket.
+            @test abs(check.λ - values[1]) <= 10 * resolution * scale
+            @test check.bracket[1] - 1e3 * ε(T) * scale <= values[1] <=
+                  check.bracket[2] + 1e3 * ε(T) * scale
+            @test check.negativeCount === nothing ||
+                  check.negativeCount == negative
+            @test sign(check.λ) == sign(values[1]) ==
+                  sign(direct.λ)
+            # The vector: a unit direction of S, an eigenvector of the
+            # restriction to the check's tolerance, as its residual says.
+            @test B.name == "CPU" || check.w isa B.array
+            w = big.(Array(check.w))
+            @test within(Float64(norm(w)), 1.0; rtol = 10 * ε(T))
+            @test maximum(abs, F' * w) <=
+                  100 * ε(T) * maximum(abs.(F)' * abs.(w))
+            @test check.details.equalityError <=
+                  100 * ε(T) * Float64(maximum(abs.(F)' * abs.(w)))
+            projected = Float64(norm(Z' * (A * w .- check.λ .* w)))
+            @test projected <= 10 * resolution * scale &&
+                  within(check.residual, projected / Float64(scale);
+                         rtol = 1e-3, atol = 1e3 * ε(T))
+            method isa SplitLanczos && (split = check)
+        end
+        # The split's lower end is the tighter one, where it certifies.
+        @test haskey(split.details, :split)
+        # A carried check is made afresh on a held quadratic: the split's
+        # own result.
+        carried = definiteCheck(held;
+                                method = CarriedSplit(SplitLanczos(T), split,
+                                                      zero(RealT)))
+        @test carried.λ == split.λ && carried.bracket == split.bracket &&
+              isequal(Array(carried.w), Array(split.w))
+        # From a warm start off S's directions, and into the caller's
+        # vector.
+        start = B.to(T.(ref.vectors[:, 1:1]) .+ rnd(rng, T, held.n, 1) ./ 20)
+        w! = similar(direct.w)
+        warm = definiteCheck!(w!, held; method = PreconditionedLanczos(T),
+                              warmStart = start)
+        @test warm.status === :converged &&
+              abs(warm.λ - values[1]) <=
+              10 * PreconditionedLanczos(T).tolerance * scale &&
+              isequal(Array(w!), Array(warm.w))
+    end
+end
+
+@testset "equalities: a mixed quadratic by products on S \
+          ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
+    rng = Xoshiro(8123)
+    C = complex(T)
+    # The mixed quadratic of the direct methods' test, by conjugate
+    # gradients and Lanczos on its realification's restricted quadratic.
+    q = B.to(Quadratic{T}(
+        8; blockSizes = [2, 3], fields = [:real, :complex],
+        D = T.(1 .+ rand(rng, 5)), b = rnd(rng, T, 8),
+        lowRank = [LowRank(rnd(rng, T, 8), T(1 // 5)),
+                   Equalities(rnd(rng, C, 3, 1), rnd(rng, C, 1);
+                              support = [2]),
+                   Equalities(rnd(rng, T, 8, 1), rnd(rng, T, 1))]))
+    ref = heldReference(Quadratics._realification(q))
+    method = ConjugateGradient(T)
+    result = solve(q; method)
+    @test result.status === :converged &&
+          relativeError(result.x, onS(ref)) <=
+          1e3 * ref.condition * method.tolerance
+    @test maximum(abs, Array(equalityErrors(q, result.x))) <= 1e3 * ε(T)
+    check = definiteCheck(q; method = PreconditionedLanczos(T))
+    @test check.status === :converged &&
+          abs(check.λ - ref.values[1]) <=
+          10 * PreconditionedLanczos(T).tolerance * normBound(q)
 end

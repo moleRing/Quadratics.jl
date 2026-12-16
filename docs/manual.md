@@ -334,10 +334,12 @@ Quad.ontoEqualities!([1.0, 0.0, 0.0], held) ≈
     [2/3, -1/3, -1/3]                         # true: the part on its directions
 Quad.evaluate(held, [1.0, 1.0, 1.0])          # -3.0: the function's value
 Quad.definiteCheck(held).λ ≈ 1.0              # true: of A on S's directions
+byProducts = Quad.solve(held; method = Quad.ConjugateGradient())
+byProducts.x ≈ onS.x                          # true: held by products too
 ```
 
 - **!** The columns of a quadratic's equality groups, all together, must be linearly independent: state each identity once. A dependent set, or a zero column, is refused by the solve or check that meets it.
-- **!** A method holds equalities or refuses the quadratic, by name: none treats it as the quadratic without them. The direct methods hold them (`DirectSolve`, `DirectEigen`, `InertiaCount`), on the whole path (a block plan of a quadratic with equalities is the whole path's, §4.5) and without rule parts; the iterative methods refuse them.
+- **!** A method holds equalities or refuses the quadratic, by name: none treats it as the quadratic without them. The direct methods hold them (`DirectSolve`, `DirectEigen`, `InertiaCount`), on the whole path (a block plan of a quadratic with equalities is the whole path's, §4.5). Conjugate gradients and the Lanczos checks hold them too (`ConjugateGradient`, `PreconditionedLanczos`, `SplitLanczos`), by running on the quadratic restricted to $\mathcal{S}$, an ordinary quadratic whose operator is $\mathbf{A}$ on the directions of $\mathcal{S}$ and $`\lVert\mathbf{A}\rVert`$'s bound on the equalities' span (developer notes §7, "Equalities by products"); their results are stated as the direct methods' are, and a `CarriedSplit` check of a held quadratic is made afresh. No method holds equalities beside rule parts, and the methods made for rule parts (`TwoPathDavidson`, `ShiftInvertDavidson`, `CertifiedDavidson`) and `filteredCertificate` refuse them.
 - **!** In a weighted sum the terms' equalities are all kept, whatever the weights: a sum is held to what each of its terms is. A family's representative holds none: a program's equalities are its objective's (§6).
 
 ```julia
@@ -1124,7 +1126,7 @@ Quad.wallSources(H)[2] ≈ [1 / √2]                # true
 A lift is `embed(L, blockSizes, into; objective, families)` with the lifted objective, held to the lift's identities, and the families of the new moments: the carried wall sources, padded with zeros, are taken to the directions of the new $\mathcal{S}$.
 `retract(L, blocks)` is its inverse: by default the objective is `retract(L.objective, blocks; equalities = :within)`, which drops the equalities that reach the blocks left out, as the families that reach them are dropped (§4.4).
 
-- **!** The methods must hold equalities: the direct ones do (`DirectSolve`, `DirectEigen`, `InertiaCount`), on the whole path. The constructor refuses a `solveMethod` or `eigenMethod` that does not, and a slot's operations a method given to one call (the Hessian by conjugate gradients, a refinement by them); families with rule parts are refused beside equalities.
+- **!** The methods must hold equalities (§2.8): the direct ones do, on the whole path, and so do conjugate gradients and the Lanczos checks, so that a held program is solved by products as any other is (the Hessian by quadrature and a refinement by conjugate gradients among its operations). The constructor refuses a `solveMethod` or `eigenMethod` that does not, and a slot's operations a method given to one call; families with rule parts are refused beside equalities.
 - **!** A source with no part on the directions of $\mathcal{S}$ is refused. `wallSources(L)` shows the sources as kept, not as given.
 - **!** `equalityErrors(quadratic(L, k), x)` is the equalities' error at a point, and the solves' `equalityError` (in `certificates(L, k).stationary` and `.fields`) the largest at the slot's point and fields.
 
