@@ -77,6 +77,7 @@ include("qcqp/lagrangian.jl")        # the type and its shared state,
 include("qcqp/evalSlots.jl")         # the operations on an evaluation slot,
 include("qcqp/walls.jl")             # the wall sources' recombination and
                                      # Grams,
+include("qcqp/underlying.jl")        # the full dual's operations,
 include("qcqp/barrierModel.jl")      # and the barrier model
 
 # =============================================================================
@@ -193,6 +194,11 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #                                                         src/qcqp/walls.jl
 @compat public recombineWallSources!, wallGrams, wallRitz, wallRitzVectors,
                slotCrossGram, crossPairings!, pairings!
+#   the full dual, in the underlying multipliers: the quadratic of a
+#   direction in them, the derivative of a family's point errors along a
+#   motion of the moment's factor, and the norms of their gradients there
+#                                                    src/qcqp/underlying.jl
+@compat public underlyingQuadratic!, errorsAlong!, gradientNorms!
 #   the barrier model, an option of the Lagrangian: a memory of wall
 #   directions on the host, the sources as combinations of it, its response
 #   to a wall, and the operations that keep the barrier accurate and of low

@@ -2044,13 +2044,16 @@ end
 # (errors!), their number n_f (which sizes the point errors E_f,
 # n_f × (1 + K)), the placement of the family's blocks, its label, the
 # columns that no function writes, and optionally the cross pairings of the
-# fields with the underlying constraints (crossPairings!) and the pairings
-# of the moment's columns with each of them (pairings!), nothing for the
-# built-in closed forms or the polarization of errors!. A family without a
+# fields with the underlying constraints (crossPairings!), the pairings of
+# the moment's columns with each of them (pairings!), the derivative of the
+# point errors along a motion of the moment's factor (errorsAlong!) and the
+# squared norms of the errors' gradients there (gradientNorms!), nothing for
+# the built-in closed forms or what errors! gives without them (its
+# polarization; for the norms, an estimate by probes). A family without a
 # combine function (FC = Nothing) is a scalar constraint: one constraint,
 # entering as λR, with no compressed constraint. Constructors and
 # documentation: src/qcqp/families.jl.
-struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP, FQ}
+struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP, FQ, FA, FN}
     representative::Q
     update!::FU
     combine!::FC
@@ -2061,6 +2064,8 @@ struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP, FQ}
     fixedColumns::FX                     # an entry of sumPlan's fixedColumns
     crossPairings!::FP                   # nothing: closed form or polarization
     pairings!::FQ                        # nothing: closed form or polarization
+    errorsAlong!::FA                     # nothing: closed form or polarization
+    gradientNorms!::FN                   # nothing: closed form or probes
 end
 
 # The functions of the built-in structures, as callable structs that hold the
@@ -2490,7 +2495,9 @@ end
 # What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:
 # copies of the families' structures and a quadratic of the evaluation
 # slots' structure without the objective, into which the sum is assembled.
-# hessianTimes! keeps one and directionQuadratic! another, which it returns.
+# hessianTimes! keeps one, directionQuadratic! another, which it returns,
+# and underlyingQuadratic! a third, for the sum over the underlying
+# constraints, which it returns.
 struct _WorkspaceScratch{Q<:Quadratic}
     copies::Vector{Union{Nothing, Quadratic}}
     quadratic::Q
@@ -2505,8 +2512,9 @@ end
 # (s_f stores Q_{f,1}, …, Q_{f,s_f} of family f, into which its instances
 # fold, laid out alike: M_ν = Σ_f s_f of them), shared by the evaluation
 # slots; the wall sources; the evaluation slots; and the workspaces the caller
-# asked for, each with its scratch for hessianTimes! and for
-# directionQuadratic!. Constructor and documentation: src/qcqp/lagrangian.jl.
+# asked for, each with its scratch for hessianTimes!, for
+# directionQuadratic! and for underlyingQuadratic!. Constructor and
+# documentation: src/qcqp/lagrangian.jl.
 mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
                           M<:AbstractMatrix, SM, EM}
     const objective::Q
@@ -2531,6 +2539,7 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const workspaces::Vector{Workspace}
     const scratch::Vector{Union{Nothing, _WorkspaceScratch}}
     const directionScratch::Vector{Union{Nothing, _WorkspaceScratch}}
+    const underlyingScratch::Vector{Union{Nothing, _WorkspaceScratch}}
     # Unit directions, n × K_max; replaced when the capacity grows.
     Ŵ::M
     const μ::Vector{RealT}               # magnitudes of the K active sources

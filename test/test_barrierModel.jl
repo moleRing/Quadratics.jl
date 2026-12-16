@@ -46,9 +46,6 @@ attach!(L; options...) = (setBarrier!(L, BarrierOptions(; options...));
 denseA(L, k) = (q = adapt(Array, quadratic(L, k));
                 Matrix(applyA(q, Matrix{eltype(q)}(I, q.n, q.n))))
 
-# The scaled fields Y = Ŷ diag(μ) on the host.
-scaledFields(L, k) = Array(moments(L, k)[2]) .* transpose(wallSources(L)[2])
-
 # max xᵀWx subject to xᵢ² = 1 (the Shor relaxation of Max-Cut's form): the
 # objective q₀ = xᵀWx, A₀ = −W, as a factor group, and one diagonal family
 # per coordinate, qᵢ = 1 − xᵢ². With b = 0 the moment is all fields: the
@@ -476,40 +473,6 @@ end
     @test Quadratics.adapt(Array, family).crossPairings! === own
     @test embed(L, [n, 2], [1]).families[1].crossPairings! === own
 end
-
-# The underlying constraints of a built-in family, each a quadratic on the
-# family's own blocks built from the family's data, the reference of the
-# pairings with densePairings (a ScalarConstraint's is its quadratic).
-function underlyingConstraints(family)
-    errors = adapt(Array, family.errors!)
-    R = family.representative
-    n, sizes, T = R.n, R.layout.sizes, eltype(R)
-    unit(i) = T.(1:n .== i)
-    if family isa DiagonalFamily
-        return [Quadratic{T}(n; c = errors.c₀[i], b = errors.b₀[i] .* unit(i),
-                             D = errors.d₀[i] .* real.(unit(i)))
-                for i in 1:family.count]
-    elseif family isa ProductFamily
-        return [Quadratic{T}(n; blockSizes = sizes, lowRank = LowRank(
-                    [((conj(errors.s[i]) .* unit(errors.rows[i]), errors.t[i]),
-                      (errors.a, errors.α))]; weights = [-1]))
-                for i in 1:family.count]
-    elseif family isa DifferenceFamily
-        a, b = Array(errors.aEnds), Array(errors.bEnds)
-        return [Quadratic{T}(n; blockSizes = sizes,
-                             lowRank = LowRank(unit(a[m]) .- unit(b[m])))
-                for m in 1:family.count]
-    end
-    return [adapt(Array, errors.q)]
-end
-
-# Point errors that no closed form knows: a built-in family's function behind
-# a wrapper, so that the family's pairings come from the polarization.
-struct OpaqueErrors{F}
-    errors::F
-end
-(e::OpaqueErrors)(E, x, Y) = e.errors(E, x, Y)
-Adapt.@adapt_structure OpaqueErrors
 
 @testset "pairings!: the closed forms against the underlying constraints \
           formed densely, and the polarization ($(B.name), $T)" for B in

@@ -204,6 +204,7 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
         storeOffsets, compressed, falses(length(compressed)), into, ruleNorms,
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
+        Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces], Ŵ,
         RealT[], solveMethod, eigenMethod, blockPath, 0, nothing)
     barrier === nothing || setBarrier!(L, barrier)
@@ -763,11 +764,8 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
         throw(ArgumentError("every family must be a ConstraintFamily"))
     # L's families placed through `into`, each with its first instance's
     # current representative.
-    carried = [ConstraintFamily(_representative(L, f), family.update!,
-                                family.combine!, family.errors!, family.count,
-                                collect(Int, into[L.into[f]]), family.label,
-                                family.fixedColumns, family.crossPairings!,
-                                family.pairings!)
+    carried = [_familyWith(family; representative = _representative(L, f),
+                           into = collect(Int, into[L.into[f]]))
                for (f, family) in enumerate(L.families)]
     λ = RealT.(multipliers)
     M, Mν = length(L.representatives), length(L.compressed)
@@ -909,11 +907,8 @@ function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
 
     # The families carried, placed on the blocks kept, each with its first
     # instance's current representative.
-    carried = [ConstraintFamily(_representative(L, f), family.update!,
-                                family.combine!, family.errors!, family.count,
-                                map[L.into[f]], family.label,
-                                family.fixedColumns, family.crossPairings!,
-                                family.pairings!)
+    carried = [_familyWith(family; representative = _representative(L, f),
+                           into = map[L.into[f]])
                for (f, family) in zip(families, L.families[families])]
     M = length(L.representatives)
     seed = L.evalSlots[first(evalSlots)].multipliers
@@ -1205,10 +1200,8 @@ function _familyInEltype(::Type{T},
     R = _asEltype(T, family.representative)
     errors! = _isScalar(family) ? _ScalarErrors(R) :
                                   _inPrecision(T, family.errors!)
-    return ConstraintFamily(R, _inPrecision(T, family.update!),
-                            family.combine!, errors!, family.count,
-                            family.into, family.label, family.fixedColumns,
-                            family.crossPairings!, family.pairings!)
+    return _familyWith(family; representative = R,
+                       update! = _inPrecision(T, family.update!), errors!)
 end
 
 # The element type of family f's quadratics in a Lagrangian of element type

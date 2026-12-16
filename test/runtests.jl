@@ -64,6 +64,7 @@ const TEST_FILES = [
     "test_lagrangianNeeds.jl", # in-place solves, sum plans, counts
     "test_lagrangian.jl",      # families and the Lagrangian
     "test_barrierModel.jl",    # the wall sources' barrier model
+    "test_underlying.jl",      # the full dual's operations
     "test_rules.jl",           # rule parts
     "test_ruleSolve.jl",       # the solvers with rule parts
     "test_conformance.jl",     # the conformance kit for rules

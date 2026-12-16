@@ -399,7 +399,8 @@ const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
 # =============================================================================
 
 using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
-    DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates,
+    DifferenceFamily, PointwiseFamily, ScalarConstraint, StaleEvalSlotError,
+    DualCertificates,
     assemble!,
     certificates, gradient!, errors!, pairings!, hessian!, hessianTimes!,
     setMultipliers!,
@@ -494,6 +495,58 @@ function solved!(L, evalSlot; kwargs...)
     solve!(L, evalSlot; kwargs...)
     return certificates(L, evalSlot)
 end
+
+# The scaled fields Y = Ŷ diag(μ) of a solved slot, on the host.
+scaledFields(L, k) = Array(moments(L, k)[2]) .* transpose(wallSources(L)[2])
+
+# The underlying constraints of a built-in family, each a quadratic on the
+# family's own blocks built from the family's data: the reference of the
+# pairings (densePairings) and of the full dual's operations (a
+# ScalarConstraint's is its quadratic; a PointwiseFamily's on blocks of one
+# field).
+function underlyingConstraints(family)
+    errors = adapt(Array, family.errors!)
+    R = family.representative
+    n, sizes, T = R.n, R.layout.sizes, eltype(R)
+    unit(i) = T.(1:n .== i)
+    if family isa DiagonalFamily
+        return [Quadratic{T}(n; c = errors.c₀[i], b = errors.b₀[i] .* unit(i),
+                             D = errors.d₀[i] .* real.(unit(i)))
+                for i in 1:family.count]
+    elseif family isa ProductFamily
+        return [Quadratic{T}(n; blockSizes = sizes, lowRank = LowRank(
+                    [((conj(errors.s[i]) .* unit(errors.rows[i]), errors.t[i]),
+                      (errors.a, errors.α))]; weights = [-1]))
+                for i in 1:family.count]
+    elseif family isa DifferenceFamily
+        a, b = Array(errors.aEnds), Array(errors.bEnds)
+        return [Quadratic{T}(n; blockSizes = sizes,
+                             lowRank = LowRank(unit(a[m]) .- unit(b[m])))
+                for m in 1:family.count]
+    elseif family isa PointwiseFamily
+        (; c, B, D, pairs, Ξ) = errors
+        count = family.count
+        at(i) = 1:count .== i          # constraint i's coordinate of a block
+        coupled(i) = isempty(pairs) ? nothing :
+                     [PointwiseCoupling(k, l, T.(Ξ[:, p] .* at(i)))
+                      for (p, (k, l)) in enumerate(pairs)]
+        return [Quadratic{T}(n; blockSizes = sizes, c = c[i],
+                             b = T.(vec(B .* at(i))),
+                             D = real.(vec(D .* at(i))),
+                             couplings = coupled(i))
+                for i in 1:count]
+    end
+    return [adapt(Array, errors.q)]
+end
+
+# Point errors that no closed form knows: a built-in family's function behind
+# a wrapper, so that what the family's errors give without a closed form
+# (the polarization, the probes) is what runs.
+struct OpaqueErrors{F}
+    errors::F
+end
+(e::OpaqueErrors)(E, x, Y) = e.errors(E, x, Y)
+Adapt.@adapt_structure OpaqueErrors
 
 # =============================================================================
 # Rule parts

@@ -7,7 +7,8 @@
 
 using Quadratics: blockField, blockSize, complexView, coordinates, isMixed,
     realified, DenseRule, DiagonalParameter, RuleTerm, crossPairings!,
-    pairings!, PointwiseFamily, BarrierOptions, updateBarrier!
+    pairings!, PointwiseFamily, BarrierOptions, updateBarrier!,
+    underlyingQuadratic!, errorsAlong!, gradientNorms!
 
 # =============================================================================
 # Layouts with fields
@@ -1182,6 +1183,28 @@ end
     Zc = solve!(B.to(zeros(complex(T), 5, 2)), Lc, 1, B.to(G))
     Zm = solve!(B.to(zeros(T, 10, 2)), Lm, 1, B.to(rows(G)))
     @test within(rows(Array(Zc.x)), Array(Zm.x); rtol = tol)
+    # The full dual's operations: the derivative of the point errors along a
+    # motion of the factor, the norms of their gradients, and the quadratic
+    # of a direction in the underlying multipliers.
+    own = Xoshiro(42)
+    motion = rnd(own, complex(T), 5, 2)
+    for f in eachindex(families)
+        nf = Lc.families[f].count
+        dc = errorsAlong!(B.to(zeros(T, nf, 2)), Lc, 1, f, B.to(motion))
+        dm = errorsAlong!(B.to(zeros(T, nf, 2)), Lm, 1, f,
+                          B.to(rows(motion)))
+        @test dm isa B.array{T} && within(Array(dc), Array(dm); rtol = tol,
+                                          atol = tol)
+        Nc = gradientNorms!(B.to(zeros(T, nf, 2)), Lc, 1, f)
+        Nm = gradientNorms!(B.to(zeros(T, nf, 2)), Lm, 1, f)
+        @test within(Array(Nc), Array(Nm); rtol = tol, atol = tol)
+    end
+    v = [rnd(own, T, family.count) for family in Lc.families]
+    Uc, Um = underlyingQuadratic!(Lc, v), underlyingQuadratic!(Lm, v)
+    @test isMixed(Um) && within(evaluate(Uc, B.to(xc)), evaluate(Um, B.to(xm));
+                                atol = tol * (1 + abs(evaluate(Uc, B.to(xc)))))
+    @test within(rows(Array(applyA(Uc, B.to(motion)))),
+                 Array(applyA(Um, B.to(rows(motion)))); rtol = tol)
 end
 
 # A real density ρ (block 1) beside a complex field p (block 2), each of
@@ -1537,6 +1560,28 @@ end
         @test within(P[i, :, :], reference; atol = tol * scale)
     end
     @test [P[i, k, k] for i in 1:n, k in 1:3] == E
+    # The derivative of the point errors along a motion of the factor,
+    # against the constraints' differences at [x Y] ± Z in BigFloat (exact
+    # for a quadratic), and the norms of their gradients, against the
+    # derivatives along every row of the family's vectors (one row for a
+    # real block's coordinate, two for a complex one's).
+    motion = rnd(Xoshiro(54), T, 15, 3)
+    dE = Array(Quadratics._errorsAlong!(
+        B.to(zeros(T, n, 3)), family.errors!, family, B.to(x), B.to(Y),
+        B.to(motion), workspace))
+    norms = Array(Quadratics._gradientNorms!(
+        B.to(zeros(T, n, 3)), family.errors!, family, B.to(x), B.to(Y),
+        workspace))
+    minus(u, v) = map(.-, u, v)
+    column(k) = k == 1 ? x : Y[:, k - 1]
+    value(i, k, z) = k == 1 ? constraint(i, z) : quadraticPart(i, z)
+    along(i, k, δ) = (value(i, k, plus(parts(column(k)), parts(δ))) -
+                      value(i, k, minus(parts(column(k)), parts(δ)))) / 2
+    for i in 1:n, k in 1:3
+        @test within(dE[i, k], along(i, k, motion[:, k]); atol = tol * scale)
+        gradient = [along(i, k, T.(1:15 .== j)) / 2 for j in 1:15]
+        @test within(norms[i, k], sum(abs2, gradient); atol = tol * scale)
+    end
     # One field: complex blocks make a complex representative on
     # coordinates, real ones a real one.
     complexOnes = PointwiseFamily{T}(n; fields = [:complex, :complex], c,

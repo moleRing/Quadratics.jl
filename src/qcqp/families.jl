@@ -18,7 +18,8 @@
 """
     ConstraintFamily(representative, update!, combine!, errors!; count, label,
                      into = nothing, fixedColumns = nothing,
-                     crossPairings = nothing, pairings = nothing)
+                     crossPairings = nothing, pairings = nothing,
+                     errorsAlong = nothing, gradientNorms = nothing)
 
 A family of `count` underlying constraints q_{f,i}(x) ≥ 0 (`label =
 :inequality`) or q_{f,i}(x) = 0 (`label = :equality`) that share one
@@ -67,6 +68,23 @@ structure, for a [`Lagrangian`](@ref):
   pairings come from the polarization of `errors!`, which rounds at ε times
   the constraints' terms at shifted points; the built-in structures have
   closed forms ([`pairings!`](@ref), developer notes §10).
+- `errorsAlong`: optionally, `errorsAlong!(dE, x, Y, Z)`, which writes into
+  the real matrix `dE`, `count` × (1 + K) on the Lagrangian's device, the
+  derivative of the point errors along a motion `Z` of the moment's factor,
+  the rows of [z₀ z₁ … z_K] on the family's blocks as x's and Y's are:
+  dE[i, 1 + k] = 2 Re(ĝ_{f,i,k}ᴴzₖ), with ĝ_{f,i,k} the body of Q̂_{f,i}ẑₖ, so
+  dE[i, 1] = 2 Re((b − A_{f,i}x)ᴴz₀) and dE[i, 1 + k] = −2 Re(yₖᴴA_{f,i}zₖ).
+  Without it the derivative comes from the polarization of `errors!`, at
+  the factors [x Y] ± Z diag(t), which rounds at ε times the constraints'
+  terms there; the built-in structures have closed forms
+  ([`errorsAlong!`](@ref), developer notes §10).
+- `gradientNorms`: optionally, `gradientNorms!(N, x, Y)`, which writes into
+  the real matrix `N`, `count` × (1 + K) on the Lagrangian's device,
+  N[i, 1 + k] = ‖ĝ_{f,i,k}‖², a quarter of the squared norm of the gradient
+  of E[i, 1 + k] in the factor's column k. Without it the norms are
+  estimated from the derivatives along random motions, to about a half of
+  each; the built-in structures have closed forms
+  ([`gradientNorms!`](@ref), developer notes §10).
 
 The functions may follow any rule within the structure, unchecked; they must
 not change it. Keeping an inequality representative, and every fold of one, a
@@ -79,13 +97,15 @@ the Lagrangian.
 function ConstraintFamily(representative::Quadratic, update!, combine!,
                           errors!; count::Integer, label::Symbol,
                           into = nothing, fixedColumns = nothing,
-                          crossPairings = nothing,
-                          pairings = nothing)::ConstraintFamily
+                          crossPairings = nothing, pairings = nothing,
+                          errorsAlong = nothing,
+                          gradientNorms = nothing)::ConstraintFamily
     combine! === nothing && throw(ArgumentError(
         "a family needs a combine function; a single constraint without one " *
         "is a ScalarConstraint"))
     return _newFamily(representative, update!, combine!, errors!, count, label,
-                      into, fixedColumns, crossPairings, pairings)
+                      into, fixedColumns, crossPairings, pairings,
+                      errorsAlong, gradientNorms)
 end
 
 """
@@ -467,7 +487,9 @@ Adapt.adapt_structure(to, family::ConstraintFamily)::ConstraintFamily =
                      adapt(to, family.errors!), family.count, family.into,
                      family.label, family.fixedColumns,
                      adapt(to, family.crossPairings!),
-                     adapt(to, family.pairings!))
+                     adapt(to, family.pairings!),
+                     adapt(to, family.errorsAlong!),
+                     adapt(to, family.gradientNorms!))
 
 # =============================================================================
 # The built-in structures' functions
@@ -682,8 +704,9 @@ Adapt.adapt_structure(to, errors::_PointwiseErrors)::_PointwiseErrors =
 # goes to, if given: one per block of the representative, distinct).
 function _newFamily(representative::Quadratic, update!, combine!, errors!,
                     count::Integer, label::Symbol, into, fixedColumns,
-                    crossPairings = nothing,
-                    pairings = nothing)::ConstraintFamily
+                    crossPairings = nothing, pairings = nothing,
+                    errorsAlong = nothing,
+                    gradientNorms = nothing)::ConstraintFamily
     label in (:equality, :inequality) || throw(ArgumentError(
         "a family's label is :equality or :inequality; got :$label"))
     count >= 1 || throw(ArgumentError(
@@ -695,7 +718,16 @@ function _newFamily(representative::Quadratic, update!, combine!, errors!,
     end
     return ConstraintFamily(representative, update!, combine!, errors!,
                             Int(count), into, label, fixedColumns,
-                            crossPairings, pairings)
+                            crossPairings, pairings, errorsAlong,
+                            gradientNorms)
+end
+
+# A family with the named fields replaced and the others kept: how a family
+# is carried to another placement, element type or Lagrangian with whatever
+# functions it holds.
+function _familyWith(family::ConstraintFamily; changes...)::ConstraintFamily
+    return ConstraintFamily((get(changes, name, getfield(family, name))
+                             for name in fieldnames(ConstraintFamily))...)
 end
 
 # The first vector r of a built-in family: the weights (real) in RealT, all
