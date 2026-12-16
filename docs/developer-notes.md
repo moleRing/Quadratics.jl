@@ -2319,6 +2319,28 @@ The review before the split left items on the tests (`docs/plans/review.md`); wh
   Against the exact values it is within 1e-18 ε in Double64, as its bound says (each value to a few ε of itself: the larger from the rotation, the other as det/λ with Kahan's determinant), and the test holds it to 4ε of them.
   Every other comparison held as written, in both tiers.
 
+### The round's code on a GPU (2026-12-16)
+
+The code of the pull requests since the last run on a GPU (df71ae9, 2026-12-12: the mixed fields, rules on mixed layouts, block plans' lenses, the families' full-dual operations, `wallCoverage`, `retract`, the equalities and the lifted families) on the RTX 3090 Ti with CUDA.jl 6.6 and Julia 1.13.5, the default tier with CuArrays at 87bfe55 in four shards run side by side. 45 718 of its 45 719 assertions passed, in shards of 49 to 76 minutes. The one failure was on the CPU: a Double64 battery's check of the held Hessian's least eigenvalue, computed in Float64 and held to Double64's rounding (`test_heldLagrangian.jl`; held to Float64's since). The playground's suite with CuArrays, 19 minutes, failed 5 of its 3906 assertions, every one by this machine's path through level two and sum10's polish and none by CUDA (its notes' §6, "Two Julia versions, and two machines"); with its tests of the same day it passes in full, 3919 assertions.
+
+- **What CUDA refused.** `LiftedFamily` compared its two directions where they lay (`_sameDirection`), so a direction on the host beside one on the device broadcast a host array into a CUDA kernel, which CUDA refuses and JLArrays, whose memory is the host's, accepts: no test had built a family from device data. They are compared on the host where their arrays differ, and `test_lifted.jl` builds every kind of copy and the definitions from device data and from both sides.
+- **Thin products** (`multiply!` on the device, `src/linalg/device.jl`). A profile of `PreconditionedLanczos` at $n = 10^{3}$ on CUDA had 95% of the device's time in one kernel, CUTLASS's `d884gemm…tn_align1`, at 0.31 ms a call, three calls a step: CUBLAS takes $\mathbf{A}^{\dagger}\mathbf{B}$ in double precision with $\mathbf{B}$ a block of a few columns (the Lanczos basis against its newest block, a block's Gram matrix, a coarse space against a residual) to a GEMM that reduces the long dimension slowly on this card, whose double precision runs at 1/64 of single. Measured on the product alone (minima of 20 calls; pedantic math mode the same):
+
+  | $\mathbf{A}^{\dagger}\mathbf{B}$, Float64 | $n = 10^{3}$, 8 columns of $\mathbf{A}$ | $10^{4}$, 64 | $10^{5}$, 200 | $10^{6}$, 8 | $10^{5}$, 1000 |
+  |---|---|---|---|---|---|
+  | $\mathbf{B}$ of 4 columns, GEMM | 0.33 ms | 0.15 ms | 2.7 ms | 3.8 ms | 11.8 ms |
+  | the same, a GEMV per column | 0.05 ms | 0.06 ms | 0.81 ms | 0.43 ms | 3.6 ms |
+
+  A GEMV per column wins at every shape measured with 2 to 8 columns (bases of 8 to 2000 columns, $n$ of $10^{3}$ to $10^{6}$, Float64 and ComplexF64; a thin block's Gram matrix 3.7 ms against 0.06 ms at $n = 10^{6}$ with 2 columns), and agrees to $10^{-15}$; one column is a GEMV already, and from 16 columns on the GEMM may win. So the device's product takes $\mathbf{A}^{\dagger}\mathbf{B}$ or $\mathbf{A}^{\intercal}\mathbf{B}$ with 2 to 8 columns of $\mathbf{B}$ column by column (`_byColumns`, `_BY_COLUMNS = 8`), on every GPU array, so that JLArrays run the path CI tests: GPUArrays' generic kernels may sum a column alone in another order than the block, but none of the harness's 3519 results moved, on the CPU or on JLArrays (`bitIdentity.jl compare` against 87bfe55); on CUDA the products move within their rounding ($10^{-15}$ relative), as two of CUBLAS's kernels differ. The checks on CUDA, before and after (warm minima; a diagonal and a group of two columns, Float64 / ComplexF64):
+
+  | | $n = 10^{3}$ | $10^{4}$ | $10^{5}$ |
+  |---|---|---|---|
+  | `PreconditionedLanczos` | 220 → 38 ms / 88 → 52 ms | 1683 → 216 ms / 898 → 300 ms | 1907 → 427 ms / 4924 → 1919 ms |
+  | `SplitLanczos` | 833 → 137 ms / 297 → 172 ms | 6778 → 757 ms / 2181 → 1219 ms | 2878 → 653 ms / 7779 → 6385 ms |
+  | `ConjugateGradient` solve | 1.5 → 0.7 ms / 0.9 → 0.8 ms | 2.1 → 0.9 ms / 1.4 → 1.0 ms | 1.7 → 1.0 ms / 2.7 → 1.9 ms |
+
+  The Lanczos checks are still far slower on this card than on the CPU at these sizes; what remains of their time on CUDA is not yet profiled.
+
 ### Levers measured and not taken, and what is open
 
 - **Small components diagonalized once per call** (declined 2026-11-20): a component of $k$ coordinates diagonalized as a pair is, $`\mathbf{P}_{c} = \mathbf{Q}_{c}\boldsymbol{\Lambda}_{c}\mathbf{Q}_{c}^{\dagger}`$, makes $\mathbf{T}$ unitary at every shift, counts free of factorizations and the Lanczos congruence spectral.

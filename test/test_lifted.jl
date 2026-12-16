@@ -176,6 +176,42 @@ weighted(dense, r) = (sum(big(r[i]) .* dense[i][1] for i in eachindex(r)),
     end
 end
 
+@testset "lifted copies and definitions built from data on a device, or \
+          on two ($(B.name), $T)" for B in BACKENDS[2:end],
+                                     T in mixedTypes(B)
+    # Families built where their data live, as a program on a device builds
+    # them, against the same dense copies: the base family and the
+    # directions on the device, and a direction on the host beside one
+    # there, as a caller's policy may give it. Until 2026-12-16 the
+    # constructor compared two such directions across the bus, which CUDA
+    # refuses (JLArrays' memory is the host's, where it passed).
+    rng = Xoshiro(1604)
+    tol = 1e2 * eps(T)
+    n, sizes = 3, [3]
+    w₁, w₂ = rnd(rng, T, n), rnd(rng, T, n)
+    c₀, b₀, d₀ = rnd(rng, T, n), rnd(rng, T, n), rnd(rng, T, n)
+    base = DiagonalFamily(B.to(c₀), B.to(b₀), B.to(d₀); label = :equality)
+    own = (c = c₀, B = reshape(b₀, n, 1), D = reshape(d₀, n, 1),
+           pairs = Tuple{Int, Int}[], Ξ = zeros(T, n, 0))
+    cases = (
+        ("point", LiftedFamily(base, nothing, B.to(w₂)),
+         denseLifted(own, sizes, [1], nothing, w₂)),
+        ("square, two arrays", LiftedFamily(base, B.to(w₁), B.to(copy(w₁))),
+         denseLifted(own, sizes, [1], w₁, w₁)),
+        ("square, the host and the device", LiftedFamily(base, w₁, B.to(w₁)),
+         denseLifted(own, sizes, [1], w₁, w₁)),
+        ("cross, the device and the host", LiftedFamily(base, B.to(w₁), w₂),
+         denseLifted(own, sizes, [1], w₁, w₂)),
+        ("definitions", DefinitionFamily(B.to(w₁)), denseDefinitions(w₁)))
+    for (name, family, dense) in cases
+        @test Quadratics._deviceArray(family.representative) isa B.array
+        reference, terms = weighted(dense, ones(n))
+        found, _ = exactly(() -> denseHomogeneous(family.representative), T)
+        @test size(found) == size(reference) &&
+              all(abs.(found .- reference) .<= tol .* terms)
+    end
+end
+
 # The dense constraints of a family placed on a Lagrangian's variable: the
 # family's blocks `into` of `layout`.
 function placedConstraints(dense, layout, into)

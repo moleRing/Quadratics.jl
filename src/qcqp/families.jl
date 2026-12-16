@@ -1272,9 +1272,16 @@ function _pointwiseData(base::ConstraintFamily)::NamedTuple
     return data
 end
 
-# Whether two directions are one: the same array, or equal entry for entry.
-_sameDirection(w::AbstractVector, w′::AbstractVector)::Bool =
-    w === w′ || (length(w) == length(w′) && all(w .== w′))
+# Whether two directions are one: the same array, or equal entry for entry,
+# compared where they live, or on the host when they live apart (a host
+# array meets a CUDA array in no kernel).
+function _sameDirection(w::AbstractVector, w′::AbstractVector)::Bool
+    w === w′ && return true
+    length(w) == length(w′) || return false
+    storage(x) = typeof(_dataArray(x)).name.wrapper
+    storage(w) === storage(w′) && return all(w .== w′)
+    return all(_onHost(w) .== _onHost(w′))
+end
 
 # The representative of a family of lifted copies for the vector r, on x's
 # blocks of `sizes` followed by the m blocks of each variable field, with
@@ -1303,8 +1310,8 @@ function _liftedRepresentative(::Type{T}, data::_LiftedData,
     # The terms through Aᵢ: between the two columns' blocks, a half each way
     # (the diagonal and the couplings of the one field for `:square`).
     ends, sources = Tuple{Int, Int}[], Tuple{Symbol, Int}[]
-    first(k) = kind === :point ? blocks[k] : yBlock(k)
-    second(k) = kind === :point ? yBlock(k) : yBlock(k, 2)
+    aBlock(k) = kind === :point ? blocks[k] : yBlock(k)
+    bBlock(k) = kind === :point ? yBlock(k) : yBlock(k, 2)
     if kind === :square
         for (p, (k, l)) in enumerate(pairs)
             push!(ends, (yBlock(k), yBlock(l)))
@@ -1313,11 +1320,11 @@ function _liftedRepresentative(::Type{T}, data::_LiftedData,
     else
         for k in 1:m
             hasDiagonal[k] || continue
-            push!(ends, (first(k), second(k)))
+            push!(ends, (aBlock(k), bBlock(k)))
             push!(sources, (:D, k))
         end
         for (p, (k, l)) in enumerate(pairs)
-            push!(ends, (first(k), second(l)), (first(l), second(k)))
+            push!(ends, (aBlock(k), bBlock(l)), (aBlock(l), bBlock(k)))
             push!(sources, (:Ξ, p), (:Ξ, p))
         end
     end
@@ -1435,10 +1442,10 @@ _liftedScalar(w::AbstractVector, X::AbstractMatrix)::AbstractMatrix =
 #         − Σₖ Dₖᵢconj(η₁ₖᵢ)η₂ₖᵢ
 #         − Σ₍ₖ,ₗ₎ [conj(η₁ₖᵢ)Ξₖₗᵢη₂ₗᵢ + conj(η₁ₗᵢ)conj(Ξₖₗᵢ)η₂ₖᵢ].
 function _addLiftedPairing!(out::AbstractVecOrMat, data::_LiftedData,
-                            weight::Real, first::NamedTuple,
-                            second::NamedTuple)::AbstractVecOrMat
+                            weight::Real, a::NamedTuple,
+                            b::NamedTuple)::AbstractVecOrMat
     (; c, B, D, pairs, Ξ) = data
-    (t₁, η₁), (t₂, η₂) = first, second
+    (t₁, η₁), (t₂, η₂) = a, b
     out .+= weight .* c .* real.(conj.(t₁) .* t₂)
     for k in axes(B, 2)
         Bₖ, Dₖ = view(B, :, k), view(D, :, k)
