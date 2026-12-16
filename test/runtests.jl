@@ -65,6 +65,7 @@ const TEST_FILES = [
     "test_lagrangian.jl",      # families and the Lagrangian
     "test_barrierModel.jl",    # the wall sources' barrier model
     "test_underlying.jl",      # the full dual's operations
+    "test_lifted.jl",          # lifted copies and definitions of a lift
     "test_rules.jl",           # rule parts
     "test_ruleSolve.jl",       # the solvers with rule parts
     "test_conformance.jl",     # the conformance kit for rules

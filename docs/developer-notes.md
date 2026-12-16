@@ -3033,7 +3033,7 @@ Through a dual solve, level two of subset sum held to its identities converges w
 **What is not built.** Equalities beside rule parts; the block path, whose chunks do not hold the columns (the whole path runs); and a mixed Lagrangian's equalities, which the quadratics hold (§3) and the Lagrangian's certificates have not been tested on. Each is refused by name until it is built (the plan, §5.5).
 The projector is formed at each use, $`\mathbf{F}^{\dagger}\mathbf{F}`$ and its factorization for every solve and certificate: $O(m^{2}n + m^{3})$ beside a solve that factors a bordered matrix of at least $m$ columns. Keeping it with the slot's setup is on the audit's list (the plan, W8).
 
-### Lifted copies (2026-12-16; real data built, its tests and complex data under way)
+### Lifted copies (2026-12-16; real data)
 
 The families of a lift along directions (plan §5.1; D2: the homogenizing scalars are substituted), `LiftedFamily` and `DefinitionFamily` (`src/qcqp/families.jl`; their closed forms in `walls.jl` and `underlying.jl`).
 
@@ -3063,7 +3063,9 @@ The directions are fixed columns, so in a slot they merge with the equal columns
 
 **On complex vectors** these families are the Hermitian forms of their real quadratics, as every real family of a complex Lagrangian is: the top entry of a field's column is $`\mathbf{w}^{\intercal}\mathbf{x}`$, linear in $\mathbf{x}$. That is not the lift of complex data, which the plan takes with $t = \mathbf{x}^{\dagger}\mathbf{w}$, antilinear (the column is the Hermitian moment's): there a copy's products of a scalar with $`\mathbf{b}^{\dagger}\boldsymbol{\eta}`$ are products of two linear forms, improper, and need the realified layout, as real factor groups on the rows (§3); the definitions stay proper. Not built.
 
-**What is left** (plan, W11): the tests (the dense copies from first principles in BigFloat, $`\hat{\mathbf{P}}_{i} = \tfrac12(\mathbf{H}_{a}^{\intercal}\hat{\mathbf{Q}}_{i}\mathbf{H}_{b} + \mathbf{H}_{b}^{\intercal}\hat{\mathbf{Q}}_{i}\mathbf{H}_{a})`$ with $\mathbf{H}$ the map from the family's homogeneous variable to each column), the stress generator, the manual, and complex data. Two more classes hold at lifted points and are in no plan yet, for the reference study to weigh: $`x_{i}y_{j} = x_{j}y_{i}`$ and $`y_{i}y'_{j} = y_{j}y'_{i}`$, the pairings under antisymmetric matrices on the body.
+**Tests** (`test/test_lifted.jl`). The reference is the copies formed densely from first principles in BigFloat, $`\hat{\mathbf{P}}_{i} = \tfrac12(\mathbf{H}_{a}^{\intercal}\hat{\mathbf{Q}}_{i}\mathbf{H}_{b} + \mathbf{H}_{b}^{\intercal}\hat{\mathbf{Q}}_{i}\mathbf{H}_{a})`$ with $\mathbf{H}$ the map from the family's homogeneous variable to each column, entry by entry, with the magnitudes of each entry's terms. Against it: the representative at a vector $\mathbf{r}$, the combine rule (into a third copy and into $Q$ itself) and the fixed columns, on the tiers' backends; a lift in a Lagrangian, real and complex, with three kinds of copy of a pointwise and of a diagonal structure and a field's definitions, the slot's quadratic (the directions' columns merged) and the point errors, pairings, cross pairings, derivatives and gradient norms of every family, each entry to $10^{2}\varepsilon$ of the terms it sums; the copies at lifted points, where each is the scalars' product times the constraint; the labels and what is refused; and a randomized campaign (`liftedProbe`: random layouts, zero parts, dense and coordinate directions).
+
+**What is left** (plan, W11): complex data, and a lift in a Lagrangian with its identities held, which W12's builder brings. Two more classes hold at lifted points and are in no plan yet, for the reference study to weigh: $`x_{i}y_{j} = x_{j}y_{i}`$ and $`y_{i}y'_{j} = y_{j}y'_{i}`$, the pairings under antisymmetric matrices on the body.
 
 ## 11. Rule parts
 
