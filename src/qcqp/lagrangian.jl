@@ -153,9 +153,17 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     like = _deviceArray(objective)
     like === nothing && throw(ArgumentError(
         "the objective holds no arrays, so it fixes no device"))
-    _hasEqualities(objective) && throw(ArgumentError(
-        "the objective is held to equalities (Equalities), which a " *
-        "Lagrangian does not hold"))
+    # The objective's equalities are the program's: every slot is solved and
+    # checked on them, by methods that hold them. (On one field: a mixed
+    # program's certificates on S are not built.)
+    if _hasEqualities(objective)
+        _checkEqualities(objective, solveMethod, "Lagrangian")
+        _checkEqualities(objective, eigenMethod, "Lagrangian")
+        isMixed(layout) && throw(ArgumentError(
+            "Lagrangian: a mixed objective held to equalities " *
+            "(Equalities) is not held yet; hold them on a real or a " *
+            "complex program"))
+    end
 
     # The families on the objective's device, their representatives in T, the
     # placements checked, and the further instances and the stores as
@@ -177,6 +185,10 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
         push!(into, placement)
         push!(firsts, families[f].representative)
     end
+    _hasEqualities(objective) && any(R -> R.rules !== nothing, firsts) &&
+        throw(ArgumentError(
+            "Lagrangian: no method holds equalities (Equalities) on a " *
+            "quadratic with rule parts, and a family has them"))
     offsets = cumsum(counts) .- counts
     representatives = Quadratic[i == 1 ? firsts[f] : copy(firsts[f])
                                 for f in 1:F for i in 1:counts[f]]
@@ -224,6 +236,7 @@ function Base.show(io::IO, L::Lagrangian{T})::Nothing where {T}
     F, slots, workspaces =
         length(L.families), length(L.evalSlots), length(L.workspaces)
     M, Mν = length(L.representatives), length(L.compressed)
+    held = equalityCount(L.objective)
     print(io, "Lagrangian{", T, "}(n = ", L.objective.n, ", ", F, " famil",
           F == 1 ? "y" : "ies", M == F ? "" : " with $M representatives",
           Mν == F ? "" : (M == F ? " with " : " and ") *
@@ -233,6 +246,8 @@ function Base.show(io::IO, L::Lagrangian{T})::Nothing where {T}
           workspaces == 1 ? "" : "s", ", ", length(L.μ), " of ",
           size(L.Ŵ, 2), " wall sources",
           L.barrier === nothing ? "" : " with a barrier model",
+          held == 0 ? "" : ", held to $held equalit" *
+                           (held == 1 ? "y" : "ies"),
           "; current evaluation slot ", L.current, ")")
 end
 
@@ -545,6 +560,12 @@ device) with the magnitude μ ≥ 0. Every solved evaluation slot goes back to
 `:assembled`, since its fields are missing a column; A_λ does not depend on
 the sources, so no definiteness label changes. Throws when the capacity
 (`wallCapacity`) is reached ([`growWalls!`](@ref) raises it). Serial.
+
+Where the objective is held to equalities ([`Equalities`](@ref)), a source
+acts through its part on S's directions alone, Pw with P the projector onto
+them, and is kept there: the direction stored is Pw/‖Pw‖ and the magnitude
+μ‖Pw‖/‖w‖, the same term of the penalized dual (developer notes §10,
+"Equalities"). A source with no part there is refused.
 """
 function addWallSource!(L::Lagrangian, w::AbstractVector;
                         μ::Real = norm(w))::Lagrangian
@@ -560,6 +581,16 @@ function addWallSource!(L::Lagrangian, w::AbstractVector;
     wNorm = norm(w)
     (isfinite(wNorm) && wNorm > 0) || throw(ArgumentError(
         "a wall source needs a nonzero, finite direction"))
+    # With equalities, the source's part on S's directions and the
+    # magnitude that keeps its term.
+    part = _onDirections(L, w)
+    if part !== w
+        partNorm = norm(part)
+        (isfinite(partNorm) && partNorm > 0) || throw(ArgumentError(
+            "a wall source needs a part on the directions of S, where " *
+            "the objective's equalities hold; this one has none"))
+        w, μ, wNorm = part, μ * (partNorm / wNorm), partNorm
+    end
     view(L.Ŵ, :, K+1) .= w ./ wNorm
     push!(L.μ, μ)
     L.wallChanges += 1
@@ -692,7 +723,9 @@ for a quadratic ([`embed`](@ref)`(q, blockSizes, into)`). Carried over:
 - the wall sources `wallSources`, indices of L's, each direction padded with
   zeros on the new blocks and kept to the last bit, with its magnitude, and
   room for `wallCapacity` sources (L's capacity by default, and at least the
-  sources carried);
+  sources carried); where the new objective is held to equalities, as with
+  a lift's identities, each source's part on their directions, as
+  [`addWallSource!`](@ref) keeps it;
 - the solve and eigenvalue methods, the number of workspaces and the path
   of the block plan, unless given (the plan itself is made anew, for the new
   structure);
@@ -824,6 +857,9 @@ function embed(L::Lagrangian{T, RealT}, blockSizes::AbstractVector{<:Integer},
         end
         push!(E.μ, L.μ[k])
     end
+    # (With equalities, each onto S's directions: the new objective's, which
+    # a lift's identities change.)
+    _sourcesOntoEqualities!(E, 1:length(wallSources))
     E.wallChanges += 1
     barrier === nothing || setBarrier!(E, barrier)
     return E
@@ -839,9 +875,11 @@ inverse of [`embed`](@ref)`(L, blockSizes, into)`. Block k of the result is
 block `blocks[k]` of L (distinct blocks, in any order, each with its field).
 Carried over:
 
-- the objective, [`retract`](@ref)`(L.objective, blocks)`, the other blocks
-  fixed at zero; or `objective`, a quadratic on the blocks kept, in its
-  stead (`retract(L.objective, blocks; at)` fixes them at a point);
+- the objective, [`retract`](@ref)`(L.objective, blocks; equalities =
+  :within)`, the other blocks fixed at zero and the equalities that reach
+  them dropped, as the families that reach them are (the identities of the
+  moments that leave); or `objective`, a quadratic on the blocks kept, in
+  its stead (`retract(L.objective, blocks; at)` fixes them at a point);
 - the families `families`, indices of L's, each on blocks kept (by default
   every family of L that is), its placement mapped to them, with its
   instances' current representatives, its stores and their folds; the
@@ -852,7 +890,9 @@ Carried over:
   the blocks kept, renormalized where it has weight elsewhere and its
   magnitude multiplied by the norm of what remains, so that the source μŵ on
   the blocks kept is kept to rounding, and kept to the last bit where it has
-  no weight elsewhere; a source with no weight on the blocks kept is refused;
+  no weight elsewhere; a source with no weight on the blocks kept is
+  refused; where the objective kept is held to equalities, each source's
+  part on their directions, as `embed` keeps it;
 - the methods, the number of workspaces, the path of the block plan and the
   barrier model's options, unless given, as `embed` carries them, the
   memory's capacity at most the rows kept;
@@ -867,13 +907,14 @@ it, bit for bit, where embedding keeps L's kind: a complex L embedded among
 real blocks becomes mixed, and its retraction stays mixed.
 """
 function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
-                 objective::Quadratic = retract(L.objective, blocks),
+                 objective::Quadratic = retract(L.objective, blocks;
+                                                equalities = :within),
                  families::AbstractVector{<:Integer} =
                      _familiesWithin(L, blocks),
                  evalSlots::AbstractVector{<:Integer} = eachindex(L.evalSlots),
                  wallSources::AbstractVector{<:Integer} = eachindex(L.μ),
                  barrier::Union{Nothing, BarrierOptions} =
-                     _retractedBarrier(L, objective.n),
+                     _retractedBarrier(L, _directionCount(objective)),
                  wallCapacity::Integer =
                      _retractedCapacity(L, length(wallSources), barrier),
                  workspaces::Integer = length(L.workspaces),
@@ -985,10 +1026,18 @@ function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
         end
         push!(E.μ, μ)
     end
+    # (With equalities, each onto S's directions, as `embed` does.)
+    _sourcesOntoEqualities!(E, 1:length(wallSources))
     E.wallChanges += 1
     barrier === nothing || setBarrier!(E, barrier)
     return E
 end
+
+# A Lagrangian's projector is its objective's: the equalities of every
+# evaluation slot's quadratic.
+equalityProjector(L::Lagrangian; options...
+                  )::Union{Nothing, EqualityProjector} =
+    equalityProjector(L.objective; options...)
 
 # =============================================================================
 # Helpers
@@ -1000,8 +1049,8 @@ _familiesWithin(L::Lagrangian, blocks::AbstractVector{<:Integer}
     [f for f in eachindex(L.families) if all(in(blocks), L.into[f])]
 
 # The barrier options that `retract` carries by default: L's, as `embed`
-# carries them, with the memory's capacity at most the n rows kept
-# (`setBarrier!` asks for no more).
+# carries them, with the memory's capacity at most the n directions of the
+# rows kept (`setBarrier!` asks for no more).
 function _retractedBarrier(L::Lagrangian,
                            n::Integer)::Union{Nothing, BarrierOptions}
     options = _carriedBarrier(L)

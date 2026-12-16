@@ -94,12 +94,14 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 # Quadratics and their parts.
 #   Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal  src/quadratic.jl
 #   the equalities a quadratic is held to: Equalities, isEquality,
-#   equalityCount, equalityErrors                         src/quadratic.jl
+#   equalityCount, equalityErrors, equalityProjector,
+#   ontoEqualities!, EqualityProjector                    src/quadratic.jl
 #   PointwiseCoupling                                     src/blocks.jl
 #   RuleTerm and the built-in rules' parameters           src/rules/interface.jl
 #   ImproperParameter                                     src/rules/realified.jl
 @compat public Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal,
                Equalities, isEquality, equalityCount, equalityErrors,
+               equalityProjector, ontoEqualities!, EqualityProjector,
                PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter,
                ImproperParameter
 

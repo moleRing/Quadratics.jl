@@ -307,7 +307,7 @@ Quad.evaluate(qd, JLArray(x))                 # -18.0, computed by GPU kernels
 - **!** Most work stays on the device, but the small factorizations (cores, bordered systems, Rayleigh–Ritz) and the sparse factorization of coupled components larger than pairs run on the host (developer notes §5, §8).
 - **!** `adapt` copies every array of the quadratic to the new device, the index sets of its pointwise and rule structures included (it moves them; it does not build them again), and the result owns its arrays: `adapt(Array, q)` of a quadratic on the host is a copy. A move crosses the bus with all of it, so move a quadratic once, not at every call.
 
-### 2.8 Equalities: `Equalities`, `equalityErrors`
+### 2.8 Equalities: `Equalities`, `equalityErrors`, `ontoEqualities!`
 
 A quadratic may be held to linear equalities, $\mathbf{F}^{\dagger}\mathbf{x} + \boldsymbol{\varphi} = \mathbf{0}$: one per column of $\mathbf{F}$, exactly, with no multiplier and no penalty.
 `Equalities(F, φ; support)` is an *equality group*, given among the factor groups, with the support of one (§4.1); `Equalities(f, φ)` is one equality from a vector.
@@ -316,6 +316,8 @@ It is a factor group whose core is infinite, and is stored as one with a zero co
 The equalities do not change the quadratic as a function: `evaluate`, `pair`, the products and the norms are those of the quadratic without them.
 They change where it is maximized and tested, the affine subspace $`\mathcal{S} = \{\mathbf{x} : \mathbf{F}^{\dagger}\mathbf{x} + \boldsymbol{\varphi} = \mathbf{0}\}`$: `solve` gives the maximizer over $\mathcal{S}$ and the fields on its directions, and `definiteCheck` the least eigenvalue of $\mathbf{A}$ restricted to the directions of $\mathcal{S}$, $`\{\mathbf{v} : \mathbf{F}^{\dagger}\mathbf{v} = \mathbf{0}\}`$ (§3).
 `equalityErrors(q, x)` is $\mathbf{F}^{\dagger}\mathbf{x} + \boldsymbol{\varphi}$, and `equalityCount(q)` the number of equalities.
+`ontoEqualities!(X, q)` takes the columns of `X` onto the directions of $\mathcal{S}$, in place: $\mathbf{P}\mathbf{v}$ with $`\mathbf{P} = \mathbf{I} - \mathbf{F}(\mathbf{F}^{\dagger}\mathbf{F})^{-1}\mathbf{F}^{\dagger}`$, the part of a field, a step or a residual that the equalities leave free; with `offsets = true`, onto $\mathcal{S}$ itself, each column's nearest point there.
+`equalityProjector(q)` makes the projector once for many calls, an `EqualityProjector` to give in the quadratic's place (the Gram matrix of the equalities' columns, factored on the host; `nothing` without equalities, for which `ontoEqualities!` changes nothing).
 
 The largest of $2\mathbf{b}^{\intercal}\mathbf{x} - \lVert\mathbf{x}\rVert^{2}$ over $x_{1} + x_{2} + x_{3} = 1$, for $\mathbf{b} = (1, 0, -1)$, is at $\mathbf{b} + \tfrac{1}{3}$:
 
@@ -326,6 +328,10 @@ onS = Quad.solve(held)                        # on S: x₁ + x₂ + x₃ = 1
 onS.x ≈ [4/3, 1/3, -2/3]                      # true
 onS.equalityError <= 4 * eps()                # true: the equalities' own error
 Quad.equalityErrors(held, [1.0, 1.0, 1.0])    # [2.0]: Fᴴx + φ off S
+Quad.ontoEqualities!([1.0, 1.0, 1.0], held; offsets = true) ≈
+    fill(1/3, 3)                              # true: the nearest point of S
+Quad.ontoEqualities!([1.0, 0.0, 0.0], held) ≈
+    [2/3, -1/3, -1/3]                         # true: the part on its directions
 Quad.evaluate(held, [1.0, 1.0, 1.0])          # -3.0: the function's value
 Quad.definiteCheck(held).λ ≈ 1.0              # true: of A on S's directions
 ```
@@ -1088,6 +1094,40 @@ A program that stalls may maintain the barrier where it would have shrunk it: `r
 - **!** Changes made to the sources without the model (`addWallSource!`, `removeWallSource!`, `recombineWallSources!`) are adopted at its next operation, as single sources: packs and the cluster test's history are reset.
 - **!** The alert prints Pataki's bound for the current aggregated dual as context; the model never caps the sources by it.
 
+### 6.7 A program held to equalities
+
+An objective held to equalities (§2.8) makes the program one on $`\mathcal{S} = \{\mathbf{x} : \mathbf{F}^{\dagger}\mathbf{x} + \boldsymbol{\varphi} = \mathbf{0}\}`$: its dual is $`\mathtt{D}(\boldsymbol{\lambda}) = \max_{\mathbf{x}\in\mathcal{S}}\mathcal{L}(\mathbf{x}, \boldsymbol{\lambda})`$, the equalities held exactly, with no multipliers.
+They are the identities of a lifted program (a moment written twice, a copy equal to its original): as constraints with multipliers they would give the dual directions along which it does not change, and held here they give it none (developer notes §10, "Equalities").
+Every operation on an evaluation slot is then the program's on $\mathcal{S}$:
+
+- `solve!` gives the maximizer over $\mathcal{S}$ and the fields on its directions, $`\{\mathbf{v} : \mathbf{F}^{\dagger}\mathbf{v} = \mathbf{0}\}`$, and `definiteCheck!` the least eigenvalue of $`\mathbf{A}_{\boldsymbol{\lambda}}`$ on those directions: a slot is `:verified` where $`\mathbf{A}_{\boldsymbol{\lambda}}`$ is positive definite *there*, whatever it is elsewhere;
+- `certificates` bounds the dual on $\mathcal{S}$: the residuals are taken on its directions (their part along $\mathbf{F}$ is the equalities' multipliers, no error), and the correction and the displacements take what the computed point and fields being off $\mathcal{S}$ by rounding leaves uncertain. `dual` is above $\mathtt{D}$, as always; `rawDual` may lie above it too, by at most the correction;
+- the gradient, the Hessian, its products and `solve!(Z, L, k, G)` are those of the dual on $\mathcal{S}$ (the solves' columns on its directions), and the identity $`\breve{\mathtt{D}} - \breve{\mathtt{P}} = \boldsymbol{\lambda}^{\intercal}\mathbf{e} + 2\mathbf{R}`$ holds as it does without equalities;
+- a wall source acts through its part on the directions of $\mathcal{S}$, $\mathbf{P}\mathbf{w}$ with $\mathbf{P}$ the projector onto them, and is kept there: `addWallSource!(L, w; μ)` stores the direction $`\mathbf{P}\mathbf{w}/\lVert\mathbf{P}\mathbf{w}\rVert`$ with the magnitude $`\mu\lVert\mathbf{P}\mathbf{w}\rVert/\lVert\mathbf{w}\rVert`$, the same term of the penalized dual, and the barrier model's directions and re-formed sources lie there too (a direction given to `observeWall!` or `wallCoverage` counts by its part there).
+
+```julia
+held = Quad.Quadratic(3; lowRank = [Quad.LowRank([1.0, 2.0, 3.0], -3.0),
+                                    Quad.Equalities([1.0, -1.0, 0.0])])
+bits = Quad.DiagonalFamily(zeros(3), fill(0.5, 3), ones(3);
+                           label = :equality)    # xᵢ(1 − xᵢ) = 0
+H = Quad.Lagrangian(held, bits; multipliers = [2.0], wallCapacity = 1)
+Quad.assemble!(H, 1); Quad.solve!(H, 1); Quad.definiteCheck!(H, 1)
+xS, _ = Quad.moments(H, 1)
+xS[1] ≈ xS[2]                                    # true: x₁ = x₂ is held
+Quad.equalityCount(Quad.quadratic(H, 1))         # 1: the slot's quadratic's
+Quad.certificates(H, 1).certified                # true
+Quad.addWallSource!(H, [1.0, 0.0, 0.0])          # acts through its part on S
+Quad.wallSources(H)[1][:, 1] ≈ [1, 1, 0] / √2    # true
+Quad.wallSources(H)[2] ≈ [1 / √2]                # true
+```
+
+A lift is `embed(L, blockSizes, into; objective, families)` with the lifted objective, held to the lift's identities, and the families of the new moments: the carried wall sources, padded with zeros, are taken to the directions of the new $\mathcal{S}$.
+`retract(L, blocks)` is its inverse: by default the objective is `retract(L.objective, blocks; equalities = :within)`, which drops the equalities that reach the blocks left out, as the families that reach them are dropped (§4.4).
+
+- **!** The methods must hold equalities: the direct ones do (`DirectSolve`, `DirectEigen`, `InertiaCount`), on the whole path. The constructor refuses a `solveMethod` or `eigenMethod` that does not, and a slot's operations a method given to one call (the Hessian by conjugate gradients, a refinement by them); families with rule parts are refused beside equalities.
+- **!** A source with no part on the directions of $\mathcal{S}$ is refused. `wallSources(L)` shows the sources as kept, not as given.
+- **!** `equalityErrors(quadratic(L, k), x)` is the equalities' error at a point, and the solves' `equalityError` (in `certificates(L, k).stationary` and `.fields`) the largest at the slot's point and fields.
+
 ## 7. Rule parts
 
 A rule part is $`-\mathbf{x}_{b}^{\dagger}\mathbf{R}(\boldsymbol{\vartheta})\mathbf{x}_{b}`$ on one block $b$, in addition to the block's stored parts: a family of Hermitian operators, linear in a parameter $\boldsymbol{\vartheta}$, known only through its own code, such as the Green-function blocks of photonics.
@@ -1426,7 +1466,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `applyA`, `applyA!`, `normBound`, `spectrumBounds`, `hasNormBound` | §2.5 |
 | `weightedSum`, `weightedSum!`, `scale`, `scale!` | §2.6 |
 | `adapt` | §2.7 |
-| `Equalities`, `isEquality`, `equalityCount`, `equalityErrors` | §2.8 |
+| `Equalities`, `isEquality`, `equalityCount`, `equalityErrors`, `equalityProjector`, `ontoEqualities!`, `EqualityProjector` | §2.8 |
 | `solve`, `SolveResult`, `SolveMethod`, `DirectSolve`, `ConjugateGradient` | §3.1, §3.2 |
 | `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `SplitLanczos`, `CarriedSplit`, `InertiaCount` | §3.3 |
 | `LinearAlgebraBackend`, `FaerBackend`, `LapackBackend`, `DeviceBackend`, `JuliaBackend`, `linearAlgebraBackend`, `setCPUBackend!`, `cpuBackend`, `multiply`, `multiply!`, `innerProduct`, `solveLU`, `factorLU`, `LUFactorization`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianEigenvalues`, `hermitianInertia`, `Double64` | §3.5 |

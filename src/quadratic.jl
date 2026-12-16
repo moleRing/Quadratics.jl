@@ -227,6 +227,79 @@ function equalityErrors(q::Quadratic, F̂::Lifted)::AbstractMatrix
                          for group in groups])
 end
 
+"""
+    equalityProjector(q; tolerance = 100ε)
+    equalityProjector(L; tolerance = 100ε)
+
+The projector onto the directions of S = {x : Fᴴx + φ = 0} for a quadratic
+held to equalities ([`Equalities`](@ref)), P = I − F(FᴴF)⁻¹Fᴴ, as an
+[`EqualityProjector`](@ref) for [`ontoEqualities!`](@ref): the Gram matrix
+of the equalities' columns is formed over the groups that share blocks and
+factored once, on the host, at the cost of m² inner products and an m × m
+factorization for m equalities. `nothing` for a quadratic without
+equalities, which `ontoEqualities!` takes for the identity. A Lagrangian's
+is its objective's (the equalities of every evaluation slot's quadratic).
+
+The columns must be independent: a set whose Gram matrix, columns scaled to
+unit norm, has an eigenvalue within `tolerance` of zero is refused, as the
+direct methods refuse it. For a quadratic on one field: a mixed quadratic's
+is its realification's, on its rows, and is not built here.
+"""
+function equalityProjector(q::Quadratic{T};
+                           tolerance::Real = 100 * eps(real(T))
+                           )::Union{Nothing, EqualityProjector} where {T}
+    _checkRules(q, "equalityProjector")
+    _checkNonnegative(; tolerance)
+    _hasEqualities(q) || return nothing
+    isMixed(q) && throw(ArgumentError(
+        "equalityProjector: a mixed quadratic's equalities are projected " *
+        "on its realification's rows, which is not built"))
+    projector = _equalityProjector(q)
+    _checkIndependent(projector.gram, projector.columns, tolerance)
+    return projector
+end
+
+"""
+    ontoEqualities!(X, projector; offsets = false)
+    ontoEqualities!(X, q; offsets = false)
+
+Take the columns of `X` (a vector, or a matrix with n rows, on the
+quadratic's device) onto the directions of S, in place: each column v
+becomes Pv = v − F(FᴴF)⁻¹Fᴴv, the part of a field, a step or a residual
+that the equalities leave free. With `offsets = true`, onto S itself: each
+column becomes its nearest point there, v − F(FᴴF)⁻¹(Fᴴv + φ), as for a
+point. `projector` is an [`EqualityProjector`](@ref)
+([`equalityProjector`](@ref), to make once for many calls) or `nothing`,
+for which `X` is returned as it is; with the quadratic in its place the
+projector is made for the call. The element type of `X` must hold the
+products (a complex `X` for complex equalities). Returns `X`.
+"""
+function ontoEqualities!(X::AbstractVecOrMat,
+                         projector::Union{Nothing, EqualityProjector};
+                         offsets::Bool = false)::AbstractVecOrMat
+    projector === nothing && return X
+    n = _dimension(projector.layout)
+    size(X, 1) == n || throw(DimensionMismatch(
+        "X has $(size(X, 1)) rows; the equalities are on n = $n"))
+    T = mapreduce(eltype, promote_type, projector.groups)
+    T <: Complex && !(eltype(X) <: Complex) && throw(ArgumentError(
+        "ontoEqualities!: the equalities are complex and X is real " *
+        "($(eltype(X))); use a complex X"))
+    _sameDevice(X, first(projector.groups).U) || throw(ArgumentError(
+        "ontoEqualities!: X is on $(_deviceName(X)) and the equalities " *
+        "on $(_deviceName(first(projector.groups).U)); move X there"))
+    _ontoEqualities!(_asMatrix(X), projector, offsets)
+    return X
+end
+ontoEqualities!(X::AbstractVecOrMat, q::Quadratic;
+                offsets::Bool = false)::AbstractVecOrMat =
+    ontoEqualities!(X, equalityProjector(q); offsets)
+
+# The dimension of S's directions, n less the number of equalities: n
+# without any. What a set of orthonormal directions there holds at most (a
+# barrier model's memory).
+_directionCount(q::Quadratic)::Int = q.n - equalityCount(q)
+
 # A quadratic's equality groups, in their order among its factor groups, and
 # whether it has any.
 _equalityGroups(q::Quadratic)::Vector =

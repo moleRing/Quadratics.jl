@@ -400,7 +400,10 @@ function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
     Ŷ, Ŵ = view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K)
     errors = workspaceArray(workspace, (:walls, :errors), L.Ŵ, T,
                             L.objective.n, K)
-    _solveErrors!(errors, s.quadratic, Ŷ, Ŵ)
+    # (With equalities, on S's directions: the errors projected.)
+    projector = _equalityProjector(s.quadratic)
+    _ontoEqualities!(_solveErrors!(errors, s.quadratic, Ŷ, Ŵ), projector,
+                     false)
     residuals = _residuals(errors, Ŷ, _slotNormBound(L, s),
                            ones(real(T), K))
     old = s.fields
@@ -422,7 +425,7 @@ function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
                        old === nothing ? nothing : old.negativeCount,
                        old === nothing ? 0.0 : old.factorizationError,
                        old === nothing ? nothing : old.coreRank,
-                       old === nothing ? 0.0 : old.equalityError)
+                       _equalityError(Ŷ, projector, false))
 end
 
 # One step of iterative refinement of the fields `stale` of the slot s, whose
@@ -445,7 +448,8 @@ function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
     result = _slotSolve!(Δ, s, G, L.solveMethod, workspace, nothing)
     candidate = copyto!(similar(Ŷ), Ŷ)
     view(candidate, :, columns) .+= Δ
-    _solveErrors!(errors, s.quadratic, candidate, Ŵ)
+    _ontoEqualities!(_solveErrors!(errors, s.quadratic, candidate, Ŵ),
+                     _equalityProjector(s.quadratic), false)
     after = _residuals(errors, candidate, _slotNormBound(L, s),
                        ones(real(T), K))
     # (A residual that is not finite is never lower.)
@@ -453,6 +457,43 @@ function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
     Ŷ .= ifelse.(_deviceRow(L.Ŵ, better), candidate, Ŷ)
     refined = _withCounts(_withSolution(result, Δ), 0, K)
     return ifelse.(better, after, residuals), refined
+end
+
+# With equalities (`Equalities`) a wall source acts through its part on S's
+# directions alone: the penalized dual's term μ²ŵᴴ(A_λ|S)⁻¹ŵ is the same
+# for ŵ and for Pŵ. The sources are therefore kept there, so that every
+# relation of the walls and of the barrier model holds with A_λ on S's
+# directions in place of A_λ (developer notes §10, "Equalities"). The part
+# of a direction w there, Pw, in the Lagrangian's element type and on its
+# device; w itself without equalities.
+function _onDirections(L::Lagrangian{T},
+                       w::AbstractVector)::AbstractVector where {T}
+    projector = _equalityProjector(L.objective)
+    projector === nothing && return w
+    part = similar(L.Ŵ, T, length(w))
+    part .= _movedTo(L.Ŵ, w)
+    _ontoEqualities!(reshape(part, :, 1), projector, false)
+    return part
+end
+
+# The sources `columns` of Ŵ, unit directions as written, onto S's
+# directions in place: each becomes Pŵ/‖Pŵ‖ and its magnitude μ‖Pŵ‖, the
+# same term of the penalized dual. Nothing to do without equalities; a
+# source with no part on S's directions is refused.
+function _sourcesOntoEqualities!(L::Lagrangian{T, RealT},
+                                 columns::UnitRange{Int}
+                                 )::Nothing where {T, RealT}
+    projector = _equalityProjector(L.objective)
+    (projector === nothing || isempty(columns)) && return nothing
+    Ŵ = view(L.Ŵ, :, columns)
+    _ontoEqualities!(Ŵ, projector, false)
+    ν = RealT.(_columnNorms(Ŵ))
+    all(x -> isfinite(x) && x > 0, ν) || throw(ArgumentError(
+        "a wall source has no part on the directions of S, where the " *
+        "objective's equalities hold; leave it out"))
+    Ŵ .*= _deviceRow(L.Ŵ, inv.(ν))
+    view(L.μ, columns) .*= ν
+    return nothing
 end
 
 # The three Grams of a solved slot, Hermitian (G symmetrized).

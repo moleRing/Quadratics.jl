@@ -353,6 +353,7 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
         "certificates(…; refine = true): the refinement computes residuals " *
         "in twice the working precision, which a rule's products need not " *
         "take; it is for quadratics without rule parts (developer notes §1)"))
+    refine && _checkEqualities(s.quadratic, refineMethod, "certificates")
     refineRounds >= 0 || throw(ArgumentError(
         "refineRounds is at least 0; got $refineRounds"))
     _needStage(L, evalSlot, :solved, "certificates")
@@ -549,6 +550,7 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
     # With rule parts the direct method takes the solve-based form (the
     # energy split of its coupled systems is not built; developer notes §11).
     q = _structural(s)
+    _checkEqualities(q, method, "hessian!")
     Hm, report = method isa DirectSolve && q.rules === nothing ?
                  _energyHessian(_slotSetup(s, method, ws), q, G, m, K, ws) :
                  method isa DirectSolve ?
@@ -602,6 +604,7 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T},
                                     1 + K)), Q, lifted)
     Z = workspaceArray(ws, (:lagrangian, :hessianTimesZ), s.x, T, n, 1 + K)
     q = _structural(s)
+    _checkEqualities(q, method, "hessianTimes!")
     if method isa DirectSolve && q.rules === nothing
         try
             _splitSolve!(Z, _slotSetup(s, method, ws), q, Ĝ.body, ws;
@@ -1160,6 +1163,12 @@ _startBlockSize(method::ShiftInvertDavidson)::Int =
 # or `CarriedSplit`, where that is smaller), and the first-order bounds on
 # the gradient and on R that follow. Each is Inf without a positive
 # λ_lower, and 0 for a zero residual.
+#
+# With equalities (`Equalities`) the bounds are those of the program on S,
+# with λ_lower that of A on S's directions: the residuals are projected
+# onto them, since their part along F is the multipliers' Fη and no error,
+# and each bound takes what the point and the fields being off S leaves
+# uncertain (`_offEqualities!`; developer notes §10, "Equalities").
 function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                          Y::AbstractMatrix, workspace::Workspace,
                          refineMethod, refineRounds::Integer
@@ -1173,9 +1182,19 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     _solveErrors!(view(E, :, 1:1), s.quadratic, reshape(s.x, :, 1), nothing)
     K > 0 && _solveErrors!(view(E, :, 2:1+K), s.quadratic,
                            view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
+    projector = _equalityProjector(s.quadratic)
+    off = projector === nothing ? nothing :
+          _offEqualities!(E, L, s, projector)
     errorNorms = RealT.(_columnNorms(E))
+    # (Off S by −Ne, the projected point's residual is at most that much
+    # larger: ‖P(g + ANe)‖ ≤ ‖Pg‖ + ‖A‖‖Ne‖.)
+    off === nothing || (errorNorms .+= off.normA .* off.distances)
     displacement = over(errorNorms[1])
     dualCorrection = errorNorms[1] * displacement
+    if off !== nothing
+        displacement += off.distances[1]
+        dualCorrection += off.correction
+    end
     refined = refineMethod !== nothing && lower > 0
     refinement = nothing
     if refined && !iszero(errorNorms[1])
@@ -1195,9 +1214,13 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                              RealT(only(_splitCorrection(split,
                                                          view(E, :, 1:1)))))
     end
-    fieldDisplacements = [L.μ[k] * over(errorNorms[1 + k]) for k in 1:K]
-    energyError = sum(k -> L.μ[k]^2 * over(errorNorms[1 + k]), 1:K;
-                      init = zero(RealT))
+    # A field's distance from the exact one (and with ‖ŵₖ‖ = 1 its
+    # energy's first-order error): its residual's part, and its own
+    # distance from S's directions.
+    apart(k) = over(errorNorms[1 + k]) +
+               (off === nothing ? zero(RealT) : off.distances[1 + k])
+    fieldDisplacements = [L.μ[k] * apart(k) for k in 1:K]
+    energyError = sum(k -> L.μ[k]^2 * apart(k), 1:K; init = zero(RealT))
     gradientError = zero(RealT)
     # Without a finite displacement the bound is Inf: no norms needed (the
     # common case of a trial point that no check has bounded).
@@ -1224,6 +1247,36 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
             gradientError, energyError)
 end
 
+# What a slot's point and fields being off S leave uncertain, for a
+# quadratic held to equalities, with the errors E = [b − Ax̃  Ŵ − AŶ]
+# projected onto S's directions in place. With e = Fᴴx̃ + φ the equalities'
+# error at the point, N = F G⁻¹ and x̃_S = x̃ − Ne the nearest point of S,
+#
+#     q(x̃_S) = q(x̃) − 2Re(η̂ᴴe) − (Ne)ᴴA(Ne),   η̂ = G⁻¹Fᴴ(b − Ax̃),
+#
+# η̂ the least-squares multipliers: the gradient's part along F is not small,
+# so a point off S by e misses the value on S by about 2Re(η̂ᴴe). Returns
+# the bound 2|Re(η̂ᴴe)| + ‖A‖‖Ne‖² on that difference (`correction`), the
+# distances ‖Ne‖ of the point and of each field from S and its directions
+# (`distances`, 1 + K), and the bound on ‖A‖ used (`normA`).
+function _offEqualities!(E::AbstractMatrix, L::Lagrangian{T, RealT},
+                         s::_EvalSlot, projector::EqualityProjector
+                         )::NamedTuple where {T, RealT}
+    K = size(E, 2) - 1
+    normA = RealT(_slotNormBound(L, s))
+    multipliers = _gramSolve(projector, _equalityMeasure(projector, E))
+    _subtractEqualities!(E, projector, multipliers)
+    step, e = _stepsOntoEqualities(reshape(s.x, :, 1), projector, true)
+    distances = RealT.(_columnNorms(step))
+    if K > 0
+        steps, _ = _stepsOntoEqualities(view(s.Ŷ, :, 1:K), projector, false)
+        append!(distances, RealT.(_columnNorms(steps)))
+    end
+    correction = 2 * abs(real(dot(view(multipliers, :, 1), view(e, :, 1)))) +
+                 normA * distances[1]^2
+    return (; correction = RealT(correction), distances, normA)
+end
+
 # The dual's correction and the point's displacement certified with the
 # residual in twice the working precision and one more solve (developer notes
 # §1, "Before reporting a dual value"): r = b − Ax̃ in the extended type,
@@ -1242,21 +1295,38 @@ end
 # `SolveResult` with the iterations and products of all. On the host, for a
 # quadratic without rule parts, whose products the extended type reaches
 # exactly.
+#
+# With equalities the same on S, the projector formed in the extended type
+# (`_projectorIn`): r is the projected residual at x̃_S, the nearest point of
+# S to x̃, z̃ and r₂ are projected, and the bounds take what x̃ being off S
+# adds, |q(x̃_S) − q(x̃)| for the dual (computed in that type from the step
+# δ = x̃_S − x̃ as 2Re(gᴴδ) − δᴴAδ, g = b − Ax̃) and ‖δ‖ for the distance.
 function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
                         method::SolveMethod, rounds::Integer
                         )::Tuple where {T}
     host = adapt(Array, q)
     TE = _extendedType(T)
     RE = real(TE)
-    r, λ, ρ = _extended(T) do
-        r = _solveErrors!(zeros(TE, q.n, 1), host,
+    working = _equalityProjector(host)
+    r, λ, ρ, projector, offValue, offDistance = _extended(T) do
+        g = _solveErrors!(zeros(TE, q.n, 1), host,
                           reshape(TE.(Array(x)), :, 1), nothing)
-        return r, RE(lower), norm(r)
+        working === nothing &&
+            return g, RE(lower), norm(g), nothing, zero(RE), zero(RE)
+        projector = _projectorIn(TE, working)
+        δ, _ = _stepsOntoEqualities(reshape(TE.(Array(x)), :, 1), projector,
+                                    true)
+        Aδ = applyA!(zeros(TE, q.n, 1), host, δ)
+        offValue = abs(2 * real(dot(g, δ)) - real(dot(δ, Aδ)))
+        r = _ontoEqualities!(g .- Aδ, projector, false)
+        return r, RE(lower), norm(r), projector, offValue, norm(δ)
     end
     # What a solution z of Az = r certifies: a², the displacement, whether
     # its own residual sets a², and that residual.
     certified(z)::Tuple = _extended(T) do
-        r₂ = _solveErrors!(zeros(TE, q.n, 1), host, z, r)
+        _ontoEqualities!(z, projector, false)
+        r₂ = _ontoEqualities!(_solveErrors!(zeros(TE, q.n, 1), host, z, r),
+                              projector, false)
         β = norm(r₂) / sqrt(λ)
         γ = max(real(dot(r, z)), zero(RE))
         a = (β + sqrt(β^2 + 4γ)) / 2
@@ -1279,7 +1349,8 @@ function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
         distance = smaller(distance, distanceNext)
     end
     correction, distance = _extended(T) do
-        return smaller(ρ^2 / λ, correction), smaller(ρ / λ, distance)
+        return smaller(ρ^2 / λ, correction) + offValue,
+               smaller(ρ / λ, distance) + offDistance
     end
     return correction, distance, result
 end
@@ -1292,16 +1363,22 @@ end
 # with it. In working precision the form rounds where A is stiff, through
 # the measurement of ŷₖ along the stiff directions, far beyond the first
 # order form's error after a direct solve (developer notes §1, "Rounding and
-# residuals"); from extended residuals it does not. On the host.
+# residuals"); from extended residuals it does not. On the host. With
+# equalities the fields are projected onto S's directions in the extended
+# type, and their residuals with them: the terms are then the values on S
+# of the quadratics whose maxima there are the fields' energies.
 function _refinedEnergy(L::Lagrangian{T, RealT}, s::_EvalSlot,
                         lower::Real)::Tuple where {T, RealT}
     K = length(L.μ)
     host = adapt(Array, s.quadratic)
     TE = _extendedType(T)
+    working = _equalityProjector(host)
     energy, bound = _extended(T) do
-        Ŷ = TE.(Array(view(s.Ŷ, :, 1:K)))
+        projector = working === nothing ? nothing : _projectorIn(TE, working)
+        Ŷ = _ontoEqualities!(TE.(Array(view(s.Ŷ, :, 1:K))), projector, false)
         Ŵ = TE.(Array(view(L.Ŵ, :, 1:K)))
-        R = _solveErrors!(zeros(TE, length(s.x), K), host, Ŷ, Ŵ)
+        R = _ontoEqualities!(_solveErrors!(zeros(TE, length(s.x), K), host,
+                                           Ŷ, Ŵ), projector, false)
         λ = real(TE)(lower)
         energy, bound = zero(real(TE)), zero(real(TE))
         for k in 1:K
@@ -1515,15 +1592,19 @@ function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
         err isa SingularException || rethrow()
         fill!(Z, NaN)                # A_λ is singular: so is the solve's Z
     end
-    E = _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
+    # (With equalities, on S's directions: the error projected.)
+    projector = _equalityProjector(q)
+    E = _ontoEqualities!(
+        _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
                                      promote_type(T, eltype(Z)), size(Z)...),
-                      q, Z, G)
+                      q, Z, G), projector, false)
     residuals = _residuals(E, Z, _setupNormA(setup), _columnNorms(G))
     finite = all(isfinite, residuals)
     return SolveResult(Z, finite ? :converged : :singular,
                        finite ? Float64(maximum(residuals; init = 0.0)) : Inf,
                        0, size(G, 2), nothing, nothing,
-                       _setupZeroShiftError(setup), nothing, 0.0)
+                       _setupZeroShiftError(setup), nothing,
+                       finite ? _equalityError(Z, projector, false) : 0.0)
 end
 
 # The setup of a direct solve with `method` of the solved evaluation slot's

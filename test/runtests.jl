@@ -73,6 +73,7 @@ const TEST_FILES = [
     "test_mixedRules.jl",      # rules on mixed layouts
     "test_retract.jl",         # retraction, the inverse of embedding
     "test_equalities.jl",      # the equalities a quadratic is held to
+    "test_heldLagrangian.jl",  # the Lagrangian of a program held to them
     "test_certificate.jl",     # the filtered one-sided certificate
     "test_stress.jl",          # randomized campaigns, dense references
     "test_manual.jl"]          # the manual's examples

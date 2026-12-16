@@ -1591,7 +1591,7 @@ end
     recentreWalls!(L, 1)
     # Crash directions fill the memory beyond the sources.
     for _ in 1:4
-        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, rnd(rng, T, n)),
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, L, rnd(rng, T, n)),
                             :crash)
     end
     @test bm.columns == 6
@@ -1679,7 +1679,7 @@ end
     recentreWalls!(L, 1)
     # Directions that only the memory holds, and a second solved slot.
     for _ in 1:3
-        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, rnd(rng, T, n)),
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, L, rnd(rng, T, n)),
                             :crash)
     end
     setMultipliers!(L, 2, multipliers(L, 1) .* 1.01)
@@ -1830,7 +1830,7 @@ end
     A = denseA(L, 1)
     for planted in (false, true)
         planted && Quadratics._absorb!(
-            bm, Quadratics._hostUnit(bm, rnd(rng, T, n)), :crash)
+            bm, Quadratics._hostUnit(bm, L, rnd(rng, T, n)), :crash)
         E₀ = bm.memory[:, 1:bm.columns]
         report = refreshWalls!(L, 1; trial = :memory)
         θ, U = eigen(Hermitian(E₀' * A * E₀))
@@ -1857,7 +1857,7 @@ end
     bm = attach!(L; budget = 1e-2, memoryCapacity = 7, reserve = 2)
     recentreWalls!(L, 1)
     for _ in 1:2
-        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)),
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, L, randn(rng, n)),
                             :crash)
     end
     A = denseA(L, 1)
@@ -1903,8 +1903,8 @@ end
     cm = attach!(C; budget = 1e-2, memoryCapacity = 8,
                       memoryType = ComplexF32)
     recentreWalls!(C, 1)
-    Quadratics._absorb!(cm, Quadratics._hostUnit(cm, randn(rng, ComplexF64, n)),
-                        :crash)
+    Quadratics._absorb!(
+        cm, Quadratics._hostUnit(cm, C, randn(rng, ComplexF64, n)), :crash)
     report = refreshWalls!(C, 1)
     Ac = denseA(C, 1)
     Ŷ, Ŵ = Array(moments(C, 1)[2]), Array(wallSources(C)[1])
@@ -2286,8 +2286,10 @@ end
     @test deflationReport(L, 1).tail == 0
     report = packingReport(L, 1)
     @test size(report.pairings) == (3, 3)
-    Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)), :crash)
-    Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)), :crash)
+    for _ in 1:2
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, L, randn(rng, n)),
+                            :crash)
+    end
     E₀ = bm.memory[:, 1:bm.columns]
     memory = consolidateMemory!(L, 1)
     @test memory.kept == 3 && memory.products == 2 &&

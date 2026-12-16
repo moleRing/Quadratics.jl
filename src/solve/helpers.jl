@@ -31,24 +31,31 @@ end
 # factored once, on the host. The columns are independent (the methods that
 # hold equalities check it where they take them, `_checkIndependent`).
 function _equalityProjector(q::Quadratic
-                            )::Union{Nothing, _EqualityProjector}
+                            )::Union{Nothing, EqualityProjector}
     groups = _equalityGroups(q)
     isempty(groups) && return nothing
     G = _stackedGram(q.layout, groups)
     G = (G .+ G') ./ 2
-    return _EqualityProjector(q.layout, groups, _groupColumns(groups), G,
+    return EqualityProjector(q.layout, groups, _groupColumns(groups), G,
                               factorLU(G))
 end
 
 # G⁻¹·rhs: through the factorization for a right-hand side of G's element
 # type, and with the promotion of both for another (a complex field of a
-# real quadratic).
-_gramSolve(projector::_EqualityProjector, rhs::AbstractMatrix)::Matrix =
-    eltype(rhs) === eltype(projector.gram) ?
-    solveLU(projector.factorization, rhs) : solveLU(projector.gram, rhs)
+# real quadratic). A right-hand side that is not finite (the measurements
+# of a singular solve's solution) gives NaN, as a product with it would:
+# the factorization is not asked.
+function _gramSolve(projector::EqualityProjector,
+                    rhs::AbstractMatrix)::Matrix
+    all(isfinite, rhs) ||
+        return fill(convert(float(eltype(rhs)), NaN), size(rhs))
+    return eltype(rhs) === eltype(projector.gram) ?
+           solveLU(projector.factorization, rhs) :
+           solveLU(projector.gram, rhs)
+end
 
 # FᴴX, a row per equality (m × k, on the host), for the columns of X.
-function _equalityMeasure(projector::_EqualityProjector,
+function _equalityMeasure(projector::EqualityProjector,
                           X::AbstractMatrix)::Matrix
     (; layout, groups, columns) = projector
     m = last(last(columns))
@@ -61,12 +68,12 @@ function _equalityMeasure(projector::_EqualityProjector,
 end
 
 # The equalities' offsets φ, stacked (on the host).
-_equalityOffsets(projector::_EqualityProjector)::Vector =
+_equalityOffsets(projector::EqualityProjector)::Vector =
     reduce(vcat, [Array(group.β) for group in projector.groups])
 
 # X − F·coefficients, in place (coefficients m × k, on the host).
 function _subtractEqualities!(X::AbstractMatrix,
-                              projector::_EqualityProjector,
+                              projector::EqualityProjector,
                               coefficients::AbstractMatrix)::AbstractMatrix
     (; layout, groups, columns) = projector
     for (group, range) in zip(groups, columns)
@@ -82,17 +89,46 @@ end
 # Nothing to do without a projector.
 _ontoEqualities!(X::AbstractMatrix, ::Nothing, offsets::Bool)::AbstractMatrix =
     X
-function _ontoEqualities!(X::AbstractMatrix, projector::_EqualityProjector,
+function _ontoEqualities!(X::AbstractMatrix, projector::EqualityProjector,
                           offsets::Bool)::AbstractMatrix
     errors = _equalityMeasure(projector, X)
     offsets && (errors .+= _equalityOffsets(projector))
     return _subtractEqualities!(X, projector, _gramSolve(projector, errors))
 end
 
+# The projector with its Gram matrix formed and factored in T, for errors
+# computed in another precision than the quadratic's (a refinement's
+# residuals in twice the working precision): F's columns in T, then FᴴF.
+function _projectorIn(::Type{T}, projector::EqualityProjector
+                      )::EqualityProjector where {T}
+    m = last(last(projector.columns))
+    F = _subtractEqualities!(zeros(T, _dimension(projector.layout), m),
+                             projector, -Matrix{T}(I, m, m))
+    G = _equalityMeasure(projector, F)
+    G = (G .+ G') ./ 2
+    return EqualityProjector(projector.layout, projector.groups,
+                              projector.columns, G, factorLU(G))
+end
+
+# What a point and fields off S leave uncertain (the columns of X: a point
+# x̃ with `offsets`, fields without): for each column its nearest point on
+# S, x̃ − Ne with e = Fᴴx̃ + φ and N = F G⁻¹, as the step −Ne (n × k, in X's
+# precision, on its device) and the errors e (m × k, on the host).
+function _stepsOntoEqualities(X::AbstractMatrix,
+                              projector::EqualityProjector,
+                              offsets::Bool)::Tuple{AbstractMatrix, Matrix}
+    errors = _equalityMeasure(projector, X)
+    offsets && (errors .+= _equalityOffsets(projector))
+    steps = fill!(similar(X, promote_type(eltype(X), eltype(errors)),
+                          size(X)...), 0)
+    _subtractEqualities!(steps, projector, _gramSolve(projector, errors))
+    return steps, errors
+end
+
 # ‖Fᴴx + φ‖∞ over the columns of X (‖FᴴX‖∞ without `offsets`): the
 # equalities' own error, zero without a projector.
 _equalityError(X::AbstractMatrix, ::Nothing, offsets::Bool)::Float64 = 0.0
-function _equalityError(X::AbstractMatrix, projector::_EqualityProjector,
+function _equalityError(X::AbstractMatrix, projector::EqualityProjector,
                         offsets::Bool)::Float64
     errors = _equalityMeasure(projector, X)
     offsets && (errors .+= _equalityOffsets(projector))

@@ -175,6 +175,12 @@ combine as follows:
   container block must share their rule (the same object or an equal one,
   `===` or `==`), and their parameters combine, ϑ = Σₜ αₜϑₜ (R is linear in
   ϑ); the rule itself is shared, not copied.
+- Equality groups ([`Equalities`](@ref)): every term's are the sum's,
+  whatever its weight (they hold the variable and are no part of the
+  function). They merge by support as the factor groups do, among
+  themselves and apart from those, their columns in term order and their
+  cores zero; all together the sum's must be independent, as any
+  quadratic's, so that an equality is stated by one term.
 
 Every term keeps its columns and couplings even when its weight is zero, so
 the structure of the sum depends only on the structure of the terms, which is

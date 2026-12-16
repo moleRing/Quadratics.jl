@@ -262,6 +262,26 @@ function denseEqualities(q)
     return isempty(columns) ? zeros(T, n + 1, 0) : reduce(hcat, columns)
 end
 
+# The columns of a matrix as a sorted list, for comparing two sets of
+# equalities whatever their order.
+columnSet(F) = sort([F[:, j] for j in axes(F, 2)];
+                    by = column -> (real.(column), imag.(column)))
+
+# Whether two sets of dense equalities agree, column for column after
+# sorting, each entry within tolerance(T) of its size (exactly for
+# tol = 0).
+function sameEqualities(F, G, T; tol = tolerance(T))
+    size(F) == size(G) || return false
+    return all(all(abs.(f .- g) .<= tol .* max.(abs.(f), abs.(g)))
+               for (f, g) in zip(columnSet(F), columnSet(G)))
+end
+
+# The rows of a homogeneous array (first row the homogeneous one) on the
+# blocks `blocks` of `layout`, in their order.
+homogeneousRows(layout, blocks) =
+    vcat(1, reduce(vcat, (1 .+ collect(blockRange(layout, k))
+                          for k in blocks); init = Int[]))
+
 ε(T) = eps(real(T))
 
 # Run f, the computation of a reference, at a precision far above T's: as it

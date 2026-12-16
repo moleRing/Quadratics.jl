@@ -169,8 +169,10 @@ function setBarrier!(L::Lagrangian{T, RealT},
     memoryCapacity >= capacity + reserve || throw(ArgumentError(
         "memoryCapacity = $memoryCapacity has no room for wallCapacity = " *
         "$capacity sources and a reserve of $reserve"))
-    memoryCapacity <= n || throw(ArgumentError(
-        "memoryCapacity = $memoryCapacity exceeds n = $n"))
+    directions = _directionCount(L.objective)
+    memoryCapacity <= directions || throw(ArgumentError(
+        "memoryCapacity = $memoryCapacity exceeds the $directions " *
+        "directions a memory holds (n, less the objective's equalities)"))
     MT = something(options.memoryType, T)
     (MT <: Complex) == (T <: Complex) || throw(ArgumentError(
         "memoryType must be complex exactly when the Lagrangian is; got " *
@@ -499,6 +501,9 @@ function refreshWalls!(L::Lagrangian{T, RealT}, evalSlot::Integer;
     P = workspaceArray(ws, (:barrier, :refreshImages), L.Ŵ, T, n, K′)
     _trialVectors!(Q, bm, L, Ŷ, C₁[:, 1:K′])
     applyA!(P, s.quadratic, Q)
+    # (With equalities the images' parts on S's directions, where the
+    # sources are kept: the Ritz vectors are their fields just as well.)
+    _ontoEqualities!(P, _equalityProjector(s.quadratic), false)
     hermitian(X) = (X .+ X') ./ 2
     θ, Z, _ = _ritzPencil(hermitian(Array(multiply(Q', P))),
                           hermitian(Array(multiply(Q', Q))), tolerance)
@@ -1044,7 +1049,7 @@ function _observeWall!(bm::BarrierModel, L::Lagrangian{T, RealT},
     P₀ = sum(st -> st.packSize, bm.states; init = 0)
     size(L.Ŵ, 2) >= 1 || throw(ArgumentError(
         "the Lagrangian holds no wall sources (wallCapacity = 0)"))
-    v = _hostUnit(bm, direction)
+    v = _hostUnit(bm, L, direction)
     deviceDirection = copy(_movedTo(L.Ŵ, direction))
     bm.comparable = false
     consolidated, replaced, grown = nothing, 0, 0
@@ -1126,12 +1131,13 @@ end
 
 # The capacity of the sources that a full model would grow to by itself:
 # the current one doubled, up to growthLimit and to n − reserve (the memory
-# holds at most n directions); its memory grows in proportion
+# holds at most n directions, n less the equalities' number where the
+# objective is held to some: `_directionCount`); its memory grows in proportion
 # (`_grownMemoryCapacity`). `nothing` when the options allow no growth.
 function _growthTarget(bm::BarrierModel,
                        L::Lagrangian)::Union{Nothing, Int}
     options = bm.options
-    n, capacity = L.objective.n, size(L.Ŵ, 2)
+    n, capacity = _directionCount(L.objective), size(L.Ŵ, 2)
     limit = min(options.growthLimit, n - options.reserve)
     limit > capacity || return nothing
     return min(limit, max(2 * capacity, capacity + 1))
@@ -1161,7 +1167,7 @@ function _grownMemoryCapacity(bm::BarrierModel, L::Lagrangian,
                               wallCapacity::Integer,
                               memoryCapacity::Union{Nothing, Integer})::Int
     options = bm.options
-    n, capacity = L.objective.n, size(L.Ŵ, 2)
+    n, capacity = _directionCount(L.objective), size(L.Ŵ, 2)
     current, reserve = options.memoryCapacity, options.reserve
     memory = memoryCapacity !== nothing ? Int(memoryCapacity) :
              min(n, max(wallCapacity + reserve, capacity == 0 ? current :
@@ -1218,7 +1224,7 @@ function _coverage(bm::BarrierModel{MT}, L::Lagrangian,
     _sync!(bm, L)
     nE = bm.columns
     (nE == 0 || isempty(bm.states)) && return 0.0
-    v = _hostUnit(bm, direction)
+    v = _hostUnit(bm, L, direction)
     x = zeros(MT, bm.options.memoryCapacity)
     x[1:nE] .= multiply(view(bm.memory, :, 1:nE)', v)
     Q = _aggregateBasis(bm)
@@ -1383,7 +1389,7 @@ function _alertFull!(bm::BarrierModel, L::Lagrangian, found::String,
     bm.warned && return nothing
     bm.warned = true
     options = bm.options
-    n, capacity = L.objective.n, size(L.Ŵ, 2)
+    n, capacity = _directionCount(L.objective), size(L.Ŵ, 2)
     limit = n - options.reserve
     advice = capacity >= limit ?
         "It cannot grow: wallCapacity is at most n − reserve = $limit." :
@@ -1403,13 +1409,20 @@ function _alertFull!(bm::BarrierModel, L::Lagrangian, found::String,
 end
 
 # A device or host vector as a unit vector on the host, in the memory's
-# type.
-function _hostUnit(bm::BarrierModel{MT},
+# type. With equalities a wall direction is its part on S's directions
+# (`_onDirections`), which must be more than rounding left of it: above
+# memoryTolerance of its length.
+function _hostUnit(bm::BarrierModel{MT}, L::Lagrangian,
                    v::AbstractVector)::Vector{MT} where {MT}
-    host = MT.(_onHost(v))
+    part = _onDirections(L, v)
+    host = MT.(_onHost(part))
     ρ = norm(host)
     (isfinite(ρ) && ρ > 0) || throw(ArgumentError(
         "a wall direction is nonzero and finite"))
+    part === v || ρ > bm.options.memoryTolerance * norm(MT.(_onHost(v))) ||
+        throw(ArgumentError(
+            "the wall direction has no part on the directions of S, " *
+            "where the objective's equalities hold"))
     return host ./ ρ
 end
 

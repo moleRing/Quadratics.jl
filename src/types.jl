@@ -1782,11 +1782,18 @@ struct EigenResult{TR, TW, TB}
     details::NamedTuple
 end
 
-# Internal: the projector of a quadratic's equalities (src/solve/helpers.jl),
-# P = I − F G⁻¹ Fᴴ onto the directions of S, {v : Fᴴv = 0}: the equality
-# groups as the quadratic holds them, each group's columns in their stacking,
-# and their Gram matrix G = FᴴF with its factorization, on the host.
-struct _EqualityProjector{TG, TM<:AbstractMatrix, TF}
+"""
+    EqualityProjector
+
+The projector onto the directions of S, {v : Fᴴv = 0}, of a quadratic held
+to equalities ([`Equalities`](@ref)): P = I − F G⁻¹ Fᴴ with the Gram matrix
+G = FᴴF of the equalities' columns, formed and factored once, on the host.
+[`equalityProjector`](@ref) makes one and [`ontoEqualities!`](@ref) applies
+it. Its fields: the equality groups as the quadratic holds them (`groups`,
+on its `layout`), each group's columns in their stacking (`columns`), and
+`gram` with its `factorization`.
+"""
+struct EqualityProjector{TG, TM<:AbstractMatrix, TF}
     layout::BlockLayout
     groups::Vector{TG}
     columns::Vector{UnitRange{Int}}

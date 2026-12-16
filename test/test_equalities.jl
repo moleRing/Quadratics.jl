@@ -8,6 +8,7 @@
 # solves and checks on S, a basis of S's directions in BigFloat.
 
 using Quadratics: Equalities, isEquality, equalityCount, equalityErrors,
+    equalityProjector, ontoEqualities!, EqualityProjector,
     retract, realified, isMixed, DiagonalFamily, ScalarConstraint, Lagrangian,
     filteredCertificate
 
@@ -36,26 +37,6 @@ function heldQuadratic(rng, T; sizes = [3, 2, 4])
                                    equalities[2], equalities[3]])
     return held, plain, equalities
 end
-
-# The columns of a matrix as a sorted list, for comparing two sets of
-# equalities whatever their order.
-columnSet(F) = sort([F[:, j] for j in axes(F, 2)];
-                    by = column -> (real.(column), imag.(column)))
-
-# Whether two sets of dense equalities agree, column for column after
-# sorting, each entry within tolerance(T) of its size (exactly for
-# tol = 0).
-function sameEqualities(F, G, T; tol = tolerance(T))
-    size(F) == size(G) || return false
-    return all(all(abs.(f .- g) .<= tol .* max.(abs.(f), abs.(g)))
-               for (f, g) in zip(columnSet(F), columnSet(G)))
-end
-
-# The rows of a homogeneous array (first row the homogeneous one) on the
-# blocks `blocks` of `layout`, in their order.
-homogeneousRows(layout, blocks) =
-    vcat(1, reduce(vcat, (1 .+ collect(blockRange(layout, k))
-                          for k in blocks); init = Int[]))
 
 @testset "equalities: the constructor ($(B.name), $T)" for B in BACKENDS,
                                                          T in B.eltypes
@@ -294,13 +275,63 @@ end
         @test refused(() -> definiteCheck!(x, held; method))
     end
     @test refused(() -> filteredCertificate(held; lower = 1.0))
-    # A family's representative holds none, and a Lagrangian's objective
-    # none that its methods do not hold.
+    # A family's representative holds none; a Lagrangian holds its
+    # objective's by methods that do (test_heldLagrangian.jl).
     @test refused(() -> ScalarConstraint(held; label = :inequality))
     family = DiagonalFamily(zeros(RealT, 3), fill(T(1 // 2), 3),
                             ones(RealT, 3); label = :equality, into = [1])
-    @test refused(() -> Lagrangian(held, B.to(family); multipliers = [0.3]))
+    @test refused(() -> Lagrangian(held, B.to(family); multipliers = [0.3],
+                                   solveMethod = ConjugateGradient(T)))
+    @test Lagrangian(held, B.to(family); multipliers = [0.3]) isa Lagrangian
     @test Lagrangian(plain, B.to(family); multipliers = [0.3]) isa Lagrangian
+end
+
+@testset "equalities: the projector onto S and onto its directions \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(8105)
+    RealT = real(T)
+    held, plain, _ = heldQuadratic(rng, T)
+    held, plain = B.to(held), B.to(plain)
+    n = held.n
+    F̂ = denseEqualities(held)
+    F, φ = F̂[2:end, :], conj.(F̂[1, :])
+    condition = cond(ComplexF64.(F' * F))
+    projector = equalityProjector(held)
+    @test projector isa EqualityProjector &&
+          equalityProjector(plain) === nothing
+    # Onto the directions, Pv = v − F(FᴴF)⁻¹Fᴴv, against the dense
+    # projector in BigFloat; again, the same to rounding.
+    V = rnd(rng, T, n, 3)
+    expected = big.(V) .- F * ((F' * F) \ (F' * big.(V)))
+    X = ontoEqualities!(B.to(copy(V)), projector)
+    @test B.name == "CPU" || X isa B.array
+    @test relativeError(X, expected) <= 1e3 * condition * ε(T)
+    @test maximum(abs, F' * big.(Array(X))) <=
+          1e3 * condition * ε(T) * norm(V)
+    @test relativeError(ontoEqualities!(copy(X), projector),
+                        big.(Array(X))) <= 1e3 * condition * ε(T)
+    # Onto S, the nearest point: v − F(FᴴF)⁻¹(Fᴴv + φ).
+    point = big.(V[:, 1]) .- F * ((F' * F) \ (F' * big.(V[:, 1]) .+ φ))
+    x = ontoEqualities!(B.to(V[:, 1]), projector; offsets = true)
+    @test x isa AbstractVector && relativeError(x, point) <=
+                                  1e3 * condition * ε(T)
+    @test maximum(abs, Array(equalityErrors(held, x))) <=
+          1e3 * condition * ε(T) * (norm(V[:, 1]) + norm(φ))
+    # With the quadratic in the projector's place, the same bits; without
+    # equalities, the identity.
+    @test Array(ontoEqualities!(B.to(copy(V)), held)) == Array(X)
+    Y = B.to(copy(V))
+    @test ontoEqualities!(Y, nothing) === Y &&
+          ontoEqualities!(Y, plain) === Y && Array(Y) == V
+    # What is refused: other rows, a real array for complex equalities,
+    # dependent columns.
+    @test_throws DimensionMismatch ontoEqualities!(B.to(rnd(rng, T, n + 1)),
+                                                   projector)
+    T <: Complex && @test_throws ArgumentError ontoEqualities!(
+        B.to(real.(V)), projector)
+    dependent = Quadratic{T}(n; D = ones(RealT, n), lowRank = Equalities(
+        hcat(V[:, 1], 2 .* V[:, 1])))
+    @test_throws ArgumentError equalityProjector(B.to(dependent))
 end
 
 @testset "equalities on a mixed quadratic \
