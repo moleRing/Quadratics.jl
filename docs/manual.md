@@ -343,7 +343,7 @@ byProducts.x ≈ onS.x                          # true: held by products too
 - **!** In a weighted sum the terms' equalities are all kept, whatever the weights: a sum is held to what each of its terms is. A family's representative holds none: a program's equalities are its objective's (§6).
 
 ```julia
-try Quad.solve(held; method = Quad.ConjugateGradient()) catch err; err isa ArgumentError end   # true
+try Quad.definiteCheck(held; method = Quad.TwoPathDavidson()) catch err; err isa ArgumentError end   # true
 ```
 
 ## 3. Solves and definiteness checks
