@@ -153,6 +153,9 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     like = _deviceArray(objective)
     like === nothing && throw(ArgumentError(
         "the objective holds no arrays, so it fixes no device"))
+    _hasEqualities(objective) && throw(ArgumentError(
+        "the objective is held to equalities (Equalities), which a " *
+        "Lagrangian does not hold"))
 
     # The families on the objective's device, their representatives in T, the
     # placements checked, and the further instances and the stores as

@@ -83,6 +83,14 @@ function blockPlan(q::Quadratic; path::Symbol = :auto,
     path in (:blocks, :grouped) && q.rules !== nothing && throw(ArgumentError(
         "a quadratic with rule parts cannot take the block path: its " *
         "chunks would need the rule's couplings across them; use :whole"))
+    # Equalities are held on the whole path alone: the chunks' systems do
+    # not hold their columns.
+    if _hasEqualities(q)
+        path in (:blocks, :grouped) && throw(ArgumentError(
+            "a quadratic held to equalities (Equalities) cannot take the " *
+            "block path: its chunks do not hold them; use :whole"))
+        path = :whole
+    end
     border isa Symbol && border !== :auto && throw(ArgumentError(
         "border must be :auto or a vector of factor groups; got :$border"))
     layout = q.layout
@@ -1683,7 +1691,8 @@ function _blockChunk(q::Quadratic{T}, blocks::Vector{Int},
     rows = _globalRows(layout, blocks)
     lowRank = isempty(groups) ? nothing :
               [LowRank{T}(_GivenParts(), q.lowRank[g].U, q.lowRank[g].β,
-                          q.lowRank[g].C, local₀[supports[g]])
+                          q.lowRank[g].C, local₀[supports[g]],
+                          q.lowRank[g].hard)
                for g in groups]
     pointwise = isempty(couplings) ? nothing :
                 [PointwiseCoupling(local₀[x.k], local₀[x.l], x.rows, x.cols,
@@ -1797,7 +1806,7 @@ function _chunkQuadratic(q::Quadratic{T},
     D = q.D === nothing ? nothing : Diagonal(q.D.diag[chunk.rows])
     lowRank = template.lowRank === nothing ? nothing :
               [LowRank{T}(_GivenParts(), q.lowRank[g].U, q.lowRank[g].β,
-                          q.lowRank[g].C, planned.support)
+                          q.lowRank[g].C, planned.support, q.lowRank[g].hard)
                for (g, planned) in zip(chunk.groups, template.lowRank)]
     couplings = template.couplings === nothing ? nothing :
                 [_coupling(planned.k, planned.l, planned.rows, planned.cols,

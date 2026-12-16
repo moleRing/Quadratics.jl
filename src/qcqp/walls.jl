@@ -421,7 +421,8 @@ function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
                        products, nothing,
                        old === nothing ? nothing : old.negativeCount,
                        old === nothing ? 0.0 : old.factorizationError,
-                       old === nothing ? nothing : old.coreRank)
+                       old === nothing ? nothing : old.coreRank,
+                       old === nothing ? 0.0 : old.equalityError)
 end
 
 # One step of iterative refinement of the fields `stale` of the slot s, whose

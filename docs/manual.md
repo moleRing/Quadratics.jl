@@ -307,6 +307,37 @@ Quad.evaluate(qd, JLArray(x))                 # -18.0, computed by GPU kernels
 - **!** Most work stays on the device, but the small factorizations (cores, bordered systems, Rayleigh–Ritz) and the sparse factorization of coupled components larger than pairs run on the host (developer notes §5, §8).
 - **!** `adapt` copies every array of the quadratic to the new device, the index sets of its pointwise and rule structures included (it moves them; it does not build them again), and the result owns its arrays: `adapt(Array, q)` of a quadratic on the host is a copy. A move crosses the bus with all of it, so move a quadratic once, not at every call.
 
+### 2.8 Equalities: `Equalities`, `equalityErrors`
+
+A quadratic may be held to linear equalities, $\mathbf{F}^{\dagger}\mathbf{x} + \boldsymbol{\varphi} = \mathbf{0}$: one per column of $\mathbf{F}$, exactly, with no multiplier and no penalty.
+`Equalities(F, φ; support)` is an *equality group*, given among the factor groups, with the support of one (§4.1); `Equalities(f, φ)` is one equality from a vector.
+It is a factor group whose core is infinite, and is stored as one with a zero core and a mark (`isEquality`), so nothing large is stored.
+
+The equalities do not change the quadratic as a function: `evaluate`, `pair`, the products and the norms are those of the quadratic without them.
+They change where it is maximized and tested, the affine subspace $`\mathcal{S} = \{\mathbf{x} : \mathbf{F}^{\dagger}\mathbf{x} + \boldsymbol{\varphi} = \mathbf{0}\}`$: `solve` gives the maximizer over $\mathcal{S}$ and the fields on its directions, and `definiteCheck` the least eigenvalue of $\mathbf{A}$ restricted to the directions of $\mathcal{S}$, $`\{\mathbf{v} : \mathbf{F}^{\dagger}\mathbf{v} = \mathbf{0}\}`$ (§3).
+`equalityErrors(q, x)` is $\mathbf{F}^{\dagger}\mathbf{x} + \boldsymbol{\varphi}$, and `equalityCount(q)` the number of equalities.
+
+The largest of $2\mathbf{b}^{\intercal}\mathbf{x} - \lVert\mathbf{x}\rVert^{2}$ over $x_{1} + x_{2} + x_{3} = 1$, for $\mathbf{b} = (1, 0, -1)$, is at $\mathbf{b} + \tfrac{1}{3}$:
+
+```julia
+held = Quad.Quadratic(3; b = [1.0, 0.0, -1.0], D = ones(3),
+                      lowRank = Quad.Equalities(ones(3), -1.0))
+onS = Quad.solve(held)                        # on S: x₁ + x₂ + x₃ = 1
+onS.x ≈ [4/3, 1/3, -2/3]                      # true
+onS.equalityError <= 4 * eps()                # true: the equalities' own error
+Quad.equalityErrors(held, [1.0, 1.0, 1.0])    # [2.0]: Fᴴx + φ off S
+Quad.evaluate(held, [1.0, 1.0, 1.0])          # -3.0: the function's value
+Quad.definiteCheck(held).λ ≈ 1.0              # true: of A on S's directions
+```
+
+- **!** The columns of a quadratic's equality groups, all together, must be linearly independent: state each identity once. A dependent set, or a zero column, is refused by the solve or check that meets it.
+- **!** A method holds equalities or refuses the quadratic, by name: none treats it as the quadratic without them. The direct methods hold them (`DirectSolve`, `DirectEigen`, `InertiaCount`), on the whole path (a block plan of a quadratic with equalities is the whole path's, §4.5) and without rule parts; the iterative methods refuse them.
+- **!** In a weighted sum the terms' equalities are all kept, whatever the weights: a sum is held to what each of its terms is. A family's representative holds none: a program's equalities are its objective's (§6).
+
+```julia
+try Quad.solve(held; method = Quad.ConjugateGradient()) catch err; err isa ArgumentError end   # true
+```
+
 ## 3. Solves and definiteness checks
 
 ### 3.1 `solve`: the stationary point and the fields
@@ -364,6 +395,7 @@ Quad.solve(flat; method = Quad.ConjugateGradient()).status   # :unresolvedCurvat
 Quad.solve(Quad.Quadratic(2)).status          # :singular: A = 0
 ```
 
+- **!** For a quadratic held to equalities (§2.8) every entry is stated on $\mathcal{S}$: `x` is the maximizer over it (the fields, $`\mathbf{Z}(\mathbf{Z}^{\dagger}\mathbf{A}\mathbf{Z})^{-1}\mathbf{Z}^{\dagger}\mathbf{W}`$ for a basis $\mathbf{Z}$ of its directions), `residual` that of the error projected onto its directions, `negativeCount` and the status the counts of $\mathbf{A}$ restricted to them, and `equalityError` the largest $`\lvert\mathbf{F}^{\dagger}\mathbf{x} + \boldsymbol{\varphi}\rvert`$, the equalities' own error. A check's eigenvector is a direction of $\mathcal{S}$, with $`\lVert\mathbf{F}^{\dagger}\mathbf{w}\rVert_{\infty}`$ in `details.equalityError`.
 - **!** `DirectSolve(T; statusCounts = false)` skips the count behind the status and reports the count at zero only (`negativeCount`), with `x` bit for bit; a dual step that checks definiteness separately takes it (§5.4). The status is then `:converged` even where $\mathbf{A}$ is indefinite: read `negativeCount`.
 - **!** A method built without `T` has Float64 tolerances: `ConjugateGradient()` asks a Float32 problem for a residual of about $4\times 10^{-11}$, below what Float32 resolves, so it iterates longer than it needs to, up to `maxIterations`. Build methods for the problem's type, `ConjugateGradient(Float32)`, as the defaults of `solve` and `definiteCheck` do.
 - **!** Without stiff columns to deflate, conjugate gradients form $\mathbf{b} - \mathbf{U}\mathbf{C}\boldsymbol{\beta}$ explicitly, and so lose the precision that the factored offset keeps when offsets are large (subset sum at large weights); the direct method keeps it (developer notes §7).
@@ -519,6 +551,7 @@ try Quad.evaluate(ruled, ones(4)) catch err; err isa Quad.RuleUndefinedError end
 A term is built on its own blocks and placed into a larger container: `place(q, into)` makes block $k$ of $q$ block `into[k]` of the container (lazily, a `PlacedQuadratic`), and `weightedSum(α, terms; blockSizes)` sums plain and placed terms on the layout `blockSizes`.
 Directions and offsets are copied into their new rows exactly, nothing is padded, and equal supports and coupling patterns merge.
 `embed(q, blockSizes, into)` is the one-term case, and `retract(q, blocks; at)` its inverse: the quadratic on the blocks `blocks` alone (block $k$ of it is block `blocks[k]` of $q$), the others fixed at zero, or at their values in `at`, a vector over $q$'s rows. Their parts' values go into $c$, the couplings to them into $\mathbf{b}$ and a factor group's measurements of them into its offsets, so that the group stays factored; without `at` nothing else is formed, and `retract(embed(q, blockSizes, into), into)` is $q$ again, bit for bit as a sum stores it. Parts of the diagonal whose offsets come to agree on the blocks kept merge, as the constructor merges them.
+An equality (§2.8) that reaches the blocks left out holds on the blocks kept with those at their values, as a factor group's measurements do (`equalities = :held`, the default); with `equalities = :within` it leaves with them, as when a moment leaves a lifted program, whose identities that name it say nothing of the others. One on the blocks left out alone is dropped either way: check the values fixed with `equalityErrors`.
 
 ```julia
 onY = Quad.place(objective, [2])              # the objective on block 2
@@ -1393,6 +1426,7 @@ try Quad.evaluate(q, ones(4)) catch err; err isa DimensionMismatch end   # true
 | `applyA`, `applyA!`, `normBound`, `spectrumBounds`, `hasNormBound` | §2.5 |
 | `weightedSum`, `weightedSum!`, `scale`, `scale!` | §2.6 |
 | `adapt` | §2.7 |
+| `Equalities`, `isEquality`, `equalityCount`, `equalityErrors` | §2.8 |
 | `solve`, `SolveResult`, `SolveMethod`, `DirectSolve`, `ConjugateGradient` | §3.1, §3.2 |
 | `definiteCheck`, `EigenResult`, `EigenMethod`, `DirectEigen`, `PreconditionedLanczos`, `SplitLanczos`, `CarriedSplit`, `InertiaCount` | §3.3 |
 | `LinearAlgebraBackend`, `FaerBackend`, `LapackBackend`, `DeviceBackend`, `JuliaBackend`, `linearAlgebraBackend`, `setCPUBackend!`, `cpuBackend`, `multiply`, `multiply!`, `innerProduct`, `solveLU`, `factorLU`, `LUFactorization`, `choleskySolve`, `isPositiveDefinite`, `hermitianEigen`, `hermitianEigenvalues`, `hermitianInertia`, `Double64` | §3.5 |

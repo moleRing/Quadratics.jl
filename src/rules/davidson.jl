@@ -388,8 +388,8 @@ function _packageQuadratic(q::Quadratic{T})::Quadratic where {T}
         local₀ = reduce(vcat, [start[k]+1:start[k]+q.layout.sizes[k]
                                for k in kept])
         U = group.U[_indexSet(group.U, local₀), :]
-        push!(groups, LowRank{T}(U, group.β, group.C;
-                                 support = newIndex[kept]))
+        push!(groups, _groupLike(T, group, U, group.β, group.C,
+                                 newIndex[kept]))
     end
     return Quadratic{T}(length(_globalRows(q.layout, packageBlocks));
                         D, lowRank = isempty(groups) ? nothing : groups,

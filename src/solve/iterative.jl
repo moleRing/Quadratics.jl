@@ -94,7 +94,7 @@ function _cgResult(Xout::AbstractVecOrMat, X::AbstractMatrix,
     return SolveResult(Xout, status, Float64(maximum(residuals)), iterations,
                        products, direction, nothing,
                        factor === nothing ? 0.0 : factor.backwardError,
-                       nothing)
+                       nothing, 0.0)
 end
 
 # Whether a right-hand side is finite, from its columns' norms: where a norm
@@ -112,7 +112,7 @@ function _nonFiniteSolve(Xout::AbstractVecOrMat, factor)::SolveResult
     fill!(Xout, NaN)
     return SolveResult(Xout, :singular, Inf, 0, 0, nothing, nothing,
                        factor === nothing ? 0.0 : factor.backwardError,
-                       nothing)
+                       nothing, 0.0)
 end
 
 # A deflated solve whose caller's directions hold one of negative curvature
@@ -135,7 +135,7 @@ function _negativeCurvatureSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
                        nothing,
                        setup.factor === nothing ? 0.0 :
                                                   setup.factor.backwardError,
-                       nothing)
+                       nothing, 0.0)
 end
 
 # Conjugate gradients deflated by the coarse basis Z of `_deflationSpace`

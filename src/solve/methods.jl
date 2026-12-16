@@ -388,6 +388,8 @@ function Base.show(io::IO, result::SolveResult)::Nothing
     iszero(result.factorizationError) ||
         print(io, ", factorizationError = ", result.factorizationError)
     result.coreRank === nothing || print(io, ", coreRank = ", result.coreRank)
+    iszero(result.equalityError) ||
+        print(io, ", equalityError = ", result.equalityError)
     print(io, ")")
 end
 

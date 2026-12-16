@@ -53,6 +53,9 @@ function filteredCertificate(q::Quadratic{T}; lower::Real,
         "failureProbability must lie in (0, 1)"))
     growth > 1 || throw(ArgumentError("growth must exceed 1"))
     _checkRules(q, "filteredCertificate")
+    _hasEqualities(q) && throw(ArgumentError(
+        "filteredCertificate: the quadratic is held to equalities " *
+        "(Equalities), which the filtered certificate does not hold"))
     below < lower || throw(ArgumentError(
         "the certificate needs below < lower; got below = $below, " *
         "lower = $lower"))

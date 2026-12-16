@@ -72,6 +72,7 @@ const TEST_FILES = [
     "test_ruleParameter.jl",   # a rule with a parameter of its own
     "test_mixedRules.jl",      # rules on mixed layouts
     "test_retract.jl",         # retraction, the inverse of embedding
+    "test_equalities.jl",      # the equalities a quadratic is held to
     "test_certificate.jl",     # the filtered one-sided certificate
     "test_stress.jl",          # randomized campaigns, dense references
     "test_manual.jl"]          # the manual's examples

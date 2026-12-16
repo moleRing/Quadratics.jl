@@ -238,6 +238,30 @@ function denseHomogeneous(q)
     return Q, M
 end
 
+# The equalities a quadratic is held to (`Equalities`), F̂ᴴx̂ = 0 for
+# x̂ = (1, x): the homogeneous columns f̂ = (conj(φ), f) of its equality
+# groups, in their order, from the groups' stored parts on the host, each
+# entry converted to BigFloat ((n + 1) × m; no code of the package places a
+# row). For a quadratic on one field (a mixed one's are its realification's).
+function denseEqualities(q)
+    qc = adapt(Array, q)
+    n, layout = qc.n, qc.layout
+    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
+    rows(k) = 1 + layout.offsets[k] .+ (1:layout.sizes[k])
+    columns = Vector{T}[]
+    for group in something(qc.lowRank, ())
+        Quadratics.isEquality(group) || continue
+        index = reduce(vcat, (collect(rows(k)) for k in group.support))
+        for j in axes(group.U, 2)
+            column = zeros(T, n + 1)
+            column[1] = conj(big(group.β[j]))
+            column[index] .= big.(group.U[:, j])
+            push!(columns, column)
+        end
+    end
+    return isempty(columns) ? zeros(T, n + 1, 0) : reduce(hcat, columns)
+end
+
 ε(T) = eps(real(T))
 
 # Run f, the computation of a reference, at a precision far above T's: as it

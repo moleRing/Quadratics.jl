@@ -70,6 +70,7 @@ function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve")
+    _checkEqualities(q, method, "solve")
     # A mixed quadratic is solved on its realification (src/mixed.jl), whose
     # vectors are its own, by q's plan (`_mixedPlan`: its chunks' lenses).
     if isMixed(q)
@@ -88,6 +89,7 @@ function solve(q::Quadratic, W::AbstractVecOrMat;
                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve")
+    _checkEqualities(q, method, "solve")
     size(W, 1) == q.n || throw(DimensionMismatch(
         "W has $(size(W, 1)) rows; expected n = $(q.n)"))
     _checkRealified(q, W)
@@ -135,6 +137,7 @@ function solve!(x::AbstractVector, q::Quadratic;
                 deflation::Union{Nothing, AbstractVecOrMat} = nothing,
                 plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve!")
+    _checkEqualities(q, method, "solve!")
     if isMixed(q)
         R = _realification(q)
         return solve!(x, R; method, workspace, deflation,
@@ -154,6 +157,7 @@ function solve!(Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat;
                 deflation::Union{Nothing, AbstractVecOrMat} = nothing,
                 plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
     _checkRules(q, "solve!")
+    _checkEqualities(q, method, "solve!")
     if isMixed(q)
         _checkRealified(q, W)
         R = _realification(q)
@@ -177,6 +181,7 @@ function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
                 plan::Union{Nothing, BlockPlan} = nothing
                 )::Tuple{SolveResult, SolveResult}
     _checkRules(q, "solve!")
+    _checkEqualities(q, method, "solve!")
     if isMixed(q)
         _checkRealified(q, W)
         R = _realification(q)
@@ -263,6 +268,28 @@ end
 # =============================================================================
 # Helpers
 # =============================================================================
+
+# Whether a method holds a quadratic's equalities (`Equalities`): its solve
+# or check is then the one on S = {x : Fᴴx + φ = 0}, with its certificates
+# stated there (developer notes §2, "Equalities").
+_holdsEqualities(::SolveMethod)::Bool = false
+_holdsEqualities(::EigenMethod)::Bool = false
+_holdsEqualities(::Union{DirectSolve, DirectEigen, InertiaCount})::Bool = true
+
+# A quadratic with equalities is solved or checked by a method that holds
+# them, or refused: no method treats it as the quadratic without them.
+function _checkEqualities(q::Quadratic, method,
+                          operation::String)::Nothing
+    _hasEqualities(q) || return nothing
+    _holdsEqualities(method) || throw(ArgumentError(
+        "$operation: the quadratic is held to $(equalityCount(q)) " *
+        "equalities (Equalities), which $(nameof(typeof(method))) does " *
+        "not hold; use a method that holds them (the manual lists them)"))
+    q.rules === nothing || throw(ArgumentError(
+        "$operation: no method holds equalities (Equalities) on a " *
+        "quadratic with rule parts"))
+    return nothing
+end
 
 # The checks of the methods' options.
 function _checkNonnegative(; fields...)::Nothing
@@ -361,6 +388,7 @@ function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
                                norms = nothing,
                                keptGram = nothing)::EigenResult
     _checkRules(q, "definiteCheck")
+    _checkEqualities(q, method, "definiteCheck")
     q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
     warmStart === nothing || size(warmStart, 1) == q.n ||
         throw(DimensionMismatch(
@@ -418,7 +446,7 @@ end
 _withSolution(r::SolveResult, X)::SolveResult =
     SolveResult(X, r.status, r.residual, r.iterations, r.products,
                 r.direction, r.negativeCount, r.factorizationError,
-                r.coreRank)
+                r.coreRank, r.equalityError)
 _withEigenvector(r::EigenResult, w)::EigenResult =
     EigenResult(r.λ, w, r.residual, r.status, r.iterations, r.products,
                 r.negativeCount, r.factorizationError, r.coreRank, r.bracket,
@@ -430,7 +458,7 @@ _withCounts(r::SolveResult, iterations::Integer,
             products::Integer)::SolveResult =
     SolveResult(r.x, r.status, r.residual, r.iterations + iterations,
                 r.products + products, r.direction, r.negativeCount,
-                r.factorizationError, r.coreRank)
+                r.factorizationError, r.coreRank, r.equalityError)
 _withCounts(r::EigenResult, iterations::Integer,
             products::Integer)::EigenResult =
     EigenResult(r.λ, r.w, r.residual, r.status, r.iterations + iterations,

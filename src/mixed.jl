@@ -56,7 +56,7 @@ function realified(q::Quadratic{T})::Quadratic where {T}
                for part in q.offsets]
     groups = q.lowRank === nothing ? nothing :
              [LowRank{T}(_GivenParts(), copy(group.U), copy(group.β),
-                         copy(group.C), copy(group.support))
+                         copy(group.C), copy(group.support), group.hard)
               for group in q.lowRank]
     # The coordinates' global indices are q's: the blocks start at the same
     # coordinates.
@@ -251,15 +251,16 @@ function _mixedGroups(::Type{T}, layout::BlockLayout, lowRank, like
             "a factor group has the support $support, but there are only " *
             "$K blocks"))
         S = _groupField(T, layout, group, support)
-        LowRank{S}(_movedTo(like, group.U), _movedTo(like, group.β),
-                   _movedTo(like, group.C); support)
+        _groupLike(S, group, _movedTo(like, group.U), _movedTo(like, group.β),
+                   _movedTo(like, group.C), support)
     end
     filter!(group -> _rank(group) > 0, groups)
     isempty(groups) && return nothing
-    keys = unique((group.support, eltype(group)) for group in groups)
+    keys = unique((group.support, eltype(group), group.hard)
+                  for group in groups)
     length(keys) == length(groups) && return _groupVector(groups)
     return _groupVector([_concatenateGroups(
-                             filter(g -> (g.support, eltype(g)) == key,
+                             filter(g -> (g.support, eltype(g), g.hard) == key,
                                     groups))
                          for key in keys])
 end
@@ -622,36 +623,43 @@ function _complexValues(reRe::AbstractVector,
     return complex.(view(reRe, 1:m), view(twist, m+1:2m))
 end
 
-# The supports of the realification's factor groups: one group per support,
-# in order of first appearance among the quadratic's.
-_realifiedSupports(::Nothing)::Vector{Vector{Int}} = Vector{Int}[]
-_realifiedSupports(groups::AbstractVector)::Vector{Vector{Int}} =
-    unique(group.support for group in groups)
+# The realification's factor groups by kind, (support, equality group or
+# not): one group per kind, in order of first appearance among the
+# quadratic's. Their supports, one per group (a support with groups of both
+# kinds is listed twice).
+_realifiedKinds(::Nothing)::Vector{Tuple{Vector{Int}, Bool}} =
+    Tuple{Vector{Int}, Bool}[]
+_realifiedKinds(groups::AbstractVector)::Vector{Tuple{Vector{Int}, Bool}} =
+    unique(Tuple{Vector{Int}, Bool}[(group.support, group.hard)
+                                    for group in groups])
+_realifiedSupports(groups)::Vector{Vector{Int}} =
+    Vector{Int}[support for (support, _) in _realifiedKinds(groups)]
 
 # -----------------------------------------------------------------------------
 # The realification's parts
 # -----------------------------------------------------------------------------
 
 # The factor groups of the realification: each complex group realified,
-# each real one as it is, and the groups of one support merged (columns
-# concatenated, cores joined block-diagonally), in the order of
-# `_realifiedSupports`.
+# each real one as it is, and the groups of one support and kind merged
+# (columns concatenated, cores joined block-diagonally), in the order of
+# `_realifiedKinds`.
 function _realifiedGroups(q::Quadratic{T}
                           )::Union{Nothing, Vector{<:LowRank{T}}} where {T}
     q.lowRank === nothing && return nothing
     groups = [_realifiedGroup(q.layout, group) for group in q.lowRank]
-    supports = _realifiedSupports(groups)
-    length(supports) == length(groups) && return _groupVector(groups)
-    return _groupVector([_concatenateGroups(filter(g -> g.support == support,
-                                                   groups))
-                         for support in supports])
+    kinds = _realifiedKinds(groups)
+    length(kinds) == length(groups) && return _groupVector(groups)
+    return _groupVector([_concatenateGroups(
+                             filter(g -> (g.support, g.hard) == kind, groups))
+                         for kind in kinds])
 end
 
 # A factor group of a mixed quadratic on the realified rows of its support:
 # a real group as it is; a complex one, −(Uᴴx + β)ᴴC(Uᴴx + β), with its 2r
 # realified columns [Π(U) Π(iU)], the real and imaginary parts of Uᴴx, the
 # offsets (Re β, Im β), and the real symmetric core
-# [Re C  −Im C; Im C  Re C], so that the form is the same on V.
+# [Re C  −Im C; Im C  Re C], so that the form is the same on V. A complex
+# equality group is the equality group of its real and imaginary parts.
 function _realifiedGroup(layout::BlockLayout, group::LowRank)::LowRank
     T = real(eltype(group))
     eltype(group) <: Real && return group
@@ -671,7 +679,7 @@ function _realifiedGroup(layout::BlockLayout, group::LowRank)::LowRank
     view(CR, 1:r, r+1:2r) .= .-imag.(C)
     view(CR, r+1:2r, 1:r) .= imag.(C)
     view(CR, r+1:2r, r+1:2r) .= real.(C)
-    return LowRank{T}(_GivenParts(), UR, βR, CR, group.support)
+    return LowRank{T}(_GivenParts(), UR, βR, CR, group.support, group.hard)
 end
 
 # Whether a real factor group has the form of a complex group on complex
@@ -702,7 +710,8 @@ function _complexGroup(group::LowRank{T},
     return LowRank{Complex{T}}(
         _GivenParts(), complex.(view(U, 1:2:n, 1:r), view(U, 2:2:n, 1:r)),
         complex.(view(β, 1:r), view(β, r+1:2r)),
-        complex.(view(C, 1:r, 1:r), view(C, r+1:2r, 1:r)), support)
+        complex.(view(C, 1:r, 1:r), view(C, r+1:2r, 1:r)), support,
+        group.hard)
 end
 
 # The couplings of the realification, their values made from the
@@ -816,8 +825,8 @@ function _realifiedBorder(q::Quadratic,
     groups = something(q.lowRank, LowRank[])
     all(g -> 1 <= g <= length(groups), border) ||
         throw(ArgumentError("the border names factor groups that q lacks"))
-    supports = _realifiedSupports(groups)
-    return unique(Int[findfirst(==(groups[g].support), supports)
+    kinds = _realifiedKinds(groups)
+    return unique(Int[findfirst(==((groups[g].support, groups[g].hard)), kinds)
                       for g in border])
 end
 

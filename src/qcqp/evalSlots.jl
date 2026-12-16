@@ -1523,7 +1523,7 @@ function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
     return SolveResult(Z, finite ? :converged : :singular,
                        finite ? Float64(maximum(residuals; init = 0.0)) : Inf,
                        0, size(G, 2), nothing, nothing,
-                       _setupZeroShiftError(setup), nothing)
+                       _setupZeroShiftError(setup), nothing, 0.0)
 end
 
 # The setup of a direct solve with `method` of the solved evaluation slot's

@@ -148,6 +148,11 @@ function _directSolve!(Xout::AbstractVecOrMat,
     normA = _setupNormA(setup)
     status = setup.status
     Wmatrix = _columns(q, W)
+    # With equalities the solve is on S: the solution is moved onto it (the
+    # solve leaves it there to rounding), every error is projected onto its
+    # directions, and the equalities' own error is reported beside the
+    # residual (developer notes §6, "Equalities"). Nothing without them.
+    projector = _equalityProjector(q)
     if W === nothing                     # rhs b, the offsets β kept apart
         b = _explicitLinear(q)           # b, the diagonal's offsets as D_t o_t
         rhs = _asMatrix(b === nothing ?
@@ -169,8 +174,10 @@ function _directSolve!(Xout::AbstractVecOrMat,
         fill!(X, NaN)
         return SolveResult(Xout, :singular, Inf, 0, 0, nothing, negativeCount,
                            _setupFactorizationError(setup),
-                           _setupCoreRank(setup))
+                           _setupCoreRank(setup),
+                           projector === nothing ? 0.0 : Inf)
     end
+    _ontoEqualities!(X, projector, offsets)
 
     # Iterative refinement, column by column, keeping only improvements. The
     # errors come from the raw q in x, so refinement also corrects the
@@ -178,8 +185,9 @@ function _directSolve!(Xout::AbstractVecOrMat,
     # factorization) takes the rule's steps of refinement.
     inexact = _setupInexact(setup)
     TE = promote_type(T, eltype(X))
-    E = _solveErrors!(_scratch(workspace, :errors, X, TE, size(X)...), q, X,
-                      Wmatrix)
+    E = _ontoEqualities!(_solveErrors!(_scratch(workspace, :errors, X, TE,
+                                                size(X)...), q, X, Wmatrix),
+                         projector, false)
     residuals = _residuals(E, X, normA, rhsNorms)
     products = size(X, 2)
     steps = 0
@@ -198,8 +206,11 @@ function _directSolve!(Xout::AbstractVecOrMat,
                              promote_type(eltype(X), eltype(correction)),
                              size(X)...)
         candidate .= X .+ correction
-        candidateE = _solveErrors!(_scratch(workspace, :candidateErrors, X, TE,
-                                            size(X)...), q, candidate, Wmatrix)
+        _ontoEqualities!(candidate, projector, offsets)
+        candidateE = _ontoEqualities!(
+            _solveErrors!(_scratch(workspace, :candidateErrors, X, TE,
+                                   size(X)...), q, candidate, Wmatrix),
+            projector, false)
         candidateResiduals = _residuals(candidateE, candidate, normA,
                                         rhsNorms)
         products += size(X, 2)
@@ -217,7 +228,8 @@ function _directSolve!(Xout::AbstractVecOrMat,
                                                               :maxIterations)
     return SolveResult(Xout, status, Float64(maximum(residuals)), steps,
                        products, nothing, negativeCount,
-                       _setupFactorizationError(setup), _setupCoreRank(setup))
+                       _setupFactorizationError(setup), _setupCoreRank(setup),
+                       _equalityError(X, projector, offsets))
 end
 
 # What _directSolve! reads of a setup: ‖A‖, the largest backward error of the
@@ -290,10 +302,15 @@ function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
         # A diagonal that is identically zero is no diagonal: on the general
         # path it would leave the bisection no scale but normBound(q), which
         # can exceed ‖A‖ by orders (a large core value on a short column).
-        (q.couplings === nothing &&
+        # (With equalities the general path: the factored form's
+        # eigenvalues are A's, not those of A on S.)
+        (q.couplings === nothing && !_hasHardColumns(compressed) &&
          (q.D === nothing || !any(!iszero, q.D.diag))) &&
             return _factoredEigen(q, compressed, method, rng)
     end
+    equalityCount(q) < q.n || throw(ArgumentError(
+        "the quadratic's $(equalityCount(q)) equalities leave no " *
+        "direction among its n = $(q.n): A on S has no eigenvalue"))
     tolerance = RealT(method.tolerance)
     # The count at 0, which bisection takes first when the bracket holds 0
     # and negativeCount reads at the end, is taken once.
@@ -334,6 +351,13 @@ function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
                     below(zero(RealT))
 
     w, residual, products = _inverseIteration(systems, λ, lo, hi, rng; start)
+    projector = _equalityProjector(q)
+    projector === nothing ||
+        return EigenResult(λ, w, residual, status, bisections, products,
+                           negativeCount, systems.factorizationError[],
+                           systems.coreRank[], (lo, hi),
+                           (; equalityError = _equalityError(
+                                  reshape(w, :, 1), projector, false)))
     return EigenResult(λ, w, residual, status, bisections, products,
                        negativeCount, systems.factorizationError[],
                        systems.coreRank[], (lo, hi))
@@ -568,7 +592,12 @@ _shiftedEltype(factor, compressed, rhs)::Type =
 # shift. Above: the smallest Rayleigh quotient of a coordinate vector,
 # dᵢ + (UΛUᴴ)ᵢᵢ (Ξ has no diagonal), and, where the compression holds at every
 # shift, by interlacing the (1 + p₊)-th smallest dᵢ, p₊ the number of
-# positive Λᵢ.
+# positive Λᵢ. With equalities the bracket is that of A on S's directions:
+# the lower end stands (a restriction's least eigenvalue is no smaller), a
+# coordinate vector is no direction of S, and the interlacing bound holds
+# with the equalities' columns among the positive ones, as they are
+# (Λ = ∞); where the compression does not hold at every shift, ‖A‖'s bound
+# is the upper end.
 function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     q = systems.q
     RealT = real(eltype(q))
@@ -578,7 +607,8 @@ function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
         (; d, Λhost) = compressed
         lo = minimum(d) -
              max(zero(RealT), -minimum(Λhost)) * _normU²(compressed)
-        hi = minimum(d .+ _factorDiagonal(compressed))
+        hi = _hasHardColumns(compressed) ? systems.normA :
+             minimum(d .+ _factorDiagonal(compressed))
         positiveCore = count(>(0), Λhost)
         positiveCore < q.n && (hi = min(hi, _kthSmallest(d, positiveCore + 1)))
         return lo, hi
@@ -588,7 +618,8 @@ function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     lo = minimum(d .- _couplingRadii(q)) -
          max(zero(RealT), -minimum(raw.Λhost; init = zero(RealT))) *
          _normU²(raw)
-    hi = minimum(d .+ _factorDiagonal(raw))
+    hi = _hasHardColumns(raw) ? systems.normA :
+         minimum(d .+ _factorDiagonal(raw))
     return lo, hi
 end
 
@@ -773,6 +804,9 @@ function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
     T, RealT = eltype(q), real(eltype(q))
     target = RealT(method.tolerance) * max(abs(λ), systems.dMax)
     gap = max(hi - lo, target, floatmin(RealT))
+    # With equalities: the iterate on S's directions, where the solves
+    # leave it to rounding, and the residual projected onto them.
+    projector = _equalityProjector(q)
     if start === nothing                     # a random unit start
         start = _randomBlock(rng, _prototype(q), T, q.n, 1)
         start ./= norm(start)
@@ -801,10 +835,16 @@ function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
                                    false, workspace)
                 w ./= norm(w)
                 all(isfinite, w) || throw(SingularException(0))
+                if projector !== nothing
+                    _ontoEqualities!(w, projector, false)
+                    w ./= norm(w)
+                end
                 Aw = applyA!(_scratch(workspace, :product, w,
                                       promote_type(T, eltype(w)), size(w)...),
                              q, w)
-                residual = norm(Aw .= Aw .- λ .* w)          # ‖Aw − λw‖
+                Aw .= Aw .- λ .* w
+                _ontoEqualities!(Aw, projector, false)
+                residual = norm(Aw)                          # ‖Aw − λw‖
                 products += 1
                 residual <= target && break
             end
@@ -1101,8 +1141,9 @@ end
 function _rescaled(q::Quadratic{T}, a::Integer,
                    k::AbstractVector{<:Integer})::Quadratic{T} where {T}
     groups = q.lowRank === nothing ? nothing :
-             [LowRank{T}(_atScale.(group.U, kg), _atScale.(group.β, kg),
-                         _atScale.(group.C, a - 2kg); support = group.support)
+             [_groupLike(T, group, _atScale.(group.U, kg),
+                         _atScale.(group.β, kg), _atScale.(group.C, a - 2kg),
+                         group.support)
               for (group, kg) in zip(q.lowRank, k)]
     couplings = q.couplings === nothing ? nothing :
                 [_coupling(x.k, x.l, x.rows, x.cols, _atScale.(x.ξ, a),

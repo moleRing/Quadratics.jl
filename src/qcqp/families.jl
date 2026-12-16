@@ -711,6 +711,9 @@ function _newFamily(representative::Quadratic, update!, combine!, errors!,
         "a family's label is :equality or :inequality; got :$label"))
     count >= 1 || throw(ArgumentError(
         "a family holds at least one constraint; got count = $count"))
+    _hasEqualities(representative) && throw(ArgumentError(
+        "a family's representative holds no equalities (Equalities): a " *
+        "program's equalities are its objective's"))
     if into !== nothing
         into = collect(Int, into)
         # Checks the length and that it is injective.

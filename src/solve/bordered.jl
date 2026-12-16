@@ -23,9 +23,11 @@ function _factorTimes!(out::AbstractMatrix, compressed::_Compressed,
     return out
 end
 
-# The diagonal of U₊ΛU₊ᴴ, on the device.
+# The diagonal of U₊ΛU₊ᴴ, on the device (an equality's columns, which add
+# nothing to A, left out: `_finiteCore`).
 function _factorDiagonal(compressed::_Compressed)::AbstractVector
-    (; layout, groups, d, Λ) = compressed
+    (; layout, groups, d) = compressed
+    Λ = _finiteCore(compressed.Λ)
     diagonalOf(group)::AbstractVector =
         vec(sum(abs2.(group.U) .* transpose(view(Λ, group.columns));
                 dims = 2))
@@ -136,7 +138,11 @@ end
 #
 #     #{eigenvalues of A below σ} = #{i ∈ S̄: dᵢ < σ} + i₋(B) − i₊(Λ),
 #
-# and A − σI is singular exactly when B is. No division by a small dᵢ − σ
+# and A − σI is singular exactly when B is. An equality's columns F have
+# Λ = ∞ (`_compress`): their corner of the core is zero, the stationarity
+# system is the saddle-point system of A on {x : Fᴴx + φ = 0}, and the same
+# count, the columns among i₊(Λ), is that of the eigenvalues below σ of A
+# restricted to {v : Fᴴv = 0} (developer notes §6, "Equalities"). No division by a small dᵢ − σ
 # ever happens. B is equilibrated by a congruence with a diagonal of powers of
 # two (`_equilibration`), which introduces no rounding and changes neither
 # the solution (rescaled back) nor the inertia.

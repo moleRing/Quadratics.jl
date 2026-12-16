@@ -643,25 +643,35 @@ struct _GivenParts end
 
 # A factored part, −(Uᴴx + β)ᴴ C (Uᴴx + β): the directions U (the rows of the
 # support's blocks only), one offset per direction β, the Hermitian core C,
-# and the support, a list of blocks (nothing for every block). Constructors
-# and documentation: src/quadratic.jl.
+# and the support, a list of blocks (nothing for every block). `hard` marks
+# an equality group (`Equalities`): its core is zero, so that it adds
+# nothing to the quadratic's value, and its measurements are held at zero,
+# Uᴴx + β = 0, by what solves or checks the quadratic (developer notes §2,
+# "Equalities"). Constructors and documentation: src/quadratic.jl.
 struct LowRank{T<:Number, TU<:AbstractMatrix{T}, TB<:AbstractVector{T},
                TC<:AbstractMatrix{T}}
     U::TU
     β::TB
     C::TC
     support::Union{Nothing, Vector{Int}}
+    hard::Bool
     function LowRank{T}(U::AbstractMatrix, β::AbstractVector,
                         C::AbstractMatrix;
                         support = nothing)::LowRank{T} where {T<:Number}
         # Checked and copied as T, on one device (src/quadratic.jl).
         (; U, β, C, support) = _lowRankParts(T, U, β, C, support)
-        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support)
+        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support,
+                                                       false)
     end
+    # Parts that are already checked and of type T, with the mark given: no
+    # default, so that code that makes a group from another says what
+    # becomes of its mark.
     function LowRank{T}(::_GivenParts, U::AbstractMatrix{T},
                         β::AbstractVector{T}, C::AbstractMatrix{T},
-                        support::Vector{Int})::LowRank{T} where {T<:Number}
-        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support)
+                        support::Union{Nothing, Vector{Int}},
+                        hard::Bool)::LowRank{T} where {T<:Number}
+        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support,
+                                                       hard)
     end
 end
 
@@ -1327,8 +1337,18 @@ The result of [`solve`](@ref) and [`solve!`](@ref), with its certificates:
   factorizations P − σ = T D_T Tᴴ the method used; 0 when it used none.
 - `coreRank`: the numerical rank of the factored part, the number of core
   values the direct method kept (resolved to coreTolerance in their own
-  components, after the columns that add nothing to A left); `nothing` for
-  the iterative methods.
+  components, after the columns that add nothing to A left, an equality's
+  columns among those kept); `nothing` for the iterative methods.
+- `equalityError`: for a quadratic held to equalities
+  ([`Equalities`](@ref)), the largest of |Fᴴx + φ| over the equalities (of
+  |Fᴴy| for the fields `solve(q, W)`), the equalities' own error; 0 without
+  equalities.
+
+With equalities the solve is the one on S = {x : Fᴴx + φ = 0}: `x` is the
+maximizer over S (for `solve(q, W)`, the fields Z(ZᴴAZ)⁻¹ZᴴW with Z a
+basis of S's directions), `residual` is that of the error projected onto
+S's directions, P(rhs − Ax), and `negativeCount` counts the negative
+eigenvalues of A restricted to them.
 """
 struct SolveResult{TX, TD}
     x::TX
@@ -1340,6 +1360,7 @@ struct SolveResult{TX, TD}
     negativeCount::Union{Int, Nothing}
     factorizationError::Float64
     coreRank::Union{Int, Nothing}
+    equalityError::Float64
 end
 
 """
@@ -1759,6 +1780,18 @@ struct EigenResult{TR, TW, TB}
     coreRank::Union{Int, Nothing}
     bracket::Tuple{TB, TB}
     details::NamedTuple
+end
+
+# Internal: the projector of a quadratic's equalities (src/solve/helpers.jl),
+# P = I − F G⁻¹ Fᴴ onto the directions of S, {v : Fᴴv = 0}: the equality
+# groups as the quadratic holds them, each group's columns in their stacking,
+# and their Gram matrix G = FᴴF with its factorization, on the host.
+struct _EqualityProjector{TG, TM<:AbstractMatrix, TF}
+    layout::BlockLayout
+    groups::Vector{TG}
+    columns::Vector{UnitRange{Int}}
+    gram::TM
+    factorization::TF
 end
 
 # Internal: the direct methods' compressed structure and bordered systems.

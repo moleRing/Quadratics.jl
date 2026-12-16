@@ -22,6 +22,83 @@ function _columns(q::Quadratic, W)::Union{Nothing, AbstractMatrix}
            _copyAs(T, _asMatrix(W))
 end
 
+# -----------------------------------------------------------------------------
+# Equalities: the projector onto S's directions
+# -----------------------------------------------------------------------------
+
+# The projector of q's equalities (`Equalities`), nothing without any:
+# their Gram matrix G = FᴴF, formed over the groups that share blocks and
+# factored once, on the host. The columns are independent (the methods that
+# hold equalities check it where they take them, `_checkIndependent`).
+function _equalityProjector(q::Quadratic
+                            )::Union{Nothing, _EqualityProjector}
+    groups = _equalityGroups(q)
+    isempty(groups) && return nothing
+    G = _stackedGram(q.layout, groups)
+    G = (G .+ G') ./ 2
+    return _EqualityProjector(q.layout, groups, _groupColumns(groups), G,
+                              factorLU(G))
+end
+
+# G⁻¹·rhs: through the factorization for a right-hand side of G's element
+# type, and with the promotion of both for another (a complex field of a
+# real quadratic).
+_gramSolve(projector::_EqualityProjector, rhs::AbstractMatrix)::Matrix =
+    eltype(rhs) === eltype(projector.gram) ?
+    solveLU(projector.factorization, rhs) : solveLU(projector.gram, rhs)
+
+# FᴴX, a row per equality (m × k, on the host), for the columns of X.
+function _equalityMeasure(projector::_EqualityProjector,
+                          X::AbstractMatrix)::Matrix
+    (; layout, groups, columns) = projector
+    m = last(last(columns))
+    T = promote_type(eltype(X), mapreduce(eltype, promote_type, groups))
+    measured = zeros(T, m, size(X, 2))
+    for (group, range) in zip(groups, columns)
+        measured[range, :] .= Array(_measure(layout, group, X))
+    end
+    return measured
+end
+
+# The equalities' offsets φ, stacked (on the host).
+_equalityOffsets(projector::_EqualityProjector)::Vector =
+    reduce(vcat, [Array(group.β) for group in projector.groups])
+
+# X − F·coefficients, in place (coefficients m × k, on the host).
+function _subtractEqualities!(X::AbstractMatrix,
+                              projector::_EqualityProjector,
+                              coefficients::AbstractMatrix)::AbstractMatrix
+    (; layout, groups, columns) = projector
+    for (group, range) in zip(groups, columns)
+        _addFactorProduct!(X, layout, group,
+                           _onDeviceOf(X, coefficients[range, :]), -1)
+    end
+    return X
+end
+
+# X onto S or onto its directions, in place: each column x becomes
+# x − F G⁻¹(Fᴴx + φ), the nearest point of S, with `offsets` (a solution),
+# and Px = x − F G⁻¹Fᴴx without (a field, a residual, an eigenvector).
+# Nothing to do without a projector.
+_ontoEqualities!(X::AbstractMatrix, ::Nothing, offsets::Bool)::AbstractMatrix =
+    X
+function _ontoEqualities!(X::AbstractMatrix, projector::_EqualityProjector,
+                          offsets::Bool)::AbstractMatrix
+    errors = _equalityMeasure(projector, X)
+    offsets && (errors .+= _equalityOffsets(projector))
+    return _subtractEqualities!(X, projector, _gramSolve(projector, errors))
+end
+
+# ‖Fᴴx + φ‖∞ over the columns of X (‖FᴴX‖∞ without `offsets`): the
+# equalities' own error, zero without a projector.
+_equalityError(X::AbstractMatrix, ::Nothing, offsets::Bool)::Float64 = 0.0
+function _equalityError(X::AbstractMatrix, projector::_EqualityProjector,
+                        offsets::Bool)::Float64
+    errors = _equalityMeasure(projector, X)
+    offsets && (errors .+= _equalityOffsets(projector))
+    return Float64(maximum(abs, errors; init = zero(real(eltype(errors)))))
+end
+
 # The eigenpair certificate ‖Aw − λw‖/‖A‖ of a unit vector w.
 _eigenResidual(q::Quadratic, w, λ, normA)::Float64 =
     normA > 0 ? Float64(norm(applyA(q, w) .- λ .* w) / normA) : 0.0

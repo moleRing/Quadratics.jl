@@ -52,7 +52,7 @@ embed(q::Quadratic, blockSizes::AbstractVector{<:Integer},
     weightedSum([1], [place(q, into)]; blockSizes, fields)
 
 """
-    retract(q, blocks; at = nothing)
+    retract(q, blocks; at = nothing, equalities = :held)
 
 The quadratic `q` on the blocks `blocks` alone, the other blocks fixed at
 zero, or with `at` (a vector over the rows of `q`, whose entries on `blocks`
@@ -78,6 +78,14 @@ blocks). With E the other blocks and v their values, the parts are:
   whose supports become one merge (copies only).
 - Couplings between two of `blocks`, moved as placement moves them, and the
   rule terms on `blocks`, each rule shared and its parameter copied.
+- Equality groups ([`Equalities`](@ref)): with `equalities = :held`, the
+  default, as the factor groups, so that an equality that reaches E holds
+  on `blocks` with E at its values, F_Bᴴx_B + (φ + F_Eᴴv) = 0; with
+  `equalities = :within`, only the equalities on `blocks` alone stay, and
+  one that reaches E leaves with it, as when a moment leaves a lifted
+  program (an identity that names the moment gone says nothing of the
+  others). One on E alone is dropped either way: whether the values fixed
+  satisfy it is the caller's to see ([`equalityErrors`](@ref)).
 
 Without `at` the parts are copies, but for c where E holds offsets or a group
 of its own and for parts of the diagonal that merge; with `at` each value
@@ -85,9 +93,11 @@ formed (c, b, the offsets β) is rounded at the scale of its terms (developer
 notes §4, "Retraction").
 """
 function retract(q::Quadratic{T}, blocks::AbstractVector{<:Integer};
-                 at::Union{Nothing, AbstractVector} = nothing
-                 )::Quadratic{T} where {T}
+                 at::Union{Nothing, AbstractVector} = nothing,
+                 equalities::Symbol = :held)::Quadratic{T} where {T}
     _checkRules(q, "retract")
+    equalities in (:held, :within) || throw(ArgumentError(
+        "equalities is :held or :within; got :$equalities"))
     K, kept = blockCount(q), collect(Int, blocks)
     (!isempty(kept) && all(k -> 1 <= k <= K, kept) && allunique(kept)) ||
         throw(ArgumentError(
@@ -100,7 +110,8 @@ function retract(q::Quadratic{T}, blocks::AbstractVector{<:Integer};
     # fixes nothing and the result is a copy).
     v = (at === nothing || length(kept) == K) ? nothing :
         _fixedValues(q, kept, at, like)
-    parts = _retractedParts(q, kept, v, false)
+    parts = _retractedParts(q, kept, v, false;
+                            equalitiesWithin = equalities === :within)
     # What the blocks left out add to c, where it is not zero: c is otherwise
     # a copy, the sign of a zero included.
     fixed = _fixedValue(q, setdiff(_allBlocks(q.layout), kept), v, like)
@@ -436,8 +447,9 @@ function _sumPlan(α, terms, blockSizes, operation::String;
     groups = Tuple{Vector{Int}, Vector{_GroupMember}}[]
     couplings = Tuple{_CouplingPattern, Vector{Tuple{Int, Int, Bool}}}[]
     # Positions in the lists, by support (and, in a mixed sum, by whether
-    # the group is complex, on coordinates) and by pattern.
-    groupOf = Dict{Tuple{Vector{Int}, Bool}, Int}()
+    # the group is complex, on coordinates; equality groups apart from the
+    # others) and by pattern.
+    groupOf = Dict{Tuple{Vector{Int}, Bool, Bool}, Int}()
     couplingOf = Dict{_CouplingPattern, Int}()
     for (t, q) in enumerate(quadratics)
         for (g, group) in enumerate(something(q.lowRank, ()))
@@ -448,7 +460,7 @@ function _sumPlan(α, terms, blockSizes, operation::String;
                 (q.layout, layout)
             support, copies = _placedRows(source, target, group.support,
                                           maps[t])
-            i = get!(groupOf, (support, onCoordinates)) do
+            i = get!(groupOf, (support, onCoordinates, group.hard)) do
                 push!(groups, (support, _GroupMember[]))
                 length(groups)
             end
@@ -883,6 +895,11 @@ function _checkDestination(dest::Quadratic, plan::SumPlan)::Nothing
         [_onCoordinates(plan, members) for (_, members) in plan.groups] ||
         throw(ArgumentError(
             "dest's factor groups have other fields than the sum's"))
+    [group.hard for group in something(dest.lowRank, ())] ==
+        [plan.terms[first(members)[1]].lowRank[first(members)[2]].hard
+         for (_, members) in plan.groups] ||
+        throw(ArgumentError(
+            "dest's equality groups are not the sum's"))
     patterns = [_pattern(x) for x in something(dest.couplings, ())]
     sumPatterns = [pattern for (pattern, _) in plan.couplings]
     patterns == sumPatterns || throw(ArgumentError(
@@ -1078,11 +1095,13 @@ function _sumGroups(α, plan::SumPlan,
         β = similar(lead.β, S, r)
         C = similar(lead.C, S, r, r)
         _fillGroup!(U, β, C, α, plan, members, plan.merges[i])
-        # A complex group of a mixed sum stays complex.
+        # A complex group of a mixed sum stays complex, and a group of
+        # equality groups (they merge among themselves, `_sumPlan`) is one.
         R = _onCoordinates(plan, members) ? complex(T) : T
-        S === R && return LowRank{R}(_GivenParts(), U, β, C, copy(support))
+        S === R && return LowRank{R}(_GivenParts(), U, β, C, copy(support),
+                                     lead.hard)
         LowRank{R}(_GivenParts(), _copyAs(R, U), _copyAs(R, β),
-                   _copyAs(R, C), copy(support))
+                   _copyAs(R, C), copy(support), lead.hard)
     end
 end
 
@@ -1364,9 +1383,11 @@ end
 # blocks and the rule terms on them, copied as `retract` describes. A group
 # that reaches the other blocks keeps its rows on `kept`, its offsets moved by
 # the fixed values v (zero on `kept`) where they are given; with `within` it
-# is left out, so that the parts are those on `kept` alone.
+# is left out, so that the parts are those on `kept` alone, and with
+# `equalitiesWithin` the equality groups that reach the others are.
 function _retractedParts(q::Quadratic, kept::Vector{Int}, v,
-                         within::Bool)::NamedTuple
+                         within::Bool;
+                         equalitiesWithin::Bool = false)::NamedTuple
     old = q.layout
     layout = BlockLayout(_Rows(), old.sizes[kept],
                          isMixed(old) ? old.fields[kept] : nothing)
@@ -1382,7 +1403,8 @@ function _retractedParts(q::Quadratic, kept::Vector{Int}, v,
     sort!(rules; by = term -> term.block)
     return (; layout, runs, b, D,
             offsets = _keptOffsets(q, layout, map, runs),
-            lowRank = _keptGroups(q, layout, map, v, within),
+            lowRank = _keptGroups(q, layout, map, v, within,
+                                  equalitiesWithin),
             couplings = _keptCouplings(q, layout, map),
             rules = isempty(rules) ? nothing : _vectorLike(q.rules, rules))
 end
@@ -1430,17 +1452,21 @@ function _keptOffsets(q::Quadratic, layout::BlockLayout, map::Vector{Int},
 end
 
 # The factor groups on the kept blocks (`_keptGroup`), those whose supports
-# became one merged, by support and field, in order of first appearance.
+# became one merged, by support, field and kind, in order of first
+# appearance; with `equalitiesWithin` an equality group that reaches the
+# other blocks is left out, as every group is with `within`.
 function _keptGroups(q::Quadratic, layout::BlockLayout, map::Vector{Int}, v,
-                     within::Bool)::Union{Nothing, Vector{<:LowRank}}
+                     within::Bool, equalitiesWithin::Bool = false
+                     )::Union{Nothing, Vector{<:LowRank}}
     q.lowRank === nothing && return nothing
     groups = LowRank[]
     for group in q.lowRank
-        kept = _keptGroup(q, layout, map, group, v, within)
+        kept = _keptGroup(q, layout, map, group, v,
+                          within || (equalitiesWithin && group.hard))
         kept === nothing || push!(groups, kept)
     end
     isempty(groups) && return nothing
-    keys = [(group.support, _onCoordinates(layout, group))
+    keys = [(group.support, _onCoordinates(layout, group), group.hard)
             for group in groups]
     distinct = unique(keys)
     length(distinct) == length(groups) &&
@@ -1481,7 +1507,7 @@ function _keptGroup(q::Quadratic, layout::BlockLayout, map::Vector{Int},
     β = copy(group.β)
     (v === nothing || !reaches) || (β .+= _measure(q.layout, group, v))
     return LowRank{eltype(group)}(_GivenParts(), U, β, copy(group.C),
-                                  targets)
+                                  targets, group.hard)
 end
 
 # The couplings between two kept blocks, moved to them as placement moves a

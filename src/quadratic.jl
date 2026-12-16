@@ -128,9 +128,122 @@ LowRank(pairs::AbstractVector; weights = nothing,
 
 (Base.eltype(::LowRank{T})::Type{T}) where {T} = T
 
-Adapt.adapt_structure(to, lowRank::LowRank)::LowRank =
-    LowRank(adapt(to, lowRank.U), adapt(to, lowRank.β), adapt(to, lowRank.C);
-            support = lowRank.support)
+function Adapt.adapt_structure(to, lowRank::LowRank)::LowRank
+    U, β, C = adapt(to, lowRank.U), adapt(to, lowRank.β), adapt(to, lowRank.C)
+    T = float(promote_type(eltype(U), eltype(β), eltype(C)))
+    return _groupLike(T, lowRank, U, β, C, lowRank.support)
+end
+
+"""
+    Equalities(F, φ = zeros; support = nothing)
+    Equalities(f::AbstractVector, φ::Number = 0; support = nothing)
+
+Linear equalities that a quadratic is held to, `Fᴴx + φ = 0`: one per column
+of `F`, with the offsets `φ` (zero by default), on the blocks of `support`
+as the directions of a [`LowRank`](@ref) are (`F` then holds the rows of
+those blocks). Returns an *equality group*: a factor group whose core is
+infinite, stored as a `LowRank` with the mark `hard` and a zero core, so
+that nothing large is stored. Give it among a quadratic's factor groups,
+
+    Quadratic(n; D, lowRank = [LowRank(s, -v), Equalities(F, φ)])
+
+The group adds nothing to the quadratic as a function: [`evaluate`](@ref),
+the products, the norms and the homogeneous matrix are those of the
+quadratic without it. What it changes is where the quadratic is maximized
+and tested, the affine subspace S = {x : Fᴴx + φ = 0}: a solve gives the
+maximizer over S, a definiteness check the least eigenvalue of A on the
+directions of S, {v : Fᴴv = 0}, and their certificates are stated there
+(developer notes §2, "Equalities"). A solve or check method holds a
+quadratic's equalities or refuses the quadratic, by name; none ignores
+them.
+
+The columns of a quadratic's equality groups, all together, are linearly
+independent: an identity is stated once, which is its builder's to see to.
+[`equalityErrors`](@ref) gives `Fᴴx + φ` at a point.
+"""
+function Equalities(F::AbstractMatrix,
+                    φ::AbstractVector = fill!(similar(F, size(F, 2)), 0);
+                    support = nothing)::LowRank
+    T = float(promote_type(eltype(F), eltype(φ)))
+    C = fill!(similar(F, T, size(F, 2), size(F, 2)), 0)
+    (; U, β, C, support) = _lowRankParts(T, F, φ, C, support)
+    return LowRank{T}(_GivenParts(), U, β, C, support, true)
+end
+
+function Equalities(f::AbstractVector{<:Number}, φ::Number = 0;
+                    support = nothing)::LowRank
+    T = float(promote_type(eltype(f), typeof(φ)))
+    return Equalities(reshape(f, :, 1), fill!(similar(f, T, 1), φ); support)
+end
+
+"""
+    isEquality(group::LowRank)
+
+Whether a factor group is an equality group ([`Equalities`](@ref)).
+"""
+isEquality(group::LowRank)::Bool = group.hard
+
+"""
+    equalityCount(q)
+
+The number of equalities a quadratic is held to: the columns of its
+equality groups ([`Equalities`](@ref)); 0 for a quadratic without any.
+"""
+equalityCount(q::Quadratic)::Int =
+    sum(group -> group.hard ? _rank(group) : 0, something(q.lowRank, ());
+        init = 0)
+
+"""
+    equalityErrors(q, x)
+    equalityErrors(q, F̂::Lifted)
+
+The errors `Fᴴx + φ` of a quadratic's equalities at `x`, stacked over its
+equality groups in their order (a vector of length
+[`equalityCount`](@ref)`(q)`, on q's device); for a lifted array the
+homogeneous forms `Fᴴbody + φ·top`, a column per column of `F̂`, so that a
+field's column (top 0) reads `Fᴴy`. Zero exactly on S. A complex group of a
+mixed quadratic gives complex errors.
+"""
+function equalityErrors(q::Quadratic, x::AbstractVector)::AbstractVector
+    _checkRules(q, "equalityErrors")
+    _checkLength(q, x)
+    x = _matchDevice(_deviceArray(q), x, "equalityErrors", "x")
+    groups = _equalityGroups(q)
+    isempty(groups) &&
+        return fill!(similar(_prototype(q), real(eltype(q)), 0), 0)
+    return reduce(vcat, [_measure(q.layout, group, x) .+ group.β
+                         for group in groups])
+end
+
+function equalityErrors(q::Quadratic, F̂::Lifted)::AbstractMatrix
+    _checkRules(q, "equalityErrors")
+    _checkLifted(q, F̂)
+    F̂ = _matchDevice(_deviceArray(q), F̂, "equalityErrors", "F̂")
+    groups = _equalityGroups(q)
+    isempty(groups) &&
+        return fill!(similar(_prototype(q), real(eltype(q)), 0,
+                             length(F̂.top)), 0)
+    return reduce(vcat, [_measurements(q.layout, group, F̂)
+                         for group in groups])
+end
+
+# A quadratic's equality groups, in their order among its factor groups, and
+# whether it has any.
+_equalityGroups(q::Quadratic)::Vector =
+    [group for group in something(q.lowRank, ()) if group.hard]
+_hasEqualities(q::Quadratic)::Bool =
+    q.lowRank !== nothing && any(group -> group.hard, q.lowRank)
+
+# A group of element type T with the parts given, checked and copied as the
+# constructor does, and the mark of `group`: what makes a group from another
+# keeps what kind it is.
+function _groupLike(::Type{T}, group::LowRank, U::AbstractMatrix,
+                    β::AbstractVector, C::AbstractMatrix,
+                    support)::LowRank{T} where {T<:Number}
+    parts = _lowRankParts(T, U, β, C, support)
+    return LowRank{T}(_GivenParts(), parts.U, parts.β, parts.C,
+                      parts.support, group.hard)
+end
 
 """
     liftedFactor(lowRank::LowRank)
@@ -372,8 +485,8 @@ function Base.copy(q::Quadratic{T})::Quadratic{T} where {T}
     b = q.b === nothing ? nothing : copy(q.b)
     D = q.D === nothing ? nothing : Diagonal(copy(q.D.diag))
     groups = q.lowRank === nothing ? nothing :
-             [LowRank{eltype(group)}(group.U, group.β, group.C;
-                                     support = group.support)
+             [_groupLike(eltype(group), group, group.U, group.β, group.C,
+                         group.support)
               for group in q.lowRank]
     couplings = q.couplings === nothing ? nothing :
                 [_coupling(x.k, x.l, x.rows, x.cols, copy(x.ξ), x.globalRows,
@@ -435,7 +548,7 @@ function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
               [(S = fieldOf(group);
                 LowRank{S}(_GivenParts(), own(S, U, group.U),
                            own(S, β, group.β), own(S, C, group.C),
-                           group.support))
+                           group.support, group.hard))
                for ((U, β, C), group) in zip(groups, q.lowRank)]
     couplings = ξs === nothing ? nothing :
                 [(ξ = own(fieldOf(x), ξ, x.ξ); indices = _adaptorOf(ξ);
@@ -465,9 +578,10 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
                      "diagonal with offsets" * (length(q.offsets) > 1 ?
                      " in $(length(q.offsets)) parts" : ""))
     end
-    if q.lowRank !== nothing
-        groups = length(q.lowRank) > 1 ? " in $(length(q.lowRank)) groups" : ""
-        push!(parts, "rank-$(_rank(q.lowRank)) factored$groups")
+    factored = filter(group -> !group.hard, something(q.lowRank, LowRank[]))
+    if !isempty(factored)
+        groups = length(factored) > 1 ? " in $(length(factored)) groups" : ""
+        push!(parts, "rank-$(_rank(factored)) factored$groups")
     end
     if q.couplings !== nothing
         count = length(q.couplings)
@@ -493,6 +607,9 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
         print(io, " in ", blockCount(q), " blocks of sizes ", q.layout.sizes)
     end
     print(io, ": ", join(parts, " + "))
+    held = equalityCount(q)
+    held == 0 || print(io, "; held to ", held,
+                       held == 1 ? " equality" : " equalities")
     rule = q.undefinedRule
     rule === nothing || print(io, "; :rule label without a rule term at ", rule)
     print(io, ")")
@@ -1408,7 +1525,8 @@ end
 # The factored part as groups: supports resolved (nothing is every block) and
 # checked against the layout, each group converted to T (a copy, on the
 # device of `like`), groups without columns dropped, and groups with equal
-# supports merged. Returns nothing or a vector of LowRank{T}.
+# supports merged, the equality groups among themselves. Returns nothing or
+# a vector of LowRank{T}.
 function _resolveGroups(::Type{T}, layout::BlockLayout, lowRank,
                         like = nothing
                         )::Union{Nothing, Vector{<:LowRank{T}}} where {T}
@@ -1426,16 +1544,16 @@ function _resolveGroups(::Type{T}, layout::BlockLayout, lowRank,
             "a factor group on blocks $support has $(size(group.U, 1)) " *
             "rows; expected $rows (the sizes of its blocks, " *
             "$(layout.sizes[support]))"))
-        LowRank{T}(_movedTo(like, group.U), _movedTo(like, group.β),
-                   _movedTo(like, group.C); support)
+        _groupLike(T, group, _movedTo(like, group.U), _movedTo(like, group.β),
+                   _movedTo(like, group.C), support)
     end
     filter!(group -> _rank(group) > 0, groups)
     isempty(groups) && return nothing
-    supports = unique(group.support for group in groups)
-    length(supports) == length(groups) && return groups
-    return [_concatenateGroups(filter(group -> group.support == support,
-                                      groups))
-            for support in supports]
+    kinds = unique((group.support, group.hard) for group in groups)
+    length(kinds) == length(groups) && return groups
+    return [_concatenateGroups(filter(group -> (group.support, group.hard) ==
+                                               kind, groups))
+            for kind in kinds]
 end
 
 # A coupling with its values on the device of `like`: itself when they are
@@ -1445,11 +1563,14 @@ _couplingOnDeviceOf(like, x::PointwiseCoupling)::PointwiseCoupling =
     _coupling(x.k, x.l, x.rows, x.cols, _movedTo(like, x.ξ), nothing, nothing,
               x.ports)
 
-# One group from several on the same support: columns concatenated, offsets
-# stacked, cores joined block-diagonally. Exact (copies only).
+# One group from several on the same support and of one kind (equality
+# groups or not): columns concatenated, offsets stacked, cores joined
+# block-diagonally. Exact (copies only).
 function _concatenateGroups(groups)::LowRank
     length(groups) == 1 && return only(groups)
     lead = first(groups)
+    all(group -> group.hard == lead.hard, groups) || throw(ArgumentError(
+        "an equality group does not merge with a factor group"))
     T, r = eltype(lead), _rank(groups)
     U = similar(lead.U, T, size(lead.U, 1), r)
     β = similar(lead.β, T, r)
@@ -1462,7 +1583,7 @@ function _concatenateGroups(groups)::LowRank
         view(C, cols, cols) .= group.C
         offset += _rank(group)
     end
-    return LowRank{T}(U, β, C; support = lead.support)
+    return _groupLike(T, lead, U, β, C, lead.support)
 end
 
 # -----------------------------------------------------------------------------
@@ -1680,6 +1801,7 @@ function _completeSquares(c::RealT, b::AbstractVector{T},
         # A complex group of a mixed quadratic keeps its terms: its rows are
         # coordinates, and b is on the realified rows.
         isMixed(layout) && eltype(group) <: Complex && continue
+        group.hard && continue        # an equality group holds no square
         t = _squareShift(layout, group, b)
         t === nothing && continue
         tW, CW, βW = big.(t), big.(Array(group.C)), big.(Array(group.β))
