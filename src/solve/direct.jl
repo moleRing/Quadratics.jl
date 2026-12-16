@@ -239,6 +239,15 @@ _setupSolve!(X::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
              workspace::Workspace)::AbstractMatrix =
     _shiftedSolve!(X, setup.factor, setup.compressed, setup.system, q, rhs,
                    offsets, workspace)
+# A setup without a system (with rule parts, a rule block singular at 0:
+# `_ruleDirectSetup`) solves nothing: the breakdown that a solve reports as
+# `:singular`.
+_setupSolve!(::AbstractMatrix,
+             ::_DirectSetup{<:_ShiftedSystems, <:Any, <:_Compressed,
+                            <:_Partition, Nothing},
+             ::Quadratic, ::AbstractMatrix, ::Bool,
+             ::Workspace)::AbstractMatrix =
+    throw(SingularException(0))
 
 # What a Lagrangian's evaluation slot reads of the setup its solve kept
 # (src/qcqp/evalSlots.jl): the method it was made with; the backward error
@@ -615,7 +624,22 @@ function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
         σ = (ρ !== nothing && lo < ρ < hi) ? ρ : _bisectionPoint(lo, hi)
         (σ <= lo || σ >= hi) && break       # no representable point inside
         factor, compressed, σᵦ = _shifted(systems, σ)
-        system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
+        system = _systemOrNothing(systems, factor, compressed, σᵦ, σ)
+        if system === nothing
+            # A rule block is singular at σ, exactly, and this elimination
+            # has no system there (developer notes §11, "A rule block
+            # singular at the shift": one coupled to nothing, say, whose
+            # eigenvalue the Rayleigh quotient reached to the last bit). The
+            # counts on either side of σ move the bracket, as when the
+            # quotient settles; with neither inside it, the bracket is as
+            # narrow as the counts resolve.
+            lo, hi, tried = _countsAround(systems, σ,
+                                          RealT(0.45) * resolution(σ), lo, hi)
+            tried == 0 && break
+            counts += tried
+            ρ = nothing
+            continue
+        end
         _inertiaCount(compressed, system) == 0 ? (lo = σ) : (hi = σ)
         counts += 1
         y = try
@@ -638,13 +662,37 @@ function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
         w = y
         δ = RealT(0.45) * resolution(ρ)
         abs(ρ - σ) <= δ || continue
-        for σc in (ρ - δ, ρ + δ)             # settled: certify around ρ
-            lo < σc < hi || continue
-            _countBelow(systems, σc) == 0 ? (lo = σc) : (hi = σc)
-            counts += 1
-        end
+        lo, hi, tried = _countsAround(systems, ρ, δ, lo, hi)   # settled
+        counts += tried
     end
     return lo, hi, counts, w
+end
+
+# The counts at σ − δ and σ + δ, each where it lies inside the bracket
+# (lo, hi), move the bracket: a count of 0 raises lo, any other lowers hi.
+# Returns the bracket and the number of counts taken.
+function _countsAround(systems::_ShiftedSystems, σ, δ, lo,
+                       hi)::Tuple{Real, Real, Int}
+    taken = 0
+    for σc in (σ - δ, σ + δ)
+        lo < σc < hi || continue
+        _countBelow(systems, σc) == 0 ? (lo = σc) : (hi = σc)
+        taken += 1
+    end
+    return lo, hi, taken
+end
+
+# The system for solving at the shift σ (`_solvingSystem`), or nothing where
+# it has none: with rule parts, where a rule block is singular at σ and its
+# factorization's solve throws a SingularException.
+function _systemOrNothing(systems::_ShiftedSystems, factor, compressed, σᵦ,
+                          σ)::Union{Nothing, _BorderedSystem, _CoupledSystem}
+    try
+        return _solvingSystem(systems, factor, compressed, σᵦ, σ)
+    catch err
+        err isa SingularException || rethrow()
+        return nothing
+    end
 end
 
 # Of the two workspace arrays that `role` alternates between for the
@@ -741,7 +789,8 @@ function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
     for offset in offsets
         σ = lo - offset
         factor, compressed, σᵦ = _shifted(systems, σ)
-        system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
+        system = _systemOrNothing(systems, factor, compressed, σᵦ, σ)
+        system === nothing && continue      # a rule block singular at σ
         w = start
         residual = RealT(Inf)
         try

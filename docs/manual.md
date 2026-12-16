@@ -1158,6 +1158,7 @@ try Quad.definiteCheck(productsOnly; method = Quad.DirectEigen()) catch err; err
 ```
 
 - **!** Near the wall `filteredCertificate` gets expensive ($u/\ell$ large); with a factorization, `DirectEigen` gives a certified bracket instead.
+- **!** The direct methods take a rule block by its factorization once the other blocks are eliminated into its parameter, so a rule block that is exactly singular at zero there breaks `DirectSolve` down, which it reports as `:singular` with no solution, though $\mathbf{A}$ itself need not be singular (a zero rule block that only a factor group couples to the rest, say). The counts are not affected: `DirectEigen` and `InertiaCount` step past a shift at which a rule block is singular (developer notes §11).
 
 ### 7.4 Writing a rule: `checkRule`
 

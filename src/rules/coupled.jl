@@ -153,12 +153,43 @@ function _shiftedRules(systems::_ShiftedSystems, σ,
     return factor, compressed, zero(σ)
 end
 
-# The number of eigenvalues of A below σ, with rule parts.
+# The number of eigenvalues of A below σ, with rule parts. Where a rule
+# block is singular at σ, exactly, the elimination has no count there (its
+# factorization's solve throws a SingularException), and the count is that of
+# the nearest shift below σ at which it has one: `_shiftNudge` lower, then
+# twice that, and so on (developer notes §11, "A rule block singular at the
+# shift"). Throws the SingularException when ten such shifts have none.
 function _ruleCountBelow(systems::_ShiftedSystems, σ)::Int
     work = _subWorkspace(systems.workspace, :count)
-    factor, compressed, σᵦ = _shiftedRules(systems, σ, work)
-    system = _coupledSystem(systems, factor, compressed, σᵦ, σ, work)
-    return _inertiaCount(compressed, system)
+    step = _shiftNudge(systems, σ)
+    for attempt in 1:10
+        factor, compressed, σᵦ = _shiftedRules(systems, σ, work)
+        try
+            system = _coupledSystem(systems, factor, compressed, σᵦ, σ, work)
+            return _inertiaCount(compressed, system)
+        catch err
+            err isa SingularException || rethrow()
+        end
+        σ -= step
+        step *= 2
+    end
+    throw(SingularException(0))
+end
+
+# The step by which a count leaves a shift σ where a rule block is singular:
+# four units of rounding of the larger of |σ| and d_max, the least that
+# moves σ whatever its size.
+_shiftNudge(systems::_ShiftedSystems, σ)::Real =
+    4 * eps(typeof(σ)) * max(abs(σ), oftype(σ, systems.dMax))
+
+# The partition of the package's coordinates into S and S̄ at the shift σᵦ of
+# its compression, with rule parts: by the package's threshold, the rows a
+# realification forces into S among them (`_forcedAt`).
+function _rulePartition(systems::_ShiftedSystems, compressed::_Compressed,
+                        σᵦ)::_Partition
+    forced = _forcedAt(systems)
+    return _partition(compressed, σᵦ, _packageThreshold(systems);
+                      forced = forced === nothing ? nothing : forced.rows)
 end
 
 # The threshold of the package's small set: relative to the package's own
@@ -182,8 +213,7 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
     base = systems.rules
     T, RealT = eltype(q), real(eltype(q))
     forced = _forcedAt(systems)
-    part = _partition(compressed, σᵦ, _packageThreshold(systems);
-                      forced = forced === nothing ? nothing : forced.rows)
+    part = _rulePartition(systems, compressed, σᵦ)
     package = _borderedSystem(compressed, σᵦ, part, workspace)
     n = q.n
     s, p = length(part.S), length(compressed.Λhost)
@@ -275,8 +305,20 @@ end
 function _ruleDirectSetup(method::DirectSolve, systems::_ShiftedSystems,
                           factor, compressed::_Compressed)::_DirectSetup
     RealT = real(eltype(systems.q))
-    system = _coupledSystem(systems, factor, compressed, zero(RealT),
-                            zero(RealT), systems.workspace)
+    system = try
+        _coupledSystem(systems, factor, compressed, zero(RealT), zero(RealT),
+                       systems.workspace)
+    catch err
+        err isa SingularException || rethrow()
+        nothing
+    end
+    # A rule block singular at 0 after its eliminations: this elimination
+    # has no system, so the setup has none, solves nothing and counts
+    # nothing, and its solves report the breakdown (`:singular`).
+    system === nothing &&
+        return _DirectSetup(systems, factor, compressed,
+                            _rulePartition(systems, compressed, zero(RealT)),
+                            nothing, nothing, :singular)
     if !system.counted || system.perturbed > 0
         negativeCount, status = nothing, :converged
     else

@@ -270,6 +270,7 @@ Found on 2026-12-16; none of it is fixed yet. CI on pushes and pull requests is 
 
 - **The energy split of the coupled bordered system** for the Lagrangian's Hessian: with rule parts the direct method takes the solve-based form (`:solve`), which can lose digits along dominant factored directions; the split needs the rule block's energy from the rule's solves, and its cancellation report.
 - **Counts from factorizations that perturb pivots**: today they solve but give no count; a recount with a stricter pivot threshold, or the filtered certificate, would give one.
+- **A rule block singular at the solve's shift** (notes §11): `DirectSolve` reports the elimination's breakdown as `:singular`, though $\mathbf A$ may be positive definite. A setup at a shift moved by $\sqrt{\varepsilon}$ of the scale with refinement on the true residual, as a factorization that perturbs its pivots gives, or the block's null vectors moved into the border, would solve it.
 - **Lanczos's rule rows** are scaled by a constant, $1/\sqrt{\lVert\mathbf R\rVert}$, rather than by the rule's preconditioner: a congruence by the preconditioner would speed `PreconditionedLanczos` and `SplitLanczos` on rules known by their products.
 
 **`ShiftInvertDavidson`** (experimental; notes §11, "The group's call").
