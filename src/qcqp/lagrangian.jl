@@ -852,7 +852,10 @@ Carried over:
   no weight elsewhere; a source with no weight on the blocks kept is refused;
 - the methods, the number of workspaces, the path of the block plan and the
   barrier model's options, unless given, as `embed` carries them, the
-  memory's capacity at most the rows kept.
+  memory's capacity at most the rows kept;
+- room for `wallCapacity` wall sources: by default L's, and with a barrier
+  model no more than its memory on the rows kept holds beside its reserve
+  (at least the sources carried, which must fit there).
 
 The element type and device are the objective's, L's by default, as for
 `embed`. `retract(embed(L, blockSizes, into; families), into)` has L's
@@ -866,14 +869,14 @@ function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
                      _familiesWithin(L, blocks),
                  evalSlots::AbstractVector{<:Integer} = eachindex(L.evalSlots),
                  wallSources::AbstractVector{<:Integer} = eachindex(L.μ),
+                 barrier::Union{Nothing, BarrierOptions} =
+                     _retractedBarrier(L, objective.n),
                  wallCapacity::Integer =
-                     max(size(L.Ŵ, 2), length(wallSources)),
+                     _retractedCapacity(L, length(wallSources), barrier),
                  workspaces::Integer = length(L.workspaces),
                  solveMethod::SolveMethod = L.solveMethod,
                  eigenMethod::EigenMethod = L.eigenMethod,
-                 blockPath::Symbol = L.blockPath,
-                 barrier::Union{Nothing, BarrierOptions} =
-                     _retractedBarrier(L, objective.n)
+                 blockPath::Symbol = L.blockPath
                  )::Lagrangian where {T, RealT}
     old = L.objective.layout
     K, kept = blockCount(old), collect(Int, blocks)
@@ -904,6 +907,13 @@ function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
     wallCapacity >= length(wallSources) || throw(ArgumentError(
         "wallCapacity = $wallCapacity has no room for the " *
         "$(length(wallSources)) wall sources carried"))
+    barrier === nothing ||
+        length(wallSources) + barrier.reserve <= barrier.memoryCapacity ||
+        throw(ArgumentError(
+            "the barrier model's memory has $(barrier.memoryCapacity) " *
+            "columns on the $(objective.n) rows kept, $(barrier.reserve) of " *
+            "them its reserve: no room for the $(length(wallSources)) wall " *
+            "sources carried; carry fewer (wallSources), or give barrier"))
 
     # The families carried, placed on the blocks kept, each with its first
     # instance's current representative.
@@ -994,6 +1004,19 @@ function _retractedBarrier(L::Lagrangian,
     options = _carriedBarrier(L)
     (options === nothing || options.memoryCapacity <= n) && return options
     return _withFields(options; memoryCapacity = n)
+end
+
+# The room for wall sources that `retract` gives by default: L's, and at
+# least the `carried` sources; with a barrier model, no more than its
+# memory holds beside its reserve (`setBarrier!` asks for
+# memoryCapacity ≥ wallCapacity + reserve, and a retraction onto few rows
+# has a small memory).
+function _retractedCapacity(L::Lagrangian, carried::Integer,
+                            barrier::Union{Nothing, BarrierOptions})::Int
+    capacity = max(size(L.Ŵ, 2), carried)
+    barrier === nothing && return capacity
+    return max(min(capacity, barrier.memoryCapacity - barrier.reserve),
+               carried)
 end
 
 function _evalSlot(L::Lagrangian, evalSlot::Integer)::_EvalSlot
