@@ -17,7 +17,7 @@ and the value in a comment is what the line returns (`test/test_manual.jl` runs 
 
 ### 1.1 Installing
 
-`Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")` installs the package, with or without Rust; Julia 1.10 or later.
+`Pkg.add(url = "https://github.com/verlan-inverse-design/Quadratics.jl")` installs the package, with or without Rust; Julia 1.10 or later.
 Its CPU linear algebra runs on [faer](https://github.com/sarah-quinones/faer-rs) through a small Rust library, which the package's build (`Pkg.build("Quadratics")`, run by `Pkg.add`) compiles where Rust's `cargo` is installed (the README says how to install it).
 Without `cargo` the build compiles nothing, and the package runs the same routines on LAPACK, through Julia's LinearAlgebra, which needs nothing built (§3.5); `QUADRATICS_BUILD_FAER=false` makes the build skip faer where `cargo` is installed.
 `Quad.cpuBackend()` says which is in use.

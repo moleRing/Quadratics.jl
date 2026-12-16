@@ -22,7 +22,7 @@ Quad.certificates(L, 1)                    # the certified D(λ), R, λᵀe, ‖
 The manual (`docs/manual.md`) describes the interface, and the developer notes
 (`docs/developer-notes.md`) the design and the measurements behind it. The
 package grew out of the
-[subSetSum-playground](https://github.com/moleRing/subSetSum-playground)
+[subSetSum-playground](https://github.com/verlan-inverse-design/subSetSum-playground)
 repository, where subset sum is the model problem and where the package's
 harnesses and experiments (bit-identity, benchmarks, the photonic toy) live,
 in `experiments/`, on this repository as a dependency; it holds nothing
@@ -32,7 +32,7 @@ specific to subset sum.
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")
+Pkg.add(url = "https://github.com/verlan-inverse-design/Quadratics.jl")
 ```
 
 That is all, with or without Rust. Where Rust is installed, adding the
@@ -46,7 +46,7 @@ building the package:
 
 ```julia
 ENV["QUADRATICS_BUILD_FAER"] = "false"     # or in the shell, before julia
-Pkg.add(url = "https://github.com/moleRing/Quadratics.jl")
+Pkg.add(url = "https://github.com/verlan-inverse-design/Quadratics.jl")
 ```
 
 ## Building faer

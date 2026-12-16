@@ -3,9 +3,10 @@
 A Julia package: quadratics with diagonal, low-rank, pointwise and rule parts,
 their solves and definiteness checks with certificates, and the Lagrangians of
 quadratically constrained programs (QCQPs) and their duals. It grew out of the
-subSetSum-playground repository (moleRing/subSetSum-playground), where subset
-sum is the model problem and where its harnesses and experiments still live;
-it holds nothing specific to subset sum. Ideas that work here are ported to
+subSetSum-playground repository
+(verlan-inverse-design/subSetSum-playground), where subset sum is the model
+problem and where its harnesses and experiments still live; it holds nothing
+specific to subset sum. Ideas that work here are ported to
 [dolphindes](https://github.com/physical-design-bounds/dolphindes) (Python) by
 a grad student, so favour clear, documented code over clever code.
 
