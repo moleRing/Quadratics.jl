@@ -47,6 +47,11 @@ include("helpers.jl")
 @info "Test tier: " * (EXTENDED ? "extended" : "default") *
       " (set QUADRATICS_EXTENDED=true for the extended tier)"
 CUDA_TESTS && @info "CuArray backend on $(CUDA.name(CUDA.device()))"
+# The processor, for reading a run of the continuous integration: its
+# runners differ in their vector units, and with them the rounding of faer's
+# and OpenBLAS's kernels (developer notes §8).
+@info "CPU: $(Sys.cpu_info()[1].model) ($(Sys.CPU_NAME)), " *
+      "$(Threads.nthreads()) threads"
 
 # The test files, in the order of a whole run. A run may name some of them,
 # `Pkg.test(test_args = ["test_solve.jl"])` or, from an environment with the

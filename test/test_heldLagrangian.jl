@@ -379,9 +379,12 @@ end
     inactive = setdiff(1:layout, active)
     @test all(iszero, g[inactive]) && all(iszero, H[inactive, :]) &&
           all(iszero, H[:, inactive]) && H == H'
-    # Positive semidefinite, as the Hessian of a convex function.
+    # Positive semidefinite, as the Hessian of a convex function: its least
+    # eigenvalue in Float64 (LAPACK's), which resolves it to Float64's
+    # rounding whatever T is (in Double64 it was −1.2·10⁻¹⁶ on an
+    # i9-12900K, beyond the Double64 bound that CI's runners had met).
     @test eigmin(Symmetric(Float64.(H[active, active]))) >=
-          -1e3 * condition * ε(T) * HScale
+          -1e3 * condition * max(ε(T), eps(Float64)) * HScale
     # Matrix-free.
     for _ in 1:2
         v = randn(rng, layout)
