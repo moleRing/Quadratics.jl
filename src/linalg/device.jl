@@ -64,8 +64,9 @@ hermitianEigenvalues(::DeviceBackend, A::AbstractMatrix)::AbstractVector =
 # 2 to 8 columns (bases of 8 to 2000 columns, n of 10³ to 10⁶, Float64 and
 # ComplexF64; developer notes §9, "The round's code on a GPU"). A single
 # column is a GEMV already. Every GPU array goes column by column, so that
-# JLArrays run the path CI tests; GPUArrays' generic kernels may sum a column
-# alone in another order than the block.
+# JLArrays run the path CI tests; GPUArrays' generic kernels sum a column
+# alone in another order than the block, so results move there within their
+# rounding, as on CUDA (developer notes §9).
 const _BY_COLUMNS = 8
 
 _byColumns(A::LinearAlgebra.AdjOrTrans{<:Any, <:AbstractMatrix},
