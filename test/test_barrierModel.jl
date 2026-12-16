@@ -15,7 +15,7 @@ using Quadratics: BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
     refreshWalls!, shrinkWalls!, barrierBudget, setBarrierBudget!,
     deflationReport, truncateWalls!, packingReport, packWalls!, observeWall!,
     observeStep!, consolidateWalls!, consolidateMemory!, barrierReport,
-    growWalls!, wallCapacity
+    growWalls!, wallCapacity, wallCoverage
 
 # -----------------------------------------------------------------------------
 # Instances and references
@@ -2357,4 +2357,47 @@ end
     report = barrierReport(L)
     @test report.faceCount == face
     @test report.pataki == 4                          # p(p + 1)/2 ≤ 13
+end
+
+@testset "wallCoverage: the barrier model's test, asked from outside \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(1217)
+    RealT = real(T)
+    n, K = 8, 3
+    objective = Quadratic{T}(n; b = rnd(rng, T, n),
+                             D = 4 .+ rand(rng, RealT, n))
+    family = DiagonalFamily(zeros(RealT, n), fill(T(0.5), n), ones(RealT, n);
+                            label = :equality)
+    L = Lagrangian(B.to(objective), family; multipliers = [0.3],
+                   wallCapacity = K + 2,
+                   barrier = BarrierOptions(budget = 1.0, memoryCapacity = n))
+    @test_throws DimensionMismatch wallCoverage(L, zeros(T, n - 1))
+    # No source: nothing is covered.
+    @test wallCoverage(L, B.to(rnd(rng, T, n))) == 0
+    # Sources through the model: an orthonormal set, so that the reference
+    # is the weight in their span.
+    U = Matrix(qr(rnd(rng, T, n, K)).Q)[:, 1:K]
+    assemble!(L, 1)
+    for k in 1:K
+        observeWall!(L, 1; direction = B.to(U[:, k]))
+        solved!(L, 1)
+    end
+    @test length(wallSources(L)[2]) == K
+    tol = 1e3 * eps(RealT)
+    for _ in 1:4
+        w = rnd(rng, T, n)
+        reference = Float64(sum(abs2, big.(U)' * big.(w)) / sum(abs2, big.(w)))
+        @test within(wallCoverage(L, B.to(w)), reference; atol = tol)
+        # A host vector and a device vector alike, at any length.
+        @test wallCoverage(L, w) == wallCoverage(L, B.to(w))
+        @test within(wallCoverage(L, 3 .* w), reference; atol = tol)
+    end
+    @test within(wallCoverage(L, B.to(U[:, 2])), 1; atol = tol)
+    @test within(wallCoverage(L, B.to(U * rnd(rng, T, K))), 1; atol = tol)
+    outside = (I - U * U') * rnd(rng, T, n)
+    @test within(wallCoverage(L, B.to(outside)), 0; atol = tol)
+    # Without a barrier model there is no memory to ask.
+    bare = Lagrangian(B.to(objective), family; multipliers = [0.3])
+    @test_throws ArgumentError wallCoverage(bare, B.to(rnd(rng, T, n)))
+    @test_throws ArgumentError wallCoverage(L, zeros(T, n))
 end

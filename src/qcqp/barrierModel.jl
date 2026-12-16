@@ -827,6 +827,32 @@ function observeWall!(L::Lagrangian, evalSlot::Integer;
 end
 
 """
+    wallCoverage(L, direction)
+
+The share of a wall direction that the barrier sees already, between 0 and
+1, from the barrier model's memory: for the unit vector v along `direction`
+(length n, on the host or the device), the weight of v in the span of the
+sources and of the packs' constituents, ‖QᴴEᴴv‖² with E the memory's
+directions and Q an orthonormal basis of their coordinates there, less the
+packs' blind weights (developer notes §1, "Two merges", and §10). 0 for a
+model without sources.
+
+It is the test of [`updateBarrier!`](@ref), which adds no source along a
+direction covered to `coveredFraction` or more: the step that met such a
+wall overshot one the barrier knows. [`observeWall!`](@ref) makes no such
+test, and a program that calls it asks here first, with a threshold of its
+own. Changes made to the sources without the model are adopted first, as by
+every operation of the model. Needs a barrier model.
+"""
+function wallCoverage(L::Lagrangian, direction::AbstractVector)::Float64
+    bm = _barrier(L)
+    length(direction) == L.objective.n || throw(DimensionMismatch(
+        "the direction has length $(length(direction)); expected n = " *
+        "$(L.objective.n)"))
+    return _coverage(bm, L, direction)
+end
+
+"""
     observeStep!(L, previous, current; workspace = 1)
 
 The cluster test between two accepted points, held by two solved evaluation

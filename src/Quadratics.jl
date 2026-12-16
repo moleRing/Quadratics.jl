@@ -208,7 +208,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                barrierModel, updateBarrier!, recentreWalls!, refreshWalls!,
                shrinkWalls!, barrierBudget, setBarrierBudget!,
                deflationReport, truncateWalls!, packingReport, packWalls!,
-               observeWall!, observeStep!, consolidateWalls!,
+               observeWall!, observeStep!, wallCoverage, consolidateWalls!,
                consolidateMemory!, barrierReport
 
 # Moving a quadratic, or any array, between host and device: Adapt.adapt,
