@@ -255,7 +255,9 @@ built-in structures: a `DiagonalFamily` from b₀ᵢ − d₀ᵢxᵢ and the
 coordinates, a `ProductFamily` from the 1 + K inner products aᴴx + α and
 aᴴyₖ and entrywise products, a `DifferenceFamily` from the differences of
 the columns at each pair, a `PointwiseFamily` from the coordinates of its
-blocks, a `ScalarConstraint` from one product with Q̂; each pairing to
+blocks, a `LiftedFamily` from the pairings of its two homogeneous
+columns, a `DefinitionFamily` from the inner products wᵀξ, a
+`ScalarConstraint` from one product with Q̂; each pairing to
 rounding relative to the terms it sums, the diagonal from `errors!` to the
 bit. Otherwise by the polarization of the family's point errors: the
 point–wall pairings from the errors at x ± tₗyₗ, tₗ = max(1, ‖x‖/‖yₗ‖), and
@@ -744,6 +746,49 @@ function _crossPairings!(P::AbstractMatrix, errors::_ScalarErrors, family,
     return P
 end
 
+# LiftedFamily: the fields k and l pair under a copy as their homogeneous
+# columns do under Q̂ᵢ, half the first of each with the second of the other
+# (`_addLiftedPairings!`, src/qcqp/families.jl), summed into the columns
+# l ≥ k of a workspace.
+function _crossPairings!(P::AbstractMatrix, errors::_LiftedErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    K = size(Y, 2)
+    data = errors.data
+    sums = workspaceArray(workspace, (:walls, :liftedCross), Y,
+                          promote_type(real(eltype(Y)), eltype(data.c)),
+                          family.count, K)
+    for k in 1:K
+        W = fill!(view(sums, :, k:K), 0)
+        _addLiftedPairings!(W, data, _liftedColumns(data, view(Y, :, k), 0),
+                            _liftedColumns(data, view(Y, :, k:K), 0))
+        maxima = vec(Array(_columnMaxima(abs, W)))
+        P[k, k:K] .= maxima
+        P[k:K, k] .= maxima
+    end
+    return P
+end
+
+# DefinitionFamily: −yᴴA_{f,i}y = −Re[conj(ξᵢ)(wᵀξ)] for a field (ξ, η), a
+# product family's form with s = 1 on x's rows, so the cross pairing is
+# |Re[conj(ξₖᵢ)(wᵀξₗ) + conj(ξₗᵢ)(wᵀξₖ)]|/2.
+function _crossPairings!(P::AbstractMatrix, errors::_DefinitionErrors,
+                         family, x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    K, w = size(Y, 2), errors.w
+    rows = 1:length(w)
+    h = vec(Array(_columnSums(_innerTerm, w, view(Y, rows, :))))   # wᵀξₖ
+    for k in 1:K
+        maxima = vec(Array(_columnMaxima(_productCross, true,
+                                         view(Y, rows, k), h[k],
+                                         view(Y, rows, k:K),
+                                         _deviceRow(Y, h[k:K]))))
+        P[k, k:K] .= maxima
+        P[k:K, k] .= maxima
+    end
+    return P
+end
+
 # Any other family: Re(yₖᴴA_{f,i}yₗ) = (eₖ + eₗ − e_{k+l})/2 from the point
 # errors e of the fields alone and of their sums, one call of errors! per k
 # with the K − k sums.
@@ -967,6 +1012,50 @@ function _upperPairings!(P::AbstractArray, errors::_ScalarErrors, family,
     H = Array(multiply(body', Ĝ.body))
     view(H, 1, :) .+= Array(Ĝ.top)
     P .= _onDeviceOf(P, reshape(real.(H .+ H') ./ 2, 1, 1 + K, 1 + K))
+    return P
+end
+
+# LiftedFamily: the moment's columns k and l pair under a copy as their
+# homogeneous columns do under Q̂ᵢ (`_addLiftedPairings!`), the point's
+# first column with the top entry 1 and a field's with 0.
+function _upperPairings!(P::AbstractArray, errors::_LiftedErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    data = errors.data
+    _addLiftedPairings!(fill!(view(P, :, 1, 2:1+K), 0), data,
+                        _liftedColumns(data, x, 1),
+                        _liftedColumns(data, Y, 0))
+    for k in 1:K-1
+        _addLiftedPairings!(fill!(view(P, :, 1 + k, 2+k:1+K), 0), data,
+                            _liftedColumns(data, view(Y, :, k), 0),
+                            _liftedColumns(data, view(Y, :, k+1:K), 0))
+    end
+    return P
+end
+
+# DefinitionFamily: q̂ᵢ(ẑ) = Re[conj(z₀)ηᵢ − conj(ξᵢ)(wᵀξ)] for ẑ = (z₀, ξ, η),
+# so the columns k and l pair to
+# Re[conj(z₀ₖ)ηₗᵢ + conj(z₀ₗ)ηₖᵢ − conj(ξₖᵢ)(wᵀξₗ) − conj(ξₗᵢ)(wᵀξₖ)]/2,
+# with z₀ = 1 for the point's column and 0 for a field's.
+function _upperPairings!(P::AbstractArray, errors::_DefinitionErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K, w = size(Y, 2), errors.w
+    K == 0 && return P
+    nx = length(w)
+    ξ₀, ξ = view(x, 1:nx), view(Y, 1:nx, :)
+    t₀ = _sumOf(_innerTerm, w, ξ₀)                       # wᵀx
+    t = _columnSums(_innerTerm, w, ξ)                    # wᵀξₗ, 1 × K
+    view(P, :, 1, 2:1+K) .= real.(view(Y, nx+1:2nx, :) .- conj.(ξ₀) .* t .-
+                                  conj.(ξ) .* t₀) ./ 2
+    for k in 1:K-1
+        later = k+1:K
+        view(P, :, 1 + k, 1 .+ later) .=
+            .-real.(conj.(view(ξ, :, k)) .* view(t, :, later) .+
+                    conj.(view(ξ, :, later)) .* view(t, :, k)) ./ 2
+    end
     return P
 end
 

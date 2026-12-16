@@ -2201,6 +2201,65 @@ struct _ScalarErrors{Q<:Quadratic}
     q::Q
 end
 
+# LiftedFamily: the pairing of two columns of a lift's moment under each
+# constraint of a pointwise structure (a PointwiseFamily's data, or a
+# DiagonalFamily's as one block: c, and B, D and Ξ as columns, as
+# `_PointwiseUpdate` holds them). A column is the point's, (1, x), or a
+# variable field's, (wᵀx, y), with the direction w on x; `kind` names the
+# pairing: `:point` (the point's column with a field's), `:square` (a
+# field's with itself) or `:cross` (two fields'). The family's variable is
+# x, every block of it (rows 1:nₓ), then the structure's m blocks of each
+# variable field: y, and y′ for `:cross`. `W` holds the directions as
+# columns (w, and w′ for `:cross`) and `at` the rows in x of the structure's
+# blocks.
+struct _LiftedData{C, TB, TD, TΞ, TW}
+    kind::Symbol
+    c::C                          # n
+    B::TB                         # n × m
+    D::TD                         # n × m
+    pairs::Vector{Tuple{Int, Int}}
+    Ξ::TΞ                         # n × (number of pairs)
+    W::TW                         # nₓ × 1, or nₓ × 2 for :cross
+    at::Vector{UnitRange{Int}}
+    nx::Int
+end
+
+# Where the update writes the representative's parts: the factor groups
+# whose core carries Σᵢ rᵢcᵢ (`coreGroup`, 0 for none, with the core's
+# pattern, so that C = (Σᵢ rᵢcᵢ)·pattern) and those whose first column
+# carries r ∘ Bₖ on the rows `written[j][k]` of group `columnGroups[j]`'s
+# support; the rows of r ∘ Dₖ in the diagonal (`:square`); and for each
+# coupling of the representative, in its order, the column of D or Ξ its
+# values are r times (`couplingSources`: (:D, k) or (:Ξ, p); a half of
+# them where a term through Aᵢ joins two different columns, `halved`).
+struct _LiftedUpdate{TData<:_LiftedData, TP}
+    data::TData
+    coreGroup::Int
+    pattern::TP
+    columnGroups::Vector{Int}
+    written::Vector{Vector{UnitRange{Int}}}
+    diagonalRows::Vector{UnitRange{Int}}
+    couplingSources::Vector{Tuple{Symbol, Int}}
+    halved::Bool
+end
+struct _LiftedCombine
+    coreGroup::Int
+end
+struct _LiftedErrors{TData<:_LiftedData}
+    data::TData
+end
+
+# DefinitionFamily: qᵢ(x, y) = yᵢ − xᵢ(wᵀx), the definition of the variable
+# field y = x(wᵀx) of a lift along the direction w, on x's blocks and their
+# copies (rows 1:nₓ and nₓ+1:2nₓ).
+struct _DefinitionUpdate
+    nx::Int
+end
+struct _DefinitionCombine end
+struct _DefinitionErrors{TW}
+    w::TW
+end
+
 # The built-in structures, as aliases of ConstraintFamily with their
 # functions' types and the representative's element type T:
 # `family isa DiagonalFamily` tests a family's structure,
@@ -2220,6 +2279,12 @@ const PointwiseFamily{T} = ConstraintFamily{<:Quadratic{T},
                                             <:_PointwiseUpdate,
                                             _PointwiseCombine,
                                             <:_PointwiseErrors}
+const LiftedFamily{T} = ConstraintFamily{<:Quadratic{T}, <:_LiftedUpdate,
+                                         _LiftedCombine, <:_LiftedErrors}
+const DefinitionFamily{T} = ConstraintFamily{<:Quadratic{T},
+                                             _DefinitionUpdate,
+                                             _DefinitionCombine,
+                                             <:_DefinitionErrors}
 
 # =============================================================================
 # 11. The barrier model (src/qcqp/barrierModel.jl)

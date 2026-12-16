@@ -467,12 +467,201 @@ end
                             options...)::ConstraintFamily) where {T} =
     ScalarConstraint{T}(q; options...)
 
+"""
+    LiftedFamily(base, w, w′; blockSizes = nothing, at = nothing,
+                 label = nothing, into = nothing, weights = nothing)
+    LiftedFamily{T}(base, w, w′; …)
+
+The lifted copies of the constraints of `base`, a [`DiagonalFamily`](@ref)
+or a [`PointwiseFamily`](@ref) of real data on real blocks, between two
+columns of a lift's moment (developer notes §10, "Lifted copies"). A lift
+along a direction w on the variable x adds the variable field y = x(wᵀx),
+and beside the point's column (1, x) the column (wᵀx, y). With
+Q̂ᵢ = [cᵢ bᵢᵀ; bᵢ −Aᵢ] the homogeneous matrix of the constraint
+qᵢ(x) = cᵢ + 2bᵢᵀx − xᵀAᵢx of `base`, the lifted copy of qᵢ between two
+columns is their pairing under Q̂ᵢ, a quadratic of x and the variable
+fields with the scalars wᵀx substituted:
+
+- `w = nothing`, the point's column with that of w′ and its field y′:
+
+      cᵢ(w′ᵀx) + bᵢᵀy′ + (w′ᵀx)(bᵢᵀx) − xᵀAᵢy′,
+
+  which is (w′ᵀx)qᵢ(x) at y′ = x(w′ᵀx);
+- `w == w′` (equal entry for entry), a field's column with itself:
+
+      cᵢ(wᵀx)² + 2(wᵀx)(bᵢᵀy) − yᵀAᵢy = (wᵀx)²qᵢ(x);
+
+- otherwise the columns of two fields, y of w and y′ of w′:
+
+      cᵢ(wᵀx)(w′ᵀx) + (wᵀx)(bᵢᵀy′) + (w′ᵀx)(bᵢᵀy) − yᵀAᵢy′
+          = (wᵀx)(w′ᵀx)qᵢ(x).
+
+The family's variable is x, every block of it, followed by the blocks of
+`base` in each variable field (y, then y′), and a direction is a vector on
+x. By default x is the variable of `base`; `blockSizes` gives x's blocks
+when it has more, and `at` those of them that `base` is on (by default
+`base.into`, or the first ones). `label` is that of `base` for an equality
+and for a column with itself, where the copy keeps the sign of qᵢ; a copy
+of an inequality between two different columns has the sign of the scalars'
+product, which the caller states with `label`.
+
+The representative for a real vector r is the sum of the copies weighted by
+r, `weights` setting the first r (ones by default): a linear part (the
+point's column), the diagonal r ∘ dₖ or pointwise couplings between the
+columns' blocks for the terms through Aᵢ, a factor group on x of the
+directions with the core Σᵢ rᵢcᵢ, and for each product of a scalar with
+bᵢᵀy a rank-2 group whose written column is r ∘ bₖ. The directions are
+fixed columns, which merge in an evaluation slot with those of every other
+copy on the same blocks. The point errors are the copies at x and at each
+field of the moment, and the pairings, their derivatives and gradient
+norms have closed forms. On complex vectors the family is the Hermitian
+form of these real quadratics, as a real family of a complex Lagrangian
+is. The element type T and `{T}` work as for [`DiagonalFamily`](@ref),
+and `family isa LiftedFamily` tests for the structure.
+"""
+LiftedFamily
+
+function (::Type{LiftedFamily{T}})(base::ConstraintFamily, w,
+                                   w′::AbstractVector; blockSizes = nothing,
+                                   at = nothing, label = nothing,
+                                   into = nothing, weights = nothing
+                                   )::ConstraintFamily where {T}
+    T <: Real || throw(ArgumentError(
+        "a family of lifted copies holds real data, and its element type " *
+        "is real; got $T (a complex Lagrangian converts it)"))
+    (; c, B, D, pairs, Ξ) = _pointwiseData(base)
+    n, m = size(B)
+    sizes = blockSizes === nothing ?
+            copy(base.representative.layout.sizes) : collect(Int, blockSizes)
+    blocks = at !== nothing ? collect(Int, at) :
+             (blockSizes !== nothing && base.into !== nothing) ?
+             copy(base.into) : collect(1:m)
+    (length(blocks) == m && allunique(blocks) &&
+     all(k -> 1 <= k <= length(sizes), blocks)) || throw(ArgumentError(
+        "`at` names the $m blocks of x that the base family is on, among " *
+        "its $(length(sizes)); got $blocks"))
+    all(k -> sizes[k] == n, blocks) || throw(DimensionMismatch(
+        "the base family's blocks hold $n coordinates each; the blocks " *
+        "$blocks of x hold $(sizes[blocks])"))
+    nx = sum(sizes)
+    kind = w === nothing ? :point : _sameDirection(w, w′) ? :square : :cross
+    directions = kind === :cross ? (w, w′) : (w′,)
+    for direction in directions
+        length(direction) == nx || throw(DimensionMismatch(
+            "a direction has length $(length(direction)); x has $nx rows"))
+        all(isreal, direction) || throw(ArgumentError(
+            "a direction of a family of lifted copies is real"))
+    end
+    if label === nothing
+        (base.label === :equality || kind === :square) ||
+            throw(ArgumentError(
+                "a lifted copy of an inequality between two different " *
+                "columns has the sign of the scalars' product: state it " *
+                "with `label`"))
+        label = base.label
+    end
+    c, B, D, Ξ = _inPrecision(T, c), _inPrecision(T, B), _inPrecision(T, D),
+                 _inPrecision(T, Ξ)                             # copies
+    W = similar(c, T, nx, length(directions))
+    for (j, direction) in enumerate(directions)
+        view(W, :, j) .= _movedTo(c, T.(real.(direction)))
+    end
+    starts = cumsum([0; sizes[1:end-1]])
+    data = _LiftedData(kind, c, B, D, pairs, Ξ, W,
+                       [starts[k]+1 : starts[k]+n for k in blocks], nx)
+    r = _familyWeights(weights, n, c, T)
+    representative, update, fixedColumns =
+        _liftedRepresentative(T, data, sizes, blocks, r)
+    return _newFamily(representative, update,
+                      _LiftedCombine(update.coreGroup), _LiftedErrors(data),
+                      n, label, into, fixedColumns)
+end
+
+function (::Type{LiftedFamily})(base::ConstraintFamily, w, w′::AbstractVector;
+                                weights = nothing,
+                                options...)::ConstraintFamily
+    T = float(promote_type(
+        real(eltype(base.representative)), real(eltype(w′)),
+        w === nothing ? Bool : real(eltype(w)),
+        weights === nothing ? Bool : eltype(weights)))
+    return LiftedFamily{T}(base, w, w′; weights, options...)
+end
+
+"""
+    DefinitionFamily(w; blockSizes = nothing, label = :equality,
+                     into = nothing, weights = nothing)
+    DefinitionFamily{T}(w; …)
+
+The definition of the variable field of a lift along the real direction w,
+y = x(wᵀx), as a family of one constraint per coordinate of x,
+
+    qᵢ(x, y) = yᵢ − xᵢ(wᵀx),   i = 1, …, n,
+
+on x's blocks followed by their copies, the blocks of y (`blockSizes` gives
+x's; one block by default). In a lift's moment it says that the column of
+w, (wᵀx, y), is the moment's matrix applied to w (developer notes §10,
+"Lifted copies").
+
+The representative for a real vector r is Σᵢ rᵢqᵢ: the linear part r/2 on
+y and a rank-2 factor group on x, the product −(rᵀx)(wᵀx), whose written
+column is r and whose fixed column is w; `weights` sets the first r (ones
+by default). Its point errors are E[i, 1] = qᵢ(x, y) and, for a field
+(ξ, η) of the moment, E[i, 1 + k] = −ξᵢ(wᵀξ); its pairings, their
+derivatives and gradient norms have closed forms. The element type T and
+`{T}` work as for [`LiftedFamily`](@ref), and `family isa
+DefinitionFamily` tests for the structure.
+"""
+DefinitionFamily
+
+function (::Type{DefinitionFamily{T}})(w::AbstractVector;
+                                       blockSizes = nothing,
+                                       label::Symbol = :equality,
+                                       into = nothing, weights = nothing
+                                       )::ConstraintFamily where {T}
+    T <: Real || throw(ArgumentError(
+        "a family of definitions holds real data, and its element type is " *
+        "real; got $T (a complex Lagrangian converts it)"))
+    nx = length(w)
+    nx >= 1 || throw(ArgumentError("a direction has at least one entry"))
+    all(isreal, w) || throw(ArgumentError(
+        "the direction of a family of definitions is real"))
+    sizes = blockSizes === nothing ? [nx] : collect(Int, blockSizes)
+    sum(sizes) == nx || throw(DimensionMismatch(
+        "the direction has length $nx; the blocks of x hold $(sum(sizes))"))
+    w = _inPrecision(T, real.(w))                               # a copy
+    r = _familyWeights(weights, nx, w, T)
+    b = fill!(similar(w, T, 2nx), 0)
+    view(b, nx+1:2nx) .= r ./ 2
+    U = similar(w, T, nx, 2)
+    view(U, :, 1) .= r
+    view(U, :, 2) .= w
+    C = _movedTo(w, T[0 1; 1 0] ./ 2)
+    group = LowRank{T}(U, fill!(similar(w, T, 2), 0), C;
+                       support = collect(1:length(sizes)))
+    # (The parts as given, which the update writes: no square is completed.)
+    representative = Quadratic{T}(2nx; b, lowRank = group,
+                                  blockSizes = [sizes; sizes],
+                                  completeSquares = false)
+    return _newFamily(representative, _DefinitionUpdate(nx),
+                      _DefinitionCombine(), _DefinitionErrors(w), nx, label,
+                      into, [2])
+end
+
+function (::Type{DefinitionFamily})(w::AbstractVector; weights = nothing,
+                                    options...)::ConstraintFamily
+    T = float(promote_type(real(eltype(w)),
+                           weights === nothing ? Bool : eltype(weights)))
+    return DefinitionFamily{T}(w; weights, options...)
+end
+
 function Base.show(io::IO, family::ConstraintFamily)::Nothing
     kind = family isa DiagonalFamily ? "DiagonalFamily" :
            family isa ProductFamily ? "ProductFamily" :
            family isa DifferenceFamily ? "DifferenceFamily" :
            family isa ScalarConstraint ? "ScalarConstraint" :
            family isa PointwiseFamily ? "PointwiseFamily" :
+           family isa LiftedFamily ? "LiftedFamily" :
+           family isa DefinitionFamily ? "DefinitionFamily" :
                                          "ConstraintFamily"
     print(io, kind, "{", eltype(family.representative), "}(", family.count,
           " ", family.label, " constraint", family.count == 1 ? "" : "s",
@@ -668,6 +857,124 @@ function (errors::_PointwiseErrors)(E::AbstractMatrix, x::AbstractVector,
     return E
 end
 
+# LiftedFamily: the representative for r is Σᵢ rᵢ times the pairing of the
+# family's two columns under Q̂ᵢ, written part by part (`_LiftedUpdate`,
+# src/types.jl): the linear part of the point's column, the diagonal or the
+# couplings' values, the core that carries Σᵢ rᵢcᵢ and the written columns
+# r ∘ Bₖ.
+function (update::_LiftedUpdate)(R::Quadratic, r::AbstractVector)::Quadratic
+    (; data, coreGroup, pattern, columnGroups, written, diagonalRows,
+     couplingSources, halved) = update
+    (; kind, c, B, D, Ξ, W, nx) = data
+    n = length(c)
+    constant = sum(r .* c)
+    if kind === :point
+        view(R.b, 1:nx) .= (constant / 2) .* view(W, :, 1)
+        for k in axes(B, 2)
+            view(R.b, nx+(k-1)*n+1 : nx+k*n) .= r .* view(B, :, k) ./ 2
+        end
+    end
+    for (k, rows) in enumerate(diagonalRows)
+        view(R.D.diag, rows) .= r .* view(D, :, k)
+    end
+    for (coupling, (source, index)) in zip(something(R.couplings, ()),
+                                           couplingSources)
+        values = view(source === :D ? D : Ξ, :, index)
+        coupling.ξ .= halved ? r .* values ./ 2 : r .* values
+    end
+    coreGroup == 0 || (R.lowRank[coreGroup].C .= constant .* pattern)
+    for (g, rows) in zip(columnGroups, written)
+        U = R.lowRank[g].U
+        for (k, range) in enumerate(rows)
+            view(U, range, 1) .= r .* view(B, :, k)
+        end
+    end
+    return R
+end
+
+# Every part of the representative is linear in r: the core of the group
+# that carries Σᵢ rᵢcᵢ, whose columns are the directions, and the first
+# column of every other group, whose second column is a direction and whose
+# core is fixed.
+function (combine::_LiftedCombine)(T::Quadratic, λ::Real, R::Quadratic,
+                                   ν::Real, Q::Quadratic)::Quadratic
+    T.c = λ * R.c + ν * Q.c      # reads Q.c before writing T.c, which may be it
+    T.b === nothing || (T.b .= λ .* R.b .+ ν .* Q.b)
+    T.D === nothing || (T.D.diag .= λ .* R.D.diag .+ ν .* Q.D.diag)
+    for (target, x, y) in zip(something(T.couplings, ()),
+                              something(R.couplings, ()),
+                              something(Q.couplings, ()))
+        target.ξ .= λ .* x.ξ .+ ν .* y.ξ
+    end
+    for (g, (target, x, y)) in enumerate(zip(something(T.lowRank, ()),
+                                             something(R.lowRank, ()),
+                                             something(Q.lowRank, ())))
+        if g == combine.coreGroup
+            target.C .= λ .* x.C .+ ν .* y.C
+            target.U .= x.U
+        else
+            view(target.U, :, 1) .= λ .* view(x.U, :, 1) .+
+                                    ν .* view(y.U, :, 1)
+            view(target.U, :, 2) .= view(x.U, :, 2)
+            target.C .= x.C
+        end
+        target.β .= x.β
+    end
+    return T
+end
+
+# The copies at the point, the pairing of its two columns, and at each
+# field of the moment, the pairing of the field's (`_liftedColumns`).
+function (errors::_LiftedErrors)(E::AbstractMatrix, x::AbstractVector,
+                                 Y::AbstractMatrix)::AbstractMatrix
+    data = errors.data
+    a, b = _liftedColumns(data, x, 1)
+    _addLiftedPairing!(fill!(view(E, :, 1), 0), data, 1, a, b)
+    size(Y, 2) == 0 && return E
+    a, b = _liftedColumns(data, Y, 0)
+    _addLiftedPairing!(fill!(view(E, :, 2:size(E, 2)), 0), data, 1, a, b)
+    return E
+end
+
+# DefinitionFamily: the representative for r is Σᵢ rᵢ(yᵢ − xᵢ(wᵀx)), the
+# linear part r/2 on y and the written column r of the group on x.
+function (update::_DefinitionUpdate)(R::Quadratic,
+                                     r::AbstractVector)::Quadratic
+    nx = update.nx
+    view(R.b, nx+1:2nx) .= r ./ 2
+    view(only(R.lowRank).U, :, 1) .= r
+    return R
+end
+
+function (::_DefinitionCombine)(T::Quadratic, λ::Real, R::Quadratic, ν::Real,
+                                Q::Quadratic)::Quadratic
+    target, representative, compressed =
+        only(T.lowRank), only(R.lowRank), only(Q.lowRank)
+    T.c = λ * R.c + ν * Q.c
+    T.b .= λ .* R.b .+ ν .* Q.b
+    view(target.U, :, 1) .= λ .* view(representative.U, :, 1) .+
+                            ν .* view(compressed.U, :, 1)
+    # The direction and the core, copied, never rounded.
+    view(target.U, :, 2) .= view(representative.U, :, 2)
+    target.β .= representative.β
+    target.C .= representative.C
+    return T
+end
+
+function (errors::_DefinitionErrors)(E::AbstractMatrix, x::AbstractVector,
+                                     Y::AbstractMatrix)::AbstractMatrix
+    w = errors.w
+    nx = length(w)
+    t = _sumOf(_innerTerm, w, view(x, 1:nx))             # wᵀx
+    view(E, :, 1) .= real.(view(x, nx+1:2nx) .-
+                           conj.(view(x, 1:nx)) .* t)
+    if size(Y, 2) > 0
+        ts = _columnSums(_innerTerm, w, view(Y, 1:nx, :))
+        view(E, :, 2:size(E, 2)) .= .-real.(conj.(view(Y, 1:nx, :)) .* ts)
+    end
+    return E
+end
+
 Adapt.adapt_structure(to, update::_DiagonalUpdate)::_DiagonalUpdate =
     _DiagonalUpdate(adapt(to, update.c₀), adapt(to, update.b₀),
                     adapt(to, update.d₀))
@@ -695,6 +1002,19 @@ Adapt.adapt_structure(to, errors::_PointwiseErrors)::_PointwiseErrors =
     _PointwiseErrors(adapt(to, errors.c), adapt(to, errors.B),
                      adapt(to, errors.D), errors.pairs, adapt(to, errors.Ξ),
                      errors.layout)
+Adapt.adapt_structure(to, data::_LiftedData)::_LiftedData =
+    _LiftedData(data.kind, adapt(to, data.c), adapt(to, data.B),
+                adapt(to, data.D), data.pairs, adapt(to, data.Ξ),
+                adapt(to, data.W), data.at, data.nx)
+Adapt.adapt_structure(to, update::_LiftedUpdate)::_LiftedUpdate =
+    _LiftedUpdate(adapt(to, update.data), update.coreGroup,
+                  adapt(to, update.pattern), update.columnGroups,
+                  update.written, update.diagonalRows,
+                  update.couplingSources, update.halved)
+Adapt.adapt_structure(to, errors::_LiftedErrors)::_LiftedErrors =
+    _LiftedErrors(adapt(to, errors.data))
+Adapt.adapt_structure(to, errors::_DefinitionErrors)::_DefinitionErrors =
+    _DefinitionErrors(adapt(to, errors.w))
 
 # =============================================================================
 # Helpers
@@ -787,6 +1107,18 @@ _inPrecision(::Type, f)::Any = f
                      _inFieldPrecision(T, e.Ξ), e.layout)
 (_inFieldPrecision(::Type{T}, A::AbstractArray)::AbstractArray) where {T} =
     _inPrecision(eltype(A) <: Complex ? complex(T) : real(T), A)
+(_inPrecision(::Type{T}, d::_LiftedData)::_LiftedData) where {T} =
+    _LiftedData(d.kind, _inPrecision(T, d.c), _inPrecision(T, d.B),
+                _inPrecision(T, d.D), d.pairs, _inPrecision(T, d.Ξ),
+                _inPrecision(T, d.W), d.at, d.nx)
+(_inPrecision(::Type{T}, u::_LiftedUpdate)::_LiftedUpdate) where {T} =
+    _LiftedUpdate(_inPrecision(T, u.data), u.coreGroup,
+                  _inPrecision(T, u.pattern), u.columnGroups, u.written,
+                  u.diagonalRows, u.couplingSources, u.halved)
+(_inPrecision(::Type{T}, e::_LiftedErrors)::_LiftedErrors) where {T} =
+    _LiftedErrors(_inPrecision(T, e.data))
+(_inPrecision(::Type{T}, e::_DefinitionErrors)::_DefinitionErrors) where {T} =
+    _DefinitionErrors(_inPrecision(T, e.w))
 
 # A pointwise family's fields, checked: at least one, each :real or
 # :complex.
@@ -912,6 +1244,305 @@ _pointwiseCoordinates(errors::_PointwiseErrors,
 _pointwiseBlock(Z::AbstractVecOrMat, errors::_PointwiseErrors,
                 k::Integer)::AbstractVecOrMat =
     _rowView(Z, (k - 1) * length(errors.c) + 1 : k * length(errors.c))
+
+# The data of a pointwise structure that lifted copies are built from: a
+# DiagonalFamily's as one block, a PointwiseFamily's as they are; real, on
+# real blocks.
+function _pointwiseData(base::ConstraintFamily)::NamedTuple
+    if base isa DiagonalFamily
+        (; c₀, b₀, d₀) = base.errors!
+        n = length(c₀)
+        data = (c = c₀, B = reshape(b₀, n, 1), D = reshape(d₀, n, 1),
+                pairs = Tuple{Int, Int}[], Ξ = similar(c₀, n, 0))
+    elseif base isa PointwiseFamily
+        (; c, B, D, pairs, Ξ, layout) = base.errors!
+        isMixed(layout) && throw(ArgumentError(
+            "lifted copies are built for a family on real blocks; got a " *
+            "mixed one"))
+        data = (; c, B, D, pairs, Ξ)
+    else
+        throw(ArgumentError(
+            "lifted copies are built for a DiagonalFamily or a " *
+            "PointwiseFamily; got $base"))
+    end
+    (eltype(base.representative) <: Real && eltype(data.B) <: Real &&
+     eltype(data.Ξ) <: Real) || throw(ArgumentError(
+        "lifted copies are built for real data; got a complex family " *
+        "(developer notes §10, \"Lifted copies\")"))
+    return data
+end
+
+# Whether two directions are one: the same array, or equal entry for entry.
+_sameDirection(w::AbstractVector, w′::AbstractVector)::Bool =
+    w === w′ || (length(w) == length(w′) && all(w .== w′))
+
+# The representative of a family of lifted copies for the vector r, on x's
+# blocks of `sizes` followed by the m blocks of each variable field, with
+# the update that writes it and the fixed columns of its factor groups
+# (`LiftedFamily`). The blocks `blocks` of x are those of the pointwise
+# structure. Parts that the data leave zero for every r are left out: a
+# coupling through a zero column of D, the core's group where c is zero,
+# the written columns' groups where B is.
+function _liftedRepresentative(::Type{T}, data::_LiftedData,
+                               sizes::Vector{Int}, blocks::Vector{Int},
+                               r::AbstractVector
+                               )::Tuple{Quadratic, _LiftedUpdate,
+                                        Vector{Vector{Int}}} where {T}
+    (; kind, c, B, D, pairs, Ξ, W, at, nx) = data
+    n, m = size(B)
+    Kx = length(sizes)
+    fields = kind === :cross ? 2 : 1
+    N = nx + fields * m * n
+    like(dims...) = fill!(similar(c, T, dims...), 0)
+    yBlock(k, field = 1) = Kx + (field - 1) * m + k
+    yRows(k, field = 1) = nx + ((field-1)*m+k-1)*n + 1 : nx + ((field-1)*m+k)*n
+    constant = sum(r .* c)
+    hasConstant, hasLinear = any(!iszero, c), any(!iszero, B)
+    hasDiagonal = [any(!iszero, view(D, :, k)) for k in 1:m]
+
+    # The terms through Aᵢ: between the two columns' blocks, a half each way
+    # (the diagonal and the couplings of the one field for `:square`).
+    ends, sources = Tuple{Int, Int}[], Tuple{Symbol, Int}[]
+    first(k) = kind === :point ? blocks[k] : yBlock(k)
+    second(k) = kind === :point ? yBlock(k) : yBlock(k, 2)
+    if kind === :square
+        for (p, (k, l)) in enumerate(pairs)
+            push!(ends, (yBlock(k), yBlock(l)))
+            push!(sources, (:Ξ, p))
+        end
+    else
+        for k in 1:m
+            hasDiagonal[k] || continue
+            push!(ends, (first(k), second(k)))
+            push!(sources, (:D, k))
+        end
+        for (p, (k, l)) in enumerate(pairs)
+            push!(ends, (first(k), second(l)), (first(l), second(k)))
+            push!(sources, (:Ξ, p), (:Ξ, p))
+        end
+    end
+    halved = kind !== :square
+    column(source, index) = view(source === :D ? D : Ξ, :, index)
+    couplings = isempty(ends) ? nothing :
+        [PointwiseCoupling(k, l, halved ? r .* column(source...) ./ 2 :
+                                          r .* column(source...))
+         for ((k, l), source) in zip(ends, sources)]
+
+    # The linear part (the point's column) and the diagonal (a field's
+    # column with itself).
+    b = diagonal = nothing
+    diagonalRows = UnitRange{Int}[]
+    if kind === :point
+        b = like(N)
+        view(b, 1:nx) .= (constant / 2) .* view(W, :, 1)
+        for k in 1:m
+            view(b, yRows(k)) .= r .* view(B, :, k) ./ 2
+        end
+    elseif kind === :square
+        diagonal = like(N)
+        diagonalRows = [yRows(k) for k in 1:m]
+        for k in 1:m
+            view(diagonal, yRows(k)) .= r .* view(D, :, k)
+        end
+    end
+
+    # The factor groups: the directions with the core Σᵢ rᵢcᵢ, on x; then,
+    # for each product of a scalar with bᵢᵀη, the written column r ∘ Bₖ
+    # beside the scalar's direction, on x and the blocks of η.
+    groups, fixedColumns = LowRank{T}[], Vector{Int}[]
+    coreGroup, pattern = 0, like(0, 0)
+    columnGroups, written = Int[], Vector{UnitRange{Int}}[]
+    xSupport = collect(1:Kx)
+    if kind !== :point && hasConstant
+        pattern = _movedTo(c, kind === :square ? fill(-one(T), 1, 1) :
+                                                 -T[0 1; 1 0] ./ 2)
+        push!(groups, LowRank{T}(copy(W), like(size(W, 2)),
+                                 constant .* pattern; support = xSupport))
+        push!(fixedColumns, collect(1:size(W, 2)))
+        coreGroup = 1
+    end
+    if hasLinear
+        # (support, the rows of each written block in it, the direction,
+        # the weight of the product)
+        products = kind === :point ?
+                   [(xSupport, at, 1, 1)] :
+                   kind === :square ?
+                   [(collect(1:Kx+m), [yRows(k) for k in 1:m], 1, 2)] :
+                   [([xSupport; yBlock(1, 2):yBlock(m, 2)],
+                     [yRows(k) for k in 1:m], 1, 1),
+                    ([xSupport; yBlock(1, 1):yBlock(m, 1)],
+                     [yRows(k) for k in 1:m], 2, 1)]
+        for (support, rows, direction, weight) in products
+            U = like(kind === :point ? nx : nx + m * n, 2)
+            for k in 1:m
+                view(U, rows[k], 1) .= r .* view(B, :, k)
+            end
+            view(U, 1:nx, 2) .= view(W, :, direction)
+            C = _movedTo(c, -T[0 1; 1 0] .* T(weight) ./ 2)
+            push!(groups, LowRank{T}(U, like(2), C; support))
+            push!(fixedColumns, [2])
+            push!(columnGroups, length(groups))
+            push!(written, rows)
+        end
+    end
+    # The parts as given: the update writes each in its place, so no square
+    # is completed (the point's linear part lies along a direction).
+    representative = Quadratic{T}(
+        N; b, D = diagonal, couplings,
+        lowRank = isempty(groups) ? nothing : groups,
+        blockSizes = [sizes; fill(n, fields * m)], completeSquares = false)
+    [(x.k, x.l) for x in something(representative.couplings, ())] == ends ||
+        error("internal: the representative's couplings are reordered")
+    length(something(representative.lowRank, ())) == length(groups) ||
+        error("internal: the representative's factor groups are merged")
+    update = _LiftedUpdate(data, coreGroup, pattern, columnGroups, written,
+                           diagonalRows, sources, halved)
+    return representative, update, fixedColumns
+end
+
+# The two homogeneous columns that a family of lifted copies pairs, of the
+# columns X of its variable (a vector, or a matrix of columns): each as
+# (t, η), with t its top entry (a number, or a row of one per column) and
+# η(k) its coordinates on block k of the pointwise structure. The first is
+# the point's, (top, x_F) with x_F the structure's blocks of x and `top` 1
+# for the point and 0 for a direction, or a variable field's, (wᵀx, y);
+# the second is a field's.
+function _liftedColumns(data::_LiftedData, X::AbstractVecOrMat,
+                        top::Real)::NTuple{2, NamedTuple}
+    (; kind, B, W, at, nx) = data
+    n, m = size(B)
+    x = _rowView(X, 1:nx)
+    field(j) = (t = _liftedScalar(view(W, :, j), x),
+                η = k -> _rowView(X, nx+((j-1)*m+k-1)*n+1 : nx+((j-1)*m+k)*n))
+    kind === :point &&
+        return ((t = top, η = k -> _rowView(X, at[k])), field(1))
+    kind === :square && return (field(1), field(1))
+    return (field(1), field(2))
+end
+
+# wᴴx, and for the columns of a matrix the row of them.
+_liftedScalar(w::AbstractVector, x::AbstractVector)::Number =
+    _sumOf(_innerTerm, w, x)
+_liftedScalar(w::AbstractVector, X::AbstractMatrix)::AbstractMatrix =
+    _columnSums(_innerTerm, w, X)
+
+# The pairing of two homogeneous columns (t₁, η₁) and (t₂, η₂) under each
+# constraint of a pointwise structure, the real part of ĥ₁ᴴQ̂ᵢĥ₂ with
+# Q̂ᵢ = [cᵢ bᵢᴴ; bᵢ −Aᵢ], weighted and added to `out` (n × columns, or a
+# vector):
+#
+#     cᵢ conj(t₁)t₂ + conj(t₁)Σₖ conj(Bₖᵢ)η₂ₖᵢ + t₂Σₖ Bₖᵢconj(η₁ₖᵢ)
+#         − Σₖ Dₖᵢconj(η₁ₖᵢ)η₂ₖᵢ
+#         − Σ₍ₖ,ₗ₎ [conj(η₁ₖᵢ)Ξₖₗᵢη₂ₗᵢ + conj(η₁ₗᵢ)conj(Ξₖₗᵢ)η₂ₖᵢ].
+function _addLiftedPairing!(out::AbstractVecOrMat, data::_LiftedData,
+                            weight::Real, first::NamedTuple,
+                            second::NamedTuple)::AbstractVecOrMat
+    (; c, B, D, pairs, Ξ) = data
+    (t₁, η₁), (t₂, η₂) = first, second
+    out .+= weight .* c .* real.(conj.(t₁) .* t₂)
+    for k in axes(B, 2)
+        Bₖ, Dₖ = view(B, :, k), view(D, :, k)
+        y₁, y₂ = η₁(k), η₂(k)
+        out .+= weight .* real.(conj.(t₁) .* conj.(Bₖ) .* y₂ .+
+                                t₂ .* Bₖ .* conj.(y₁) .-
+                                Dₖ .* conj.(y₁) .* y₂)
+    end
+    for (p, (k, l)) in enumerate(pairs)
+        ξ = view(Ξ, :, p)
+        out .-= weight .* real.(conj.(η₁(k)) .* ξ .* η₂(l) .+
+                                conj.(η₁(l)) .* conj.(ξ) .* η₂(k))
+    end
+    return out
+end
+
+# The pairing of the columns p and q of a family of lifted copies' variable
+# under each of its constraints, added to `out`: with (a, b) the two
+# homogeneous columns of each (`_liftedColumns`), half the pairing of a(p)
+# with b(q) and half that of a(q) with b(p).
+function _addLiftedPairings!(out::AbstractVecOrMat, data::_LiftedData,
+                             p::NTuple{2, NamedTuple},
+                             q::NTuple{2, NamedTuple})::AbstractVecOrMat
+    half = one(real(eltype(out))) / 2
+    _addLiftedPairing!(out, data, half, p[1], q[2])
+    _addLiftedPairing!(out, data, half, q[1], p[2])
+    return out
+end
+
+# Q̂ᵢĥ for a homogeneous column ĥ = (t, η) and each constraint of a
+# pointwise structure: its top entry, cᵢt + Σₖ conj(Bₖᵢ)ηₖᵢ, into `top`, and
+# its entry at coordinate i of block k, Bₖᵢt − Dₖᵢηₖᵢ less the couplings'
+# Ξₖₗᵢηₗᵢ, into `body` (the body of Q̂ᵢĥ is zero elsewhere).
+function _liftedTop!(top::AbstractVecOrMat, data::_LiftedData,
+                     column::NamedTuple)::AbstractVecOrMat
+    (t, η) = column
+    top .= data.c .* t
+    for k in axes(data.B, 2)
+        top .+= conj.(view(data.B, :, k)) .* η(k)
+    end
+    return top
+end
+
+function _liftedBody!(body::AbstractVecOrMat, data::_LiftedData,
+                      column::NamedTuple, k::Integer)::AbstractVecOrMat
+    (; B, D, pairs, Ξ) = data
+    (t, η) = column
+    body .= view(B, :, k) .* t .- view(D, :, k) .* η(k)
+    for (p, (a, b)) in enumerate(pairs)
+        a == k && (body .-= view(Ξ, :, p) .* η(b))
+        b == k && (body .-= conj.(view(Ξ, :, p)) .* η(a))
+    end
+    return body
+end
+
+# ‖ĝᵢ‖² of a family of lifted copies at columns of its variable, given
+# their two homogeneous columns, into `out`; `scratch` holds three arrays
+# of out's shape (`_gradientNorms!`, src/qcqp/underlying.jl, has the
+# formulas).
+function _liftedNorms!(out::AbstractVecOrMat, data::_LiftedData,
+                       columns::NTuple{2, NamedTuple},
+                       scratch::NTuple{3, AbstractVecOrMat}
+                       )::AbstractVecOrMat
+    (; kind, B, W, at) = data
+    a, b = columns
+    top, other, body = scratch
+    w = view(W, :, 1)
+    w² = real(_sumOf(abs2, w))
+    if kind === :square
+        out .= abs2.(_liftedTop!(top, data, b)) .* w²
+        for k in axes(B, 2)
+            out .+= abs2.(_liftedBody!(body, data, b, k))
+        end
+        return out
+    elseif kind === :cross
+        w′ = view(W, :, 2)
+        w′², ww′ = real(_sumOf(abs2, w′)), real(_sumOf(_innerTerm, w, w′))
+        _liftedTop!(top, data, a)
+        _liftedTop!(other, data, b)
+        # |τ(ĥ_b)w + τ(ĥ_a)w′|² from the directions' Gram
+        out .= max.(abs2.(other) .* w² .+
+                    2 .* real.(conj.(other) .* top) .* ww′ .+
+                    abs2.(top) .* w′², 0)
+        for k in axes(B, 2)
+            out .+= abs2.(_liftedBody!(body, data, a, k))
+            out .+= abs2.(_liftedBody!(body, data, b, k))
+        end
+        out ./= 4
+        return out
+    end
+    # The point's column: Σₖ wₖᵢ² into `out`, then the rest of w.
+    fill!(out, 0)
+    for k in axes(B, 2)
+        out .+= abs2.(view(w, at[k]))
+    end
+    _liftedTop!(top, data, a)
+    out .= abs2.(top) .* max.(w² .- out, 0)
+    for k in axes(B, 2)
+        out .+= abs2.(top .* view(w, at[k]) .+ _liftedBody!(body, data, b, k))
+        out .+= abs2.(_liftedBody!(body, data, a, k))
+    end
+    out ./= 4
+    return out
+end
 
 # The rows of a product family's written blocks, consecutive ones (all by
 # default), in its variable with blocks of `sizes`.

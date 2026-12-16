@@ -418,6 +418,92 @@ function _gradientNorms!(N::AbstractMatrix, errors::_ScalarErrors, family,
     return N
 end
 
+# LiftedFamily: a copy is the pairing of its two homogeneous columns ĥ_a and
+# ĥ_b of the factor's column under Q̂ᵢ, so its derivative along δẑ = (0, z)
+# is twice the pairing of the column with z (`_addLiftedPairings!`,
+# src/qcqp/families.jl).
+function _errorsAlong!(dE::AbstractMatrix, errors::_LiftedErrors, family,
+                       x::AbstractVector, Y::AbstractMatrix,
+                       Z::AbstractMatrix,
+                       workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    K = size(Y, 2)
+    _addLiftedPairings!(fill!(view(dE, :, 1), 0), data,
+                        _liftedColumns(data, x, 1),
+                        _liftedColumns(data, view(Z, :, 1), 0))
+    K > 0 && _addLiftedPairings!(fill!(view(dE, :, 2:1+K), 0), data,
+                                 _liftedColumns(data, Y, 0),
+                                 _liftedColumns(data, view(Z, :, 2:1+K), 0))
+    dE .*= 2
+    return dE
+end
+
+# With Q̂ᵢĥ = (τᵢ(ĥ), the entries βₖᵢ(ĥ) at coordinate i of the structure's
+# blocks) (`_liftedTop!`, `_liftedBody!`), ĝᵢ is half of: τᵢ(ĥ_b) times the
+# direction of ĥ_a on x and βₖᵢ(ĥ_b) on ĥ_a's blocks, and the same with a and
+# b exchanged; for a field's column with itself, τᵢ(ĥ)w on x and βₖᵢ(ĥ) on
+# y. The point's column has no direction: its blocks are x's own, where
+# βₖᵢ(ĥ_b) meets τᵢ(ĥ_a)w, the two added before squaring and the rest of w
+# apart, so that nothing cancels in the sum.
+function _gradientNorms!(N::AbstractMatrix, errors::_LiftedErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    K = size(Y, 2)
+    S = promote_type(eltype(Y), eltype(data.c))
+    scratch = ntuple(j -> workspaceArray(workspace, (:underlying, :lifted, j),
+                                         Y, S, family.count, 1 + K), 3)
+    _liftedNorms!(view(N, :, 1), data, _liftedColumns(data, x, 1),
+                  map(A -> view(A, :, 1), scratch))
+    K > 0 && _liftedNorms!(view(N, :, 2:1+K), data,
+                           _liftedColumns(data, Y, 0),
+                           map(A -> view(A, :, 2:1+K), scratch))
+    return N
+end
+
+# DefinitionFamily: q̂ᵢ(ẑ) = Re[conj(z₀)ηᵢ − conj(ξᵢ)(wᵀξ)], so along
+# δẑ = (0, ζ, θ) the derivative is Re[conj(z₀)θᵢ − conj(ξᵢ)(wᵀζ)
+# − conj(ζᵢ)(wᵀξ)], and ĝᵢ = ½[z₀eᵢ on y; −(ξᵢw + (wᵀξ)eᵢ) on x].
+function _errorsAlong!(dE::AbstractMatrix, errors::_DefinitionErrors, family,
+                       x::AbstractVector, Y::AbstractMatrix,
+                       Z::AbstractMatrix,
+                       workspace::Workspace)::AbstractMatrix
+    w = errors.w
+    nx, K = length(w), size(Y, 2)
+    ζ = view(Z, 1:nx, :)
+    s = _columnSums(_innerTerm, w, ζ)                    # wᵀζₖ, 1 × (1 + K)
+    t₀ = _sumOf(_innerTerm, w, view(x, 1:nx))            # wᵀx
+    view(dE, :, 1) .= real.(view(Z, nx+1:2nx, 1) .-
+                            conj.(view(x, 1:nx)) .* view(s, :, 1) .-
+                            conj.(view(ζ, :, 1)) .* t₀)
+    K == 0 && return dE
+    ξ = view(Y, 1:nx, :)
+    t = _columnSums(_innerTerm, w, ξ)                    # wᵀξₖ, 1 × K
+    view(dE, :, 2:1+K) .= .-real.(conj.(ξ) .* view(s, :, 2:1+K) .+
+                                  conj.(view(ζ, :, 2:1+K)) .* t)
+    return dE
+end
+
+# ‖ĝᵢ‖² = ¼[|z₀|² + |ξᵢ|²(‖w‖² − wᵢ²) + |ξᵢwᵢ + wᵀξ|²]: coordinate i of x,
+# where the two terms of ĝᵢ meet, and the rest of w apart.
+function _gradientNorms!(N::AbstractMatrix, errors::_DefinitionErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    w = errors.w
+    nx, K = length(w), size(Y, 2)
+    w² = real(_sumOf(abs2, w))
+    ξ₀ = view(x, 1:nx)
+    t₀ = _sumOf(_innerTerm, w, ξ₀)
+    view(N, :, 1) .= (1 .+ abs2.(ξ₀) .* max.(w² .- abs2.(w), 0) .+
+                      abs2.(ξ₀ .* w .+ t₀)) ./ 4
+    K == 0 && return N
+    ξ = view(Y, 1:nx, :)
+    t = _columnSums(_innerTerm, w, ξ)
+    view(N, :, 2:1+K) .= (abs2.(ξ) .* max.(w² .- abs2.(w), 0) .+
+                          abs2.(ξ .* w .+ t)) ./ 4
+    return N
+end
+
 # Any other family: the polarization of its point errors. The errors of the
 # factor [x Y] ± Z diag(t) differ by 2t·dE column by column, exactly, the
 # errors being quadratic in the factor; tₖ is the ratio of the factor's
