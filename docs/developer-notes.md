@@ -2340,6 +2340,7 @@ The code of the pull requests since the last run on a GPU (df71ae9, 2026-12-12: 
   | `ConjugateGradient` solve | 1.5 → 0.7 ms / 0.9 → 0.8 ms | 2.1 → 0.9 ms / 1.4 → 1.0 ms | 1.7 → 1.0 ms / 2.7 → 1.9 ms |
 
   The Lanczos checks are still far slower on this card than on the CPU at these sizes; what remains of their time on CUDA is not yet profiled.
+- **The testsets of one backend.** The default tier runs a testset written in one real element type on the CPU, and those about Float32 on JLArrays (`REAL_BACKENDS`, `SINGLE_BACKENDS`), so a run with CUDA had left them off the device. With both lists set to CuArrays they pass there, 325 assertions in 20 testsets in 37 minutes, the Float32 batteries of `test_ruleSolve.jl` and `test_conformance.jl` the most of it (a scratch run at 5927f18), and since 2026-12-16 a run with CUDA takes both lists to CuArrays too. Two other parts of the round's code that no testset runs on a device were run there against the CPU by scratch scripts: the mixed rule Lagrangian of `test_mixedRules.jl`, its certificates, moments, errors, gradient, Hessian and three checks within $2\times 10^{-15}$ relative on JLArrays and CuArrays alike; and subSetSum-playground's run-off detector, which finds the squares of level two at the same stage on every backend, a negative square behind each finding.
 
 ### Equalities on a device (2026-12-16)
 

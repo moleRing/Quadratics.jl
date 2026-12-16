@@ -65,9 +65,10 @@ mixedTypes(B) = Tuple(unique(map(real, B.eltypes)))
 # The backends of a testset written in one real element type. On JLArrays it
 # is a specialization that no battery of the default tier shares, so there
 # it runs on the CPU; and the backend of the testsets about Float32, for the
-# same reason one in the default tier, the device's.
-const REAL_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[1:1]
-const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:2]
+# same reason one in the default tier, the device's. A run with CUDA, opted
+# into for the device, takes both to CuArrays too (developer notes §9).
+const REAL_BACKENDS = EXTENDED ? BACKENDS : [BACKENDS[1]; BACKENDS[3:end]]
+const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:end]
 
 # Whether a JLArray can hold elements of type T: only types stored inline.
 # BigFloat is not (JLArrays refuses it on Julia 1.10, and from JLArrays 0.5
