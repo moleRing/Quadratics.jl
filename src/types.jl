@@ -1790,26 +1790,32 @@ to equalities ([`Equalities`](@ref)): P = I − F G⁻¹ Fᴴ with the Gram matr
 G = FᴴF of the equalities' columns, formed and factored once, on the host.
 [`equalityProjector`](@ref) makes one and [`ontoEqualities!`](@ref) applies
 it. Its fields: the equality groups as the quadratic holds them (`groups`,
-on its `layout`), each group's columns in their stacking (`columns`), and
-`gram` with its `factorization`.
+on its `layout`), each group's columns in their stacking (`columns`),
+`gram` with its `factorization`, and the equalities' offsets φ in the same
+stacking (`offsets`), on the host. It holds the equalities as they were
+when it was made.
 """
-struct EqualityProjector{TG, TM<:AbstractMatrix, TF}
+struct EqualityProjector{TG, TM<:AbstractMatrix, TF, TO<:AbstractVector}
     layout::BlockLayout
     groups::Vector{TG}
     columns::Vector{UnitRange{Int}}
     gram::TM
     factorization::TF
+    offsets::TO
 end
 
 # Internal: a quadratic held to equalities as the iterative methods take it
 # (src/solve/restricted.jl): the restricted quadratic, an ordinary one whose
 # operator is A on S's directions and σ on the equalities' span; the
-# projector onto the directions; σ; and the products with the pointwise
-# part that forming it took (one per equality).
+# projector onto the directions; σ; normBound of the quadratic itself, the
+# scale of the certificates taken back to it; and the products with the
+# pointwise part that forming it took (one per equality). A Lagrangian's
+# evaluation slot keeps the one of its assembled quadratic (`_EvalSlot`).
 struct _Restricted{TQ<:Quadratic, TP<:EqualityProjector, RealT<:Real}
     quadratic::TQ
     projector::TP
     σ::RealT
+    normA::RealT
     products::Int
 end
 
@@ -2553,9 +2559,11 @@ end
 # vector that came with it), the results of its last solve and definite
 # check, its definiteness label and its stage; the setup of its last direct
 # solve, valid while it is solved, in storage of its own (by the block
-# plan's chunks where it has several), the report of its last Hessian, and
-# the Gram matrix of its factor groups kept across solves (`_KeptGram`).
-# Built and documented in src/qcqp/lagrangian.jl.
+# plan's chunks where it has several), the report of its last Hessian, the
+# Gram matrix of its factor groups kept across solves (`_KeptGram`), and,
+# held to equalities, the restricted quadratic of its methods by products,
+# valid while it is assembled. Built and documented in
+# src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
     # λ family by family, instance by instance (M entries), then ν family by
@@ -2607,6 +2615,11 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     # solves, checks and kept setup run (`_structural`, src/qcqp/
     # evalSlots.jl); nothing for a slot of one field.
     realification::Union{Nothing, Quadratic}
+    # Held to equalities, the restricted quadratic of its assembled
+    # quadratic, on which its solves, checks and Hessian by products run:
+    # formed at the first of them after an assembly and kept until the next
+    # (`_slotRestricted`, src/qcqp/evalSlots.jl); nothing until then.
+    restricted::Union{Nothing, _Restricted}
 end
 
 # What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:
@@ -2623,18 +2636,22 @@ end
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
 # of an objective and constraint families, assembled in evaluation slots at
-# several multiplier points. It owns its storage: the objective, the
-# families' representatives (m_f instances R_{f,1}, …, R_{f,m_f} of family f,
-# laid out family by family: M = Σ_f m_f of them) and compressed constraints
-# (s_f stores Q_{f,1}, …, Q_{f,s_f} of family f, into which its instances
-# fold, laid out alike: M_ν = Σ_f s_f of them), shared by the evaluation
-# slots; the wall sources; the evaluation slots; and the workspaces the caller
-# asked for, each with its scratch for hessianTimes!, for
-# directionQuadratic! and for underlyingQuadratic!. Constructor and
-# documentation: src/qcqp/lagrangian.jl.
+# several multiplier points. It owns its storage: the objective (with the
+# projector of its equalities, formed once), the families' representatives
+# (m_f instances R_{f,1}, …, R_{f,m_f} of family f, laid out family by
+# family: M = Σ_f m_f of them) and compressed constraints (s_f stores
+# Q_{f,1}, …, Q_{f,s_f} of family f, into which its instances fold, laid out
+# alike: M_ν = Σ_f s_f of them), shared by the evaluation slots; the wall
+# sources; the evaluation slots; and the workspaces the caller asked for,
+# each with its scratch for hessianTimes!, for directionQuadratic! and for
+# underlyingQuadratic!. Constructor and documentation:
+# src/qcqp/lagrangian.jl.
 mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
                           M<:AbstractMatrix, SM, EM}
     const objective::Q
+    # The projector of the objective's equalities, which are every slot's
+    # (nothing without any), formed once.
+    const projector::Union{Nothing, EqualityProjector}
     const families::Vector{ConstraintFamily}
     const instances::Vector{Int}         # m_f, the representatives of family f
     const offsets::Vector{Int}           # o_f: R_{f,i} and λ_{f,i} at o_f + i

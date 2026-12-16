@@ -137,11 +137,14 @@ function _compress(layout::BlockLayout, d, groups, pointwiseNorm,
     rawColumns = [end_-length(core.kept)+1:end_
                   for (core, end_) in zip(cores, ends)]
     scales = _columnScales(gram)
-    # An equality group keeps every column, alone, at Λ = ∞.
+    # The factor groups' cores on the host, read from a device in one
+    # transfer; an equality group keeps every column, alone, at Λ = ∞.
+    soft = [g for (g, group) in enumerate(groups) if !_isHard(group)]
+    hostCores = Dict(zip(soft, _allOnHost([cores[g].C for g in soft])))
     decompositions = [_isHard(group) ?
                       (fill(RealT(Inf), length(core.kept)), nothing,
                        collect(1:length(core.kept))) :
-                      _keptDecomposition(core.C, scales[rawColumns[g]],
+                      _keptDecomposition(hostCores[g], scales[rawColumns[g]],
                                          coreTolerance)
                       for (g, (group, core)) in enumerate(zip(groups, cores))]
     _checkIndependent(gram, [rawColumns[g] for (g, group) in enumerate(groups)

@@ -985,6 +985,34 @@ end
           10 * lanczos.lanczos.tolerance * normA
     direct = solve!(M, 1)
     @test relativeError(moments(M, 1)[1], ref.x) <= 1e3 * condition * ε(T)
+
+    # The slot keeps its restricted quadratic, formed with the Lagrangian's
+    # projector, while it is assembled: its solves and checks by products
+    # are its quadratic's own, bit for bit, and assembling drops it.
+    kept = L.evalSlots[1].restricted
+    @test kept isa Quadratics._Restricted
+    q₁ = copy(quadratic(L, 1))
+    Ŵ = wallSources(L)[1]
+    x₁, Y₁ = B.to(zeros(T, n)), B.to(zeros(T, size(Ŵ)...))
+    alone = solve!(x₁, Y₁, q₁, Ŵ; method = cg)
+    again = solve!(L, 1)
+    @test L.evalSlots[1].restricted === kept
+    @test isequal(Array(moments(L, 1)[1]), Array(x₁)) &&
+          isequal(Array(moments(L, 1)[2]), Array(Y₁))
+    @test all(sameStructure(getfield(again[k], name),
+                            getfield(alone[k], name))
+              for k in 1:2, name in fieldnames(SolveResult) if name !== :x)
+    checked = definiteCheck!(L, 1; warmStart = nothing)
+    checkAlone = definiteCheck(q₁; method = lanczos)
+    @test all(sameStructure(getfield(checked, name),
+                            getfield(checkAlone, name))
+              for name in fieldnames(EigenResult))
+    assemble!(L, 1)
+    @test L.evalSlots[1].restricted === nothing
+    solve!(L, 1)
+    @test L.evalSlots[1].restricted !== nothing
+    setMultipliers!(L, 1, multipliers(L, 1))
+    @test L.evalSlots[1].restricted === nothing
 end
 
 # =============================================================================

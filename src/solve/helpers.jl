@@ -28,8 +28,9 @@ end
 
 # The projector of q's equalities (`Equalities`), nothing without any:
 # their Gram matrix G = FᴴF, formed over the groups that share blocks and
-# factored once, on the host. The columns are independent (the methods that
-# hold equalities check it where they take them, `_checkIndependent`).
+# factored once, on the host, with their offsets φ, read there once. The
+# columns are independent (the methods that hold equalities check it where
+# they take them, `_checkIndependent`).
 function _equalityProjector(q::Quadratic
                             )::Union{Nothing, EqualityProjector}
     groups = _equalityGroups(q)
@@ -37,8 +38,13 @@ function _equalityProjector(q::Quadratic
     G = _stackedGram(q.layout, groups)
     G = (G .+ G') ./ 2
     return EqualityProjector(q.layout, groups, _groupColumns(groups), G,
-                              factorLU(G))
+                              factorLU(G), _stackedOffsets(groups))
 end
+
+# The offsets of groups stacked in their order, a new vector on the host
+# (one transfer from a device).
+_stackedOffsets(groups)::Vector =
+    reduce(vcat, map(vec, _allOnHost([group.β for group in groups])))
 
 # G⁻¹·rhs: through the factorization for a right-hand side of G's element
 # type, and with the promotion of both for another (a complex field of a
@@ -54,31 +60,60 @@ function _gramSolve(projector::EqualityProjector,
            solveLU(projector.gram, rhs)
 end
 
-# FᴴX, a row per equality (m × k, on the host), for the columns of X.
-function _equalityMeasure(projector::EqualityProjector,
-                          X::AbstractMatrix)::Matrix
+# FᴴX, a row per equality (m × k, on the host), for the columns of X: each
+# group's rows measured on X's device, and brought over at once. With
+# `support`, a list of blocks outside which X is zero, the rows of the
+# groups that share none of them are zeros, not measured (`_restricted`
+# says when that is exact).
+function _equalityMeasure(projector::EqualityProjector, X::AbstractMatrix,
+                          support = nothing)::Matrix
     (; layout, groups, columns) = projector
     m = last(last(columns))
     T = promote_type(eltype(X), mapreduce(eltype, promote_type, groups))
+    if support === nothing
+        measured = similar(_dataArray(X), T, m, size(X, 2))
+        for (group, range) in zip(groups, columns)
+            view(measured, range, :) .= _measure(layout, group, X)
+        end
+        return _onHost(measured)
+    end
     measured = zeros(T, m, size(X, 2))
-    for (group, range) in zip(groups, columns)
-        measured[range, :] .= Array(_measure(layout, group, X))
+    sharing = [g for (g, group) in enumerate(groups)
+               if _sharesBlock(layout, group.support, support)]
+    isempty(sharing) && return measured
+    ranges = _consecutiveRanges([length(columns[g]) for g in sharing])
+    gathered = similar(_dataArray(X), T, last(last(ranges)), size(X, 2))
+    for (g, range) in zip(sharing, ranges)
+        view(gathered, range, :) .= _measure(layout, groups[g], X)
+    end
+    host = _onHost(gathered)
+    for (g, range) in zip(sharing, ranges)
+        measured[columns[g], :] .= view(host, range, :)
     end
     return measured
 end
 
-# The equalities' offsets φ, stacked (on the host).
-_equalityOffsets(projector::EqualityProjector)::Vector =
-    reduce(vcat, [Array(group.β) for group in projector.groups])
+# Whether two supports (nothing for every block) share a block.
+_sharesBlock(layout::BlockLayout, a, b)::Bool =
+    !isdisjoint(something(a, _allBlocks(layout)),
+                something(b, _allBlocks(layout)))
 
-# X − F·coefficients, in place (coefficients m × k, on the host).
+# The equalities' offsets φ, stacked (on the host, read when the projector
+# was formed).
+_equalityOffsets(projector::EqualityProjector)::Vector = projector.offsets
+
+# X − F·coefficients, in place (coefficients m × k, on the host, copied to
+# X's device at once). With `skipZeros`, a group whose coefficients are all
+# zero is left out (`_restricted` says when that is exact).
 function _subtractEqualities!(X::AbstractMatrix,
                               projector::EqualityProjector,
-                              coefficients::AbstractMatrix)::AbstractMatrix
+                              coefficients::AbstractMatrix;
+                              skipZeros::Bool = false)::AbstractMatrix
     (; layout, groups, columns) = projector
+    onDevice = _onDeviceOf(X, coefficients)
     for (group, range) in zip(groups, columns)
-        _addFactorProduct!(X, layout, group,
-                           _onDeviceOf(X, coefficients[range, :]), -1)
+        skipZeros && all(iszero, view(coefficients, range, :)) && continue
+        _addFactorProduct!(X, layout, group, onDevice[range, :], -1)
     end
     return X
 end
@@ -99,6 +134,7 @@ end
 # The projector with its Gram matrix formed and factored in T, for errors
 # computed in another precision than the quadratic's (a refinement's
 # residuals in twice the working precision): F's columns in T, then FᴴF.
+# The offsets stay as they are stored.
 function _projectorIn(::Type{T}, projector::EqualityProjector
                       )::EqualityProjector where {T}
     m = last(last(projector.columns))
@@ -107,7 +143,8 @@ function _projectorIn(::Type{T}, projector::EqualityProjector
     G = _equalityMeasure(projector, F)
     G = (G .+ G') ./ 2
     return EqualityProjector(projector.layout, projector.groups,
-                              projector.columns, G, factorLU(G))
+                              projector.columns, G, factorLU(G),
+                              projector.offsets)
 end
 
 # What a point and fields off S leave uncertain (the columns of X: a point

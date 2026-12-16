@@ -236,9 +236,10 @@ held to equalities ([`Equalities`](@ref)), P = I − F(FᴴF)⁻¹Fᴴ, as an
 [`EqualityProjector`](@ref) for [`ontoEqualities!`](@ref): the Gram matrix
 of the equalities' columns is formed over the groups that share blocks and
 factored once, on the host, at the cost of m² inner products and an m × m
-factorization for m equalities. `nothing` for a quadratic without
-equalities, which `ontoEqualities!` takes for the identity. A Lagrangian's
-is its objective's (the equalities of every evaluation slot's quadratic).
+factorization for m equalities, and their offsets φ are read there once.
+`nothing` for a quadratic without equalities, which `ontoEqualities!` takes
+for the identity. A Lagrangian's is its objective's (the equalities of
+every evaluation slot's quadratic), which it forms once and keeps.
 
 The columns must be independent: a set whose Gram matrix, columns scaled to
 unit norm, has an eigenvalue within `tolerance` of zero is refused, as the
@@ -2321,8 +2322,9 @@ function _balancedGram(groups,
                        gram::AbstractMatrix)::Union{Nothing, Tuple}
     M = copy(gram)
     signs = Matrix[]
-    for (group, columns) in zip(groups, _groupColumns(groups))
-        C = Array(group.C)
+    # The cores on the host, read from a device in one transfer.
+    cores = _allOnHost([group.C for group in groups])
+    for (C, columns) in zip(cores, _groupColumns(groups))
         all(isfinite, C) || return nothing
         if isdiag(C)
             c = real.(diag(C))
@@ -2351,9 +2353,9 @@ end
 # (normBound's factored term is `_factoredScale`).
 function _coreNorm(groups, ::Type{RealT})::RealT where {RealT}
     normC = zero(RealT)
-    for group in groups
-        isempty(group.C) && continue
-        C = Array(group.C)
+    # The cores on the host, read from a device in one transfer.
+    for C in _allOnHost([group.C for group in groups])
+        isempty(C) && continue
         all(isfinite, C) || return RealT(Inf)
         normC = max(normC, RealT(isdiag(C) ? maximum(abs ∘ real, diag(C)) :
                                  maximum(abs, hermitianEigenvalues(C))))

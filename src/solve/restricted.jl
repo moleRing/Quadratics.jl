@@ -38,7 +38,18 @@
 # The constant is not kept: values are q's, at the point taken back to S.
 
 # The restricted quadratic of q, held to equalities (see above), with its
-# projector and σ = normBound(q) (1 for a zero operator).
+# projector, σ = normBound(q) (1 for a zero operator) and normBound(q).
+#
+# Per factor group it takes one transfer each way (FᴴU_g to the host, the
+# coefficients G⁻¹FᴴU_g back), and skips what is exactly zero: the rows of
+# FᴴU_g of the equality groups that share no block with the group, and the
+# subtraction of an equality group whose coefficients are zero. Neither
+# changes a bit where the equalities' columns are finite: a product with a
+# zero is then a zero, the measurements accumulate into +0, and adding ±0
+# to the group's columns, which hold no −0 (they too are accumulated into
+# +0), leaves them as they are. Except on the host in complex arithmetic:
+# there faer's products turn +0 into −0 when they subtract a zero product
+# (measured on 2026-12-16), so every subtraction is made.
 function _restricted(q::Quadratic{T},
                      projector::EqualityProjector = _equalityProjector(q)
                      )::_Restricted where {T}
@@ -56,25 +67,32 @@ function _restricted(q::Quadratic{T},
     shifted = any(!iszero, φ)
     x₀ = _subtractEqualities!(_zerosLike(like, T, n, 1), projector,
                               reshape(Ginv * φ, :, 1))
-    σ = RealT(normBound(q))
+    normA = RealT(normBound(q))
+    σ = normA
     (isfinite(σ) && σ > 0) || (σ = one(RealT))
 
     # The factor groups: the columns onto the directions, the offsets
     # moved; a group the equalities do not meet as it is.
+    exact = all(isfinite, projector.gram)
+    skipZeros = exact && (T <: Real || _isOnDevice(like))
+    identities = Dict{Int, AbstractMatrix}()          # I_r on the device
     groups = LowRank[]
     for group in something(q.lowRank, ())
         group.hard && continue
         r = size(group.U, 2)
         β = shifted ? group.β .+ vec(_measure(layout, group, x₀)) : group.β
+        identity = get!(() -> onDevice(Matrix{T}(I, r, r)), identities, r)
         U = _addFactorProduct!(_zerosLike(like, T, n, r), layout, group,
-                               onDevice(Matrix{T}(I, r, r)), true)
-        met = _equalityMeasure(projector, U)                  # FᴴU_g
-        if all(iszero, met)
+                               identity, true)
+        met = _equalityMeasure(projector, U, exact ? group.support : nothing)
+        if all(iszero, met)                                   # FᴴU_g = 0
             push!(groups, shifted ? LowRank(group.U, β, group.C;
                                             support = group.support) : group)
         else
-            _subtractEqualities!(U, projector, _gramSolve(projector, met))
-            push!(groups, LowRank(U, β, group.C))
+            _subtractEqualities!(U, projector, _gramSolve(projector, met);
+                                 skipZeros)
+            push!(groups, LowRank{T}(_GivenParts(), U, β, group.C, nothing,
+                                     false))
         end
     end
 
@@ -108,7 +126,7 @@ function _restricted(q::Quadratic{T},
         D = _shiftedDiagonal(q, shifted ? vec(x₀) : nothing),
         lowRank = groups, couplings = q.couplings,
         blockSizes = layout.sizes)
-    return _Restricted(restricted, projector, σ, m)
+    return _Restricted(restricted, projector, σ, normA, m)
 end
 
 # The diagonal of q as a function of z = x − x₀, to give a new quadratic:
@@ -132,11 +150,15 @@ end
 # solve(q) (`W === nothing`) or solve(q, W) by an iterative method on a
 # quadratic held to equalities: the same solve on the restricted quadratic,
 # with the right-hand sides and the caller's directions taken onto S's
-# directions, and the result taken back (`_heldResult`).
+# directions, and the result taken back (`_heldResult`). `restricted`, q's
+# restricted quadratic where the caller keeps it (a Lagrangian's evaluation
+# slot), is formed here when nothing; the results are the same either way,
+# its products with the pointwise part counted as when it is formed.
 function _heldSolve!(method::SolveMethod, q::Quadratic, X::AbstractVecOrMat,
-                     W, workspace::Workspace;
-                     deflation = nothing)::SolveResult
-    restricted = _restricted(q)
+                     W, workspace::Workspace; deflation = nothing,
+                     restricted::Union{Nothing, _Restricted} = nothing
+                     )::SolveResult
+    restricted === nothing && (restricted = _restricted(q))
     Wmatrix = _columns(q, W)
     inner = _solve!(method, restricted.quadratic, X,
                     _onDirections(restricted, Wmatrix), workspace;
@@ -148,9 +170,10 @@ end
 # The two solves of solve!(x, Y, q, W), as `_heldSolve!`.
 function _heldSolveBoth!(method::SolveMethod, q::Quadratic,
                          x::AbstractVecOrMat, Y::AbstractVecOrMat, W,
-                         workspace::Workspace; deflation = nothing
+                         workspace::Workspace; deflation = nothing,
+                         restricted::Union{Nothing, _Restricted} = nothing
                          )::Tuple{SolveResult, SolveResult}
-    restricted = _restricted(q)
+    restricted === nothing && (restricted = _restricted(q))
     Wmatrix = _columns(q, W)
     point, fields = _solveBoth!(
         method, restricted.quadratic, x, Y,
@@ -167,11 +190,12 @@ end
 # counts are those of A on the directions (σ ≥ ‖A‖ lies above them); the
 # vector is taken onto the directions, a unit direction of S, with its
 # residual ‖P(Aw) − λw‖/‖A‖ there and ‖Fᴴw‖∞ in `details.equalityError`,
-# as the direct check gives them.
+# as the direct check gives them. `restricted` as for `_heldSolve!`.
 function _heldCheck(method::EigenMethod, q::Quadratic{T}, warmStart,
-                    rng::AbstractRNG,
-                    workspace::Workspace)::EigenResult where {T}
-    restricted = _restricted(q)
+                    rng::AbstractRNG, workspace::Workspace,
+                    restricted::Union{Nothing, _Restricted} = nothing
+                    )::EigenResult where {T}
+    restricted === nothing && (restricted = _restricted(q))
     (; projector) = restricted
     start = warmStart === nothing ? nothing :
             _onDirections(restricted, _copyAs(T, _asMatrix(warmStart)))
@@ -189,7 +213,7 @@ function _heldCheck(method::EigenMethod, q::Quadratic{T}, warmStart,
         ρ = norm(w)
     end
     w ./= ρ
-    normA = normBound(q)
+    normA = restricted.normA
     Aw = _ontoEqualities!(applyA(q, w), projector, false)
     residual = normA > 0 ? Float64(norm(Aw .- inner.λ .* w) / normA) : 0.0
     details = merge(inner.details,
@@ -244,7 +268,7 @@ function _heldResult(inner::SolveResult, q::Quadratic{T}, restricted,
         _solveErrors!(_scratch(workspace, :heldErrors, X,
                                promote_type(T, eltype(X)), size(X)...),
                       q, X, Wmatrix), projector, false)
-    residuals = _residuals(E, X, normBound(q), rhsNorms)
+    residuals = _residuals(E, X, restricted.normA, rhsNorms)
     status = inner.status
     status === :converged && any(!isfinite, residuals) && (status = :singular)
     direction = inner.direction

@@ -403,7 +403,7 @@ function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
     errors = workspaceArray(workspace, (:walls, :errors), L.Ŵ, T,
                             L.objective.n, K)
     # (With equalities, on S's directions: the errors projected.)
-    projector = _equalityProjector(s.quadratic)
+    projector = L.projector
     _ontoEqualities!(_solveErrors!(errors, s.quadratic, Ŷ, Ŵ), projector,
                      false)
     residuals = _residuals(errors, Ŷ, _slotNormBound(L, s),
@@ -447,11 +447,11 @@ function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
     columns = _indexSet(L.Ŵ, stale)
     G = errors[:, columns]
     Δ = similar(G)
-    result = _slotSolve!(Δ, s, G, L.solveMethod, workspace, nothing)
+    result = _slotSolve!(Δ, L, s, G, L.solveMethod, workspace, nothing)
     candidate = copyto!(similar(Ŷ), Ŷ)
     view(candidate, :, columns) .+= Δ
     _ontoEqualities!(_solveErrors!(errors, s.quadratic, candidate, Ŵ),
-                     _equalityProjector(s.quadratic), false)
+                     L.projector, false)
     after = _residuals(errors, candidate, _slotNormBound(L, s),
                        ones(real(T), K))
     # (A residual that is not finite is never lower.)
@@ -470,7 +470,7 @@ end
 # device; w itself without equalities.
 function _onDirections(L::Lagrangian{T},
                        w::AbstractVector)::AbstractVector where {T}
-    projector = _equalityProjector(L.objective)
+    projector = L.projector
     projector === nothing && return w
     part = similar(L.Ŵ, T, length(w))
     part .= _movedTo(L.Ŵ, w)
@@ -485,7 +485,7 @@ end
 function _sourcesOntoEqualities!(L::Lagrangian{T, RealT},
                                  columns::UnitRange{Int}
                                  )::Nothing where {T, RealT}
-    projector = _equalityProjector(L.objective)
+    projector = L.projector
     (projector === nothing || isempty(columns)) && return nothing
     Ŵ = view(L.Ŵ, :, columns)
     _ontoEqualities!(Ŵ, projector, false)

@@ -503,7 +503,7 @@ function refreshWalls!(L::Lagrangian{T, RealT}, evalSlot::Integer;
     applyA!(P, s.quadratic, Q)
     # (With equalities the images' parts on S's directions, where the
     # sources are kept: the Ritz vectors are their fields just as well.)
-    _ontoEqualities!(P, _equalityProjector(s.quadratic), false)
+    _ontoEqualities!(P, L.projector, false)
     hermitian(X) = (X .+ X') ./ 2
     θ, Z, _ = _ritzPencil(hermitian(Array(multiply(Q', P))),
                           hermitian(Array(multiply(Q', Q))), tolerance)

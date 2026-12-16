@@ -215,8 +215,9 @@ function Lagrangian(objective::Quadratic{T}, families::AbstractVector;
     ruleNorms = _lagrangianRuleNorms(q₀, firsts)
     L = Lagrangian{T, RealT, typeof(q₀), eltype(evalSlotList), typeof(Ŵ),
                    typeof(solveMethod), typeof(eigenMethod)}(
-        q₀, families, counts, offsets, representatives, written, storeCounts,
-        storeOffsets, compressed, falses(length(compressed)), into, ruleNorms,
+        q₀, _equalityProjector(q₀), families, counts, offsets,
+        representatives, written, storeCounts, storeOffsets, compressed,
+        falses(length(compressed)), into, ruleNorms,
         evalSlotList, 1, [Workspace() for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
         Union{Nothing, _WorkspaceScratch}[nothing for _ in 1:workspaces],
@@ -1033,11 +1034,17 @@ function retract(L::Lagrangian{T, RealT}, blocks::AbstractVector{<:Integer};
     return E
 end
 
-# A Lagrangian's projector is its objective's: the equalities of every
-# evaluation slot's quadratic.
-equalityProjector(L::Lagrangian; options...
-                  )::Union{Nothing, EqualityProjector} =
-    equalityProjector(L.objective; options...)
+# A Lagrangian's projector is its objective's, which it keeps: the
+# equalities of every evaluation slot's quadratic.
+function equalityProjector(L::Lagrangian{T};
+                           tolerance::Real = 100 * eps(real(T))
+                           )::Union{Nothing, EqualityProjector} where {T}
+    _checkRules(L.objective, "equalityProjector")
+    _checkNonnegative(; tolerance)
+    L.projector === nothing && return nothing
+    _checkIndependent(L.projector.gram, L.projector.columns, tolerance)
+    return L.projector
+end
 
 # =============================================================================
 # Helpers
@@ -1203,14 +1210,16 @@ function _invalidate!(s::_EvalSlot)::_EvalSlot
     s.stage = :multipliers
     s.definiteness = :unverified
     s.definitenessFailureProbability = 0.0
-    # The wall direction, the last check, the Hessian's report and the setup
-    # belong to the quadratic that is about to change; the last wall
-    # direction and the verification's vector stay, as the Davidson
-    # methods' start (definiteCheck!), which certifies nothing.
+    # The wall direction, the last check, the Hessian's report, the setup
+    # and the restricted quadratic belong to the quadratic that is about to
+    # change; the last wall direction and the verification's vector stay,
+    # as the Davidson methods' start (definiteCheck!), which certifies
+    # nothing.
     s.hasWall = false
     s.check = nothing
     s.hessian = nothing
     s.setup = nothing
+    s.restricted = nothing
     return s
 end
 
@@ -1231,7 +1240,7 @@ function _newEvalSlot(q₀::Quadratic{T}, families, representatives, into,
                      _zerosLike(like, T, q₀.n), false, false, nothing,
                      false, nothing, nothing, nothing, :unverified, 0.0,
                      :multipliers, Workspace(), nothing, nothing, 0, -1,
-                     nothing, nothing)
+                     nothing, nothing, nothing)
 end
 
 # The structure of an evaluation slot's sum: copies of the families'

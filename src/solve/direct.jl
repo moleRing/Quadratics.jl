@@ -38,19 +38,21 @@ end
 # its definite checks. The arrays must live on the quadratic's device (no copy
 # is made), and the results are those of solve! bit for bit. The slot's
 # Hessian and checks read the whole quadratic's setup as it is, unscaled,
-# with `plan` its whole quadratic's. `norms` and `keptGram`: what the caller
-# keeps (`_ShiftedSystems`), or nothing.
+# with `plan` its whole quadratic's. `norms`, `keptGram` and `projector`
+# (that of q's equalities): what the caller keeps (`_ShiftedSystems`,
+# `_directSolves!`), or nothing (missing for a projector formed here).
 function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
                              method::DirectSolve, workspace::Workspace,
                              setupWorkspace::Workspace;
                              plan::BlockPlan = blockPlan(q; path = :whole),
-                             norms = nothing, keptGram = nothing)::Tuple
+                             norms = nothing, keptGram = nothing,
+                             projector = missing)::Tuple
     _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     Y === nothing || _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, (Y === nothing ? (x,) : (x, Y))...)
     return _directSolves!(x, Y, q, W, method, workspace, setupWorkspace,
-                          plan; rescale = false, norms, keptGram)
+                          plan; rescale = false, norms, keptGram, projector)
 end
 
 # The direct solves of one call from one setup, built in `setupWorkspace`:
@@ -61,12 +63,14 @@ end
 # solutions as they are; with `rescale = false`, for a caller that keeps the
 # setup, it is refused instead (developer notes §6, "The range by powers of
 # two"). `norms` and `keptGram` (`_ShiftedSystems`) are q's own, and are
-# not used when q is rescaled (with rule parts it never is).
+# not used when q is rescaled (with rule parts it never is); so is the
+# projector of its equalities, which both solves share, formed here unless
+# the caller keeps it (`projector`, an `EqualityProjector` or nothing).
 function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
                         workspace::Workspace, setupWorkspace::Workspace,
                         plan::Union{Nothing, BlockPlan};
                         rescale::Bool = true, norms = nothing,
-                        keptGram = nothing)::Tuple
+                        keptGram = nothing, projector = missing)::Tuple
     a, k = _rangeExponents(q)
     if !iszero(a) || any(!iszero, k)
         rescale || throw(ArgumentError(
@@ -75,12 +79,15 @@ function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
             "constraints"))
         q, W = _rescaled(q, a, k), _rescaledRightHandSide(W, a)
         norms = keptGram = nothing
+        projector = missing
     end
+    projector === missing && (projector = _equalityProjector(q))
     setup = _directSetup(method, q, setupWorkspace, plan; norms, keptGram)
     stationary = x === nothing ? nothing :
-                 _directSolve!(x, setup, method, q, nothing, workspace)
+                 _directSolve!(x, setup, method, q, nothing, workspace;
+                               projector)
     fields = Y === nothing ? nothing :
-             _directSolve!(Y, setup, method, q, W, workspace)
+             _directSolve!(Y, setup, method, q, W, workspace; projector)
     return stationary, fields, setup
 end
 
@@ -138,11 +145,14 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
 end
 
 # The solve of one right-hand side from the setup, into Xout (a vector for x⊛
-# or a vector W, otherwise a matrix), with its own refinement.
+# or a vector W, otherwise a matrix), with its own refinement. `projector`:
+# that of q's equalities (`_directSolves!`).
 function _directSolve!(Xout::AbstractVecOrMat,
                        setup::Union{_DirectSetup, _ChunkedSetup},
                        method::DirectSolve, q::Quadratic{T}, W,
-                       workspace::Workspace)::SolveResult where {T}
+                       workspace::Workspace;
+                       projector = _equalityProjector(q)
+                       )::SolveResult where {T}
     RealT = real(T)
     (; negativeCount) = setup
     normA = _setupNormA(setup)
@@ -152,7 +162,6 @@ function _directSolve!(Xout::AbstractVecOrMat,
     # solve leaves it there to rounding), every error is projected onto its
     # directions, and the equalities' own error is reported beside the
     # residual (developer notes §6, "Equalities"). Nothing without them.
-    projector = _equalityProjector(q)
     if W === nothing                     # rhs b, the offsets β kept apart
         b = _explicitLinear(q)           # b, the diagonal's offsets as D_t o_t
         rhs = _asMatrix(b === nothing ?
@@ -350,8 +359,9 @@ function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
     negativeCount = (systems.fixed === nothing && lo >= 0) ? 0 :
                     below(zero(RealT))
 
-    w, residual, products = _inverseIteration(systems, λ, lo, hi, rng; start)
     projector = _equalityProjector(q)
+    w, residual, products = _inverseIteration(systems, λ, lo, hi, rng; start,
+                                              projector)
     projector === nothing ||
         return EigenResult(λ, w, residual, status, bisections, products,
                            negativeCount, systems.factorizationError[],
@@ -798,15 +808,16 @@ end
 # each step solves in the factor basis at the shift,
 # w′ = T⁻ᴴ(bordered solve)(T⁻¹w), and the residual is taken on the raw q.
 function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
-                           start = nothing
+                           start = nothing,
+                           projector = _equalityProjector(systems.q)
                            )::Tuple{AbstractVector, Float64, Int}
     (; q, method, workspace) = systems
     T, RealT = eltype(q), real(eltype(q))
     target = RealT(method.tolerance) * max(abs(λ), systems.dMax)
     gap = max(hi - lo, target, floatmin(RealT))
     # With equalities: the iterate on S's directions, where the solves
-    # leave it to rounding, and the residual projected onto them.
-    projector = _equalityProjector(q)
+    # leave it to rounding, and the residual projected onto them (by the
+    # projector of q's equalities, the caller's when it has formed it).
     if start === nothing                     # a random unit start
         start = _randomBlock(rng, _prototype(q), T, q.n, 1)
         start ./= norm(start)
@@ -1099,18 +1110,24 @@ function _rangeExponents(q::Quadratic{T})::Tuple{Int, Vector{Int}} where {T}
     q.rules === nothing || return 0, k
     limit = _rangeLimit(real(T))
     small = precision(real(T)) ÷ 2               # the exponent of 1/√ε
-    largest(x)::Union{Nothing, Int} =
-        (m = _maxAbs(x); m > 0 && isfinite(m) ? exponent(m) : nothing)
-    pointwise = Int[]
-    add!(x)::Nothing = (e = largest(x); e === nothing || push!(pointwise, e);
-                        nothing)
-    q.D === nothing || add!(q.D.diag)
-    foreach(x -> add!(x.ξ), something(q.couplings, ()))
+    # The parts' largest magnitudes, read from a device in one transfer:
+    # the diagonal's, each coupling's, and each group's U and C.
+    couplings = something(q.couplings, ())
+    parts = AbstractArray[x.ξ for x in couplings]
+    q.D === nothing || pushfirst!(parts, q.D.diag)
+    foreach(group -> push!(parts, group.U, group.C), groups)
+    magnitudes = _maxAbsAll(parts)
+    exponentOf(m)::Union{Nothing, Int} =
+        m > 0 && isfinite(m) ? exponent(m) : nothing
+    pointwiseParts = length(parts) - 2 * length(groups)
+    pointwise = Int[e for e in exponentOf.(magnitudes[1:pointwiseParts])
+                    if e !== nothing]
     eP = isempty(pointwise) ? nothing : maximum(pointwise)
     scales = eP === nothing ? Int[] : [eP]
     within = eP === nothing || 2 * abs(eP) <= limit
     for (g, group) in enumerate(groups)
-        eU, eC = largest(group.U), largest(group.C)
+        eU = exponentOf(magnitudes[pointwiseParts + 2g - 1])
+        eC = exponentOf(magnitudes[pointwiseParts + 2g])
         eU === nothing && continue
         k[g] = eU
         within &= 2 * abs(eU) <= limit &&

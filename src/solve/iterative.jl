@@ -603,12 +603,13 @@ end
 # =============================================================================
 
 function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
-                        warmStart, rng,
-                        workspace::Workspace)::EigenResult where {T}
+                        warmStart, rng, workspace::Workspace,
+                        restricted::Union{Nothing, _Restricted} = nothing
+                        )::EigenResult where {T}
     # Held to equalities: on the restricted quadratic
-    # (src/solve/restricted.jl).
+    # (src/solve/restricted.jl), the caller's when it keeps it.
     _hasEqualities(q) &&
-        return _heldCheck(method, q, warmStart, rng, workspace)
+        return _heldCheck(method, q, warmStart, rng, workspace, restricted)
     RealT = real(T)
     pointwiseNorm = _pointwiseNorm(q)
     # The rule terms' norms, for ‖A‖ and for the congruence at every shift,

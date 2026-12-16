@@ -73,6 +73,7 @@ function assemble!(L::Lagrangian, evalSlot::Integer)::Lagrangian
     isMixed(s.quadratic) && (s.realification = _realification(s.quadratic))
     s.stage = :assembled
     s.setup = nothing                # kept only while the slot is solved
+    s.restricted = nothing           # formed again at its first use
     return L
 end
 
@@ -123,8 +124,22 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
         stationary, fields, setup =
             _solveKeepingSetup!(s.x, Ŷ, q, Ŵ, method, ws, s.setupWorkspace;
                                 plan = s.blockPlan, norms = _keptNorms(L, q),
-                                keptGram = _slotGram(s))
+                                keptGram = _slotGram(s),
+                                projector = _slotProjector(L, s))
         s.setup = setup
+    elseif (restricted = _slotRestricted(L, s, method)) !== nothing
+        # Held to equalities, by products: on the slot's restricted
+        # quadratic, kept from one call to the next while it is assembled.
+        deflation = _checkDeflation(q, deflation, "solve!")
+        if K == 0
+            stationary = _heldSolve!(method, q, s.x, nothing, ws; deflation,
+                                     restricted)
+            fields = nothing
+        else
+            stationary, fields = _heldSolveBoth!(
+                method, q, s.x, view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K), ws;
+                deflation, restricted)
+        end
     elseif K == 0
         stationary = solve!(s.x, q; method, workspace = ws, deflation)
         fields = nothing
@@ -185,7 +200,7 @@ function solve!(Z::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer,
         "G and Z have sizes $(size(G)) and $(size(Z)); both are $n × N"))
     Base.mightalias(Z, G) && throw(ArgumentError("Z must not alias G"))
     _needStage(L, evalSlot, :assembled, "solve!")
-    return _slotSolve!(Z, s, G, method, ws, deflation)
+    return _slotSolve!(Z, L, s, G, method, ws, deflation)
 end
 
 # One right-hand side, as vectors: the same solve on n × 1 views.
@@ -288,6 +303,9 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
     keptGram = systems === nothing &&
                method isa Union{DirectEigen, InertiaCount} ?
                _slotGram(s) : nothing
+    # Held to equalities, the iterative checks run on the slot's restricted
+    # quadratic, kept while it is assembled.
+    systems === nothing && (systems = _slotRestricted(L, s, method))
     q = _structural(s)
     result = _definiteCheckInto!(s.wall, q, method, warmStart, rng, ws,
                                  systems; plan = s.blockPlan,
@@ -558,7 +576,9 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                                 norms = _keptNorms(L, q)) :
                  _quadratureHessian(q, G, m, K, indices, layout, method,
                                     something(tolerance, method.tolerance),
-                                    eigenMethod, ws)
+                                    eigenMethod, ws;
+                                    restricted = _slotRestricted(L, s,
+                                                                 method))
     fill!(H, 0)
     H[indices, indices] .= (Hm .+ Hm') ./ 2
     s.hessian = report
@@ -615,6 +635,8 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T},
         end
     elseif method isa DirectSolve        # with the rules' kept norms
         _solve!(method, q, Z, Ĝ.body, ws; norms = _keptNorms(L, q))
+    elseif (restricted = _slotRestricted(L, s, method)) !== nothing
+        _heldSolve!(method, q, Z, Ĝ.body, ws; restricted)
     else
         solve!(Z, q, Ĝ.body; method, workspace = ws)
     end
@@ -1182,7 +1204,7 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     _solveErrors!(view(E, :, 1:1), s.quadratic, reshape(s.x, :, 1), nothing)
     K > 0 && _solveErrors!(view(E, :, 2:1+K), s.quadratic,
                            view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
-    projector = _equalityProjector(s.quadratic)
+    projector = L.projector
     off = projector === nothing ? nothing :
           _offEqualities!(E, L, s, projector)
     errorNorms = RealT.(_columnNorms(E))
@@ -1583,12 +1605,24 @@ function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot,
 end
 
 # The solve of `solve!(Z, L, evalSlot, G)` at the slot s, its arguments
-# checked: with the slot's setup for a direct method, else `solve!(Z, q, G)`.
-function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
-                     method::SolveMethod, ws::Workspace,
+# checked: with the slot's setup for a direct method, held to equalities by
+# products on its restricted quadratic (`_slotRestricted`), with solve!'s
+# checks, and else `solve!(Z, q, G)`.
+function _slotSolve!(Z::AbstractMatrix, L::Lagrangian, s::_EvalSlot,
+                     G::AbstractMatrix, method::SolveMethod, ws::Workspace,
                      deflation)::SolveResult
     T = eltype(s.quadratic)
     q = _structural(s)
+    restricted = _sameDevice(Z, s.x) && _sameDevice(G, s.x) ?
+                 _slotRestricted(L, s, method) : nothing
+    if restricted !== nothing
+        _checkSolution(q, Z, G, "Y")
+        _checkUnaliased(q, G, Z)
+        return _heldSolve!(method, q, Z, G, ws;
+                           deflation = _checkDeflation(q, deflation,
+                                                       "solve!"),
+                           restricted)
+    end
     (method isa DirectSolve && q.rules === nothing &&
      _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
         return solve!(Z, q, G; method, workspace = ws, deflation,
@@ -1601,7 +1635,7 @@ function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
         fill!(Z, NaN)                # A_λ is singular: so is the solve's Z
     end
     # (With equalities, on S's directions: the error projected.)
-    projector = _equalityProjector(q)
+    projector = _slotProjector(L, s)
     E = _ontoEqualities!(
         _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
                                      promote_type(T, eltype(Z)), size(Z)...),
@@ -1631,6 +1665,35 @@ end
 # The quadratic an evaluation slot's solves, checks and setups run on: its
 # own, or a mixed one's realification, made at its assembly (assemble!).
 _structural(s::_EvalSlot)::Quadratic = something(s.realification, s.quadratic)
+
+# The projector of the equalities of that quadratic: the Lagrangian's, its
+# objective's, whose equality groups every slot's quadratic copies in their
+# order (so it is the one the slot's would give, bit for bit); for a mixed
+# slot, that of its realification, formed here.
+_slotProjector(L::Lagrangian, s::_EvalSlot
+               )::Union{Nothing, EqualityProjector} =
+    s.realification === nothing ? L.projector :
+                                  _equalityProjector(s.realification)
+
+# The restricted quadratic of a slot held to equalities, for a method that
+# holds them through it (conjugate gradients and the Lanczos checks,
+# developer notes §7, "Equalities by products"): formed with the slot's
+# projector (`_slotProjector`) at the first such call after an assembly,
+# and kept with the slot until it is assembled again or its quadratic is
+# reset (`assemble!`, `_invalidate!`), so that the slot's solves, checks,
+# Hessian and solves for a caller's right-hand sides share it; their results
+# are those of one formed for each. Nothing without equalities, with rule
+# parts (which no method holds equalities beside) and for another method.
+function _slotRestricted(L::Lagrangian, s::_EvalSlot,
+                         method)::Union{Nothing, _Restricted}
+    method isa Union{ConjugateGradient, PreconditionedLanczos, SplitLanczos,
+                     CarriedSplit} || return nothing
+    q = _structural(s)
+    (_hasEqualities(q) && q.rules === nothing) || return nothing
+    s.restricted === nothing &&
+        (s.restricted = _restricted(q, _slotProjector(L, s)))
+    return s.restricted
+end
 
 
 # The columns from which an evaluation slot keeps its factor groups' Gram
@@ -1802,14 +1865,16 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
                             K::Integer, indices::AbstractVector{<:Integer},
                             multipliers::Integer, method::ConjugateGradient,
                             tolerance::Real, eigenMethod::EigenMethod,
-                            workspace::Workspace
+                            workspace::Workspace;
+                            restricted::Union{Nothing, _Restricted} = nothing
                             )::Tuple{Matrix, HessianReport} where {T}
     RealT = real(T)
     if _hasEqualities(q)
-        # On S: the same on the restricted quadratic, the columns on S's
-        # directions (src/solve/restricted.jl), whose energies are those
-        # of the constrained inverse.
-        restricted = _restricted(q)
+        # On S: the same on the restricted quadratic (the slot's, where it
+        # keeps one), the columns on S's directions (src/solve/
+        # restricted.jl), whose energies are those of the constrained
+        # inverse.
+        restricted === nothing && (restricted = _restricted(q))
         _ontoEqualities!(G, restricted.projector, false)
         return _quadratureHessian(restricted.quadratic, G, m, K, indices,
                                   multipliers, method, tolerance,

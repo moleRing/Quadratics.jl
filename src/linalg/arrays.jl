@@ -29,6 +29,77 @@ end
 _maxAbs(v)::Real = isempty(v) ? zero(real(eltype(v))) : maximum(abs, v)
 
 # -----------------------------------------------------------------------------
+# Many small arrays to the host at once
+# -----------------------------------------------------------------------------
+#
+# A read of a device array on the host waits for the device, 10 to 20 µs
+# however small the array (developer notes §9, "The GPU's cost model"): the
+# cores, offsets and magnitudes of hundreds of factor groups, read one by
+# one, cost milliseconds. These read them all with one transfer, their
+# entries gathered on the device first; host arrays are read as they are.
+
+# The arrays on the host, for reading: host arrays themselves (not copies),
+# and device arrays as copies of their shapes and element types, gathered
+# per element type into one array on their device and brought over once (a
+# wrapped one through a dense copy there, `_reducible`).
+function _allOnHost(arrays::AbstractVector)::Vector{Array}
+    hosts = Vector{Array}(undef, length(arrays))
+    gathered = Int[]
+    for (i, array) in enumerate(arrays)
+        _isOnDevice(array) ? push!(gathered, i) : (hosts[i] = _onHost(array))
+    end
+    for T in unique(eltype(arrays[i]) for i in gathered)
+        members = [i for i in gathered if eltype(arrays[i]) === T]
+        ranges = _consecutiveRanges([length(arrays[i]) for i in members])
+        buffer = similar(_dataArray(arrays[first(members)]), T,
+                         last(last(ranges)))
+        for (i, range) in zip(members, ranges)
+            isempty(range) ||
+                (view(buffer, range) .= vec(_reducible(arrays[i])))
+        end
+        host = Array(buffer)
+        for (i, range) in zip(members, ranges)
+            hosts[i] = reshape(host[range], size(arrays[i]))
+        end
+    end
+    return hosts
+end
+
+# The largest magnitude of each array's entries, as `_maxAbs` gives it: for
+# host arrays `_maxAbs` itself, and for device arrays reductions kept on
+# their device (of a dense copy of a wrapped one, `_reducible`), gathered
+# per real element type, and brought over once (the largest magnitude is
+# exact, so it is the same number either way).
+function _maxAbsAll(arrays::AbstractVector)::Vector{Real}
+    maxima = Vector{Real}(undef, length(arrays))
+    gathered = Int[]
+    for (i, array) in enumerate(arrays)
+        (_isOnDevice(array) && !isempty(array)) ? push!(gathered, i) :
+                                                  (maxima[i] = _maxAbs(array))
+    end
+    for R in unique(real(eltype(arrays[i])) for i in gathered)
+        members = [i for i in gathered if real(eltype(arrays[i])) === R]
+        buffer = similar(_dataArray(arrays[first(members)]), R,
+                         length(members))
+        for (j, i) in enumerate(members)
+            array = _reducible(arrays[i])
+            view(buffer, j:j) .=
+                vec(maximum(abs, array; dims = ntuple(identity,
+                                                      ndims(array))))
+        end
+        maxima[members] .= Array(buffer)
+    end
+    return maxima
+end
+
+# Consecutive ranges of the given lengths, from 1.
+function _consecutiveRanges(lengths::AbstractVector{<:Integer}
+                            )::Vector{UnitRange{Int}}
+    ends = cumsum(lengths)
+    return [end_-length_+1:end_ for (length_, end_) in zip(lengths, ends)]
+end
+
+# -----------------------------------------------------------------------------
 # Sums of broadcasts, without their temporaries
 # -----------------------------------------------------------------------------
 #
