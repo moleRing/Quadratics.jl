@@ -347,7 +347,7 @@ end
 # The structure of the realification of a mixed quadratic with couplings or
 # rule parts (nothing without): the patterns of the realified couplings,
 # each from the coupling it comes from (split by rows where a coupling
-# reaches a complex rule, so that each has one channel of it); the
+# reaches a complex rule, so that each has one of its pixels' rows); the
 # pointwise structure of the realification's package side, for its
 # couplings and the supports of its factor groups (one group per support,
 # `_realifiedSupports`), its pairs with a complex coordinate
@@ -418,7 +418,7 @@ function _realifiedPackagePointwise(rowsLayout::BlockLayout, patterns,
 end
 
 # The rule terms of a realification as its rule structure sees them: a
-# complex rule on a complex block realified (two channels per pixel), its
+# complex rule on a complex block realified (two rows per pixel), its
 # parameter as it is (the structure reads only which ports it absorbs).
 _realifiedTerms(layout::BlockLayout, rules::Vector)::Vector{RuleTerm} =
     [_isComplexBlock(layout, term.block) ?
@@ -565,7 +565,8 @@ end
 #
 # Each as (rows, columns, part) within the blocks' rows. With `split` (a
 # coupling that reaches a complex rule), the two between complex blocks are
-# split by rows, four couplings of one channel each on either side.
+# split by rows, four couplings of one row of the pixels each on either
+# side.
 function _realifiedPatterns(layout::BlockLayout, x::PointwiseCoupling;
                             split::Bool = false
                             )::Vector{Tuple{Vector{Int}, Vector{Int}, Symbol}}

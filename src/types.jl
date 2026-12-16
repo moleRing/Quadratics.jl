@@ -427,15 +427,17 @@ end
 # (one side on a rule, as (coupling, rule, port, the package side is block k)),
 # and those between two rules; for each of the rules' couplings, `indices`
 # holds its package side's coordinates in the flat x and its rule side's
-# rows, as index sets on the device, and `channelOf` the channel of its rule
-# side's rows (1 but for a realified rule, whose pixel is a complex
-# coordinate on two rows, the channels 1 and 2: developer notes §11). For each
+# rows, as index sets on the device, and `realFicOf` the realification's row
+# of its rule side's rows (1 but for a realified rule, whose pixel is a
+# complex coordinate on two rows, the real one, 1, and the imaginary one, 2:
+# developer notes §11). For each
 # rule: `pixelOf`, the pixel of the rule that each coordinate's package
 # component touches (a device vector over the flat x, the sentinel m + 1 where
 # none), `touching`, the coordinates of the components that touch each pixel (a
 # device m × w index matrix, padded with the sentinel n + 1), `portPairs`, the
-# pairs (J, L), J ≤ L, of port-channels (the ports themselves for a rule of one
-# channel) that one component touches at one pixel: the entries of ϑ that
+# pairs (J, L), J ≤ L, of port rows (a port on one row of the realification;
+# the ports themselves for a rule that is not realified) that one component
+# touches at one pixel: the entries of ϑ that
 # eliminations update, and for a realified rule `properPixels`, where every
 # component that touches the pixel is proper (complex, with its pivots paired; a
 # device Bool vector over the pixels), nothing otherwise, and `pairedRows`,
@@ -450,7 +452,7 @@ struct _RuleStructure{TI, TM, TB}
     packageCouplings::Vector{Int}
     ruleCouplings::Vector{NTuple{4, Int}}
     indices::Vector{Tuple{_Indices{TI}, _Indices{TI}}}
-    channelOf::Vector{Int}
+    realFicOf::Vector{Int}
     pixelOf::Vector{TI}
     touching::Vector{TM}
     portPairs::Vector{Vector{Tuple{Int, Int}}}
@@ -544,8 +546,8 @@ struct _IdentityPreconditioner end
 # ImproperParameter, its parameter there), and write back real and
 # imaginary parts; its ports are the rule's, realified, and its norms,
 # preconditioner, factorization and witnesses the rule's, through the same
-# views. A pixel is a complex coordinate, its two rows the channels of the
-# closure (src/rules/structure.jl).
+# views. A pixel is a complex coordinate, its two rows the realification's
+# rows of the closure (src/rules/structure.jl).
 struct _RealifiedRule{R<:RulePart} <: RulePart
     rule::R
 end

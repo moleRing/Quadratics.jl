@@ -551,10 +551,10 @@ end
 
 # The port products of the elimination per column of a solve or of the
 # border: one per port j ≥ 2 that carries coupling columns (one per column,
-# but for a realified rule's two channels of a port).
+# but for the two rows of a realified rule's port).
 _portColumns(system::_CoupledSystem)::Int =
     sum(block -> count(>=(2), unique(_portOf.(block.ports,
-                                              _ruleChannels(block.rule)))),
+                                              _ruleRealFic(block.rule)))),
         system.rules; init = 0)
 
 # t ≈ (A − σ)⁻¹r through the shift's systems (exact where they are), its

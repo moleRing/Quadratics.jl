@@ -212,7 +212,7 @@ end
 
 # A density coupled to two of the rule's ports at each pixel, 1 and 2: its
 # eliminations update the cross-port entries of the parameter, ΔΘ₁₂ and
-# ΔK₁₂ (the branch j ≠ l of `_absorbChannelPairs!`, which a density on one
+# ΔK₁₂ (the branch j ≠ l of `_absorbRealFicPairs!`, which a density on one
 # port leaves alone), whose conjugation the counts cannot see and λ can
 # (the review's mutation of ΔΘ₁₂ moved λ by 0.7% to 2.4% of ‖A‖).
 @testset "a density on two ports of the rule at each pixel \

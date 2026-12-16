@@ -78,14 +78,14 @@ function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
     foreach(range -> fill!(view(mask, range), true), rows)
     # One column per (rule, port) that receives couplings: gⱼ[k] = a, the
     # entry A[k, (j, pixel)] of each coupling at its package coordinate k
-    # (per port-channel for a realified rule).
-    columnOf = sort!(unique([(r, _portChannel(q, position))
+    # (per port row for a realified rule).
+    columnOf = sort!(unique([(r, _portRealFic(q, position))
                              for (position, (_, r, _, _)) in
                              enumerate(structure.ruleCouplings)]))
     G = fill!(similar(_prototype(q), T, q.n, length(columnOf)), 0)
     for (position, (_, r, _, _)) in enumerate(structure.ruleCouplings)
         (packageSide, _), ξ, conjugated = _portEntries(q, position)
-        column = findfirst(==((r, _portChannel(q, position))), columnOf)
+        column = findfirst(==((r, _portRealFic(q, position))), columnOf)
         if conjugated
             view(G, packageSide, column) .+= conj.(ξ)
         else
@@ -207,7 +207,7 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
 
     blocks = map(enumerate(q.rules)) do (r, term)
         rows = base.rows[r]
-        channels = _ruleChannels(term.rule)
+        realFic = _ruleRealFic(term.rule)
         columns, ports = _ruleColumns(base, r)
         K = q.ruleStructure.touching[r]
         ϑ = _reducedParameter(q, base, r, Vpad, inverse;
@@ -222,13 +222,13 @@ function _coupledSystem(systems::_ShiftedSystems, factor, compressed, σᵦ, σ,
         TW = promote_type(T, TU, eltype(Vpad))
         W = fill!(_scratch(workspace, (:ruleBorder, r), _prototype(q), TW,
                            length(rows), s + p), 0)
-        pixels = length(rows) ÷ channels
-        s > 0 && _addChannelAdjoints!(view(W, :, 1:s), term.rule, columns,
+        pixels = length(rows) ÷ realFic
+        s > 0 && _addRealFicAdjoints!(view(W, :, 1:s), term.rule, columns,
                                       ports, 1) do c        # Ξ̃_S
             _smallSetPorts(q.ruleStructure.pixelOf[r], Vpad, c, Shost, pixels,
                            W)
         end
-        p > 0 && _addChannelAdjoints!(view(W, :, s+1:s+p), term.rule,
+        p > 0 && _addRealFicAdjoints!(view(W, :, s+1:s+p), term.rule,
                                       columns, ports, -1) do c
             _pixelRowSums(K, view(Vpad, :, c), inverse, Upad)  # Ξ̃_S̄D_S̄⁻¹Ũ_S̄
         end
@@ -328,8 +328,8 @@ end
 # of D and, for each pair of ports (j, l) the eliminations touch, the Schur
 # update −Ξ̃ⱼ D_S̄⁻¹ Ξ̃ₗᴴ per pixel, from the padded coupling vectors in the
 # factor basis and the padded inverse diagonal (0 on S and the rule rows).
-# For a realified rule the updates are per pair of port-channels, converted
-# per pair of ports into ΔΘ and ΔK (`_absorbChannelPairs!`), ΔK dropped at
+# For a realified rule the updates are per pair of port rows, converted
+# per pair of ports into ΔΘ and ΔK (`_absorbRealFicPairs!`), ΔK dropped at
 # the proper pixels (developer notes §11, "Properness is structural"), and at
 # every pixel where `keptProper`: the forced rows (`_forcedRows`) are in the
 # small set, so every elimination left is proper.
@@ -345,13 +345,13 @@ function _reducedParameter(q::Quadratic, base::_RuleBase, r::Integer, Vpad,
                     cl = columns[findfirst(==(l), ports)];
                     _pixelSums(K, view(Vpad, :, cj), view(Vpad, :, cl),
                                inverse, -1))
-    if _ruleChannels(term.rule) == 1
+    if _ruleRealFic(term.rule) == 1
         for (j, l) in q.ruleStructure.portPairs[r]
             absorb!(ϑ, j, l, update(j, l))
         end
         return ϑ
     end
-    return _absorbChannelPairs!(ϑ, term.rule, q.ruleStructure.portPairs[r],
+    return _absorbRealFicPairs!(ϑ, term.rule, q.ruleStructure.portPairs[r],
                                 update,
                                 keptProper ? true :
                                 q.ruleStructure.properPixels[r])
@@ -428,7 +428,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
     # and its solve.
     solves = map(system.rules) do block
         g = copy(_rowView(rhs, block.rows))
-        _addChannelAdjoints!(g, block.rule, block.columns, block.ports,
+        _addRealFicAdjoints!(g, block.rule, block.columns, block.ports,
                              -1) do c
             _pixelRowSums(block.touching, view(vectors, :, c), nothing, Xpad)
         end
@@ -443,7 +443,7 @@ function _borderedSolve!(X::AbstractMatrix, compressed::_Compressed,
         s + p > 0 && multiply!(Y, block.Z, ωDevice, -1, true)  # x = Y − Zω
         _rowView(X, block.rows) .= Y
         # z_S̄ −= D_S̄⁻¹ Ξ̃_S̄ᴴ Φx: vⱼ[k] (Lⱼx)[pixel(k)] at each coordinate.
-        _eachChannelValues(block.rule, block.columns, block.ports,
+        _eachRealFicValues(block.rule, block.columns, block.ports,
                            Y) do c, Px
             X .-= inverseDiagonal .* view(vectors, 1:size(X, 1), c) .*
                   _rowView(Px, block.pixelOf)
@@ -611,27 +611,28 @@ function _paddedPortValues(rule::RulePart, j::Integer,
 end
 
 # W += α Σ_J L̂_Jᴴ f(c) over a rule's coupling columns c with their ports
-# (port-channels) J, f(c) the column's per-pixel values (m × k): for a rule
-# of one channel each column's port adjoint in turn, as `_addPortAdjoint!`;
-# for a realified rule each port's channels set into its rows (real parts on
-# the odd rows, imaginary on the even ones) and one adjoint per port.
-function _addChannelAdjoints!(f, W::AbstractVecOrMat, rule::RulePart,
+# (port rows) J, f(c) the column's per-pixel values (m × k): for a rule
+# that is not realified each column's port adjoint in turn, as
+# `_addPortAdjoint!`; for a realified rule each port's two rows set into its
+# rows (real parts on the odd rows, imaginary on the even ones) and one
+# adjoint per port.
+function _addRealFicAdjoints!(f, W::AbstractVecOrMat, rule::RulePart,
                               columns::Vector{Int}, ports::Vector{Int},
                               α::Real)::AbstractVecOrMat
-    channels = _ruleChannels(rule)
-    if channels == 1
+    realFic = _ruleRealFic(rule)
+    if realFic == 1
         for (c, j) in zip(columns, ports)
             _addPortAdjoint!(W, rule, j, f(c), α)
         end
         return W
     end
-    for j in unique(_portOf.(ports, channels))
+    for j in unique(_portOf.(ports, realFic))
         P = nothing
         for (c, J) in zip(columns, ports)
-            _portOf(J, channels) == j || continue
+            _portOf(J, realFic) == j || continue
             values = f(c)
             P === nothing && (P = fill!(similar(values, size(W)...), 0))
-            _rowView(P, _channelOf(J, channels):channels:size(P, 1)) .+=
+            _rowView(P, _realFicOf(J, realFic):realFic:size(P, 1)) .+=
                 values
         end
         _addPortAdjoint!(W, rule, j, P, α)
@@ -640,24 +641,25 @@ function _addChannelAdjoints!(f, W::AbstractVecOrMat, rule::RulePart,
 end
 
 # f(c, Px) for each coupling column c of a rule block, with Px the padded
-# per-pixel values of its port (port-channel) at Y: port j's values LⱼY for
-# a rule of one channel, as `_paddedPortValues`; for a realified rule the
-# channel's rows of L̂ⱼY, each port's product formed once.
-function _eachChannelValues(f, rule::RulePart, columns::Vector{Int},
+# per-pixel values of its port (port row) at Y: port j's values LⱼY for a
+# rule that is not realified, as `_paddedPortValues`; for a realified rule
+# the rows of L̂ⱼY on its row of the realification, each port's product
+# formed once.
+function _eachRealFicValues(f, rule::RulePart, columns::Vector{Int},
                             ports::Vector{Int}, Y::AbstractMatrix)::Nothing
-    channels = _ruleChannels(rule)
-    if channels == 1
+    realFic = _ruleRealFic(rule)
+    if realFic == 1
         for (c, j) in zip(columns, ports)
             f(c, _paddedPortValues(rule, j, Y))
         end
         return nothing
     end
-    for j in unique(_portOf.(ports, channels))
+    for j in unique(_portOf.(ports, realFic))
         values = j == 1 ? Y : _applied(applyPort!, similar(Y), rule, j, Y)
         for (c, J) in zip(columns, ports)
-            _portOf(J, channels) == j || continue
-            f(c, _paddedRows(_rowView(values, _channelOf(J, channels):
-                                              channels:size(values, 1))))
+            _portOf(J, realFic) == j || continue
+            f(c, _paddedRows(_rowView(values, _realFicOf(J, realFic):
+                                              realFic:size(values, 1))))
         end
     end
     return nothing
@@ -672,13 +674,13 @@ function _paddedRows(X::AbstractMatrix)::AbstractMatrix
     return padded
 end
 
-# The port-channel of the rule coupling at `position` among a quadratic's
-# rule couplings: c(j − 1) + channel for a rule of c channels (the port j
-# itself for one channel).
-function _portChannel(q::Quadratic, position::Integer)::Int
+# The port row of the rule coupling at `position` among a quadratic's rule
+# couplings: c(j − 1) + i for port j on row i of a realification of c rows
+# (the port j itself where the rule is not realified).
+function _portRealFic(q::Quadratic, position::Integer)::Int
     (_, r, port, _) = q.ruleStructure.ruleCouplings[position]
-    channels = _ruleChannels(q.rules[r].rule)
-    return channels * (port - 1) + q.ruleStructure.channelOf[position]
+    realFic = _ruleRealFic(q.rules[r].rule)
+    return realFic * (port - 1) + q.ruleStructure.realFicOf[position]
 end
 
 # Whether the rule's factorization serves at the parameter ϑ: a rule with a
@@ -794,10 +796,10 @@ function _absorbDiagonal!(ϑ::ImproperParameter, rule::_RealifiedRule,
     return ϑ
 end
 
-# The eliminations' updates on a realified rule's pairs of port-channels
+# The eliminations' updates on a realified rule's pairs of port rows
 # (`update(J, L)`, per pixel), converted per pair of ports (j, l): with
 # S_jl = [s_rr s_ri; s_ir s_ii] the block of the ports' real (r) and
-# imaginary (i) channels,
+# imaginary (i) rows,
 #
 #     ΔΘ = ((s_rr + s_ii) + i(s_ir − s_ri))/2   into the rule's parameter,
 #     ΔK = ((s_rr − s_ii) − i(s_ri + s_ir))/2   into the improper part,
@@ -806,7 +808,7 @@ end
 # all), where the eliminations are J-commuting and ΔK their rounding
 # (developer notes §11, "The improper part" and "Properness is structural").
 # Returns ϑ.
-function _absorbChannelPairs!(ϑ::ImproperParameter, rule::_RealifiedRule,
+function _absorbRealFicPairs!(ϑ::ImproperParameter, rule::_RealifiedRule,
                               pairs::Vector{Tuple{Int, Int}}, update,
                               proper)::ImproperParameter
     r = portCount(rule)
