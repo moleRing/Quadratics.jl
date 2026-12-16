@@ -15,7 +15,7 @@
 
 # Level two of subset sum (subSetSum-playground's design notes §6): the
 # variable V = [x; y¹; …; yⁿ], n + 1 blocks of n, and the families of its
-# plans/liftedDualSolve.md: the binary family on x, the lifted binaries
+# developer notes' §6: the binary family on x, the lifted binaries
 # (yⁱⱼ)² = yⁱⱼ on each yⁱ, the duplicates (yⁱⱼ − yʲᵢ)² = 0 and
 # (yⁱᵢ − xᵢ)² = 0, absorption (xᵢ − 1)yⁱⱼ = 0 and the pivots
 # yⁱⱼ(yⁱₖ − xₖ) = 0, the products written on yⁱ with their fixed sides on x

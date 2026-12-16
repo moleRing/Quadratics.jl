@@ -1,7 +1,7 @@
 # Tests for mixed real and complex quadratics: layouts with a field for each
 # block, the conversions between coordinates and realified rows, and every
-# operation on a mixed quadratic (developer notes §3; the plan,
-# docs/plans/mixedFields.md). A mixed quadratic's element type is real, and
+# operation on a mixed quadratic (developer notes §3, with their
+# mathematics). A mixed quadratic's element type is real, and
 # each battery runs in the real types of a backend's element types
 # (`mixedTypes`).
 

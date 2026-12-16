@@ -1,5 +1,5 @@
-# Mixed real and complex quadratics (developer notes §3; the plan,
-# docs/plans/mixedFields.md): quadratics of x ∈ V = ⊕ₖ 𝔽ₖ^{nₖ}, each block
+# Mixed real and complex quadratics (developer notes §3, with their
+# mathematics): quadratics of x ∈ V = ⊕ₖ 𝔽ₖ^{nₖ}, each block
 # with a field of its own (`BlockLayout(sizes; fields)`, src/blocks.jl), whose
 # vectors are real, the real and imaginary parts of each coordinate of a
 # complex block side by side. The element type T of a mixed quadratic is

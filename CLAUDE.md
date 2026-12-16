@@ -47,8 +47,10 @@ before changing any solver, and keep both documents in step with the code.
   version of this package: to measure a version under development, develop
   its checkout into that environment and compare with the pinned one (that
   directory's README says how).
-- Plans for work not yet built go in `docs/plans/`; once a plan is built, its
-  decisions move into the developer notes and the plan is deleted.
+- Work not yet built is planned in `docs/plans/plan.md`, one plan for this
+  repository and subSetSum-playground (its items marked Q and P); once an
+  item is built, its decisions move into the developer notes of its
+  repository and the item leaves the plan.
 
 ## Structure
 
