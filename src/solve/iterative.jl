@@ -7,16 +7,17 @@
 # Conjugate gradients
 # =============================================================================
 
-# (A block plan is the direct methods': ignored here. A quadratic held to
-# equalities is solved through its restricted quadratic,
+# (A block plan is the direct methods', which conjugate gradients take only
+# for ‖A‖, normBound's factored term by its chunks, `_cgSetup`. A quadratic
+# held to equalities is solved through its restricted quadratic,
 # src/solve/restricted.jl.)
 function _solve!(method::ConjugateGradient, q::Quadratic, X, W,
                  workspace::Workspace; deflation = nothing,
                  plan = nothing)::SolveResult
     _hasEqualities(q) &&
         return _heldSolve!(method, q, X, W, workspace; deflation)
-    return _cgSolve!(X, _cgSetup(method, q, workspace; deflation), method, q,
-                     W, workspace)
+    return _cgSolve!(X, _cgSetup(method, q, workspace; deflation, plan),
+                     method, q, W, workspace)
 end
 
 # The two solves of solve!(x, Y, q, W) share the preconditioner (and its
@@ -27,7 +28,7 @@ function _solveBoth!(method::ConjugateGradient, q::Quadratic, x, Y, W,
                      )::Tuple{SolveResult, SolveResult}
     _hasEqualities(q) &&
         return _heldSolveBoth!(method, q, x, Y, W, workspace; deflation)
-    setup = _cgSetup(method, q, workspace; deflation)
+    setup = _cgSetup(method, q, workspace; deflation, plan)
     return _cgSolve!(x, setup, method, q, nothing, workspace),
            _cgSolve!(Y, setup, method, q, W, workspace)
 end
@@ -35,12 +36,16 @@ end
 # What the right-hand sides share (`_CGSetup`): ‖A‖, the preconditioner,
 # with couplings T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization at 0, and the deflation
 # space: the stiff columns and the caller's directions (`deflation`), or
-# nothing.
+# nothing. ‖A‖ is normBound(q), by `plan` where a caller holds q's (an
+# evaluation slot's), which spares planning q again.
 function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
                   workspace::Workspace; deflate::Bool = true,
-                  deflation = nothing)::_CGSetup where {T}
+                  deflation = nothing,
+                  plan::Union{Nothing, BlockPlan} = nothing
+                  )::_CGSetup where {T}
     RealT = real(T)
-    normA = normBound(q)
+    normA = isMixed(q) || plan === nothing ? normBound(q) :
+            _normBound(q, _pointwiseNorm(q); plan = _planOf(q, plan))
     factor = (method.preconditioner === :diagonal && q.pointwise !== nothing) ?
              _factorPointwise(q, zero(RealT), method.pointwise; workspace) :
              nothing

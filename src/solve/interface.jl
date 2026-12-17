@@ -63,7 +63,8 @@ it. One elsewhere than the quadratic is copied there, with a warning.
 
 `plan`, a [`BlockPlan`](@ref) of q's structure ([`blockPlan`](@ref)), says
 how the direct methods split q's blocks into chunks; a call without one
-makes one. The iterative methods ignore it.
+makes one. Conjugate gradients take it only for ‖A‖ ([`normBound`](@ref),
+whose factored term goes by the plan's chunks), sparing a plan of their own.
 """
 function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
                workspace::Workspace = Workspace(),

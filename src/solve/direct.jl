@@ -500,7 +500,7 @@ function _ShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
     pairs = _pairEigen(q, workspace)
     onPairs = _groupsOnPairs(q, pairs, workspace)
     scale = scales === nothing ? _pointwiseNorm(q) : scales.scale
-    normA = scales === nothing ? _normBound(q, scale) : scales.normA
+    normA = scales === nothing ? _normBound(q, scale; plan) : scales.normA
     _checkFinite(normA)
     factorizationError = Ref(0.0)
     fixed = nothing
