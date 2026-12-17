@@ -2178,6 +2178,56 @@ struct _ChunkedSetup{RealT}
     shift::Union{Nothing, _BorderedShift}
 end
 
+# The wall's span for the direct methods (src/solve/wall.jl; developer notes
+# §6, "The wall's span eliminated"): Z, an orthonormal basis of the columns
+# a caller names (n × K, on the quadratic's device), W = AZ and
+# ΠW = W − Z(ZᴴW), ZᴴAZ from the parts in the extended precision (K × K, on
+# the host), A′'s value s along the span, above every shift a direct method
+# takes, the bound ‖A‖ ≤ normA, and the quadratic on the host, for the
+# extended precision's products.
+struct _WallSpan{TZ<:AbstractMatrix, TG<:AbstractMatrix, RealT<:Real, TQ}
+    Z::TZ
+    W::TZ
+    ΠW::TZ
+    ZAZ::TG
+    s::RealT
+    normA::RealT
+    host::TQ
+end
+
+# A′'s structure at the shifts of the counts with the wall's span
+# (src/solve/wall.jl): the quadratic A′ and the method, and either the
+# shifted systems of the whole quadratic or a block plan's parts (the plan,
+# the chunks' quadratics and shifted systems, the scales, the border and its
+# workspace), with the whole quadratic's systems made where a shift cannot
+# be composed; d_max of A′ (A's where A has a pointwise part).
+struct _WallShifts{TQ, TM, RealT<:Real}
+    quadratic::TQ
+    method::TM
+    whole::Base.RefValue{Any}
+    chunked::Any
+    dMax::RealT
+    workspace::Workspace
+end
+
+# A direct solve's setup with the wall's span eliminated (src/solve/wall.jl):
+# the setup of A′, A with the span's factor group (`inner`, of `quadratic`),
+# the span, X_W = B⁺ΠW on range(Π), the K × K Schur complement S on the span
+# and its factorization, the shifts for the counts, and the count of
+# negative eigenvalues and the status from them.
+struct _WallSetup{TI, TQ, TS<:_WallSpan, TX<:AbstractMatrix,
+                  TM<:AbstractMatrix, TF, TW}
+    inner::TI
+    quadratic::TQ
+    span::TS
+    XW::TX
+    S::TM
+    factorization::TF
+    shifts::TW
+    negativeCount::Union{Nothing, Int}
+    status::Symbol
+end
+
 # Internal: conjugate gradients.
 
 # What the right-hand sides of a conjugate-gradient solve share (`_cgSetup`,

@@ -16,19 +16,19 @@
 function _solve!(method::DirectSolve, q::Quadratic, X, W,
                  workspace::Workspace; deflation = nothing,
                  plan::Union{Nothing, BlockPlan} = nothing,
-                 norms = nothing)::SolveResult
+                 norms = nothing, wall = nothing)::SolveResult
     x, Y = W === nothing ? (X, nothing) : (nothing, X)
     stationary, fields, _ = _directSolves!(x, Y, q, W, method, workspace,
-                                           workspace, plan; norms)
+                                           workspace, plan; norms, wall)
     return something(stationary, fields)
 end
 
 function _solveBoth!(method::DirectSolve, q::Quadratic, x, Y, W,
                      workspace::Workspace; deflation = nothing,
-                     plan::Union{Nothing, BlockPlan} = nothing
-                     )::Tuple{SolveResult, SolveResult}
+                     plan::Union{Nothing, BlockPlan} = nothing,
+                     wall = nothing)::Tuple{SolveResult, SolveResult}
     stationary, fields, _ = _directSolves!(x, Y, q, W, method, workspace,
-                                           workspace, plan)
+                                           workspace, plan; wall)
     return stationary, fields
 end
 
@@ -70,7 +70,8 @@ function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
                         workspace::Workspace, setupWorkspace::Workspace,
                         plan::Union{Nothing, BlockPlan};
                         rescale::Bool = true, norms = nothing,
-                        keptGram = nothing, projector = missing)::Tuple
+                        keptGram = nothing, projector = missing,
+                        wall = nothing)::Tuple
     a, k = _rangeExponents(q)
     if !iszero(a) || any(!iszero, k)
         rescale || throw(ArgumentError(
@@ -82,7 +83,12 @@ function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
         projector = missing
     end
     projector === missing && (projector = _equalityProjector(q))
-    setup = _directSetup(method, q, setupWorkspace, plan; norms, keptGram)
+    # With the wall's span: the setup of A′ and the span's Schur complement
+    # (src/solve/wall.jl).
+    setup = wall === nothing ?
+            _directSetup(method, q, setupWorkspace, plan; norms, keptGram) :
+            _wallSetup(method, q, _wallSpan(q, wall, plan), setupWorkspace,
+                       plan)
     stationary = x === nothing ? nothing :
                  _directSolve!(x, setup, method, q, nothing, workspace;
                                projector)
@@ -143,7 +149,7 @@ end
 # or a vector W, otherwise a matrix), with its own refinement. `projector`:
 # that of q's equalities (`_directSolves!`).
 function _directSolve!(Xout::AbstractVecOrMat,
-                       setup::Union{_DirectSetup, _ChunkedSetup},
+                       setup::Union{_DirectSetup, _ChunkedSetup, _WallSetup},
                        method::DirectSolve, q::Quadratic{T}, W,
                        workspace::Workspace;
                        projector = _equalityProjector(q)

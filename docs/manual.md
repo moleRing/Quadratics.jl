@@ -361,6 +361,11 @@ The methods are objects (a `SolveMethod` or an `EigenMethod`) whose fields are t
 `deflation` (a vector or an $n\times k$ matrix, keyword of `solve` and `solve!`) names directions for conjugate gradients to deflate besides the stiff columns: the bottom of $\mathbf{A}$'s spectrum, which they otherwise resolve by rounding, such as the fields of the wall sources at a nearby point.
 The solve takes the Ritz vectors of $\mathbf{A}$ in their span ($k$ products), keeps those whose curvature it resolves, and ends at once with `:negativeCurvature` on one of negative curvature; it converges to the same solution in fewer iterations (developer notes §7). The direct method ignores it.
 
+`wall` (a vector or an $n\times K$ matrix of independent columns, keyword of `solve`, `solve!`, `definiteCheck` and `definiteCheck!`) names the wall's span, the near-null space of $\mathbf{A}$, such as the span of the wall sources' fields at a nearby point, for the direct methods to eliminate (developer notes §6, "The wall's span eliminated").
+With $\mathbf{Z}$ an orthonormal basis of its columns and $`\boldsymbol{\Pi} = \mathbf{I} - \mathbf{Z}\mathbf{Z}^{\dagger}`$, they run on $`\mathbf{A}' = \boldsymbol{\Pi}\mathbf{A}\boldsymbol{\Pi} + s\mathbf{Z}\mathbf{Z}^{\dagger}`$ (one factor group of rank $2K$ more), whose block on the span's complement keeps $\mathbf{A}$'s spectrum but the wall's, and take the span by its $K\times K$ Schur complement, $`\mathbf{Z}^{\dagger}\mathbf{A}\mathbf{Z}`$ formed from the parts in the extended precision.
+A solve near the wall is then accurate to the rounding of $\mathbf{A}$ where the structured path alone can lose the solution's part along the span, and a count is the complement's with the Schur complement's inertia, certified, so that `DirectEigen`'s bracket resolves $\lambda_{\min}$ at the wall where the structured counts alone leave it undecided.
+The iterative methods ignore it; it is refused with rule parts and with equalities.
+
 With rule parts `DirectSolve` takes three more options, `ruleTolerance`, `ruleIterations` and `ruleRefinementSteps`, for the rules without a factorization (§7.3), and one more that `DirectEigen` and `InertiaCount` take too, `ruleSchurLimit`, for a complex rule on a mixed layout (§7.6).
 
 ```julia
