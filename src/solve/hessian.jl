@@ -364,7 +364,8 @@ function _preconditionedBound(q::Quadratic{T}, setup::_CGSetup,
     threshold = eigenMethod.smallDiagonal * compressed.dMax
     μ = min(7 * estimate / 8, RealT(3) / 4)
     for _ in 1:5
-        _generalizedCount(compressed, m, μ, threshold, work) == 0 && return μ
+        _noneBelow(_generalizedCount(compressed, m, μ, threshold, work)) &&
+            return μ
         μ /= 4
     end
     return zero(RealT)
@@ -412,10 +413,11 @@ function _preconditionedEstimate(compressed::_Compressed{RealT},
 end
 
 # The number of negative eigenvalues of the compression with the diagonal
-# d − σm in place of d (A − σM, M's diagonal m), from its bordered system.
+# d − σm in place of d (A − σM, M's diagonal m), from its bordered system,
+# certified where it can be (`_inertiaCount`).
 function _generalizedCount(compressed::_Compressed, m::AbstractVector,
                            σ::Real, threshold::Real,
-                           workspace::Workspace)::Int
+                           workspace::Workspace)::_Count
     (; layout, d, prototype, groups, pairs, Λ, Λhost, gram₊, normA, dMax,
        remainder) = compressed
     shifted = _Compressed(layout, d .- σ .* m, prototype, groups, pairs, Λ,

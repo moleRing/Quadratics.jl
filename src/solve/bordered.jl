@@ -249,29 +249,104 @@ function _equilibration(B::AbstractMatrix{T},
     return scaling
 end
 
-# The number of eigenvalues of A below the shift of `system`, with i₋(B) from
-# a Bunch–Kaufman factorization of B (Sylvester's law of inertia).
+# The number of eigenvalues of A below the shift of `system`, with i₋(B)
+# from an LBLᴴ factorization of B (Sylvester's law of inertia), certified
+# (`_negativeInertia`).
 function _inertiaCount(compressed::_Compressed,
-                       system::_BorderedSystem)::Int
-    negativeB = isempty(system.B) ? 0 : _negativeInertia(system.B)
-    return system.negativeRest + negativeB - count(>(0), compressed.Λhost)
+                       system::_BorderedSystem)::_Count
+    negativeB = isempty(system.B) ? _Count(0) : _negativeInertia(system.B)
+    return _offsetCount(negativeB,
+                        system.negativeRest - count(>(0), compressed.Λhost))
 end
 
-# i₋(B) of a bordered matrix, which must be finite: factoring a matrix with
-# an entry that is not finite gives pivots that are not numbers, each backend
-# its own, and counting the negative ones would count nothing. Finite parts
-# get here only where their scales overflow in B (a square, or the
-# reciprocal of a subnormal).
-function _negativeInertia(B::AbstractMatrix)::Int
+# i₋(B) of a bordered matrix as stored, certified (developer notes §6,
+# "Certified counts"). The working precision's factorization counts where
+# the certificate of its inertia holds (`_inertiaCertificate`: no eigenvalue
+# of B within the factorization's backward error of zero); otherwise the
+# same B, exactly, is factored again in the extended precision
+# (`_extendedType`: Double64 for Float64) by the Julia pipeline, whose count
+# stands where its certificate holds, and where neither does, the count is
+# the extended factorization's with the bounds its backward error leaves
+# (`_inertiaBounds`). Rows of B that are exactly zero (of the Hermitian
+# matrix its lower triangle describes, which is what the factorizations
+# read) are set aside first: each is an exact zero eigenvalue, which no
+# rounding moves and which a certificate could not see past (a zero pivot).
+# A B on a device is counted on the host. B must be finite: factoring a
+# matrix with an entry that is not finite gives pivots that are not
+# numbers, each backend its own, and counting the negative ones would count
+# nothing. Finite parts get here only where their scales overflow in B (a
+# square, or the reciprocal of a subnormal).
+function _negativeInertia(B::AbstractMatrix)::_Count
     all(isfinite, B) || throw(ArgumentError(
         "the bordered system of A − σ has entries that are not finite: the " *
         "scales of A's parts overflow in it, so no count can be trusted; " *
         "rescale the quadratic"))
-    return hermitianInertia(B)[2]
+    host = B isa Matrix ? B : Matrix(B)
+    N = size(host, 1)
+    rows = findall(i -> any(!iszero, view(host, i, 1:i)) ||
+                        any(!iszero, view(host, i+1:N, i)), 1:N)
+    kept = length(rows) < N ? host[rows, rows] : host
+    isempty(kept) && return _Count(0)
+    # Compiled for the matrices that arrive and never inferred for a
+    # caller's, as `_countBelow` (src/solve/direct.jl): the factorizations,
+    # the certificate and the extended precision's elimination.
+    count = Base.inferencebarrier(_certifiedNegativeInertia)
+    return count(kept)::_Count
 end
 
+# i₋(B) of a B without zero rows, on the host (`_negativeInertia`). Its own
+# function so that the closure below captures nothing that is reassigned:
+# a captured variable that is would be boxed, and its type lost to the
+# inference of every caller.
+function _certifiedNegativeInertia(B::Matrix{T})::_Count where {T}
+    F = _factorLBLt(B)
+    _certified(B, F) && return _Count(F.inertia[2])
+    return _extended(real(T)) do
+        wide = _extendedType(T).(B)
+        G = _factorLBLt(wide)
+        _certified(wide, G) && return _Count(G.inertia[2])
+        low, high = _inertiaBounds(wide, G)
+        return _Count(G.inertia[2], low, high)
+    end
+end
+
+# Whether an LBLᴴ factorization's inertia is certified for A: by the bound
+# with L's comparison matrix (`_inertiaCertificate`), O(N²), and where that
+# fails, the same with L⁻¹ formed (O(N³/3)), which the comparison matrix
+# overestimates by orders where L is dense (developer notes §6, "Certified
+# counts").
+_certified(A::AbstractMatrix, F::_LBLtFactors)::Bool =
+    _inertiaCertificate(A, F) <= 1 / 2 ||
+    _inertiaCertificate(A, F; inverse = true) <= 1 / 2
+
+# A certified count.
+_Count(value::Integer)::_Count = _Count(value, value, value)
+
+# The count from i₋(B) and the rest of Haynsworth's formula, `offset` =
+# #{i ∈ S̄: dᵢ < σ} − i₊(Λ): A's count, or a block plan's border's term of
+# it, which can be negative (`_borderedShift`).
+_offsetCount(negativeB::_Count, offset::Integer)::_Count =
+    _Count(negativeB.value + offset, negativeB.low + offset,
+           negativeB.high + offset)
+
+# Counts add (a block plan's chunks and its border), and a chunk's counts in
+# complex dimensions count twice.
+Base.:+(a::_Count, b::_Count)::_Count =
+    _Count(a.value + b.value, a.low + b.low, a.high + b.high)
+Base.:*(k::Integer, c::_Count)::_Count =
+    _Count(k * c.value, k * c.low, k * c.high)
+
+# Whether a count certainly finds no eigenvalue below its shift, whether it
+# certainly finds some, and whether it is certified exactly; the count where
+# it is, nothing where it is not.
+_noneBelow(c::_Count)::Bool = c.high <= 0
+_someBelow(c::_Count)::Bool = c.low >= 1
+_isCertain(c::_Count)::Bool = c.low == c.high
+_certainValue(c::_Count)::Union{Int, Nothing} =
+    _isCertain(c) ? c.value : nothing
+
 _inertiaCount(compressed::_Compressed, σ::Real, threshold::Real,
-              workspace::Workspace = Workspace())::Int =
+              workspace::Workspace = Workspace())::_Count =
     _inertiaCount(compressed, _borderedSystem(compressed, σ, threshold,
                                               workspace; forSolving = false))
 

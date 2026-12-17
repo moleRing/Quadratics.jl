@@ -52,8 +52,8 @@ DEBUGGING &&
             factor = Quadratics._factorPointwise(q, σ, PointwiseFactorization())
             compressed = Quadratics._compress(q, 100 * ε(T), factor, normA,
                                               scale)
-            @test Quadratics._inertiaCount(compressed, 0.0, threshold) ==
-                  count(<(σ), λexact)
+            @test Quadratics._certainValue(Quadratics._inertiaCount(
+                      compressed, 0.0, threshold)) == count(<(σ), λexact)
         end
     end
 end

@@ -159,7 +159,7 @@ end
 # the nearest shift below σ at which it has one: `_shiftNudge` lower, then
 # twice that, and so on (developer notes §11, "A rule block singular at the
 # shift"). Throws the SingularException when ten such shifts have none.
-function _ruleCountBelow(systems::_ShiftedSystems, σ)::Int
+function _ruleCountBelow(systems::_ShiftedSystems, σ)::_Count
     work = _subWorkspace(systems.workspace, :count)
     step = _shiftNudge(systems, σ)
     for attempt in 1:10
@@ -322,16 +322,12 @@ function _ruleDirectSetup(method::DirectSolve, systems::_ShiftedSystems,
     if !system.counted || system.perturbed > 0
         negativeCount, status = nothing, :converged
     else
-        negativeCount = _inertiaCount(compressed, system)
+        atZero = _inertiaCount(compressed, system)
         window = method.singularTolerance * systems.dMax
-        if !method.statusCounts
-            status = :converged
-        else
-            count = _countBelow(systems, negativeCount > 0 ? -window : window)
-            status = negativeCount > 0 ?
-                     (count > 0 ? :notConcave : :singular) :
-                     (count > 0 ? :singular : :converged)
-        end
+        negativeCount, status =
+            method.statusCounts ?
+            _solveStatus(atZero, σ -> _countBelow(systems, σ), window) :
+            (_certainValue(atZero), :converged)
     end
     return _DirectSetup(systems, factor, compressed, system.partition, system,
                         negativeCount, status)
@@ -427,9 +423,10 @@ end
 # Haynsworth: the package's negative pivots on S̄, the rules' negative
 # eigenvalues at their reduced parameters, those of B, less i₊(Λ). A count
 # from a factorization that perturbed pivots is that of a nearby matrix and
-# certifies nothing: it throws.
+# certifies nothing: it throws. B's inertia is certified as a bordered
+# system's (`_negativeInertia`); the rules' counts are their factorizations'.
 function _inertiaCount(compressed::_Compressed,
-                       system::_CoupledSystem)::Int
+                       system::_CoupledSystem)::_Count
     system.counted || throw(RuleUnsupportedError(
         "counts", "a rule block solved by MINRES (its rule has no " *
         "factorization) gives no count"))
@@ -437,9 +434,10 @@ function _inertiaCount(compressed::_Compressed,
         "counts", "a rule's factorization perturbed $(system.perturbed) " *
         "pivots, so its inertia is that of a nearby matrix and certifies " *
         "nothing; the solves still hold"))
-    negativeB = isempty(system.B) ? 0 : _negativeInertia(system.B)
-    return system.package.negativeRest + system.negativeRules + negativeB -
-           count(>(0), compressed.Λhost)
+    negativeB = isempty(system.B) ? _Count(0) : _negativeInertia(system.B)
+    return _offsetCount(negativeB,
+                        system.package.negativeRest + system.negativeRules -
+                        count(>(0), compressed.Λhost))
 end
 
 # Solve (A − σ)X = rhs (the stationarity system with the groups' offsets when

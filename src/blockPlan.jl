@@ -183,13 +183,22 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
                      blockPlan(quadratics[c]; path = :whole); scales)
     end
     if !bordered
-        negativeCount = sum(_realDimension(plan.chunks[c], quadratics[c]) *
-                            setups[c].negativeCount for c in eachindex(setups))
+        # A chunk's count is nothing where it is not certified (developer
+        # notes §6, "Certified counts"), and so is the sum. The statuses
+        # compose as the counts do: a chunk with an eigenvalue below −window
+        # makes A's :notConcave, else one with an eigenvalue in the window,
+        # or a count not certified, :singular.
+        negativeCount = 0
+        for c in eachindex(setups)
+            count = setups[c].negativeCount
+            count === nothing && (negativeCount = nothing; break)
+            negativeCount += _realDimension(plan.chunks[c], quadratics[c]) *
+                             count
+        end
         statuses = [setup.status for setup in setups]
         status = !method.statusCounts ? :converged :
-                 negativeCount > 0 ?
-                 (any(==(:notConcave), statuses) ? :notConcave : :singular) :
-                 (any(==(:singular), statuses) ? :singular : :converged)
+                 any(==(:notConcave), statuses) ? :notConcave :
+                 any(==(:singular), statuses) ? :singular : :converged
         return _ChunkedSetup{RealT}(plan, quadratics, setups, workspaces,
                                     scales, negativeCount, status, nothing,
                                     nothing)
@@ -203,17 +212,14 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
     shift === nothing &&
         return _directSetup(method, q, workspace, blockPlan(q; path = :whole);
                             scales)
-    negativeCount = shift.count
-    status = :converged
-    if method.statusCounts
-        window = RealT(method.singularTolerance) * scales.dMax
-        σ = negativeCount > 0 ? -window : window
-        count = _composedCount(border, quadratics, plan, method, scales, σ,
-                               c -> setups[c].systems,
-                               _subWorkspace(workspace, :borderCount), q)
-        status = negativeCount > 0 ? (count > 0 ? :notConcave : :singular) :
-                                     (count > 0 ? :singular : :converged)
-    end
+    window = RealT(method.singularTolerance) * scales.dMax
+    countAt(σ)::_Count = _composedCount(border, quadratics, plan, method,
+                                        scales, σ, c -> setups[c].systems,
+                                        _subWorkspace(workspace, :borderCount),
+                                        q)
+    negativeCount, status =
+        method.statusCounts ? _solveStatus(shift.count, countAt, window) :
+                              (_certainValue(shift.count), :converged)
     return _ChunkedSetup{RealT}(plan, quadratics, setups, workspaces, scales,
                                 negativeCount, status, border, shift)
 end
@@ -346,9 +352,10 @@ function _chunkedCheck(method::InertiaCount, q::Quadratic{T}, plan::BlockPlan,
         dimension = _realDimension(plan.chunks[c], quadratics[c])
         # A = 0 counts nothing (below); a window of zero, asked with
         # singularTolerance = 0, still counts.
-        above = iszero(scales.dMax) ? 0 :
+        above = iszero(scales.dMax) ? _Count(0) :
                 dimension * _countBelow(systems, window)
-        below = above > 0 ? dimension * _countBelow(systems, -window) : 0
+        below = _noneBelow(above) ? _Count(0) :
+                dimension * _countBelow(systems, -window)
         (; above, below, error = systems.factorizationError[],
          rank = dimension * max(systems.coreRank[], 0))
     end
@@ -359,15 +366,20 @@ function _chunkedCheck(method::InertiaCount, q::Quadratic{T}, plan::BlockPlan,
                            factorizationError, coreRank,
                            (zero(RealT), zero(RealT)))
     end
-    if sum(chunk -> chunk.above, chunks) == 0
+    # The sums, named apart from the chunks' own: a name assigned here as
+    # well would be one variable with theirs, shared by the runs' tasks.
+    totalAbove, totalBelow = _Count(0), _Count(0)
+    for chunk in chunks                  # (loops: see `_CountBracket`)
+        totalAbove += chunk.above
+        totalBelow += chunk.below
+    end
+    if _noneBelow(totalAbove)
         counts, negativeCount = 1, 0
         status, bracket = :definite, (window, RealT(Inf))
     else
-        negativeCount = sum(chunk -> chunk.below, chunks)
         counts = 2
-        status, bracket = negativeCount > 0 ?
-                          (:notConcave, (RealT(-Inf), -window)) :
-                          (:singular, (-window, window))
+        status, bracket, negativeCount =
+            _windowVerdict(totalAbove, totalBelow, window)
     end
     return EigenResult(nothing, nothing, NaN, status, counts, 0,
                        negativeCount, factorizationError, coreRank, bracket)
@@ -421,7 +433,8 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
                     error = first₀[c].error)
         systems = systemsOf(c)
         if !candidate[c]
-            count = _countBelow(systems, zero(RealT))
+            # (Nothing where the count is not certified.)
+            count = _certainValue(_countBelow(systems, zero(RealT)))
             return (; count, rank = dimension[c] * max(systems.coreRank[], 0),
                     error = systems.factorizationError[])
         end
@@ -440,10 +453,12 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
              minimum(c -> first(brackets[c]), findall(!, candidate);
                      init = RealT(Inf)))
     hi = minimum(c -> results[c].bracket[2], checked)
-    negativeCount = sum(c -> dimension[c] *
-                             (candidate[c] ? results[c].negativeCount :
-                                             results[c].count),
-                        eachindex(results))
+    negativeCount = 0
+    for c in eachindex(results)
+        count = candidate[c] ? results[c].negativeCount : results[c].count
+        count === nothing && (negativeCount = nothing; break)
+        negativeCount += dimension[c] * count
+    end
     status = all(c -> results[c].status === :converged, checked) ?
              :converged : :maxIterations
     factorizationError = max(maximum(chunk -> chunk.error, first₀),
@@ -752,8 +767,10 @@ function _borderedShift(border::_Border, quadratics, plan::BlockPlan, method,
     # (Not `system` or `count`, which the tasks above would share.)
     borderSystem = _borderSystem(border, σ, RealT(method.smallDiagonal) *
                                             scales.dMax, terms, workspace)
-    total = sum(part -> part.count, parts) +
-            _inertiaCount(border.compressed, borderSystem)
+    total = _inertiaCount(border.compressed, borderSystem)
+    for part in parts                    # (a loop: see `_CountBracket`)
+        total = total + part.count
+    end
     return _BorderedShift{RealT, typeof(borderSystem)}(
         σ, Any[part.structure for part in parts], Any[part.X for part in parts],
         borderSystem, total)
@@ -1038,7 +1055,7 @@ end
 # composition cannot be trusted at σ.
 function _composedCount(border::_Border, quadratics, plan::BlockPlan, method,
                         scales::NamedTuple, σ::Real, systemsOf,
-                        workspace::Workspace, q::Quadratic)::Int
+                        workspace::Workspace, q::Quadratic)::_Count
     shifted = [_ShiftedSystems(systemsOf(c), method,
                                _subWorkspace(workspace, (:chunk, c)))
                for c in eachindex(plan.chunks)]
@@ -1088,7 +1105,7 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
     shiftAt(σ)::Union{Nothing, _BorderedShift} =
         _borderedShift(border, quadratics, plan, method, scales, σ,
                        c -> systems[c], borderWorkspace)
-    function below(σ)::Int
+    function below(σ)::_Count
         shift = shiftAt(σ)
         return shift === nothing ? _countBelow(wholeSystems(), σ) : shift.count
     end
@@ -1106,24 +1123,24 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
                                (zero(RealT), zero(RealT)))
         end
         window = RealT(method.singularTolerance) * scales.dMax
-        if below(window) == 0
+        above = below(window)
+        if _noneBelow(above)
             counts, negativeCount = 1, 0
             status, bracket = :definite, (window, RealT(Inf))
         else
-            negativeCount, counts = below(-window), 2
-            status, bracket = negativeCount > 0 ?
-                              (:notConcave, (RealT(-Inf), -window)) :
-                              (:singular, (-window, window))
+            counts = 2
+            status, bracket, negativeCount =
+                _windowVerdict(above, below(-window), window)
         end
         return EigenResult(nothing, nothing, NaN, status, counts, 0,
                            negativeCount, factorizationError(), coreRank(),
                            bracket)
     end
     tolerance = RealT(method.tolerance)
-    countAtZero = Ref(-1)
-    counted(σ)::Int = !iszero(σ) ? below(σ) :
-                      countAtZero[] >= 0 ? countAtZero[] :
-                      (countAtZero[] = below(σ))
+    countAtZero = Ref{Union{Nothing, _Count}}(nothing)
+    counted(σ)::_Count = !iszero(σ) ? below(σ) :
+                         countAtZero[] !== nothing ? countAtZero[] :
+                         (countAtZero[] = below(σ))
     resolution(x...)::Real = tolerance * max(maximum(abs, x), scales.dMax)
     resolved(lo, hi)::Bool = hi - lo <= resolution(lo, hi)
     solveAt(rhs, shift)::AbstractMatrix =
@@ -1132,24 +1149,28 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
                         borderWorkspace)
     lo, hi = _borderBracket(q, scales)
     step = max(tolerance * scales.dMax, floatmin(RealT))
-    lo = _widen(lo, -step, σ -> counted(σ) > 0)
-    hi = _widen(hi, step, σ -> counted(σ) == 0)
+    lo = _widen(lo, -step, σ -> !_noneBelow(counted(σ)))
+    hi = _widen(hi, step, σ -> !_someBelow(counted(σ)))
     # The bisection accelerated as where every count refactors
     # (`_acceleratedBisection`): every composed count refactors every chunk,
     # and its solve of the current vector gives the next, and the next shift,
     # its Rayleigh quotient; once that settles, two counts around it close the
-    # bracket.
+    # bracket. A count that is not certified moves neither end, and the
+    # search bisects the parts of the bracket beside such shifts
+    # (`_nextShift`; developer notes §6, "Certified counts").
     w = _randomBlock(rng, _prototype(q), T, q.n, 1)
     w ./= norm(w)
     ρ = nothing
     bisections = 0
-    while !resolved(lo, hi) && bisections < method.maxBisections
-        σ = (ρ !== nothing && lo < ρ < hi) ? ρ : _bisectionPoint(lo, hi)
-        (σ <= lo || σ >= hi) && break        # no representable point inside
+    bracket = _CountBracket{RealT}(lo, hi, RealT[])
+    while bisections < method.maxBisections
+        point = _nextShift(bracket, resolved)
+        point === nothing && break
+        σ = (ρ !== nothing && isempty(bracket.uncertain) &&
+             bracket.lo < ρ < bracket.hi) ? ρ : point
         shift = shiftAt(σ)
-        count = shift === nothing ? _countBelow(wholeSystems(), σ) :
-                                    shift.count
-        count == 0 ? (lo = σ) : (hi = σ)
+        _record!(bracket, σ, shift === nothing ?
+                             _countBelow(wholeSystems(), σ) : shift.count)
         bisections += 1
         ρ = nothing
         shift === nothing && continue        # the whole quadratic's: bisect
@@ -1168,16 +1189,16 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
         δ = RealT(0.45) * resolution(ρ)
         abs(ρ - σ) <= δ || continue
         for σc in (ρ - δ, ρ + δ)             # settled: certify around ρ
-            lo < σc < hi || continue
-            counted(σc) == 0 ? (lo = σc) : (hi = σc)
+            bracket.lo < σc < bracket.hi || continue
+            _record!(bracket, σc, counted(σc))
             bisections += 1
         end
     end
-    σ = _bisectionPoint(lo, hi)
-    status = (resolved(lo, hi) || σ <= lo || σ >= hi) ? :converged :
+    lo, hi = bracket.lo, bracket.hi
+    status = _nextShift(bracket, resolved) === nothing ? :converged :
                                                          :maxIterations
     λ = (lo + hi) / 2
-    negativeCount = counted(zero(RealT))
+    negativeCount = _negativeCount(counted(zero(RealT)), lo)
     w, residual, products = _composedInverseIteration(
         q, method, scales, λ, lo, hi, rng, shiftAt, solveAt, wholeSystems;
         start = w)
