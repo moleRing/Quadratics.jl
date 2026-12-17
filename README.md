@@ -129,8 +129,8 @@ JLArrays (a CPU-hosted GPU array, with scalar indexing disabled) in
 ComplexF64; and one compact check of each contract that nothing above reaches:
 the interface and its refusals, the linear algebra backends, a device, each
 operation once in Double64 and BigFloat. It takes about 40 minutes with four
-threads on a desktop processor, mostly compilation. A check up the chain flags
-what goes wrong lower down it; to pinpoint the error,
+threads on a desktop processor and about 50 in CI, mostly compilation. A check
+up the chain flags what goes wrong lower down it; to pinpoint the error,
 `QUADRATICS_DEBUGGING=true` runs the debugging tier, which adds the
 fine-grained batteries below them: every operation against dense, closed-form
 and high-precision references, and the linear algebra routines in every

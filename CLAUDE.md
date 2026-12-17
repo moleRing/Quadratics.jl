@@ -236,9 +236,9 @@ before changing any solver, and keep both documents in step with the code.
   quote are checked by hand when the manual changes, with
   `docs/checkManual.jl`, which prints each value beside its comment.
 - The standard tier takes about 40 minutes on a desktop processor at four
-  threads, and the debugging tier about 90, the old default tier, which
-  had grown to nearly three hours in CI; both are mostly compilation
-  (developer notes §9, "Compile time").
+  threads and about 50 in CI; the debugging tier about 90 here, the old
+  default tier, which had grown to nearly three hours in CI. Both are
+  mostly compilation (developer notes §9, "Compile time").
   `test/helpers.jl` holds the helpers the test files share (the tiers and
   backends, random instances, tolerances, the dense references), and
   `test/runtests.jl` includes it before them. `runtests.jl` takes the files
