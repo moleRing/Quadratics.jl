@@ -154,7 +154,7 @@ Round (1) of the road (§3): Quadratics completed for the hierarchy, and both re
 
 ### 4.1 The baseline (**Q**, **P**)
 
-Found on 2026-12-16. Its code error (W4), the addresses (W1) and the records (W3) are done; items 1 to 5 are the values that tests hold and the CI, for after the round's edits; item 6 is W2 and item 7 W16.
+Found on 2026-12-16. Its code error (W4), the addresses (W1) and the records (W3) are done; items 1 to 5 are the values that tests hold and the CI, for after the round's edits; item 6 is W2, and item 7, W16's, is done.
 CI on pushes and pull requests is green in both repositories; the nightly runs are not, and have not been since at least 2026-12-09, their failures changing as pull requests fixed some and brought others.
 
 1. **Q, the extended tier: a BigFloat result outside its tolerance.** `test/test_lagrangianNeeds.jl:663`, "parallel columns collapse into one: exact columns, exact results" in `Complex{BigFloat}`: the solution's relative error is $5.2\times 10^{-69}$ where the test allows $1.7\times 10^{-74}$. It reproduces on `main`, and first failed in the nightly of 2026-12-14, after PRs #25 to #27.
@@ -163,7 +163,7 @@ CI on pushes and pull requests is green in both repositories; the nightly runs a
 4. **P, the extended tier: level two's bound.** `test/test_dual.jl:1695`: the stress test at $n = 3$ ends $2.0\times 10^{-5}$ above $-\tfrac14$ where the test allows $2.5\times 10^{-6}$ and the notes record $2\times 10^{-6}$ to $3\times 10^{-6}$. It has failed at every nightly since its first, 2026-12-13. It is the floor of D1 at another value: to find which change moved it, and to hold the test to what D1 decides.
 5. **A run of the playground's tests when Quadratics moves.** A job of Quadratics' CI that runs the playground's default tier against the branch, or the playground's nightly reported where it is seen: item 3 went unseen for three days.
 6. **The experiments' pin** was Quadratics at `cb3bd9f` (PR #19), nine pull requests behind `main`; it is `main` since 2026-12-16, the harness's moves recorded in the notes' §9 (W2). The benchmarks at the pin are recorded (W2, 2026-12-17), and the pin moves once more when the round's pull request is merged (W16).
-7. **The mixed-fields mathematics in the supporting material.** The notes hold it since 2026-12-16 (§3, "The mathematics of mixed fields"), moved from the plan as it was; `docs/supportingMaterial.tex` is where the proofs the checks rest on belong (the counts by field, the elimination's improper part).
+7. **The mixed-fields mathematics in the supporting material.** Done on 2026-12-17: `docs/supportingMaterial.tex`, §4, "Mixed fields", proves what the checks rest on (the form on the admissible points and its real symmetric matrix, the counts in real dimensions and a proper piece's doubled count, the complex blocks eliminated onto the real ones, a real coordinate's improper part, and the pairs under realification), each statement checked numerically on random data; the notes' §3 keeps the decisions and the measurements, and points there.
 
 ### 4.2 The hierarchy on subset sum (**P**, with **Q**)
 
