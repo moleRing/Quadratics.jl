@@ -121,20 +121,31 @@ The first line should print `Quadratics.FaerBackend()`.
 julia --project=. -e 'using Pkg; Pkg.test()'
 ```
 
-runs the default tier: every operation on plain arrays in Float64 and on
+runs the standard tier, the checks up the chain: the Lagrangian and its slots
+against dense references, the lifted and held programs, the barrier model's
+loop, the randomized campaigns and every example of the manual, on plain
+arrays in Float64 (and Double64 where a claim is about precision) and on
 JLArrays (a CPU-hosted GPU array, with scalar indexing disabled) in
-ComplexF64, against dense, closed-form and high-precision references; the
-linear algebra routines in every element type; each operation once in
-Double64 and BigFloat; and every example of the manual. It takes about an
-hour with two threads, mostly compilation.
-`QUADRATICS_EXTENDED=true` runs the extended tier (every battery in every
-element type on plain arrays, and in Float64 and ComplexF64 on JLArrays,
-with the full precision grids), which CI runs nightly. Where the Julia
-package server is unreachable, `JULIA_PKG_SERVER=""` makes Pkg use the git
-registry instead.
+ComplexF64; and one compact check of each contract that nothing above reaches:
+the interface and its refusals, the linear algebra backends, a device, each
+operation once in Double64 and BigFloat. It takes about 40 minutes with four
+threads on a desktop processor, mostly compilation. A check up the chain flags
+what goes wrong lower down it; to pinpoint the error,
+`QUADRATICS_DEBUGGING=true` runs the debugging tier, which adds the
+fine-grained batteries below them: every operation against dense, closed-form
+and high-precision references, and the linear algebra routines in every
+element type (about an hour and a half). `QUADRATICS_EXTENDED=true` runs the
+extended tier (the debugging tier's batteries in every element type on plain
+arrays, and in Float64 and ComplexF64 on JLArrays, with the full precision
+grids), which CI runs nightly. The tests set four BLAS threads, the standard
+count on every machine, since OpenBLAS's default is the machine's and the
+count can steer a solve's path; run them with four Julia threads too
+(`--threads=4`), as CI does. Where the Julia package server is unreachable,
+`JULIA_PKG_SERVER=""` makes Pkg use the git registry instead.
 
 The test files run alone too, each after the helpers they share
-(`test/helpers.jl`): name them as arguments,
+(`test/helpers.jl`) and with the testsets of the tier: name them as
+arguments,
 
 ```bash
 julia --project=. -e 'using Pkg; Pkg.test(test_args = ["test_solve.jl"])'
@@ -142,9 +153,12 @@ julia --project=. -e 'using Pkg; Pkg.test(test_args = ["test_solve.jl"])'
 
 or, from an environment with the test dependencies,
 `julia --project=path/to/it test/runtests.jl test_solve.jl test_rules.jl`.
+A file of the debugging tier alone (`DEBUGGING_FILES`, `test/runtests.jl`)
+runs whole when it is named.
 
 On a machine with an NVIDIA GPU, `QUADRATICS_CUDA=true` adds CuArrays to the
-test backends: every battery that loops over them runs there too, in Float64
+test backends: every battery that loops over them runs there too (with
+`QUADRATICS_DEBUGGING=true`, every battery of the debugging tier), in Float64
 and ComplexF64 (and Float32 in the extended tier); testsets written for
 JLArrays alone stay on JLArrays. CUDA.jl is not a test
 dependency (CI has no GPU), so these runs go through an environment that has
@@ -152,8 +166,9 @@ CUDA.jl, JLArrays, Adapt and Test besides this checkout of Quadratics
 (`Pkg.develop(path = …)`), rather than through `Pkg.test()`:
 
 ```bash
-QUADRATICS_CUDA=true julia --project=path/to/that/environment \
-    --check-bounds=yes --threads=2 test/runtests.jl
+QUADRATICS_CUDA=true QUADRATICS_DEBUGGING=true \
+    julia --project=path/to/that/environment \
+    --check-bounds=yes --threads=4 test/runtests.jl
 ```
 
 ## Layout

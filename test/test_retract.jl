@@ -745,11 +745,11 @@ end
     rng = Xoshiro(7105)
     L, makers, underlying = fourBlockLagrangian(rng, T, B)
     @test eltype(L.representatives[1]) == T
-    # Blocks removed before the families' blocks, between them, and kept
-    # in another order; every block, in order and reversed. Each retraction
-    # is a structure of its own to compile, so the default tier takes two
-    # of them: blocks kept in another order with one removed between, and
-    # two blocks of which the first comes last.
+    # Blocks removed before the families' blocks, between them, and kept in
+    # another order; every block, in order and reversed. Each retraction is a
+    # structure of its own to compile, so outside the extended tier two of them
+    # run: blocks kept in another order with one removed between, and two blocks
+    # of which the first comes last.
     for blocks in (EXTENDED ? ([2, 3, 4], [4, 2], [3, 1, 4], [1, 3],
                                [1, 2, 3, 4], [4, 3, 2, 1]) :
                               ([3, 1, 4], [4, 2]))
@@ -854,10 +854,10 @@ DEBUGGING &&
     for (w, μ) in zip(directions, (0.3, 0.2, 0.1))
         addWallSource!(L, B.to(w); μ)
     end
-    # The real block removed before the others, the complex blocks alone
-    # and reordered, a complex block removed between, the real blocks alone
-    # (the first and the last in the default tier: both fields kept, and
-    # the real blocks alone, reordered).
+    # The real block removed before the others, the complex blocks alone and
+    # reordered, a complex block removed between, the real blocks alone (the
+    # first and the last outside the extended tier: both fields kept, and the
+    # real blocks alone, reordered).
     for blocks in (EXTENDED ? ([2, 3, 4], [3, 2], [1, 4, 3], [4, 1]) :
                               ([2, 3, 4], [4, 1]))
         families = [f for f in eachindex(L.families)

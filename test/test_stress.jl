@@ -13,10 +13,10 @@
 #
 # Each campaign collects findings, and must find none: a failure prints them
 # with their seeds, so that `stressProbe(seed, T; …)` reproduces one. The
-# default tier runs a dozen instances of each, a check that the campaigns
-# themselves still run; the extended tier runs the audit's counts, on Julia
-# 1.11 and later (`STRESS_EXTENDED`). Helpers (rnd, levelOne, ruleQuadratic,
-# denseHomogeneous, denseRuleA, …) come from helpers.jl.
+# standard and debugging tiers run a dozen instances of each, a check that the
+# campaigns themselves still run; the extended tier runs the audit's counts, on
+# Julia 1.11 and later (`STRESS_EXTENDED`). Helpers (rnd, levelOne,
+# ruleQuadratic, denseHomogeneous, denseRuleA, …) come from helpers.jl.
 
 struct StressFinding
     kind::String
@@ -393,7 +393,7 @@ function stressProbe(seed, T; scale = 1.0, couple = true)
     return findings
 end
 
-# (The default tier takes half as many complex instances.)
+# (The standard and debugging tiers take half as many complex instances.)
 @testset "stress: random quadratics, $label" for (label, T, options) in (
         ("Float64", Float64, (;)),
         ("ComplexF64", ComplexF64, (;)),

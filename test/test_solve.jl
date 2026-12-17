@@ -2103,7 +2103,7 @@ end
 @testset "high-precision tiers: every operation once \
           ($T)" for T in (EXTENDED ? () :
                           (Double64, BigFloat, Complex{BigFloat}))
-    # The default tier runs the batteries above in Float64 and ComplexF64;
+    # The debugging tier runs the batteries above in Float64 and ComplexF64;
     # this covers Double64 and BigFloat once per operation (Complex{Double64}
     # meets the new code in test_pointwise.jl; the extended tier runs the
     # batteries in all of them).

@@ -48,9 +48,10 @@ const BACKENDS = NamedTuple[
      fuses = false, eltypes = EXTENDED ? (Float64, ComplexF64) :
                                          (ComplexF64,))]
 # A real GPU, when runtests.jl has loaded CUDA.jl (QUADRATICS_CUDA=true), in
-# real and complex arithmetic in either tier: a run opted into for the device
-# covers there what the default tier splits between the CPU and JLArrays. It
-# comes last, so the lists below that pick backends by position keep theirs.
+# real and complex arithmetic in every tier: a run opted into for the device
+# covers there what the standard and debugging tiers split between the CPU
+# and JLArrays. It comes last, so the lists below that pick backends by
+# position keep theirs.
 CUDA_TESTS && push!(BACKENDS, (name = "CuArray", to = x -> adapt(CuArray, x),
                                array = CuArray, fuses = true,
                                eltypes = (Float64, ComplexF64)))
@@ -63,21 +64,21 @@ singleTypes(B) = map(T -> T <: Complex ? ComplexF32 : Float32, machineTypes(B))
 
 # The element types of the batteries whose claims are about precision (the
 # solvers on plain quadratics; a Lagrangian's certificates and its Hessian's
-# energy split): on the CPU they keep Double64 in the default tier, where a
-# tolerance written for Float64 passes every test in Float64.
+# energy split): on the CPU they keep Double64 outside the extended tier,
+# where a tolerance written for Float64 passes every test in Float64.
 precisionTypes(B) = B.name == "CPU" && !EXTENDED ? (B.eltypes..., Double64) :
                                                    B.eltypes
 
 # The element types of the batteries on mixed quadratics, whose element type
 # is real and whose complex parts are of its complex type: the real types of
-# a backend's element types, so that the default tier runs them in Float64
-# on the CPU and on JLArrays alike.
+# a backend's element types, so that the standard and debugging tiers run
+# them in Float64 on the CPU and on JLArrays alike.
 mixedTypes(B) = Tuple(unique(map(real, B.eltypes)))
 
 # The backends of a testset written in one real element type. On JLArrays it
-# is a specialization that no battery of the default tier shares, so there
-# it runs on the CPU; and the backend of the testsets about Float32, for the
-# same reason one in the default tier, the device's. A run with CUDA, opted
+# is a specialization that no battery outside the extended tier shares, so
+# there it runs on the CPU; and the backend of the testsets about Float32,
+# for the same reason one outside it, the device's. A run with CUDA, opted
 # into for the device, takes both to CuArrays too (developer notes §9).
 const REAL_BACKENDS = EXTENDED ? BACKENDS : [BACKENDS[1]; BACKENDS[3:end]]
 const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:end]

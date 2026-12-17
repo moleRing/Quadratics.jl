@@ -940,7 +940,8 @@ DEBUGGING &&
 end
 
 # A level-two Lagrangian whole, on its own structure: compiled for it alone,
-# minutes of the default tier, so in the extended tier (nightly).
+# it would cost the other tiers minutes, so it runs in the extended tier
+# (nightly).
 if EXTENDED
     @testset "level two: a Lagrangian on n + 1 blocks, point errors one by \
               one, and the host and the device agree" begin

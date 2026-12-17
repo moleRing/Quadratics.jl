@@ -9,7 +9,9 @@ on:
   workflow_dispatch:                # the same on demand
 
 env:
-  # The extended test tier, nightly and on demand.
+  # The test tiers (test/helpers.jl): the standard tier on every push and
+  # pull request, the extended tier (which runs the debugging tier's
+  # batteries in every element type) nightly and on demand.
   QUADRATICS_EXTENDED: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
   # The tests' standard thread count, four (test/runtests.jl sets four BLAS
   # threads); several Julia threads also run the threaded paths (chunks of
@@ -41,7 +43,7 @@ jobs:
 
   # The install without Rust and the LAPACK route (developer notes §8),
   # nightly and on demand: on a runner without Rust the build compiles
-  # nothing, the package selects LAPACK when it loads, and the default tier
+  # nothing, the package selects LAPACK when it loads, and the debugging tier
   # runs on it, so that neither the install without Rust nor the parallel
   # backend rots while faer is the default. (The tests that compare the two
   # run in the jobs above, which build faer.)
@@ -51,6 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       QUADRATICS_EXTENDED: 'false'
+      QUADRATICS_DEBUGGING: 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
