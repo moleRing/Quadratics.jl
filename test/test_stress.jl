@@ -4,8 +4,8 @@
 # opposite, graded and partly zero factor columns, cores that are singular,
 # indefinite, graded or products, couplings between blocks, scales from
 # 10⁻¹⁰⁰ to 10¹⁰⁰), the same on mixed real and complex quadratics, with and
-# without rule parts, subset-sum Lagrangians tuned to the wall, and
-# quadratics with rule parts.
+# without rule parts, subset-sum Lagrangians tuned to the wall, level one
+# and level one lifted along a direction, and quadratics with rule parts.
 # The references are independent of the package: the dense homogeneous
 # matrix built from the stored parts by loops, in BigFloat (for mixed
 # quadratics the realified one built from their data, denseMixed), and its
@@ -17,6 +17,8 @@
 # campaigns themselves still run; the extended tier runs the audit's counts, on
 # Julia 1.11 and later (`STRESS_EXTENDED`). Helpers (rnd, levelOne,
 # ruleQuadratic, denseHomogeneous, denseRuleA, …) come from helpers.jl.
+
+using Quadratics: LiftedFamily, DefinitionFamily
 
 struct StressFinding
     kind::String
@@ -641,8 +643,11 @@ end
 # The quadratic of level one's Lagrangian (subsetSum.tex) on n = 3 to 9
 # coordinates with graded multipliers, the binary family's multiplier tuned
 # by bisection so that the exact λ_min is `target`·d_max; with `large`, weights
-# of 10⁵ to 10⁶, and with `fold`, two families folded and written again.
-function wallCase(seed, T; target = 1e-10, large = false, fold = false)
+# of 10⁵ to 10⁶, and with `fold`, two families folded and written again; with
+# `lifted`, level one lifted along a direction instead (`liftedWallCase`).
+function wallCase(seed, T; target = 1e-10, large = false, fold = false,
+                  lifted = false)
+    lifted && return liftedWallCase(seed, T; target)
     rng = Xoshiro(seed)
     n = rand(rng, 3:9)
     s = large ? Float64.(rand(rng, 10^5:10^6, n)) :
@@ -662,6 +667,56 @@ function wallCase(seed, T; target = 1e-10, large = false, fold = false)
     function at(λ₁)
         m = multipliers(L, 1)
         m[1] = λ₁
+        setMultipliers!(L, 1, m)
+        assemble!(L, 1)
+        q = quadratic(L, 1)
+        Q, _ = denseHomogeneous(q)
+        A = -Q[2:end, 2:end]
+        values = real.(hermitianEigen(JuliaBackend(), (A + A') / 2)[1])
+        return q, Q, values, maximum(abs, Array(q.D.diag))
+    end
+    lo, hi = -1e3, 1e9
+    for _ in 1:200
+        mid = (lo + hi) / 2
+        (mid == lo || mid == hi) && break
+        _, _, values, dMax = at(mid)
+        values[1] > target * dMax ? (hi = mid) : (lo = mid)
+    end
+    return at(hi)
+end
+
+# Level one on n = 3 to 6 coordinates lifted along a unit direction w, a
+# coordinate or dense (developer notes §10, "Lifted copies"): the variable
+# [x; y] with y = x(wᵀx), the objective and level one's families on x, the
+# binary family's copies between the point's column and the field's and of
+# the field's column with itself, and the field's definitions, at graded
+# multipliers. As in `wallCase` the binary family's multiplier λ₁ is tuned
+# so that the exact λ_min is `target`·d_max, the square copy's multiplier
+# tied to it as λ₁/n: the two add λ₁ times [diag(r) −w1ᵀ/(2n); −1wᵀ/(2n)
+# I/n], whose Schur complement on x, diag(r) − wwᵀ/4 with r ≥ ½, is
+# definite, so that raising λ₁ raises λ_min without bound.
+function liftedWallCase(seed, T; target = 1e-10)
+    rng = Xoshiro(seed)
+    n = rand(rng, 3:6)
+    s = Float64.(rand(rng, 1:40, n))
+    v = floor(sum(s) / 2) + 1
+    _, levelFamilies = levelOne(rng, T, s, v; l = 2.0, u = 5.0)
+    w = rand(rng, Bool) ? T.(1:n .== rand(rng, 1:n)) : rnd(rng, T, n)
+    w = w ./ norm(w)
+    objective = Quadratic{T}(2n; blockSizes = [n, n],
+                             lowRank = LowRank(T.(s), T(-v); support = [1]))
+    binary = levelFamilies[1]
+    placed(family, into) = Quadratics._familyWith(family; into)
+    families = [[placed(f, [1]) for f in levelFamilies];
+                placed(LiftedFamily(binary, nothing, w), [1, 2]);
+                placed(LiftedFamily(binary, w, w), [1, 2]);
+                placed(DefinitionFamily(w), [1, 2])]
+    graded() = rand(rng, (-1, 1)) * 10.0^(rand(rng) * 10 - 9)
+    λ = [1.0; 10.0 .^ (rand(rng, 5) .* 10 .- 9); graded(); 1.0 / n; graded()]
+    L = Lagrangian(objective, families; multipliers = λ, evalSlots = 1)
+    function at(λ₁)
+        m = multipliers(L, 1)
+        m[1], m[8] = λ₁, λ₁ / n
         setMultipliers!(L, 1, m)
         assemble!(L, 1)
         q = quadratic(L, 1)
@@ -733,14 +788,15 @@ function wallProbe(seed, T; options...)
     return findings
 end
 
-@testset "stress: subset-sum Lagrangians at the wall" begin
+@testset "stress: subset-sum Lagrangians, and lifted ones, at the wall" begin
     count = STRESS_EXTENDED ? 40 : 3
     targets = STRESS_EXTENDED ?
               (1e-3, 1e-8, 1e-12, 3e-14, 0.0, -3e-14, -1e-12, -1e-8, -1e-3) :
               (1e-8, 3e-14, 0.0, -3e-14, -1e-8)
     cases = vcat([(; target) for target in targets],
                  [(; target, large = true) for target in (1e-12, -1e-12)],
-                 [(; target, fold = true) for target in (1e-12, -1e-12)])
+                 [(; target, fold = true) for target in (1e-12, -1e-12)],
+                 [(; target, lifted = true) for target in targets])
     for options in cases
         findings = stressCampaign(seed -> wallProbe(seed, Float64; options...),
                                   1:count)
