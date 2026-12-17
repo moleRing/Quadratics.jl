@@ -20,8 +20,8 @@
                     basisSize, restartSize, paths, couplingCorrection,
                     newtonTolerance, newtonSteps, deflatedNewtonSteps,
                     packageTolerance, poleMargin, ownWeight,
-                    marginResolution, smallDiagonal, coreTolerance,
-                    pointwise, complexSpan)
+                    marginResolution, smallDiagonal, smallPivot,
+                    coreTolerance, pointwise, complexSpan)
 
 The minimum eigenvalue of A and its eigenvector for a quadratic with rule
 parts, from the rules' products and preconditioners alone (developer notes
@@ -116,7 +116,7 @@ bound by its bracket's width or by poleMargin·max(|λ_min(Q)|, the scale of
 A's diagonal), whichever is larger); `ownWeight = tolerance` (a negative
 value never verifies) and `marginResolution = 0.1` (0 resolves the pair to
 the tolerance); and the options of the package's direct solves,
-`smallDiagonal = √ε`, `coreTolerance = 100ε` and
+`smallDiagonal = √ε`, `smallPivot = 0`, `coreTolerance = 100ε` and
 `pointwise = PointwiseFactorization()`; and `complexSpan = true`.
 """
 TwoPathDavidson(T::Type{<:Number} = Float64;
@@ -129,12 +129,12 @@ TwoPathDavidson(T::Type{<:Number} = Float64;
                 marginResolution = 0.1, smallDiagonal = sqrt(eps(real(T))),
                 coreTolerance = 100 * eps(real(T)),
                 pointwise = PointwiseFactorization(),
-                complexSpan = true)::TwoPathDavidson =
+                complexSpan = true, smallPivot = 0.0)::TwoPathDavidson =
     TwoPathDavidson(tolerance, maxIterations, blockSize, basisSize,
                     restartSize, paths, couplingCorrection, newtonTolerance,
                     newtonSteps, deflatedNewtonSteps, packageTolerance,
                     poleMargin, ownWeight, marginResolution, smallDiagonal,
-                    coreTolerance, pointwise, complexSpan)
+                    coreTolerance, pointwise, complexSpan, smallPivot)
 
 _definiteCheck(method::TwoPathDavidson, q::Quadratic, warmStart, rng,
                workspace::Workspace)::EigenResult =
@@ -241,7 +241,8 @@ function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         end
         if root === nothing                   # no convergence: Lanczos
             fallback = definiteCheck(q; method = PreconditionedLanczos(
-                T; tolerance = method.tolerance),
+                T; tolerance = method.tolerance,
+                smallPivot = method.smallPivot),
                 warmStart = best === nothing ? nothing : best, rng, workspace)
             return EigenResult(fallback.λ, fallback.w, fallback.residual,
                                fallback.status,
@@ -647,6 +648,7 @@ end
                workspace::Workspace)::EigenResult) where {T} =
     definiteCheck(Qy; method = DirectEigen(
         T; smallDiagonal = method.smallDiagonal,
+        smallPivot = method.smallPivot,
         coreTolerance = method.coreTolerance, pointwise = method.pointwise),
         workspace)
 
@@ -723,6 +725,7 @@ function _packageLowerBound(Qy::Quadratic{T}, method::TwoPathDavidson,
     check = definiteCheck(Qy; method = DirectEigen(
         T; tolerance = max(method.packageTolerance, 4 * eps(RealT)),
         smallDiagonal = method.smallDiagonal,
+        smallPivot = method.smallPivot,
         coreTolerance = method.coreTolerance, pointwise = method.pointwise),
         workspace = _subWorkspace(workspace, :davidsonPackageBound))
     packageError[] = max(packageError[], check.factorizationError)

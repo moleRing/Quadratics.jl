@@ -113,8 +113,8 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
     factor, compressed, _ = _shifted(systems, zero(RealT))
     systems.rules === nothing ||
         return _ruleDirectSetup(method, systems, factor, compressed)
-    threshold = _threshold(systems)
-    part = _partition(compressed, zero(RealT), threshold)
+    threshold, pivot = _threshold(systems), _pivot(systems)
+    part = _partition(compressed, zero(RealT), threshold; pivot)
     system = _borderedSystem(compressed, zero(RealT), part, workspace)
 
     # Definiteness from inertia counts, which grow with the shift: besides
@@ -129,7 +129,8 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
         _inertiaCount(compressed,
                       _borderedSystem(compressed, σ,
                                       window < threshold ? part :
-                                      _partition(compressed, σ, threshold),
+                                      _partition(compressed, σ, threshold;
+                                                 pivot),
                                       workspace; forSolving = false))
     negativeCount, status =
         method.statusCounts ? _solveStatus(atZero, countAt, window) :
@@ -559,6 +560,9 @@ _sharesCompression(systems::_ShiftedSystems, method)::Bool =
 _threshold(systems::_ShiftedSystems)::Real =
     systems.method.smallDiagonal * systems.dMax
 
+# And those that fail the pivot test at this ratio (`_smallPivots`).
+_pivot(systems::_ShiftedSystems)::Float64 = systems.method.smallPivot
+
 # The structure at the shift σ: the factorization (nothing without
 # couplings), the compression in its factor basis, and the shift its bordered
 # systems take. Where P − σ is factored at every shift, both live in
@@ -599,7 +603,7 @@ function _countBelowAt(systems::_ShiftedSystems, σ)::_Count
     _, compressed, σᵦ = _shifted(systems, σ,
                                  _subWorkspace(systems.workspace, :count))
     return _inertiaCount(compressed, σᵦ, _threshold(systems),
-                         systems.workspace)
+                         systems.workspace; pivot = _pivot(systems))
 end
 
 # The bordered system of `compressed` (from the factorization `factor`) at
@@ -611,7 +615,7 @@ function _solvingSystem(systems::_ShiftedSystems, factor, compressed, σᵦ,
         return _coupledSystem(systems, factor, compressed, σᵦ, σ,
                               systems.workspace)
     return _borderedSystem(compressed, σᵦ, _threshold(systems),
-                           systems.workspace)
+                           systems.workspace; pivot = _pivot(systems))
 end
 
 # (A − σ)X = rhs into X (which must not alias rhs) through the bordered

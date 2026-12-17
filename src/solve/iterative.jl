@@ -851,7 +851,8 @@ function _signSystems(method::PreconditionedLanczos, q::Quadratic,
                       workspace::Workspace)::_ShiftedSystems
     counter = InertiaCount(real(eltype(q));
                            singularTolerance = method.singularTolerance,
-                           pointwise = method.pointwise)
+                           pointwise = method.pointwise,
+                           smallPivot = method.smallPivot)
     return _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
 end
 

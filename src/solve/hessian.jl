@@ -364,7 +364,8 @@ function _preconditionedBound(q::Quadratic{T}, setup::_CGSetup,
     threshold = eigenMethod.smallDiagonal * compressed.dMax
     μ = min(7 * estimate / 8, RealT(3) / 4)
     for _ in 1:5
-        _noneBelow(_generalizedCount(compressed, m, μ, threshold, work)) &&
+        _noneBelow(_generalizedCount(compressed, m, μ, threshold, work;
+                                     pivot = eigenMethod.smallPivot)) &&
             return μ
         μ /= 4
     end
@@ -416,11 +417,11 @@ end
 # d − σm in place of d (A − σM, M's diagonal m), from its bordered system,
 # certified where it can be (`_inertiaCount`).
 function _generalizedCount(compressed::_Compressed, m::AbstractVector,
-                           σ::Real, threshold::Real,
-                           workspace::Workspace)::_Count
+                           σ::Real, threshold::Real, workspace::Workspace;
+                           pivot::Real = 0)::_Count
     (; layout, d, prototype, groups, pairs, Λ, Λhost, gram₊, normA, dMax,
        remainder) = compressed
     shifted = _Compressed(layout, d .- σ .* m, prototype, groups, pairs, Λ,
                           Λhost, gram₊, normA, dMax, remainder)
-    return _inertiaCount(shifted, 0, threshold, workspace)
+    return _inertiaCount(shifted, 0, threshold, workspace; pivot)
 end

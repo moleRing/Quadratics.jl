@@ -190,7 +190,8 @@ function _rulePartition(systems::_ShiftedSystems, compressed::_Compressed,
                         σᵦ)::_Partition
     forced = _forcedAt(systems)
     return _partition(compressed, σᵦ, _packageThreshold(systems);
-                      forced = forced === nothing ? nothing : forced.rows)
+                      forced = forced === nothing ? nothing : forced.rows,
+                      pivot = _pivot(systems))
 end
 
 # The threshold of the package's small set: relative to the package's own
@@ -405,7 +406,8 @@ function _reducedParameters(systems::_ShiftedSystems, σ,
     base = systems.rules
     RealT = real(eltype(q))
     factor, compressed, σᵦ = _shiftedRules(systems, σ, workspace)
-    part = _partition(compressed, σᵦ, _packageThreshold(systems))
+    part = _partition(compressed, σᵦ, _packageThreshold(systems);
+                      pivot = _pivot(systems))
     inverseDiagonal = ifelse.(part.small, zero(RealT),
                               inv.(compressed.d .- RealT(σᵦ)))
     inverse = _padded(workspace, :reducedInverse, inverseDiagonal)
