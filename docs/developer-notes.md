@@ -840,6 +840,9 @@ They compound, from 2 to $1.6\times 10^{7}$ in five steps of a random $8\times 8
 In the backward view the rounding of $\mathbf{G}$ is already a perturbation of $\mathbf{H}$'s entries within their magnitudes.
 
 The coordinates split into a small set $S$, $\lvert d_{i} - \sigma\rvert\leq\mathtt{smallDiagonal}\cdot d_{\max}$ for a shift $\sigma$, and the rest $\bar{S}$, eliminated through the diagonal.
+
+**The small set's pivot test** (2026-12-17; the plan's W17; `smallPivot`, `_partition`). A diagonal above the threshold can still be small against what eliminating its coordinate couples: with $`a_{i} = \sum_{j}\lvert\Lambda_{j}\rvert\lvert u_{ij}\rvert^{2}`$ over the compressed columns, eliminating through $d_{i} - \sigma$ amplifies rounding by up to $`a_{i}/\lvert d_{i} - \sigma\rvert`$, which the refinement step, through the same elimination, does not remove. That is how the structured solve lost the wall fields' coordinates near the wall (the plan's W17: one coordinate of the reproducer, its pivot $10^{-12}$ of its coupling). With `smallPivot` $`= \tau > 0`$ coordinate $i$ joins $S$ also when $`\lvert d_{i} - \sigma\rvert < \tau a_{i}`$, which caps the amplification at $1/\tau$; the reproducer then solves to a backward error of $`1.5\times 10^{-17}`$ with $\tau = 10^{-3}$, its bordered system of order 48 for 47. It is off by default ($\tau = 0$, every result as before, bit for bit): the default in the solves, and whether the checks take it, are decisions of Sean's, measured in the plan's W17.
+
 With $\boldsymbol{\eta} = \boldsymbol{\Lambda}\boldsymbol{\zeta}$ the Woodbury system becomes the Hermitian bordered system
 
 ```math
