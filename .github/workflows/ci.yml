@@ -34,6 +34,12 @@ jobs:
       QUADRATICS_BUILD_FAER: 'true'  # faer is tested here: fail without cargo
     steps:
       - uses: actions/checkout@v4
+      # Which logical processors share a core (CORE), for reading the
+      # thread counts against the hardware.
+      - name: The runner's processors
+        run: |
+          lscpu | grep -E '^(Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)|NUMA node\(s\)|Hypervisor vendor|Virtualization type)' || true
+          lscpu --extended=CPU,CORE,SOCKET,NODE || true
       - uses: julia-actions/setup-julia@v2
         with:
           version: ${{ matrix.version }}
@@ -89,6 +95,12 @@ jobs:
       QUADRATICS_DEBUGGING: 'true'
     steps:
       - uses: actions/checkout@v4
+      # Which logical processors share a core (CORE), for reading the
+      # thread counts against the hardware.
+      - name: The runner's processors
+        run: |
+          lscpu | grep -E '^(Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)|NUMA node\(s\)|Hypervisor vendor|Virtualization type)' || true
+          lscpu --extended=CPU,CORE,SOCKET,NODE || true
       - uses: julia-actions/setup-julia@v2
         with:
           version: '1'
