@@ -166,6 +166,26 @@ slotReference(L, k) = referenceOnS(L, big.(multipliers(L, k)),
                                    denseEqualities(L.objective),
                                    storedSources(L)...)
 
+# The maximizer on S of a slot's quadratic as it is assembled, in BigFloat
+# from its stored parts: the point that its displacement bounds the
+# distance from (`certificates`; developer notes §1, "Rounding"). The
+# reference above sums the terms exactly instead, and the assembly's
+# rounding moves that maximizer by up to κε, which no bound of the slot's
+# covers; the two agree to that.
+function slotPointOnS(L, k)
+    W = eltype(L.objective) <: Complex ? Complex{BigFloat} : BigFloat
+    Q̂ = Matrix{W}(denseHomogeneous(quadratic(L, k))[1])
+    A, b = -Q̂[2:end, 2:end], Q̂[2:end, 1]
+    F̂ = denseEqualities(L.objective)
+    F, φ = F̂[2:end, :], conj.(F̂[1, :])
+    n, count = size(F)
+    Z = (qr(F).Q * Matrix{W}(I, n, n))[:, count+1:n]
+    restricted = Z' * A * Z
+    restricted = (restricted .+ restricted') ./ 2
+    x₀ = -F * ((F' * F) \ φ)
+    return x₀ .+ Z * (restricted \ (Z' * (b .- A * x₀)))
+end
+
 # How far the columns of V are off S's directions: the largest cosine
 # |fᴴv|/(‖f‖‖v‖) between an equality's column and a column of V (0 for no
 # columns, and for a zero one).
@@ -270,7 +290,12 @@ gramCondition(F) = cond(ComplexF64.(F' * F))
     # The correction is the residual's on S's directions: the part of the
     # gradient along F, the equalities' multipliers, is no error.
     @test c.dualCorrection <= 1e3 * condition * ε(T) * scale
-    @test norm(big.(Array(x)) - ref.x) <= c.displacement
+    # The displacement bounds the distance from the slot's own maximizer
+    # on S, which the assembly's rounding moves from the program's by up
+    # to κε.
+    xSlot = exactly(() -> slotPointOnS(L, 1), T)
+    @test relativeError(xSlot, ref.x) <= 1e3 * condition * ε(T)
+    @test norm(big.(Array(x)) - xSlot) <= c.displacement
     μ = big.(wallSources(L)[2])
     @test maximum(k -> μ[k] * norm(big.(Array(Ŷ)[:, k]) - ref.Ŷ[:, k]), 1:2) <=
           c.fieldDisplacement
@@ -296,7 +321,7 @@ gramCondition(F) = cond(ComplexF64.(F' * F))
     @test r.dualCorrection <= c.dualCorrection &&
           r.displacement <= c.displacement
     @test r.rawDual - D <= r.dualRounding + r.dualCorrection && D <= r.dual
-    @test norm(big.(Array(x)) - ref.x) <= r.displacement
+    @test norm(big.(Array(x)) - xSlot) <= r.displacement
     @test abs(r.energy - ref.R) <= r.energyError + 1e3 * ε(T) * ref.R
 end
 
@@ -912,7 +937,10 @@ end
     @test within(c.rawDual, RealT(D);
                  atol = 1e3 * condition * tolerance * scale)
     @test c.dualCorrection <= 1e3 * condition * tolerance * scale
-    @test norm(big.(Array(x)) - ref.x) <= c.displacement
+    # From the slot's own maximizer on S, as for the direct methods.
+    xSlot = exactly(() -> slotPointOnS(L, 1), T)
+    @test relativeError(xSlot, ref.x) <= 1e3 * condition * ε(T)
+    @test norm(big.(Array(x)) - xSlot) <= c.displacement
     @test abs(c.energy - ref.R) <= c.energyError + 1e3 * ε(T) * ref.R
     layout = length(multipliers(L, 1))
     g = gradient!(zeros(RealT, layout), L, 1)
@@ -926,7 +954,7 @@ end
     @test r.refined && r.refinement isa SolveResult &&
           r.dualCorrection <= c.dualCorrection && D <= r.dual &&
           r.rawDual - D <= r.dualRounding + r.dualCorrection
-    @test norm(big.(Array(x)) - ref.x) <= r.displacement
+    @test norm(big.(Array(x)) - xSlot) <= r.displacement
 
     # The Hessian by quadrature, its bounds certified by a count of the
     # restricted quadratic, and without a node; its products, and a solve
