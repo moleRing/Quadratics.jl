@@ -122,6 +122,22 @@ struct LUFactorization{T, B<:LinearAlgebraBackend, P}
     info::Int
 end
 
+# Internal: the factorization PAPᵀ = LBLᴴ of a Hermitian matrix A by
+# symmetric pivoting, B block diagonal with 1 × 1 and 2 × 2 blocks, with its
+# factors in one form for every backend (`_factorLBLt`,
+# src/linalg/backends.jl), for the certificate of its inertia (developer
+# notes §6, "Certified counts"): L unit lower triangular (zero above the
+# diagonal), B's real diagonal `d` and its subdiagonal `s` (a nonzero s[i]
+# marks the 2 × 2 block at (i, i + 1)), the permutation `p`, (PAPᵀ)ᵢⱼ =
+# A[p[i], p[j]], and the inertia (i₊, i₋, i₀) of B.
+struct _LBLtFactors{T, RealT}
+    L::Matrix{T}
+    d::Vector{RealT}
+    s::Vector{T}
+    p::Vector{Int}
+    inertia::NTuple{3, Int}
+end
+
 # =============================================================================
 # 2. Workspaces (src/workspace.jl)
 # =============================================================================
@@ -1758,12 +1774,17 @@ certificates:
   `ShiftInvertDavidson` also the products with a rule block (one per column)
   of its MINRES solves and of the error checks of its rule solves.
 - `negativeCount`: the number of negative eigenvalues of A (direct only;
-  `InertiaCount`: those below −singularTolerance·d_max), otherwise `nothing`.
+  `InertiaCount`: those below −singularTolerance·d_max), otherwise `nothing`,
+  as where the count is not certified (`DirectEigen`: unless the bracket
+  lies at or above 0; developer notes §6, "Certified counts").
 - `factorizationError` and `coreRank`: as in [`SolveResult`](@ref).
 - `bracket`: `(lower, upper)`, the bounds on λ_min that the method certifies,
   ±Inf where it certifies none. `DirectEigen`: the bisection bracket, count 0
-  at `lower` and at least 1 at `upper`, so lower ≤ λ_min < upper to the
-  rounding of the counts (λ itself, twice, for the trivial structures).
+  at `lower` and at least 1 at `upper`, each count certified against the
+  rounding of its factorization (developer notes §6, "Certified counts"), so
+  lower ≤ λ_min < upper to the rounding of the bordered systems' formation;
+  around shifts whose counts cannot be certified, the bracket is wider than
+  the tolerance (λ itself, twice, for the trivial structures).
   `PreconditionedLanczos`: below, the shift of the confirming run, under
   which it found no eigenvalue, or the converged shift less the rounding of
   that run's Ritz values where that is lower (developer notes §7; −Inf
@@ -1902,6 +1923,30 @@ struct _BorderedSystem{TI, TS, TB, RealT}
     # B's LU factorization, made by the first solve with the system and kept
     # for the others (`_smallSolve`); nothing until then.
     factorization::Base.RefValue{Union{Nothing, LUFactorization}}
+end
+
+# A count of A's eigenvalues below a shift, from the inertia of a bordered
+# system (src/solve/bordered.jl; developer notes §6, "Certified counts"):
+# `value`, the count from the factorization taken (the extended precision's
+# where the working precision's inertia was not certified), and bounds
+# `low` ≤ the count ≤ `high` that hold for the bordered matrix as stored,
+# both `value` where its inertia is certified.
+struct _Count
+    value::Int
+    low::Int
+    high::Int
+end
+
+# The bracket of λ_min that a bisection on counts builds (src/solve/direct.jl):
+# lo, below which a certified count found no eigenvalue, hi, below which one
+# found at least one, and the shifts between them whose counts were not
+# certified (developer notes §6, "Certified counts"). In the quadratic's
+# real type: an abstract one would leave the callers' results abstract, and
+# the inference of a dual loop above them took minutes.
+mutable struct _CountBracket{RealT<:Real}
+    lo::RealT
+    hi::RealT
+    uncertain::Vector{RealT}
 end
 
 # The shifted systems A − σ of one call of a direct method, with what does not
@@ -2058,13 +2103,13 @@ end
 # group reaches it); the border's own bordered system over the loose
 # coordinates of its small set and the border's core, with the chunks' Schur
 # complements Ũ_{b,c}ᴴX_c taken off its core block; and the number of A's
-# eigenvalues below σ, the chunks' counts and the border's added.
+# eigenvalues below σ, the chunks' counts and the border's added (`_Count`).
 struct _BorderedShift{RealT, B<:_BorderedSystem}
     σ::RealT
     chunks::Vector{Any}
     X::Vector{Any}
     system::B
-    count::Int
+    count::_Count
 end
 
 # What every right-hand side of a direct solve by a block plan's chunks

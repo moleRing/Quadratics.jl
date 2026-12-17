@@ -118,28 +118,22 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
     system = _borderedSystem(compressed, zero(RealT), part, workspace)
 
     # Definiteness from inertia counts, which grow with the shift: besides
-    # the count at 0, one count decides the status, below −window when A has
-    # a negative eigenvalue (:notConcave if one lies below −window,
-    # :singular if not) and below +window when it has none (:singular or
-    # :converged). The partition at 0 serves ±window too while window <
-    # threshold (then |dᵢ ∓ window| > 0 on S̄), and so does the compression
-    # when it holds at every shift; otherwise the count factors P − σ anew.
-    negativeCount = _inertiaCount(compressed, system)
+    # the count at 0, one count decides the status (`_solveStatus`). The
+    # partition at 0 serves ±window too while window < threshold (then
+    # |dᵢ ∓ window| > 0 on S̄), and so does the compression when it holds at
+    # every shift; otherwise the count factors P − σ anew.
+    atZero = _inertiaCount(compressed, system)
     window = RealT(method.singularTolerance) * compressed.dMax
-    if !method.statusCounts              # the count at 0 only: no status
-        status = :converged
-    else
-        σ = negativeCount > 0 ? -window : window
-        count = systems.fixed === nothing ? _countBelow(systems, σ) :
-                _inertiaCount(compressed,
-                              _borderedSystem(compressed, σ,
-                                              window < threshold ? part :
-                                              _partition(compressed, σ,
-                                                         threshold),
-                                              workspace; forSolving = false))
-        status = negativeCount > 0 ? (count > 0 ? :notConcave : :singular) :
-                                     (count > 0 ? :singular : :converged)
-    end
+    countAt(σ)::_Count =
+        systems.fixed === nothing ? _countBelow(systems, σ) :
+        _inertiaCount(compressed,
+                      _borderedSystem(compressed, σ,
+                                      window < threshold ? part :
+                                      _partition(compressed, σ, threshold),
+                                      workspace; forSolving = false))
+    negativeCount, status =
+        method.statusCounts ? _solveStatus(atZero, countAt, window) :
+                              (_certainValue(atZero), :converged)
     return _DirectSetup(systems, factor, compressed, part, system,
                         negativeCount, status)
 end
@@ -323,41 +317,46 @@ function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
     tolerance = RealT(method.tolerance)
     # The count at 0, which bisection takes first when the bracket holds 0
     # and negativeCount reads at the end, is taken once.
-    countAtZero = Ref(-1)
-    below(σ)::Int = !iszero(σ) ? _countBelow(systems, σ) :
-                    countAtZero[] >= 0 ? countAtZero[] :
-                    (countAtZero[] = _countBelow(systems, σ))
+    countAtZero = Ref{Union{Nothing, _Count}}(nothing)
+    below(σ)::_Count = !iszero(σ) ? _countBelow(systems, σ) :
+                       countAtZero[] !== nothing ? countAtZero[] :
+                       (countAtZero[] = _countBelow(systems, σ))
     # The bracket is resolved when it is below tolerance·max(|λ|, d_max):
     # relative accuracy for λ, with the diagonal scale as the floor near zero.
     resolved(lo, hi)::Bool =
         hi - lo <= tolerance * max(abs(lo), abs(hi), systems.dMax)
 
-    # The bracket, widened where rounding in the counts disagrees (count(lo)
-    # must be 0 and count(hi) at least 1).
+    # The bracket, widened where rounding in the counts disagrees (lo must
+    # certainly have no eigenvalue below it and hi at least one).
     lo, hi = _bracket(systems)
     step = max(tolerance * systems.dMax, floatmin(RealT))
-    lo = _widen(lo, -step, σ -> below(σ) > 0)
-    hi = _widen(hi, step, σ -> below(σ) == 0)
+    lo = _widen(lo, -step, σ -> !_noneBelow(below(σ)))
+    hi = _widen(hi, step, σ -> !_someBelow(below(σ)))
 
     if systems.fixed === nothing         # every count factors P − σ: accelerate
-        lo, hi, bisections, start = _acceleratedBisection(systems, lo, hi, rng)
+        lo, hi, bisections, start, settled =
+            _acceleratedBisection(systems, lo, hi, rng)
     else
+        # Bisection on the certified counts, closing on the shifts whose
+        # counts are not certified where there are such (`_nextShift`).
+        bracket = _CountBracket{RealT}(lo, hi, RealT[])
         bisections, start = 0, nothing
-        while !resolved(lo, hi) && bisections < method.maxBisections
-            σ = _bisectionPoint(lo, hi)
-            (σ <= lo || σ >= hi) && break    # no representable point inside
-            below(σ) >= 1 ? (hi = σ) : (lo = σ)
+        while bisections < method.maxBisections
+            σ = _nextShift(bracket, resolved)
+            σ === nothing && break
+            _record!(bracket, σ, below(σ))
             bisections += 1
         end
+        lo, hi = bracket.lo, bracket.hi
+        settled = _nextShift(bracket, resolved) === nothing
     end
-    σ = _bisectionPoint(lo, hi)
-    status = (resolved(lo, hi) || σ <= lo || σ >= hi) ? :converged :
-                                                         :maxIterations
+    status = settled ? :converged : :maxIterations
     λ = (lo + hi) / 2
     # With count 0 at lo ≥ 0 no eigenvalue is negative (and P − σ need not be
-    # factored at 0).
+    # factored at 0); where the count at 0 is not certified, the bracket
+    # says so where it can.
     negativeCount = (systems.fixed === nothing && lo >= 0) ? 0 :
-                    below(zero(RealT))
+                    _negativeCount(below(zero(RealT)), lo)
 
     projector = _equalityProjector(q)
     w, residual, products = _inverseIteration(systems, λ, lo, hi, rng; start,
@@ -393,19 +392,56 @@ function _definiteCheck(method::InertiaCount, q::Quadratic{T}, warmStart, rng,
                            (zero(RealT), zero(RealT)))
     end
     window = RealT(method.singularTolerance) * systems.dMax
-    if _countBelow(systems, window) == 0
+    above = _countBelow(systems, window)
+    if _noneBelow(above)
         counts, negativeCount = 1, 0
         status, bracket = :definite, (window, RealT(Inf))
     else
-        negativeCount = _countBelow(systems, -window)
         counts = 2
-        status, bracket = negativeCount > 0 ?
-                          (:notConcave, (RealT(-Inf), -window)) :
-                          (:singular, (-window, window))
+        status, bracket, negativeCount =
+            _windowVerdict(above, _countBelow(systems, -window), window)
     end
     return EigenResult(nothing, nothing, NaN, status, counts, 0,
                        negativeCount, systems.factorizationError[],
                        systems.coreRank[], bracket)
+end
+
+# InertiaCount's verdict where its count below +window does not certify
+# A ≻ 0, from that count and the count below −window: :notConcave where some
+# eigenvalue certainly lies below −window; otherwise :singular, with the
+# ends its counts certify (−window where none lies below it, +window where
+# some lie below that, ±Inf where a count is not certified: developer notes
+# §6, "Certified counts"). Returns the status, the bracket and the count
+# below −window where it is certified (nothing where not).
+function _windowVerdict(above::_Count, below::_Count,
+                        window::RealT)::Tuple where {RealT<:Real}
+    _someBelow(below) &&
+        return :notConcave, (RealT(-Inf), -window), _certainValue(below)
+    return :singular, (_noneBelow(below) ? -window : RealT(-Inf),
+                       _someBelow(above) ? window : RealT(Inf)),
+           _certainValue(below)
+end
+
+# A direct solve's count of negative eigenvalues and its status, from its
+# count at 0 and, by `countAt(σ)`, one count more, since counts grow with
+# the shift: with a negative eigenvalue the count below −window says whether
+# one lies below the window (:notConcave) or all lie in it (:singular);
+# without, the count below +window whether one lies in it (:singular) or
+# none does (:converged). Where the count at 0 is not certified (developer
+# notes §6, "Certified counts"), the two counts decide what they certify,
+# :notConcave below −window or :converged with none below +window, and
+# otherwise the status is :singular; the count of negative eigenvalues is
+# then nothing, unless none lies below +window. (One call of countAt for
+# each shift: where the compiler does not cache a caller's frames, it infers
+# countAt again at each call.)
+function _solveStatus(atZero::_Count, countAt, window::Real)::Tuple
+    if !_noneBelow(atZero)              # a negative eigenvalue, or uncertain
+        _someBelow(countAt(-window)) &&
+            return _certainValue(atZero), :notConcave
+        _someBelow(atZero) && return _certainValue(atZero), :singular
+    end
+    _noneBelow(countAt(window)) && return 0, :converged
+    return _noneBelow(atZero) ? 0 : nothing, :singular
 end
 
 # =============================================================================
@@ -546,8 +582,19 @@ function _shifted(systems::_ShiftedSystems, σ,
     return factor, compressed, zero(σ)
 end
 
-# The number of eigenvalues of A below σ.
-function _countBelow(systems::_ShiftedSystems, σ)::Int
+# The number of eigenvalues of A below σ, certified where it can be
+# (`_inertiaCount`). Compiled for the systems that arrive and never
+# inferred for a caller's (as `Quadratic{T}`'s constructor, developer notes
+# §9, "Compile time"): its factorizations and compressions, inferred again
+# at every call site of a caller whose frames the compiler does not cache,
+# took a direct solve's setup from 19 to 100 s to infer for a quadratic of
+# a type not known (§6, "Certified counts").
+function _countBelow(systems::_ShiftedSystems, σ)::_Count
+    count = Base.inferencebarrier(_countBelowAt)
+    return count(systems, σ)::_Count
+end
+
+function _countBelowAt(systems::_ShiftedSystems, σ)::_Count
     systems.rules === nothing || return _ruleCountBelow(systems, σ)
     _, compressed, σᵦ = _shifted(systems, σ,
                                  _subWorkspace(systems.workspace, :count))
@@ -649,21 +696,29 @@ end
 # the resolution, close the bracket bisection would end with; if either
 # disagrees, the search carries on from the bracket they leave. The
 # certificate is bisection's: count 0 below and at least 1 above, within the
-# resolution. Returns the bracket, the number of counts and the last vector,
-# a start for inverse iteration.
+# resolution, each count certified; where a count is not (developer notes
+# §6, "Certified counts"), the search bisects the parts of the bracket
+# below and above such shifts (`_nextShift`). Returns the bracket, the
+# number of counts, the last vector, a start for inverse iteration, and
+# whether the search settled (false where it ran out of counts).
 function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
-                               rng)::Tuple{Real, Real, Int, AbstractMatrix}
+                               rng)::Tuple{Real, Real, Int, AbstractMatrix,
+                                           Bool}
     (; q, method, workspace) = systems
     T, RealT = eltype(q), real(eltype(q))
     tolerance = RealT(method.tolerance)
     resolution(x...)::Real = tolerance * max(maximum(abs, x), systems.dMax)
+    resolved(a, b)::Bool = b - a <= resolution(a, b)
     w = _randomBlock(rng, _prototype(q), T, q.n, 1)
     w ./= norm(w)
     ρ = nothing
     counts = 0
-    while hi - lo > resolution(lo, hi) && counts < method.maxBisections
-        σ = (ρ !== nothing && lo < ρ < hi) ? ρ : _bisectionPoint(lo, hi)
-        (σ <= lo || σ >= hi) && break       # no representable point inside
+    bracket = _CountBracket{RealT}(lo, hi, RealT[])
+    while counts < method.maxBisections
+        point = _nextShift(bracket, resolved)
+        point === nothing && break
+        σ = (ρ !== nothing && isempty(bracket.uncertain) &&
+             bracket.lo < ρ < bracket.hi) ? ρ : point
         factor, compressed, σᵦ = _shifted(systems, σ)
         system = _systemOrNothing(systems, factor, compressed, σᵦ, σ)
         if system === nothing
@@ -674,14 +729,14 @@ function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
             # counts on either side of σ move the bracket, as when the
             # quotient settles; with neither inside it, the bracket is as
             # narrow as the counts resolve.
-            lo, hi, tried = _countsAround(systems, σ,
-                                          RealT(0.45) * resolution(σ), lo, hi)
+            tried = _countsAround!(bracket, systems, σ,
+                                   RealT(0.45) * resolution(σ))
             tried == 0 && break
             counts += tried
             ρ = nothing
             continue
         end
-        _inertiaCount(compressed, system) == 0 ? (lo = σ) : (hi = σ)
+        _record!(bracket, σ, _inertiaCount(compressed, system))
         counts += 1
         y = try
             next = _otherIterate(workspace, :rayleighIterate, w,
@@ -703,25 +758,72 @@ function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
         w = y
         δ = RealT(0.45) * resolution(ρ)
         abs(ρ - σ) <= δ || continue
-        lo, hi, tried = _countsAround(systems, ρ, δ, lo, hi)   # settled
-        counts += tried
+        counts += _countsAround!(bracket, systems, ρ, δ)    # settled
     end
-    return lo, hi, counts, w
+    return bracket.lo, bracket.hi, counts, w,
+           _nextShift(bracket, resolved) === nothing
 end
 
-# The counts at σ − δ and σ + δ, each where it lies inside the bracket
-# (lo, hi), move the bracket: a count of 0 raises lo, any other lowers hi.
-# Returns the bracket and the number of counts taken.
-function _countsAround(systems::_ShiftedSystems, σ, δ, lo,
-                       hi)::Tuple{Real, Real, Int}
+# The counts at σ − δ and σ + δ, each where it lies inside the bracket,
+# recorded in it (`_record!`). Returns the number of counts taken.
+function _countsAround!(bracket::_CountBracket, systems::_ShiftedSystems, σ,
+                        δ)::Int
     taken = 0
     for σc in (σ - δ, σ + δ)
-        lo < σc < hi || continue
-        _countBelow(systems, σc) == 0 ? (lo = σc) : (hi = σc)
+        bracket.lo < σc < bracket.hi || continue
+        _record!(bracket, σc, _countBelow(systems, σc))
         taken += 1
     end
-    return lo, hi, taken
+    return taken
 end
+
+# A count at the shift σ, inside the bracket, recorded in it: a count that
+# certainly finds no eigenvalue below σ raises lo to σ, one that certainly
+# finds some lowers hi to σ, and one that is not certified (developer notes
+# §6, "Certified counts") moves neither, σ joining the shifts whose counts
+# were not; those that a new end leaves outside the bracket are dropped.
+function _record!(bracket::_CountBracket, σ, c::_Count)::Nothing
+    if _noneBelow(c)
+        bracket.lo = σ
+    elseif _someBelow(c)
+        bracket.hi = σ
+    else
+        push!(bracket.uncertain, σ)
+    end
+    filter!(u -> bracket.lo < u < bracket.hi, bracket.uncertain)
+    return nothing
+end
+
+# The next shift of a bisection on counts, nothing once it is done: while
+# no count in the bracket was uncertain, its bisection point
+# (`_bisectionPoint`) until the bracket is resolved; otherwise the
+# bisection point of the part below the shifts whose counts were not
+# certified, and then of the part above them, until each is resolved, so
+# that the bracket closes on the shifts that the counts cannot decide.
+# Nothing as well where no representable point lies inside the part to
+# bisect.
+function _nextShift(bracket::_CountBracket{RealT},
+                    resolved)::Union{Nothing, RealT} where {RealT}
+    (; lo, hi, uncertain) = bracket
+    isempty(uncertain) && return _pointInside(lo, hi, resolved)
+    σ = _pointInside(lo, minimum(uncertain), resolved)
+    return σ === nothing ? _pointInside(maximum(uncertain), hi, resolved) : σ
+end
+
+# The bisection point of (a, b), nothing where the part is resolved or no
+# representable point lies inside it.
+function _pointInside(a::RealT, b::RealT,
+                      resolved)::Union{Nothing, RealT} where {RealT}
+    resolved(a, b) && return nothing
+    σ = _bisectionPoint(a, b)
+    return a < σ < b ? σ : nothing
+end
+
+# The count of negative eigenvalues of a bisection on counts: the count at
+# 0 where it is certified, 0 where the bracket's lower end lies at or above
+# 0 (a certified count of none there), and nothing otherwise.
+_negativeCount(atZero::_Count, lo::Real)::Union{Int, Nothing} =
+    _isCertain(atZero) ? atZero.value : lo >= 0 ? 0 : nothing
 
 # The system for solving at the shift σ (`_solvingSystem`), or nothing where
 # it has none: with rule parts, where a rule block is singular at σ and its

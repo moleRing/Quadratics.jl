@@ -814,19 +814,32 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
     # which one count more finds. A bound the counts certify takes its
     # place, −window where they found an eigenvalue below it, and otherwise
     # the direct methods' bound from the structure (`_bracket`). Both ends
-    # then hold λ_min to the window.
-    if _countBelow(systems, window) == 0             # λ_min ≥ +window
+    # then hold λ_min to the window. A count that is not certified
+    # (developer notes §6, "Certified counts") certifies no end: an upper end
+    # that a count does not certify takes the structure's bound, the other
+    # ends stay the products' where it would have moved them, and the count
+    # of negative eigenvalues is nothing.
+    above = _countBelow(systems, window)
+    if _noneBelow(above)                             # λ_min ≥ +window
         lo, negativeCount = max(lo, window), 0
-        (hi < lo || (isfinite(hi) && _countBelow(systems, hi) == 0)) &&
+        (hi < lo || (isfinite(hi) && !_someBelow(_countBelow(systems, hi)))) &&
             (hi = max(lo, RealT(last(_bracket(systems)))))
     else
-        negativeCount = _countBelow(systems, -window)
-        if negativeCount > 0                         # λ_min < −window
-            (hi < -window && _countBelow(systems, hi) > 0) || (hi = -window)
+        below = _countBelow(systems, -window)
+        negativeCount = _certainValue(below)
+        if _someBelow(below)                         # λ_min < −window
+            (hi < -window && _someBelow(_countBelow(systems, hi))) ||
+                (hi = -window)
             lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
-        else                                         # in the window
+        elseif _noneBelow(below) && _someBelow(above)   # in the window
             lo, hi = max(lo, -window), min(hi, window)
             lo > hi && ((lo, hi) = (-window, window))
+        elseif _noneBelow(below)                     # not below −window
+            lo = max(lo, -window)
+            hi < lo && (hi = max(lo, RealT(last(_bracket(systems)))))
+        elseif _someBelow(above)                     # below +window
+            hi = min(hi, window)
+            lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
         end
     end
     return (lo, hi), negativeCount, systems.coreRank[]

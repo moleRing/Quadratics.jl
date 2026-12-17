@@ -269,7 +269,9 @@ end
 # the eigenvalues below it and within it. A count of negative eigenvalues is
 # right to that resolution when it lies in negatives:negatives + ambiguous
 # (`counted`): an eigenvalue within τ of zero, such as the exactly zero
-# ones of a singular A, may be counted either way.
+# ones of a singular A, may be counted either way, and only then may the
+# count be `nothing`, one that the direct methods could not certify
+# (developer notes §6, "Certified counts").
 exactSpectrum(q, T) = exactSpectrum(denseHomogeneous(q)[1], T)
 
 # The same from a dense homogeneous matrix Q̂ (a matrix: the reference's).
@@ -279,7 +281,8 @@ function exactSpectrum(Q::AbstractMatrix, T)
     normA = maximum(abs, λ)
     τ = 1e3 * eps(real(T)) * max(normA, big(floatmin(Float64)))
     negatives, ambiguous = count(v -> v < -τ, λ), count(v -> abs(v) <= τ, λ)
-    counted(count) = negatives <= count <= negatives + ambiguous
+    counted(count) = count === nothing ? ambiguous > 0 :
+                     negatives <= count <= negatives + ambiguous
     return (; A, rhs, λ, normA, τ, negatives, ambiguous, counted)
 end
 
@@ -817,7 +820,8 @@ function wallProbe(seed, T; options...)
     window = 100 * ε * big(dMax)           # singularTolerance·d_max
     negatives = count(v -> v < -τ, λ)
     ambiguous = count(v -> abs(v) <= τ, λ)
-    counted(count) = negatives <= count <= negatives + ambiguous
+    counted(count) = count === nothing ? ambiguous > 0 :
+                     negatives <= count <= negatives + ambiguous
     ratio = detail("λ_min/d_max %.3e, ‖A‖/d_max %.1e", λmin / dMax,
                      normA / dMax)
     r = definiteCheck(q; method = DirectEigen(T))
@@ -944,7 +948,8 @@ function ruleStressProbe(seed, T)
                      λmin))
         negatives = count(v -> v < -τ, λ)
         ambiguous = count(v -> abs(v) <= τ, λ)
-        negatives <= r.negativeCount <= negatives + ambiguous || report(
+        (r.negativeCount === nothing ? ambiguous > 0 :
+         negatives <= r.negativeCount <= negatives + ambiguous) || report(
             "DirectEigen's negativeCount, with rules",
             "$(r.negativeCount) for $negatives (+$ambiguous unresolved)")
     end

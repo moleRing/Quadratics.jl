@@ -545,7 +545,8 @@ DEBUGGING &&
         values = sort(Float64.(λ))
         shifts = vcat(values[1] - 1, (values[1:end-1] .+ values[2:end]) ./ 2,
                       values[end] + 1)
-        @test all(σ -> Quadratics._countBelow(systems, σ) ==
+        @test all(σ -> Quadratics._certainValue(
+                           Quadratics._countBelow(systems, σ)) ==
                        count(<(σ), λ), shifts)
         @test Quadratics._defaultEigenMethod(q) isa DirectEigen
         # ShiftInvertDavidson factors the rule at its shifts too, and counts

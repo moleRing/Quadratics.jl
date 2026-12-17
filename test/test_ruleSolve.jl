@@ -32,8 +32,8 @@ end
             # Counts are exact wherever no eigenvalue is within the
             # resolution of the shift.
             minimum(abs, values .- σ) > resolution || continue
-            @test Quadratics._countBelow(systems, real(T)(σ)) ==
-                  count(<(σ), values)
+            @test Quadratics._certainValue(Quadratics._countBelow(
+                      systems, real(T)(σ))) == count(<(σ), values)
         end
     end
 end
@@ -110,7 +110,8 @@ end
     system = Quadratics._solvingSystem(systems, nothing, compressed, σᵦ, 0.0)
     @test 7 in Array(system.package.S)
     for σ in (-1e-9, 0.0, 1e-9, 0.5)
-        @test Quadratics._countBelow(systems, σ) == count(<(σ), values)
+        @test Quadratics._certainValue(Quadratics._countBelow(systems, σ)) ==
+              count(<(σ), values)
     end
 
     # Two rules, on blocks 1 and 3, with block 2 coupled to each at
@@ -134,7 +135,8 @@ end
     systems2 = Quadratics._ShiftedSystems(q2, DirectEigen(), Workspace())
     values2 = eigvals(Hermitian(A2))
     for σ in values2[1:end-1] .+ diff(values2) ./ 2
-        @test Quadratics._countBelow(systems2, σ) == count(<(σ), values2)
+        @test Quadratics._certainValue(
+                  Quadratics._countBelow(systems2, σ)) == count(<(σ), values2)
     end
 
     # A quadratic that is only a rule block (with a factored part).
@@ -247,8 +249,8 @@ end
     count(σ) = hermitianInertia(JuliaBackend(), A - big(σ) * I)[2]
     @test count(λmin - δ) == 0 && count(λmin + δ) >= 1
     systems = Quadratics._ShiftedSystems(q, DirectEigen(), Workspace())
-    @test Quadratics._countBelow(systems, λmin - δ) == 0
-    @test Quadratics._countBelow(systems, λmin + δ) >= 1
+    @test Quadratics._noneBelow(Quadratics._countBelow(systems, λmin - δ))
+    @test Quadratics._someBelow(Quadratics._countBelow(systems, λmin + δ))
 end
 
 @testset "rule parts: structured errors and the routes of the traits" begin

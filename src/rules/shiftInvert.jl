@@ -264,9 +264,10 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
                 σ < upper || (σ = upper - _margin(method, θ, rnorm, scale))
             end
             shift = _shiftSystems(systems, method, σ, cost)
-            if shift.below !== nothing
-                shift.below == 0 ? (lower = max(lower, σ)) :
-                                   (upper = min(upper, σ))
+            if shift.below !== nothing       # (moving neither end where
+                _noneBelow(shift.below) &&   # the count is not certified)
+                    (lower = max(lower, σ))
+                _someBelow(shift.below) && (upper = min(upper, σ))
                 marginFactor = one(RealT)
             end
         end
@@ -389,8 +390,9 @@ function _closingCount(systems::_ShiftedSystems, λ::RealT, rnorm::RealT,
         λ - δ <= lower && return true, lower, upper
         cost.counts += 1
         cost.factorizations += _factorsPerShift(systems)
-        _countBelow(systems, λ - δ) == 0 && return true, λ - δ, upper
-        upper = min(upper, λ - δ)
+        below = _countBelow(systems, λ - δ)
+        _noneBelow(below) && return true, λ - δ, upper
+        _someBelow(below) && (upper = min(upper, λ - δ))
     end
     return false, lower, upper
 end

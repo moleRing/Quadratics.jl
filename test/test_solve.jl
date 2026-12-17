@@ -346,6 +346,56 @@ DEBUGGING &&
     end
 end
 
+@testset "direct methods: counts certified where the bordered systems' \
+          signs lie below their rounding" begin
+    # Squares of differences at weight 10¹⁰ beside a diagonal whose mean, the
+    # soft mode's value, is a few 10⁻⁷ (level two's stress test in small):
+    # on the dense path the bordered systems have eigenvalues near 10⁻¹⁷ of
+    # their norm, whose signs the working precision's factorization got
+    # wrong, so that the bracket missed λ_min by about its own size: the
+    # first two were certified inside the wall, the third outside it. Their
+    # counts are certified now, in Double64 where Float64's are not
+    # (developer notes §6, "Certified counts"), up to a Lagrangian's label.
+    difference(n, i) = [j == i ? 1.0 : j == i + 1 ? -1.0 : 0.0 for j in 1:n]
+    stiff(d) = Quadratic(length(d); D = Diagonal(d), lowRank = [
+        LowRank(difference(length(d), i), 0, 1e10) for i in 1:length(d)-1])
+    for d in ([1.75, -0.826, -0.9240006000000001],
+              [0.731, -1.991, 1.666, -0.4060001999999997],
+              [-1.39, 0.867, -0.477, 0.972, 1.546, -1.5179997000000003])
+        q = stiff(d)
+        A = setprecision(BigFloat, 256) do
+            applyA(q, Matrix{BigFloat}(I, q.n, q.n))
+        end
+        λmin = minimum(hermitianEigenvalues(JuliaBackend(), (A + A') / 2))
+        label = λmin > 0 ? :verified : :violated
+        for method in (DirectEigen(Float64; smallDiagonal = Inf),
+                       DirectEigen(Float64))
+            check = definiteCheck(q; method)
+            @test check.bracket[1] <= λmin <= check.bracket[2]
+            @test Quadratics._definitenessLabel(check) === label
+        end
+        count = definiteCheck(q; method = InertiaCount(Float64;
+                                                       smallDiagonal = Inf))
+        @test count.status === (λmin > 0 ? :definite : :notConcave)
+        result = solve(q; method = DirectSolve(Float64; smallDiagonal = Inf))
+        @test result.status === (λmin > 0 ? :converged : :notConcave) &&
+              result.negativeCount == (λmin > 0 ? 0 : 1)
+    end
+    # Up the chain: a Lagrangian whose slot is the first, its diagonal a
+    # family's, labels the slot by λ_min's sign (−2.0 × 10⁻⁷).
+    d = [1.75, -0.826, -0.9240006000000001]
+    objective = Quadratic(3; lowRank = [LowRank(difference(3, i), 0, 1e10)
+                                        for i in 1:2])
+    family = DiagonalFamily(zeros(3), zeros(3), d; label = :equality)
+    L = Lagrangian(objective, [family]; multipliers = [1.0],
+                   eigenMethod = DirectEigen(Float64; smallDiagonal = Inf))
+    assemble!(L, 1)
+    identity = Matrix(1.0I, 3, 3)
+    @test applyA(quadratic(L, 1), identity) ≈ applyA(stiff(d), identity)
+    definiteCheck!(L, 1)
+    @test definiteness(L, 1) === :violated
+end
+
 DEBUGGING &&
 @testset "direct definiteCheck: structured families \
           ($T)" for T in (Float64, ComplexF64)
@@ -2197,7 +2247,7 @@ DEBUGGING &&
         # the two eigenvalues.
         λ₁, λ₂ = Float64.(exactEigen(q)[1])
         systems = Quadratics._ShiftedSystems(q, DirectEigen(T), Workspace())
-        @test [Quadratics._countBelow(systems, σ)
+        @test [Quadratics._certainValue(Quadratics._countBelow(systems, σ))
                for σ in (λ₁ / 2, (λ₁ + λ₂) / 2, 2λ₂)] == [0, 1, 2]
     end
     rng = Xoshiro(701)
@@ -2230,8 +2280,8 @@ DEBUGGING &&
                                     fill(1.0, 1, 1)))
     systems = Quadratics._ShiftedSystems(q, DirectEigen(Float64),
                                          Workspace())
-    @test [Quadratics._countBelow(systems, σ) for σ in (0.0, 1.0, 3.0)] ==
-          [0, 1, 2]
+    @test [Quadratics._certainValue(Quadratics._countBelow(systems, σ))
+           for σ in (0.0, 1.0, 3.0)] == [0, 1, 2]
     result = definiteCheck(q; method = DirectEigen())
     @test abs(result.λ) <= 4 * eps() &&
           result.bracket[1] <= 4 * eps() && result.bracket[2] >= -4 * eps()

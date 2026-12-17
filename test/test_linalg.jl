@@ -356,6 +356,40 @@ end
     end
 end
 
+@testset "the inertia's factors and their certificate" begin
+    # The LBLᴴ factors on every CPU backend, PAPᵀ = LBLᴴ with the inertia
+    # hermitianInertia counts, and the certificate that this inertia is A's
+    # (developer notes §6, "Certified counts"): it holds far from
+    # singularity.
+    rng = Xoshiro(29)
+    for T in MACHINE_TYPES, backend in (CPU_BACKENDS..., JuliaBackend())
+        H = rnd(rng, T, 12, 12)
+        H = H + H'
+        F = Quadratics._factorLBLt(backend, H)
+        s = F.s[1:end-1]
+        B = diagm(0 => T.(F.d), -1 => s, 1 => conj.(s))
+        @test F.L * B * F.L' ≈ H[F.p, F.p] rtol = tolerance(T)
+        @test istril(F.L) && all(isone, diag(F.L))
+        @test F.inertia == hermitianInertia(backend, H)
+        @test Quadratics._inertiaCertificate(H, F; inverse = true) <= 1 / 2
+    end
+    # Rounding decides: [3 a; ā c] has the Schur complement c − 1/3 for
+    # |a| = 1 and c = fl(1/3), which the working precision rounds to an
+    # exact zero pivot and the extended one certifies (negative in Float64,
+    # positive in Float32, whose 1/3 rounds up).
+    for T in (Float32, Float64, ComplexF64)
+        A = T[3 (T <: Complex ? im : 1); (T <: Complex ? -im : 1) 1/3]
+        expected = big(real(A[2, 2])) < big(1) / 3 ? 1 : 0
+        @test Quadratics._negativeInertia(A) == Quadratics._Count(expected)
+    end
+    # An exact zero eigenvalue, which no precision certifies: its bounds.
+    c = Quadratics._negativeInertia([1.0 1.0; 1.0 1.0])
+    @test c.low == 0 && c.high == 1
+    # Rows that are exactly zero are exact zero eigenvalues, set aside.
+    @test Quadratics._negativeInertia([-1.0 0.0; 0.0 0.0]) ==
+          Quadratics._Count(1)
+end
+
 DEBUGGING &&
 @testset "BigFloat reference: Float64 errors at the expected scale" begin
     # The pure-Julia BigFloat pipeline as a reference for the faer Float64 one:

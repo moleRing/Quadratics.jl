@@ -215,7 +215,7 @@ function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
         H = (H + H') / 2
         upper = min(θ, RealT(first(hermitianEigen(H)[1])))
         σ₀ = upper
-        if Qsystems !== nothing && _countBelow(Qsystems, σ₀) > 0
+        if Qsystems !== nothing && !_noneBelow(_countBelow(Qsystems, σ₀))
             belowQ === nothing &&
                 (belowQ = _packageLowerBound(Qy, method, scale, workspace,
                                              packageError))
@@ -484,12 +484,14 @@ function _rayleighFunctionalRoot(H::Matrix, CV::AbstractMatrix, Qsystems, Qy,
     left = nothing             # the last point left of the root and the pole
     for step in 1:method.newtonSteps
         countQ, Z = _packageSolve(Qsystems, Qy, CV, σ, work)
-        Z === nothing && return nothing    # σ on Q's spectrum, to rounding
+        # σ on Q's spectrum, to rounding, or to its count's certificate
+        # (developer notes §6, "Certified counts").
+        (Z === nothing || !_isCertain(countQ)) && return nothing
         M = H - σ * I - Array(multiply(CV', Z))
         values, vectors = hermitianEigen((M + M') / 2)
-        countP = countQ + count(<(0), values)
+        countP = countQ.value + count(<(0), values)
         countP == 0 ? (lo = max(lo, σ)) : (hi = min(hi, σ))
-        if countQ == 0
+        if countQ.value == 0
             g, c = RealT(values[1]), vectors[:, 1]
             σnext, _ = _newtonStep(σ, g, Z, c)
             _newtonResolved(method, σ, σnext, scale) &&
@@ -541,7 +543,7 @@ function _deflatedRoot(H::Matrix, CV::AbstractMatrix, deflation, Qsystems,
         # Singular: λ_{r+1}(Q) is at σ (a cluster wider than the block).
         count, Z = _packageSolve(Qdsystems, Qd, PCV, σ, work;
                                  belowOnly = true)
-        (count == 0 && Z !== nothing) || return nothing
+        (_noneBelow(count) && Z !== nothing) || return nothing
         Z .-= multiply(Q₁, multiply(Q₁', Z))           # P⊥
         M = _borderedProjection(H - σ * I - Array(multiply(PCV', Z)), b, Λ,
                                 σ)
@@ -574,15 +576,16 @@ _clusterCombination(Q₁::AbstractMatrix, α::AbstractVector)::AbstractMatrix =
 # The package's solve at the shift σ, from its shifted systems `systems`
 # (of the package quadratic Qy): the count of its eigenvalues below σ and
 # Z = (Q − σ)⁻¹B by its direct method, or nothing where Q − σ is singular
-# there (σ on Q's spectrum, to rounding). With `belowOnly` the solve is made
-# only when the count is zero (σ below λ_min(Q)), where the callers need it.
+# there (σ on Q's spectrum, to rounding). The count is certified where it
+# can be (`_inertiaCount`). With `belowOnly` the solve is made only when the
+# count is certainly zero (σ below λ_min(Q)), where the callers need it.
 function _packageSolve(systems::_ShiftedSystems, Qy::Quadratic,
                        B::AbstractMatrix, σ::Real, workspace::Workspace;
                        belowOnly::Bool = false)::Tuple
     factor, compressed, σᵦ = _shifted(systems, σ, workspace)
     system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
     count = _inertiaCount(compressed, system)
-    (belowOnly && count > 0) && return count, nothing
+    (belowOnly && !_noneBelow(count)) && return count, nothing
     Z = similar(B, _shiftedEltype(factor, compressed, B))
     try
         _shiftedSolve!(Z, factor, compressed, system, Qy, B, false, workspace)
@@ -665,7 +668,10 @@ end
 # deflation's shift moves each member past the others). 1 where the count
 # finds more than a restarted basis holds beside its expansions
 # (basisSize − restartSize − 1). The count runs in systems of its own, and
-# its factorization joins the certificate where a cluster is deflated.
+# its factorization joins the certificate where a cluster is deflated; where
+# it is not certified (developer notes §6, "Certified counts"), its value,
+# the extended precision's, sizes the cluster, which the deflated root's own
+# counts then guard.
 function _clusterSize(Qsystems::_ShiftedSystems, λ₁::RealT, τ::RealT,
                       method::TwoPathDavidson, scale::Real,
                       workspace::Workspace,
@@ -674,7 +680,7 @@ function _clusterSize(Qsystems::_ShiftedSystems, λ₁::RealT, τ::RealT,
                  τ / 2)
     systems = _ShiftedSystems(Qsystems, method,
                               _subWorkspace(workspace, :davidsonCluster))
-    r = _countBelow(systems, λ₁ + window)
+    r = _countBelow(systems, λ₁ + window).value
     2 <= r <= method.basisSize - method.restartSize - 1 || return 1
     packageError[] = max(packageError[], systems.factorizationError[])
     return r
@@ -888,7 +894,7 @@ function _couplingCorrection(q::Quadratic{T}, side, Qsystems, Qy, t, θ,
     count, Z = _packageSolve(Qsystems, Qy, CHt, θ,
                              _subWorkspace(workspace, :couplingCorrection);
                              belowOnly = true)
-    (count == 0 && Z !== nothing) || return nothing
+    (_noneBelow(count) && Z !== nothing) || return nothing
     deflation === nothing ||
         (Z .-= multiply(deflation[1], multiply(deflation[1]', Z)))
     Y = fill!(similar(X), 0)

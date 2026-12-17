@@ -56,9 +56,15 @@ system.
   in x, so they cover any error in T.
 - `statusCounts = true`: decide the status by one more count, at
   −singularTolerance·d_max when the count at zero finds a negative
-  eigenvalue and at +singularTolerance·d_max otherwise. With `false` the
-  solve keeps only its count at zero, `negativeCount`, which comes from the
-  systems it solves, and skips the count that classifies the status (one
+  eigenvalue and at +singularTolerance·d_max otherwise. Counts are certified
+  against the rounding of their factorization (as for
+  [`DirectEigen`](@ref)); where the count at zero is not, both counts are
+  taken, the status is `:notConcave` or `:converged` only as they certify
+  it and `:singular` otherwise, and `negativeCount` is `nothing` unless none
+  lies below +singularTolerance·d_max. With `false` the
+  solve keeps only its count at zero, `negativeCount` (`nothing` where it is
+  not certified), which comes from the systems it solves, and skips the
+  count that classifies the status (one
   more bordered system, or one more factorization of the pointwise part where
   it has components larger than pairs). The status is then `:converged`, or
   `:singular` for a breakdown,
@@ -177,11 +183,17 @@ The direct eigenvalue method (developer notes §6): Haynsworth inertia counts,
 `count(σ)` the number of eigenvalues of A below the shift σ, from the same
 bordered system as [`DirectSolve`](@ref); bisection on `count` for the
 minimum eigenvalue, from Weyl and Rayleigh-quotient bounds; inverse iteration
-for its eigenvector. `negativeCount = count(0)` decides definiteness exactly
-up to rounding in the small system, which the sign of a computed λ_min
-cannot. Bisection tests σ = 0 first when the bracket contains it, takes
-geometric midpoints while the bracket spans more than a factor of two, and
-arithmetic ones after.
+for its eigenvector. `negativeCount = count(0)` decides definiteness up to
+rounding in the formation of the small system, which the sign of a computed
+λ_min cannot: each count is certified against the rounding of its
+factorization, and where the working precision's is not, the same system is
+factored again in the extended one (Double64 for Float64; developer notes
+§6, "Certified counts"). A count that neither certifies moves neither end of
+the bracket: bisection closes the bracket on the shifts it could not decide,
+which can leave it wider than the tolerance, and `negativeCount` is then
+`nothing` unless the bracket lies at or above 0. Bisection tests σ = 0
+first when the bracket contains it, takes geometric midpoints while the
+bracket spans more than a factor of two, and arithmetic ones after.
 
 Defaults for the precision of `T` (ε = `eps(real(T))`, d_max as in
 `DirectSolve`):
@@ -354,7 +366,9 @@ is
   so A has a negative eigenvalue, certified;
 - `:singular`: some below +singularTolerance·d_max, none below
   −singularTolerance·d_max: the sign of λ_min is not resolved at the
-  tolerance (A = 0 counts here too);
+  tolerance (A = 0 counts here too); or a count that would decide is not
+  certified (developer notes §6, "Certified counts"), and the bracket's end
+  it would have set is ±Inf, `negativeCount` `nothing`;
 
 and its bracket says the same in numbers. Defaults, with ε = `eps(real(T))`:
 `singularTolerance = 100ε`, `smallDiagonal = √ε`, `coreTolerance = 100ε` and
