@@ -472,6 +472,66 @@ function _gradientNorms!(N::AbstractMatrix, errors::_LiftedErrors, family,
     return N
 end
 
+# RuleFamily: a point error is the pairing of the factor's column (1, x) or
+# (0, yₖ) with itself under Q̂ᵢ, so its derivative along δẑ = (0, z) is
+# twice the column's pairing with (0, z) (`_addRulePairing!`,
+# src/qcqp/families.jl), through the ports' values of [x Y] and of Z from
+# one product with each port on both; and for a rule family's lifted
+# copies, twice the pairing of the factor's column with z under a copy
+# (`_addRuleLiftedPairings!`), as for a pointwise structure's.
+function _errorsAlong!(dE::AbstractMatrix, errors::_RuleErrors, family,
+                       x::AbstractVector, Y::AbstractMatrix,
+                       Z::AbstractMatrix,
+                       workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    V, Vz = _portValues(data, (_withPoint(x, Y), Z))
+    _addRulePairing!(fill!(dE, 0), data, 2, (t = _topRow(Y), V = V),
+                     (t = zero(real(eltype(Z))), V = Vz))
+    return dE
+end
+
+function _errorsAlong!(dE::AbstractMatrix,
+                       errors::_LiftedErrors{<:_RuleLiftedData}, family,
+                       x::AbstractVector, Y::AbstractMatrix,
+                       Z::AbstractMatrix,
+                       workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    a, b = _ruleLiftedSides(data, _withPoint(x, Y), _topRow(Y))
+    za, zb = _ruleLiftedSides(data, Z, zero(real(eltype(Z))))
+    _addRuleLiftedPairings!(fill!(dE, 0), data.rule, (a, b), (za, zb))
+    dE .*= 2
+    return dE
+end
+
+# The body of Q̂ᵢĥ is bᵢt eᵢ − Mᵢᴴγ, Mᵢ the ports' rows at pixel i and γ the
+# combinations its ports receive (`_ruleBody`), spread over the rule's
+# pixels: ‖ĝᵢ‖² of a rule family is its squared norm, |bᵢt − s|² at pixel i
+# and ‖Mᵢᴴγ‖² − |s|² elsewhere, from the Gram Gᵢ = MᵢMᵢᴴ of the ports' rows
+# (s = (Gᵢγ)₁, ‖Mᵢᴴγ‖² = γᴴGᵢγ). A rule family's lifted copies have the
+# pointwise structure's forms with these bodies: |τ|²‖w‖² + ‖β‖² for a
+# field's column with itself, ¼(|τ_b w + τ_a w′|² + ‖β_a‖² + ‖β_b‖²) for
+# two fields', and for the point's column, whose base block of x meets the
+# field's body, ¼(|τ_a|²‖w_E‖² + ‖τ_a w_F + β_b‖² + ‖β_a‖²), w_E the rows of
+# w before the block and ‖τ_a w_F + β_b‖² from the Gram and the ports'
+# values of w_F (`_ruleLiftedNorms!`).
+function _gradientNorms!(N::AbstractMatrix, errors::_RuleErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    _ruleBodyNorms!(N, data, _ruleSide(data, _withPoint(x, Y), _topRow(Y)))
+    return N
+end
+
+function _gradientNorms!(N::AbstractMatrix,
+                         errors::_LiftedErrors{<:_RuleLiftedData}, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    _ruleLiftedNorms!(N, data,
+                      _ruleLiftedSides(data, _withPoint(x, Y), _topRow(Y))...)
+    return N
+end
+
 # DefinitionFamily: q̂ᵢ(ẑ) = Re[conj(z₀)ηᵢ − conj(ξᵢ)(wᵀξ)], so along
 # δẑ = (0, ζ, θ) the derivative is Re[conj(z₀)θᵢ − conj(ξᵢ)(wᵀζ)
 # − conj(ζᵢ)(wᵀξ)], and ĝᵢ = ½[z₀eᵢ on y; −(ξᵢw + (wᵀξ)eᵢ) on x]. For the

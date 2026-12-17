@@ -769,6 +769,53 @@ function _crossPairings!(P::AbstractMatrix, errors::_LiftedErrors, family,
     return P
 end
 
+# RuleFamily: the fields k and l pair under Q̂ᵢ through their ports'
+# values, from one product with each port on Y (`_addRulePairing!`,
+# src/qcqp/families.jl), summed into the columns l ≥ k of a workspace; and
+# a rule family's lifted copies through the ports' values of their two
+# sides (`_addRuleLiftedPairings!`).
+function _crossPairings!(P::AbstractMatrix, errors::_RuleErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    side = _ruleSide(data, Y, zero(real(eltype(Y))))
+    pair!(W, k, K)::AbstractMatrix =
+        _addRulePairing!(W, data, 1, _sideColumns(side, k:k),
+                         _sideColumns(side, k:K))
+    return _crossPairingsBy!(P, pair!, family, Y, workspace)
+end
+
+function _crossPairings!(P::AbstractMatrix,
+                         errors::_LiftedErrors{<:_RuleLiftedData}, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    a, b = _ruleLiftedSides(data, Y, zero(real(eltype(Y))))
+    pair!(W, k, K)::AbstractMatrix = _addRuleLiftedPairings!(
+        W, data.rule, (_sideColumns(a, k:k), _sideColumns(b, k:k)),
+        (_sideColumns(a, k:K), _sideColumns(b, k:K)))
+    return _crossPairingsBy!(P, pair!, family, Y, workspace)
+end
+
+# The cross pairings from `pair!(W, k, K)`, which adds the pairings of field
+# k with the fields k to K into the n_f × (K − k + 1) W: their largest
+# magnitudes over the constraints.
+function _crossPairingsBy!(P::AbstractMatrix, pair!::F, family,
+                           Y::AbstractMatrix,
+                           workspace::Workspace)::AbstractMatrix where {F}
+    K = size(Y, 2)
+    sums = workspaceArray(workspace, (:walls, :ruleCross), Y,
+                          real(eltype(Y)), family.count, K)
+    for k in 1:K
+        W = fill!(view(sums, :, k:K), 0)
+        pair!(W, k, K)
+        maxima = vec(Array(_columnMaxima(abs, W)))
+        P[k, k:K] .= maxima
+        P[k:K, k] .= maxima
+    end
+    return P
+end
+
 # DefinitionFamily: −yᴴA_{f,i}y = −Re[conj(ξᵢ)(wᵀξ)] for a field (ξ, η), a
 # product family's form with s = 1 on x's rows, so the cross pairing is
 # |Re[conj(ξₖᵢ)(wᵀξₗ) + conj(ξₗᵢ)(wᵀξₖ)]|/2. For the complex lift the
@@ -1039,6 +1086,43 @@ function _upperPairings!(P::AbstractArray, errors::_LiftedErrors, family,
         _addLiftedPairings!(fill!(view(P, :, 1 + k, 2+k:1+K), 0), data,
                             _liftedColumns(data, view(Y, :, k), 0),
                             _liftedColumns(data, view(Y, :, k+1:K), 0))
+    end
+    return P
+end
+
+# RuleFamily: the moment's columns pair under Q̂ᵢ through their ports'
+# values, from one product with each port on [x Y] (`_addRulePairing!`),
+# the point's column with the top entry 1 and a field's with 0; and a rule
+# family's lifted copies through those of their two sides
+# (`_addRuleLiftedPairings!`).
+function _upperPairings!(P::AbstractArray, errors::_RuleErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    data = errors.data
+    side = _ruleSide(data, _withPoint(x, Y), _topRow(Y))
+    for k in 1:K
+        _addRulePairing!(fill!(view(P, :, k, k+1:1+K), 0), data, 1,
+                         _sideColumns(side, k:k),
+                         _sideColumns(side, k+1:1+K))
+    end
+    return P
+end
+
+function _upperPairings!(P::AbstractArray,
+                         errors::_LiftedErrors{<:_RuleLiftedData}, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    data = errors.data
+    a, b = _ruleLiftedSides(data, _withPoint(x, Y), _topRow(Y))
+    for k in 1:K
+        _addRuleLiftedPairings!(
+            fill!(view(P, :, k, k+1:1+K), 0), data.rule,
+            (_sideColumns(a, k:k), _sideColumns(b, k:k)),
+            (_sideColumns(a, k+1:1+K), _sideColumns(b, k+1:1+K)))
     end
     return P
 end

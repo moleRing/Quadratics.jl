@@ -176,15 +176,17 @@ combine as follows:
   share a pattern stores one coupling; the others are appended in order of
   first appearance.
 - Rule terms: a rule term on block k moves to block into[k], and one over
-  variable fields to the blocks its own go to, which stay adjacent and in
-  order. Terms on one container block must share their rule (the same
-  object or an equal one, `===` or `==`), and their parameters combine,
-  ϑ = Σₜ αₜϑₜ (R is linear in ϑ); the rule itself is shared, not copied.
-  Terms whose blocks overlap meet in one rule over the blocks of them all,
-  each parameter at its own fields' ports and zero elsewhere: x's rule
-  beside a rule over x and a variable field is the rule over both, which is
-  how a field enters (developer notes §11, "The rule over variable
-  fields").
+  variable fields to the blocks its own go to, which stay in order; the
+  blocks between two of them are fields of the rule too, of its pixels,
+  which the term's parameter does not reach. Terms on one container block
+  must share their rule (the same object or an equal one, `===` or `==`),
+  and their parameters combine, ϑ = Σₜ αₜϑₜ (R is linear in ϑ); the rule
+  itself is shared, not copied. Terms whose blocks overlap meet in one
+  rule over the blocks of them all, each parameter at its own fields'
+  ports and zero elsewhere: x's rule beside a rule over x and a variable
+  field is the rule over both, which is how a field enters, and a lifted
+  copy between x and the second field takes its place beside the first
+  (developer notes §11, "The rule over variable fields").
 - Equality groups ([`Equalities`](@ref)): every term's are the sum's,
   whatever its weight (they hold the variable and are no part of the
   function). They merge by support as the factor groups do, among
@@ -506,13 +508,15 @@ end
 
 # The rule terms of a sum: per container block, or range of blocks for a
 # rule over variable fields (in block order), the members (term, rule term)
-# placed there, which share one rule. A term's fields stay adjacent and in
-# order; terms whose blocks overlap meet in one rule over the blocks of them
-# all, each member's parameter at its own fields' ports (`_combinePlaced!`):
-# x's rule beside a lifted family's over x and its variable fields is the
-# rule over them all, x's parameter on x's ports alone. Such a rule is a
-# port rule at port parameters, on blocks of one size, in a sum that is not
-# mixed (`_checkFields`'s conditions).
+# placed there, which share one rule. A term's fields stay in order, and
+# the blocks between two of them, which its parameter does not reach, are
+# fields of the rule too, of its pixels (a lifted copy between x and the
+# second field, beside the first); terms whose blocks overlap meet in one
+# rule over the blocks of them all, each member's parameter at its own
+# fields' ports (`_combinePlaced!`): x's rule beside a lifted family's over
+# x and its variable fields is the rule over them all, x's parameter on x's
+# ports alone. Such a rule is a port rule at port parameters, on blocks of
+# one size, in a sum that is not mixed (`_checkFields`'s conditions).
 function _rulePlan(quadratics, maps, layout::BlockLayout
                    )::Vector{Tuple{UnitRange{Int}, Vector{Tuple{Int, Int}}}}
     placed = Tuple{UnitRange{Int}, Int, Int}[]    # (blocks, term, rule term)
@@ -520,10 +524,13 @@ function _rulePlan(quadratics, maps, layout::BlockLayout
                                                        q.rules, ()))
         at = maps[t][term.blocks]
         blocks = first(at):last(at)
-        at == blocks || throw(ArgumentError(
-            "a rule over variable fields keeps its blocks adjacent and in " *
-            "order: term $t places $(_blocksName(term)) on the blocks $at " *
-            "of the sum"))
+        (all(>(0), diff(at)) &&
+         (at == blocks || allequal(layout.sizes[blocks]))) ||
+            throw(ArgumentError(
+                "a rule over variable fields keeps its blocks in order, " *
+                "and the blocks between them are fields of its pixels: " *
+                "term $t places $(_blocksName(term)) on the blocks $at of " *
+                "the sum, of sizes $(layout.sizes[blocks])"))
         push!(placed, (blocks, t, r))
     end
     # Sorted by first block, then in term order: overlapping ranges are
@@ -565,16 +572,14 @@ function _rulePlan(quadratics, maps, layout::BlockLayout
 end
 
 # The blocks of the sum that a member (term, rule term) of a rule part
-# takes, adjacent (`_rulePlan`).
-function _memberBlocks(plan::SumPlan, member::Tuple{Int, Int})::UnitRange{Int}
-    at = plan.maps[member[1]][_ruleTerm(plan.terms, member).blocks]
-    return first(at):last(at)
-end
+# takes, its fields in order (`_rulePlan`).
+_memberFields(plan::SumPlan, member::Tuple{Int, Int})::Vector{Int} =
+    plan.maps[member[1]][_ruleTerm(plan.terms, member).blocks]
 
 # Whether a rule part of the sum on `blocks` has a member on part of them
 # alone, whose parameter goes at its fields' ports (`_combinePlaced!`).
 _placesFields(plan::SumPlan, members, blocks::UnitRange{Int})::Bool =
-    any(member -> _memberBlocks(plan, member) != blocks, members)
+    any(member -> _memberFields(plan, member) != blocks, members)
 
 # The parameter a rule part of the sum is formed in, in S: the first
 # member's kind (`_parameterAs`), or, for a part whose members take part of
@@ -1465,16 +1470,27 @@ end
 # whose members take part of them (`_placesFields`): each member's port
 # parameter added at its own fields' ports, port j of the part's field f
 # at (f − 1)r + j, zero where no member reaches (developer notes §11, "The
-# rule over variable fields"); returns ϑ.
+# rule over variable fields"): in one block where the member's fields are
+# adjacent, and otherwise each pair of its fields' block at theirs (a
+# lifted copy between x and a field beyond the first); returns ϑ.
 function _combinePlaced!(ϑ::PortParameter, α, plan::SumPlan, members,
                          blocks::UnitRange{Int})::PortParameter
     fill!(ϑ.blocks, 0)
     r = size(ϑ.blocks, 2) ÷ length(blocks)
+    ports(f::Integer)::UnitRange{Int} = (f - first(blocks)) * r .+ (1:r)
     for member in members
         source = _ruleTerm(plan.terms, member).ϑ
-        at = _memberBlocks(plan, member)
-        ports = (first(at) - first(blocks)) * r .+ (1:(length(at) * r))
-        view(ϑ.blocks, :, ports, ports) .+= α[member[1]] .* source.blocks
+        at = _memberFields(plan, member)
+        if at == first(at):last(at)
+            span = (first(at) - first(blocks)) * r .+ (1:(length(at) * r))
+            view(ϑ.blocks, :, span, span) .+= α[member[1]] .* source.blocks
+            continue
+        end
+        for (a, f) in enumerate(at), (b, g) in enumerate(at)
+            view(ϑ.blocks, :, ports(f), ports(g)) .+=
+                α[member[1]] .* view(source.blocks, :, (a - 1) * r .+ (1:r),
+                                     (b - 1) * r .+ (1:r))
+        end
     end
     return ϑ
 end

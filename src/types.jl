@@ -2271,6 +2271,29 @@ struct _PointwiseErrors{C, TB, TD, TΞ}
     layout::BlockLayout
 end
 
+# RuleFamily: on one block, the n pixels of a port rule with r ports, one
+# constraint at each pixel, qᵢ = cᵢ + 2Re(conj(bᵢ)xᵢ)
+# − Σⱼₗ conj((Lⱼx)ᵢ)Θ[i, j, l](Lₗx)ᵢ: c real, b, Θ Hermitian at each pixel
+# (n × r × r, as a PortParameter's blocks), the rule, and G, the Gram of the
+# ports' rows at each pixel, G[i, j, l] = (LⱼLₗᴴ)ᵢᵢ (L₁ = I), from which the
+# gradient norms are closed forms. The update writes r into the constant,
+# the linear part and the rule term's parameter r ∘ Θ; the errors read the
+# ports' values of their columns.
+struct _RuleData{C, TB, TΘ, TG, R<:RulePart}
+    c::C                          # n, real
+    b::TB                         # n
+    Θ::TΘ                         # n × r × r
+    G::TG                         # n × r × r
+    rule::R
+end
+struct _RuleUpdate{TData<:_RuleData}
+    data::TData
+end
+struct _RuleCombine end
+struct _RuleErrors{TData<:_RuleData}
+    data::TData
+end
+
 # ScalarConstraint: one constraint q, whose point errors pair q with each
 # column.
 struct _ScalarUpdate end
@@ -2294,8 +2317,12 @@ end
 # different columns complex, its real and imaginary parts two constraints
 # (rows 1:n and n+1:2n of the point errors). Every block is then complex,
 # nₓ and `at` count coordinates, and the family's vectors are the realified
-# rows of its blocks.
-struct _LiftedData{C, TB, TD, TΞ, TW}
+# rows of its blocks. `rule` is nothing, or for the copies of a RuleFamily
+# its data (real), the structure then one block (B = b, D zero, no pairs)
+# whose terms through Aᵢ are the rule's: a rule term over the two columns'
+# blocks, x's block of the base the last of x's for `:point` (developer
+# notes §11, "A rule family and its lifted copies").
+struct _LiftedData{C, TB, TD, TΞ, TW, TR}
     kind::Symbol
     c::C                          # n
     B::TB                         # n × m
@@ -2306,7 +2333,11 @@ struct _LiftedData{C, TB, TD, TΞ, TW}
     at::Vector{UnitRange{Int}}
     nx::Int
     complex::Bool
+    rule::TR                      # nothing, or a _RuleData
 end
+# The data of a rule family's lifted copies, for dispatch.
+const _RuleLiftedData = _LiftedData{<:Any, <:Any, <:Any, <:Any, <:Any,
+                                    <:_RuleData}
 
 # Where the update writes the representative's parts: the factor groups
 # whose core carries Σᵢ rᵢcᵢ (`coreGroup`, 0 for none, with the core's
@@ -2324,6 +2355,9 @@ end
 # (its last two, the direction's, fixed); a coupling's values are ρ times
 # its column for `:square` and otherwise conj(ρ) times half of it, the
 # source (:Ξ̄, p) conjugating Ξₚ; and the diagonal's rows are realified.
+# For a rule family's copies the update also writes the rule term's
+# parameter: r ∘ Θ for `:square`, and otherwise r ∘ Θ/2 between the two
+# columns' ports (`_writeRuleLifted!`).
 struct _LiftedUpdate{TData<:_LiftedData, TP}
     data::TData
     coreGroup::Int
@@ -2337,7 +2371,8 @@ struct _LiftedUpdate{TData<:_LiftedData, TP}
     halved::Bool
 end
 # The combine rule: the core of group `coreGroup`, and the first `written`
-# columns of every other group (one, or two for the complex lift).
+# columns of every other group (one, or two for the complex lift); and a
+# rule family's copies' rule term, by combineParameters!.
 struct _LiftedCombine
     coreGroup::Int
     written::Int
@@ -2380,6 +2415,8 @@ const PointwiseFamily{T} = ConstraintFamily{<:Quadratic{T},
                                             <:_PointwiseUpdate,
                                             _PointwiseCombine,
                                             <:_PointwiseErrors}
+const RuleFamily{T} = ConstraintFamily{<:Quadratic{T}, <:_RuleUpdate,
+                                       _RuleCombine, <:_RuleErrors}
 const LiftedFamily{T} = ConstraintFamily{<:Quadratic{T}, <:_LiftedUpdate,
                                          _LiftedCombine, <:_LiftedErrors}
 const DefinitionFamily{T} = ConstraintFamily{<:Quadratic{T},

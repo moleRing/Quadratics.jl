@@ -78,7 +78,9 @@ end
     q, rule = fieldsQuadratic(rng, T; m, r, fields, np)
     A = denseRuleA(q)
     # Embedded with its fields adjacent, in order: the term on blocks 3:4;
-    # with them apart, refused.
+    # with a block of another size between them, refused (a block of the
+    # fields' size between them is a field of the rule too, the next
+    # testset).
     placed = embed(q, [np, 2, m, m], [1, 3, 4])
     @test only(placed.rules).blocks == 3:4
     Ap = denseRuleA(placed)
@@ -191,4 +193,53 @@ end
         y[rows] .= z
         @test evaluate(fixed, z) ≈ evaluate(q, y) rtol = 1e-12
     end
+end
+
+DEBUGGING &&
+@testset "a rule over variable fields: a term's fields placed apart, with \
+          fields between them" begin
+    rng = Xoshiro(1304)
+    T = Float64
+    m, r, np = 4, 2, 2
+    rule = DensePortRule(randn(rng, m, m))
+    sizes = [np, m, m, m]
+    n = np + 3m
+    # A term over two fields placed on blocks 2 and 4 of a sum: the rule
+    # over 2:4, its parameter at the first and third fields' ports and
+    # zero at the second's, where a term on block 3 meets it (a lifted
+    # copy between x and the second field, beside the first).
+    pair = Quadratic(np + 2m; b = randn(rng, np + 2m),
+                     blockSizes = [np, m, m],
+                     rules = RuleTerm(2:3, rule, PortParameter(
+                         randomPortBlocks(rng, T, m, 2r))))
+    middle = Quadratic(n; D = 10 .+ rand(rng, n), blockSizes = sizes,
+                       rules = RuleTerm(3, rule, PortParameter(
+                           randomPortBlocks(rng, T, m, r))))
+    rows = [1:np + m; np + 2m + 1:n]
+    A = zeros(n, n)
+    A[rows, rows] .= denseRuleA(pair)
+    α = [0.5, 2.0]
+    A = α[1] .* A .+ α[2] .* denseRuleA(middle)
+    terms = [place(pair, [1, 2, 4]), middle]
+    sum = weightedSum(α, terms)
+    @test only(sum.rules).blocks == 2:4 &&
+          size(only(sum.rules).ϑ.blocks) == (m, 3r, 3r)
+    @test denseRuleA(sum) ≈ A rtol = tolerance(T)
+    x = randn(rng, n)
+    @test applyA(sum, x) ≈ A * x rtol = tolerance(T)
+    # In place by the sum's plan, to the bit; and the term alone, embedded,
+    # is the rule over the three fields, zero on the middle one.
+    plan = sumPlan(terms)
+    again = weightedSum(α, plan)
+    weightedSum!(again, [2.0, -1.0], plan)
+    @test only(again.rules).ϑ.blocks ==
+          only(weightedSum([2.0, -1.0], plan).rules).ϑ.blocks
+    alone = embed(pair, sizes, [1, 2, 4])
+    @test only(alone.rules).blocks == 2:4 &&
+          all(iszero, only(alone.rules).ϑ.blocks[:, r+1:2r, :]) &&
+          all(iszero, only(alone.rules).ϑ.blocks[:, :, r+1:2r])
+    @test denseRuleA(alone)[rows, rows] ≈ denseRuleA(pair) rtol = tolerance(T)
+    # Refused: fields out of order, and a block between them of another size.
+    @test_throws ArgumentError embed(pair, [np, m, m], [1, 3, 2])
+    @test_throws ArgumentError embed(pair, [np, m, 2, m], [1, 2, 4])
 end
