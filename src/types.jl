@@ -2217,7 +2217,13 @@ end
 # x, every block of it (rows 1:nₓ), then the structure's m blocks of each
 # variable field: y, and y′ for `:cross`. `W` holds the directions as
 # columns (w, and w′ for `:cross`) and `at` the rows in x of the structure's
-# blocks.
+# blocks. With `complex`, the complex lift (route 1; developer notes §10,
+# "Lifted copies"): the structure on complex blocks, B, Ξ and W complex (c
+# and D real), the scalar of a field's column xᴴw, and a copy between two
+# different columns complex, its real and imaginary parts two constraints
+# (rows 1:n and n+1:2n of the point errors). Every block is then complex,
+# nₓ and `at` count coordinates, and the family's vectors are the realified
+# rows of its blocks.
 struct _LiftedData{C, TB, TD, TΞ, TW}
     kind::Symbol
     c::C                          # n
@@ -2228,6 +2234,7 @@ struct _LiftedData{C, TB, TD, TΞ, TW}
     W::TW                         # nₓ × 1, or nₓ × 2 for :cross
     at::Vector{UnitRange{Int}}
     nx::Int
+    complex::Bool
 end
 
 # Where the update writes the representative's parts: the factor groups
@@ -2238,18 +2245,31 @@ end
 # coupling of the representative, in its order, the column of D or Ξ its
 # values are r times (`couplingSources`: (:D, k) or (:Ξ, p); a half of
 # them where a term through Aᵢ joins two different columns, `halved`).
+# For the complex lift, with ρ = r[1:n] + i·r[n+1:2n] (ρ = r for
+# `:square`) and κ = Σᵢ conj(ρᵢ)cᵢ: the core is
+# κ·pattern + conj(κ)·conjugatePattern; a written group's first two columns
+# hold the real and imaginary parts' columns of ρ ∘ Bₖ, or of
+# conj(ρ) ∘ Bₖ where `conjugated[j]`, on the realified rows `written[j][k]`
+# (its last two, the direction's, fixed); a coupling's values are ρ times
+# its column for `:square` and otherwise conj(ρ) times half of it, the
+# source (:Ξ̄, p) conjugating Ξₚ; and the diagonal's rows are realified.
 struct _LiftedUpdate{TData<:_LiftedData, TP}
     data::TData
     coreGroup::Int
     pattern::TP
+    conjugatePattern::TP
     columnGroups::Vector{Int}
     written::Vector{Vector{UnitRange{Int}}}
+    conjugated::Vector{Bool}
     diagonalRows::Vector{UnitRange{Int}}
     couplingSources::Vector{Tuple{Symbol, Int}}
     halved::Bool
 end
+# The combine rule: the core of group `coreGroup`, and the first `written`
+# columns of every other group (one, or two for the complex lift).
 struct _LiftedCombine
     coreGroup::Int
+    written::Int
 end
 struct _LiftedErrors{TData<:_LiftedData}
     data::TData
@@ -2257,13 +2277,17 @@ end
 
 # DefinitionFamily: qᵢ(x, y) = yᵢ − xᵢ(wᵀx), the definition of the variable
 # field y = x(wᵀx) of a lift along the direction w, on x's blocks and their
-# copies (rows 1:nₓ and nₓ+1:2nₓ).
+# copies (rows 1:nₓ and nₓ+1:2nₓ). With `complex`, the complex lift's,
+# qᵢ = yᵢ − xᵢ(xᴴw) on complex blocks, whose real and imaginary parts are
+# two constraints (rows 1:nₓ and nₓ+1:2nₓ of the point errors).
 struct _DefinitionUpdate
     nx::Int
+    complex::Bool
 end
 struct _DefinitionCombine end
 struct _DefinitionErrors{TW}
     w::TW
+    complex::Bool
 end
 
 # The built-in structures, as aliases of ConstraintFamily with their

@@ -4,10 +4,13 @@
 # the definitions of a variable field (DefinitionFamily), against the copies
 # formed densely from first principles, in BigFloat; and a lift in a
 # Lagrangian held to the identities between its fields (developer notes
-# §10, "Equalities"), against the program reduced to S.
+# §10, "Equalities"), against the program reduced to S. Complex data, the
+# complex lift, against the copies' real and imaginary parts formed densely
+# on the realified variable.
 
 using Quadratics: LiftedFamily, DefinitionFamily, Equalities, errorsAlong!,
-    gradientNorms!, crossPairings!, pairings!, updateRepresentative!
+    gradientNorms!, crossPairings!, pairings!, updateRepresentative!,
+    realified, equalityCount, equalityErrors
 
 # The homogeneous matrix Q̂ᵢ = [cᵢ bᵢᵀ; bᵢ −Aᵢ] of constraint i of a pointwise
 # structure on m blocks of n coordinates, qᵢ = cᵢ + 2Σₖ Bᵢₖzₖᵢ − Σₖ Dᵢₖzₖᵢ²
@@ -558,15 +561,11 @@ DEBUGGING &&
           "sizes [3, 3])"
     @test LiftedFamily{Float32}(equality, w, w′) isa LiftedFamily{Float32} &&
           DefinitionFamily{Float32}(w) isa DefinitionFamily{Float32}
-    # Refused: complex data and element types, mixed blocks, other
-    # structures, and sizes that do not fit.
+    # Refused: a complex element type, a complex direction on real data,
+    # mixed blocks, other structures, and sizes that do not fit (complex
+    # data are the complex lift's, below).
     @test_throws ArgumentError LiftedFamily{ComplexF64}(equality, w, w′)
-    @test_throws ArgumentError DefinitionFamily{ComplexF64}(w)
     @test_throws ArgumentError LiftedFamily(equality, w, [1.0im, 2.0, 3.0])
-    @test_throws ArgumentError DefinitionFamily([1.0im, 2.0])
-    complexBase = DiagonalFamily(zeros(n), fill(0.5im, n), ones(n);
-                                 label = :equality)
-    @test_throws ArgumentError LiftedFamily(complexBase, w, w′)
     mixedBase = PointwiseFamily(n; fields = [:real, :complex], b = [2.0, 0],
                                 d = [0, 1], label = :inequality)
     @test_throws ArgumentError LiftedFamily(mixedBase, nothing,
@@ -581,6 +580,518 @@ DEBUGGING &&
     @test_throws ArgumentError LiftedFamily(equality, nothing, ones(2n);
                                             blockSizes = [n, n], at = [3])
     @test_throws DimensionMismatch DefinitionFamily(w; blockSizes = [2, 2])
+end
+
+# =============================================================================
+# Complex data: the complex lift
+# =============================================================================
+
+# The interleaved realification of a complex matrix, in BigFloat: each entry
+# h becomes [Re h −Im h; Im h Re h], so that Re(uᴴMv) = ũᵀR(M)ṽ for ũ and ṽ
+# realified, (Re, Im) entry by entry.
+function realification(M)
+    R = zeros(BigFloat, 2 .* size(M)...)
+    for i in axes(M, 1), j in axes(M, 2)
+        h = Complex{BigFloat}(M[i, j])
+        R[2i-1:2i, 2j-1:2j] .= [real(h) -imag(h); imag(h) real(h)]
+    end
+    return R
+end
+
+# Q̂ᵢ = [cᵢ bᵢᴴ; bᵢ −Aᵢ] of constraint i of a pointwise structure of complex
+# data, qᵢ = cᵢ + 2Σₖ Re(conj(Bᵢₖ)zₖᵢ) − Σₖ Dᵢₖ|zₖᵢ|²
+# − 2Σ₍ₖ,ₗ₎ Re(conj(zₖᵢ)Ξᵢ,ₖₗzₗᵢ), entry by entry: Hermitian.
+function denseComplexStructure(data, i)
+    (; c, B, D, pairs, Ξ) = data
+    n, m = size(B)
+    Q = zeros(Complex{BigFloat}, 1 + m * n, 1 + m * n)
+    at(k) = 1 + (k - 1) * n + i
+    Q[1, 1] = c[i]
+    for k in 1:m
+        Q[at(k), 1] = B[i, k]
+        Q[1, at(k)] = conj(Complex{BigFloat}(B[i, k]))
+        Q[at(k), at(k)] = -big(D[i, k])
+    end
+    for (p, (k, l)) in enumerate(pairs)
+        Q[at(k), at(l)] = -Complex{BigFloat}(Ξ[i, p])
+        Q[at(l), at(k)] = -conj(Complex{BigFloat}(Ξ[i, p]))
+    end
+    return Q
+end
+
+# The map H̃ from a complex lift's realified homogeneous variable (1, Ṽ), the
+# coordinates of V = (x, y, (y′)) on N complex coordinates with their rows
+# (Re, Im) side by side, to a realified homogeneous column of the structure:
+# the point's, (1, x_F), or the column of field `field` along w,
+# (xᴴw, its blocks), with Re(xᴴw) = Σⱼ Re wⱼRe xⱼ + Im wⱼIm xⱼ and
+# Im(xᴴw) = Σⱼ Im wⱼRe xⱼ − Re wⱼIm xⱼ, real-linear in Ṽ.
+function complexColumnMap(n, m, nx, N, at; w = nothing, field = 0)
+    H = zeros(BigFloat, 2(1 + m * n), 1 + 2N)
+    re(j) = 2j                  # (1, Ṽ)'s index of coordinate j's Re row
+    entry(k, i) = 1 + (k - 1) * n + i                    # the column's
+    if w === nothing
+        H[1, 1] = 1
+        for k in 1:m, i in 1:n
+            H[2entry(k, i) - 1, re(at[k][i])] = 1
+            H[2entry(k, i), re(at[k][i]) + 1] = 1
+        end
+        return H
+    end
+    for j in 1:nx
+        H[1, re(j)], H[1, re(j) + 1] = real(w[j]), imag(w[j])
+        H[2, re(j)], H[2, re(j) + 1] = imag(w[j]), -real(w[j])
+    end
+    for k in 1:m, i in 1:n
+        j = nx + ((field - 1) * m + k - 1) * n + i
+        H[2entry(k, i) - 1, re(j)] = 1
+        H[2entry(k, i), re(j) + 1] = 1
+    end
+    return H
+end
+
+# The complex lift's copies between two columns as real quadratic forms on
+# the family's realified homogeneous variable, from first principles, with
+# the magnitudes of their entries' terms: the real parts' and then the
+# imaginary parts' (one only for a field's column with itself, whose copy is
+# real), P̂ = ½(H̃ₐᵀR(M)H̃_b + H̃_bᵀR(M)ᵀH̃ₐ) with M = Q̂ᵢ and M = −iQ̂ᵢ
+# (Im z = Re(−iz)): Re(ĥₐᴴMĥ_b) = (H̃ₐ(1, Ṽ))ᵀR(M)(H̃_b(1, Ṽ)).
+function denseComplexLifted(data, sizes, blocks, w, w′)
+    n, m = size(data.B)
+    nx = sum(sizes)
+    starts = cumsum([0; sizes[1:end-1]])
+    at = [starts[k] .+ (1:n) for k in blocks]
+    kind = w === nothing ? :point : w == w′ ? :square : :cross
+    N = nx + (kind === :cross ? 2 : 1) * m * n
+    Hₐ = kind === :point ? complexColumnMap(n, m, nx, N, at) :
+                           complexColumnMap(n, m, nx, N, at; w, field = 1)
+    H_b = complexColumnMap(n, m, nx, N, at; w = w′,
+                           field = kind === :cross ? 2 : 1)
+    function copyOf(M)
+        R, A = realification(M), abs.(realification(M))
+        return ((Hₐ' * R * H_b + H_b' * transpose(R) * Hₐ) / 2,
+                (abs.(Hₐ)' * A * abs.(H_b) +
+                 abs.(H_b)' * transpose(A) * abs.(Hₐ)) / 2)
+    end
+    realParts = [copyOf(denseComplexStructure(data, i)) for i in 1:n]
+    kind === :square && return realParts
+    return [realParts; [copyOf(-im .* denseComplexStructure(data, i))
+                        for i in 1:n]]
+end
+
+# A Hermitian homogeneous matrix on complex coordinates and its magnitudes,
+# realified onto the realified homogeneous variable (the homogeneous
+# coordinate real, its imaginary row dropped), each real entry with the
+# magnitude of its complex one.
+function realifiedForm((P, M))
+    keep = [1; 3:2size(P, 1)]
+    A = zeros(BigFloat, 2 .* size(M)...)
+    for i in axes(M, 1), j in axes(M, 2)
+        A[2i-1:2i, 2j-1:2j] .= abs(M[i, j])
+    end
+    return realification(P)[keep, keep], A[keep, keep]
+end
+
+# The complex lift's definitions, qᵢ = yᵢ − xᵢ(xᴴw) = x̂ᴴMᵢx̂ on
+# x̂ = (1, x, y), their real parts and then their imaginary parts as
+# Hermitian matrices, (Mᵢ + Mᵢᴴ)/2 and (−iMᵢ + iMᵢᴴ)/2, realified.
+function denseComplexDefinitions(w)
+    nx = length(w)
+    M = map(1:nx) do i
+        Mᵢ = zeros(Complex{BigFloat}, 1 + 2nx, 1 + 2nx)
+        Mᵢ[1, 1 + nx + i] = 1
+        Mᵢ[2:1+nx, 1 + i] .= -Complex{BigFloat}.(w)
+        Mᵢ
+    end
+    hermitian(Mᵢ) = realifiedForm(((Mᵢ + Mᵢ') / 2,
+                                   (abs.(Mᵢ) + abs.(Mᵢ)') / 2))
+    return [[hermitian(Mᵢ) for Mᵢ in M]; [hermitian(-im .* Mᵢ) for Mᵢ in M]]
+end
+
+# A complex lift's families with their dense constraints, as
+# `liftedFamilies` gives a real lift's: a complex pointwise structure on two
+# of x's three complex blocks, with a coupling, and a complex diagonal one on
+# a third of them, lifted along two dense complex directions (random, or the
+# given pair), the first field's definitions, and the pointwise base
+# itself. Each entry is (name, family, its dense constraints on its own
+# realified homogeneous variable, its blocks in [x; y¹; y²], three blocks
+# each).
+function complexLiftedFamilies(rng, ::Type{RealT}; n = 3,
+                               directions = nothing) where {RealT}
+    C = Complex{RealT}
+    sizes, at = [2, n, n], [3, 2]
+    nx = sum(sizes)
+    w₁, w₂ = directions === nothing ? (rnd(rng, C, nx), rnd(rng, C, nx)) :
+                                      directions
+    data = (c = rnd(rng, RealT, n), B = rnd(rng, C, n, 2),
+            D = rnd(rng, RealT, n, 2), pairs = [(1, 2)], Ξ = rnd(rng, C, n, 1))
+    pointwise = PointwiseFamily(
+        n; fields = [:complex, :complex], c = data.c,
+        b = [data.B[:, 1], data.B[:, 2]], d = [data.D[:, 1], data.D[:, 2]],
+        couplings = [(1, 2) => data.Ξ[:, 1]], label = :equality)
+    c₀, b₀, d₀ = rnd(rng, RealT, n), rnd(rng, C, n), rnd(rng, RealT, n)
+    diagonal = DiagonalFamily(c₀, b₀, d₀; label = :equality)
+    own = (c = c₀, B = reshape(b₀, n, 1), D = reshape(d₀, n, 1),
+           pairs = Tuple{Int, Int}[], Ξ = zeros(C, n, 0))
+    x, y¹, y² = 1:3, 4:6, 7:9
+    lifted(base, a, b; at) = LiftedFamily(base, a, b; blockSizes = sizes, at)
+    dense(data, at, a, b) = denseComplexLifted(data, sizes, at, a, b)
+    structure = [realifiedForm((Q, abs.(Q)))
+                 for Q in (denseComplexStructure(data, i) for i in 1:n)]
+    return [
+        ("point", lifted(pointwise, nothing, w₂; at),
+         dense(data, at, nothing, w₂), [x; y²[at]]),
+        ("square", lifted(pointwise, w₁, w₁; at), dense(data, at, w₁, w₁),
+         [x; y¹[at]]),
+        ("cross", lifted(pointwise, w₁, w₂; at), dense(data, at, w₁, w₂),
+         [x; y¹[at]; y²[at]]),
+        ("diagonal point", lifted(diagonal, nothing, w₁; at = [2]),
+         dense(own, [2], nothing, w₁), [x; y¹[2]]),
+        ("diagonal square", lifted(diagonal, w₂, w₂; at = [2]),
+         dense(own, [2], w₂, w₂), [x; y²[2]]),
+        ("diagonal cross", lifted(diagonal, w₂, w₁; at = [2]),
+         dense(own, [2], w₂, w₁), [x; y²[2]; y¹[2]]),
+        ("definitions", DefinitionFamily(w₁; blockSizes = sizes),
+         denseComplexDefinitions(w₁), [x; y¹]),
+        ("base", pointwise, structure, x[at])]
+end
+
+# The realified dense matrix of a family's representative from its stored
+# parts: a mixed one's (`mixedDataOf`), and a complex one's realified.
+storedForm(q) = Quadratics.isMixed(q) ? denseMixed(mixedDataOf(q)) :
+                                        realifiedForm(denseHomogeneous(q))
+
+DEBUGGING &&
+@testset "the complex lift: the representative, the combine rule and the \
+          fixed columns against the copies formed densely \
+          ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
+    rng = Xoshiro(1606)
+    tol = 1e2 * eps(T)
+    for (name, built, dense, _) in complexLiftedFamilies(rng, T)
+        name == "base" && continue
+        family = B.to(built)
+        n = family.count
+        R = family.representative
+        @test n == length(dense) &&
+              (name == "definitions" ?
+               family isa DefinitionFamily{Complex{T}} :
+               family isa LiftedFamily{T} && Quadratics.isMixed(R) &&
+               all(==(:complex), R.layout.fields))
+        # The first representative is the sum of the constraints.
+        reference, terms = weighted(dense, ones(n))
+        found, _ = exactly(() -> storedForm(R), T)
+        @test all(abs.(found .- reference) .<= tol .* terms)
+        # At a vector r, part by part where the update writes.
+        r, r′ = rnd(rng, T, n), rnd(rng, T, n)
+        R, Q = copy(family.representative), copy(family.representative)
+        fixed(q) = [Array(group.U)[:, columns]
+                    for (group, columns) in zip(something(q.lowRank, ()),
+                                                something(family.fixedColumns,
+                                                          ()))]
+        before = fixed(R)
+        @test family.update!(R, B.to(r)) === R
+        family.update!(Q, B.to(r′))
+        reference, terms = weighted(dense, r)
+        found, _ = exactly(() -> storedForm(R), T)
+        @test all(abs.(found .- reference) .<= tol .* terms)
+        @test fixed(R) == before && fixed(Q) == before
+        @test B.name == "CPU" ||
+              Quadratics._deviceArray(R) isa B.array
+        # λR + νQ within the structure, into a third copy and into Q itself.
+        λ, ν = T(0.7), T(-0.3)
+        other, otherTerms = weighted(dense, r′)
+        combined = λ .* reference .+ ν .* other
+        scale = abs(λ) .* terms .+ abs(ν) .* otherTerms
+        target = copy(family.representative)
+        @test family.combine!(target, λ, R, ν, Q) === target
+        found, _ = exactly(() -> storedForm(target), T)
+        @test all(abs.(found .- combined) .<= tol .* scale)
+        family.combine!(Q, λ, R, ν, Q)
+        found, _ = exactly(() -> storedForm(Q), T)
+        @test all(abs.(found .- combined) .<= tol .* scale)
+        @test fixed(target) == before && fixed(Q) == before
+    end
+end
+
+DEBUGGING &&
+@testset "the complex lift in a mixed Lagrangian: the slot's quadratic, the \
+          point errors, the pairings, their derivative and the gradients' \
+          norms against the copies formed densely ($(B.name), $T)" for
+        B in BACKENDS, T in mixedTypes(B)
+    # A complex program lifted: its objective realified onto the complex
+    # blocks of [x; y¹; y²], the base pointwise family on x as it is (a
+    # complex family, on the coordinates of its blocks), and the complex
+    # lift's families, mixed. Every vector is realified rows.
+    rng = Xoshiro(1607)
+    tol = 1e2 * eps(T)
+    K = 2
+    cases = complexLiftedFamilies(rng, T)
+    sizes = repeat([2, 3, 3], 3)
+    N, F = sum(sizes), length(cases)
+    objective = realified(Quadratic{Complex{T}}(
+        N; blockSizes = sizes, b = rnd(rng, Complex{T}, N),
+        D = 30 .+ rand(rng, T, N),
+        lowRank = LowRank(rnd(rng, Complex{T}, N), rnd(rng, Complex{T}),
+                          T(1 // 2))))
+    families = [Quadratics._familyWith(family; into)
+                for (_, family, _, into) in cases]
+    λ = T.(0.02 .+ 0.03 .* rand(rng, F)) .* rand(rng, (-1, 1), F)
+    L = Lagrangian(B.to(objective), families; multipliers = λ, evalSlots = 1,
+                   wallCapacity = K)
+    @test Quadratics.isMixed(quadratic(L, 1))
+    r = [rnd(rng, T, family.count) for family in families]
+    foreach(f -> updateRepresentative!(L, f, r[f]), 1:F)
+    foreach(_ -> addWallSource!(L, B.to(rnd(rng, T, 2N));
+                                μ = 0.1 + 0.3 * rand(rng)), 1:K)
+    solved!(L, 1)
+    @test definiteness(L, 1) !== :violated
+    layout = L.objective.layout
+    constraints = [placedConstraints(cases[f][3], layout, L.into[f])
+                   for f in 1:F]
+
+    # The slot's quadratic: the objective and every family's term, with the
+    # directions' columns merged where the copies share them.
+    reference, terms = exactly(T) do
+        Q̂, M̂ = denseMixed(mixedDataOf(L.objective))
+        for f in 1:F, i in eachindex(r[f])
+            weight = big(λ[f]) * big(r[f][i])
+            Q̂ .+= weight .* constraints[f][i][1]
+            M̂ .+= abs(weight) .* constraints[f][i][2]
+        end
+        Q̂, M̂
+    end
+    dense, _ = exactly(() -> denseMixed(mixedDataOf(quadratic(L, 1))), T)
+    @test all(abs.(dense .- reference) .<= tol .* terms)
+
+    agrees(found, value, scale) =
+        all(abs.(big.(Array(found)) .- value) .<= tol .* scale)
+    largest(A) = [maximum(abs.(A[:, 1 + k, 1 + l])) for k in 1:K, l in 1:K]
+    x, Y = Array(moments(L, 1)[1]), scaledFields(L, 1)
+    Z = rnd(rng, T, 2N, 1 + K)
+    for f in 1:F
+        count = L.families[f].count
+        ref = exactly(() -> denseOperations(constraints[f], x, Y, Z), T)
+        E = errors!(B.to(zeros(T, count, 1 + K)), L, 1, f)
+        @test B.name == "CPU" || E isa B.array
+        @test agrees(E, [ref.P[i, k, k] for i in 1:count, k in 1:1+K],
+                     [ref.Pterms[i, k, k] for i in 1:count, k in 1:1+K])
+        P = pairings!(B.to(zeros(T, count, 1 + K, 1 + K)), L, 1, f)
+        @test agrees(P, ref.P, ref.Pterms)
+        host = Array(P)
+        @test host == permutedims(host, (1, 3, 2)) &&
+              [host[i, k, k] for i in 1:count, k in 1:1+K] == Array(E)
+        cross = crossPairings!(zeros(T, K, K), L, 1, f)
+        @test all(abs.(big.(cross) .- largest(ref.P)) .<=
+                  tol .* largest(ref.Pterms))
+        dE = errorsAlong!(B.to(zeros(T, count, 1 + K)), L, 1, f, B.to(Z))
+        @test agrees(dE, ref.dE, ref.dEterms)
+        norms = gradientNorms!(B.to(zeros(T, count, 1 + K)), L, 1, f)
+        @test agrees(norms, ref.N, ref.Nterms) && all(>=(0), Array(norms))
+    end
+
+    # Given fields and a given point: the same at the factor [x′ Y′].
+    fields, point = rnd(rng, T, 2N, 3), x .+ rnd(rng, T, 2N)
+    motion = rnd(rng, T, 2N, 4)
+    for f in 1:F
+        count = L.families[f].count
+        ref = exactly(
+            () -> denseOperations(constraints[f], point, fields, motion), T)
+        P = pairings!(B.to(zeros(T, count, 4, 4)), L, 1, f;
+                      fields = B.to(fields), point = B.to(point))
+        @test agrees(P, ref.P, ref.Pterms)
+        dE = errorsAlong!(B.to(zeros(T, count, 4)), L, 1, f, B.to(motion);
+                          fields = B.to(fields), point = B.to(point))
+        @test agrees(dE, ref.dE, ref.dEterms)
+        norms = gradientNorms!(B.to(zeros(T, count, 4)), L, 1, f;
+                               fields = B.to(fields), point = B.to(point))
+        @test agrees(norms, ref.N, ref.Nterms)
+    end
+end
+
+# The realified rows of a complex vector: each coordinate's real and
+# imaginary parts side by side.
+rowsOf(v) = vec(transpose([real.(v) imag.(v)]))
+
+DEBUGGING &&
+@testset "at a lifted point of the complex lift a copy is conj(t)t′ times \
+          the constraint, and the definitions hold" begin
+    rng = Xoshiro(1608)
+    n = 4
+    c₀, b₀, d₀ = randn(rng, n), randn(rng, ComplexF64, n), randn(rng, n)
+    base = DiagonalFamily(c₀, b₀, d₀; label = :equality)
+    data = (c = c₀, B = reshape(b₀, n, 1), D = reshape(d₀, n, 1),
+            pairs = Tuple{Int, Int}[], Ξ = zeros(ComplexF64, n, 0))
+    w, w′ = randn(rng, ComplexF64, n), randn(rng, ComplexF64, n)
+    x = randn(rng, ComplexF64, n)
+    t, t′ = dot(big.(x), big.(w)), dot(big.(x), big.(w′))     # xᴴw, xᴴw′
+    q = big.(c₀) .+ 2 .* real.(conj.(big.(b₀)) .* big.(x)) .-
+        big.(d₀) .* abs2.(big.(x))
+    y, y′ = big.(x) .* t, big.(x) .* t′
+    for (a, b, V, factor) in ((nothing, w′, [x; y′], t′), (w, w, [x; y], t),
+                              (w, w′, [x; y; y′], conj(t) * t′))
+        # The copies in BigFloat from their dense forms, then the family's
+        # errors in Float64 at the rounded point; a field's column with
+        # itself gives the real |t|²qᵢ.
+        expected = a === b ? abs2(factor) .* q :
+                   [real.(factor .* q); imag.(factor .* q)]
+        dense = denseComplexLifted(data, [n], [1], a, b)
+        V̂ = [big(1); rowsOf(V)]
+        magnitudes = [abs.(V̂)' * M * abs.(V̂) for (_, M) in dense]
+        @test all(abs.([V̂' * P * V̂ for (P, _) in dense] .- expected) .<=
+                  1e-60 .* magnitudes)
+        family = LiftedFamily(base, a, b)
+        E = zeros(family.count, 1)
+        family.errors!(E, Float64.(rowsOf(V)), zeros(2length(V), 0))
+        @test all(abs.(E[:, 1] .- expected) .<= 1e2 * eps() .* magnitudes)
+    end
+    definitions = DefinitionFamily(w)
+    E = zeros(2n, 1)
+    definitions.errors!(E, ComplexF64.([x; y]), zeros(ComplexF64, 2n, 0))
+    @test maximum(abs, E) <=
+          1e2 * eps() * (maximum(abs, y) +
+                         maximum(abs, x) * dot(abs.(w), abs.(x)))
+    # Off the lift the definitions are the parts of yᵢ − xᵢ(xᴴw).
+    z = randn(rng, ComplexF64, n)
+    definitions.errors!(E, [x; z], zeros(ComplexF64, 2n, 0))
+    difference = z .- x .* dot(x, w)
+    @test E[:, 1] ≈ [real.(difference); imag.(difference)] rtol = 1e-13
+end
+
+DEBUGGING &&
+@testset "the complex lift: the kinds, the labels and what is refused" begin
+    n = 3
+    # Real data on complex blocks lift by the complex lift too.
+    equality = DiagonalFamily{ComplexF64}(ones(n), fill(0.5, n), ones(n);
+                                          label = :equality)
+    inequality = DiagonalFamily{ComplexF64}(ones(n), fill(0.5im, n),
+                                            ones(n); label = :inequality)
+    w, w′ = [1.0, 2.0im, 3.0], [0.5, -1.0, 2.0 + 1.0im]
+    point, square, cross = LiftedFamily(equality, nothing, w),
+                           LiftedFamily(equality, w, copy(w)),
+                           LiftedFamily(equality, w, w′)
+    # Mixed families on complex blocks, x then the fields' blocks; a copy
+    # between two different columns is two constraints for each qᵢ, a
+    # field's column with itself one.
+    for (family, kind, count, blocks) in ((point, :point, 2n, 2),
+                                          (square, :square, n, 2),
+                                          (cross, :cross, 2n, 3))
+        R = family.representative
+        @test family isa LiftedFamily{Float64} && Quadratics.isMixed(R) &&
+              R.layout.fields == fill(:complex, blocks) &&
+              R.n == 2n * blocks && family.errors!.data.kind === kind &&
+              family.count == count && family.label === :equality
+    end
+    # The directions are fixed columns: the core's (none for the point's
+    # column, whose scalars' product is a linear part), and the last two of
+    # each product of a scalar with bᵢᴴη, whose first two are written.
+    @test point.fixedColumns == [[3, 4]] &&
+          square.fixedColumns == [[1], [3, 4]] &&
+          cross.fixedColumns == [[1, 2], [3, 4], [3, 4]]
+    @test [eltype(group) for group in cross.representative.lowRank] ==
+          [ComplexF64, Float64, Float64]
+    @test sprint(show, cross) ==
+          "LiftedFamily{Float64}(6 equality constraints on blocks of sizes " *
+          "[3, 3, 3] of fields [:complex, :complex, :complex])"
+    # A copy of an inequality keeps its sign between a column and itself;
+    # between two different columns it is complex, without a sign.
+    @test LiftedFamily(inequality, w, w).label === :inequality
+    @test_throws ArgumentError LiftedFamily(inequality, nothing, w)
+    @test_throws ArgumentError LiftedFamily(inequality, nothing, w;
+                                            label = :inequality)
+    @test_throws ArgumentError LiftedFamily(inequality, w, w′;
+                                            label = :equality)
+    @test_throws ArgumentError LiftedFamily(equality, w, w′;
+                                            label = :inequality)
+    # The definitions of a complex element type are the complex lift's: a
+    # complex family, the real and imaginary parts two constraints each.
+    definitions = DefinitionFamily(w)
+    @test definitions isa DefinitionFamily{ComplexF64} &&
+          definitions.count == 2n &&
+          !Quadratics.isMixed(definitions.representative) &&
+          DefinitionFamily{ComplexF64}([1.0, 2.0, 3.0]).count == 2n
+    # Parts that the data leave zero are no part of the structure.
+    squares = DiagonalFamily{ComplexF64}(zeros(n), zeros(n), ones(n);
+                                         label = :equality)
+    @test LiftedFamily(squares, w, w′).representative.lowRank === nothing &&
+          length(LiftedFamily(squares, w, w′).representative.couplings) == 1
+    # Refused: a complex element type for the copies, whose representative
+    # is mixed, and so a Lagrangian without fields; and an objective held to
+    # equalities in a mixed Lagrangian, not built yet (the identities hold at
+    # the quadratic's level, below).
+    @test_throws ArgumentError LiftedFamily{ComplexF64}(equality, w, w′)
+    @test_throws ArgumentError Lagrangian(
+        Quadratic{ComplexF64}(2n; D = ones(2n), blockSizes = [n, n]), point;
+        multipliers = [1.0])
+end
+
+# The identities of a complex lift along w₁ and w₂ (x of nx coordinates, the
+# fields y¹ and y² copies of x), as real columns on the realified rows of
+# [y¹; y²]: w₁ᴴy² = conj(w₂ᴴy¹) as Re(w₁ᴴy²) − Re(w₂ᴴy¹) = 0 and
+# Im(w₁ᴴy²) + Im(w₂ᴴy¹) = 0, and Im(wᴴy) = 0 for each field, with
+# Re(wᴴy) = w̃₁ᵀỹ and Im(wᴴy) = w̃₂ᵀỹ for w̃₁ = (Re w, Im w) and
+# w̃₂ = (−Im w, Re w) on each coordinate's rows.
+function complexIdentities(w₁, w₂)
+    ofReal(w) = rowsOf(w)                                # w̃₁
+    ofImaginary(w) = rowsOf(im .* w)                     # w̃₂
+    none = zero(ofReal(w₁))
+    return hcat([-ofReal(w₂); ofReal(w₁)], [ofImaginary(w₂); ofImaginary(w₁)],
+                [ofImaginary(w₁); none], [none; ofImaginary(w₂)])
+end
+
+DEBUGGING &&
+@testset "the complex lift's identities: zero at lifted points, and held \
+          by a lifted program's quadratic on S" begin
+    rng = Xoshiro(1609)
+    C = ComplexF64
+    sizes = repeat([2, 3, 3], 3)
+    w₁, w₂ = randn(rng, C, 8), randn(rng, C, 8)
+    F = complexIdentities(w₁, w₂)
+    # At a lifted point, yᶜ = x(xᴴw_c): w₁ᴴy² = (w₁ᴴx)(xᴴw₂) = conj(w₂ᴴy¹)
+    # and wᴴy = |wᴴx|².
+    x = randn(rng, C, 8)
+    y¹, y² = x .* dot(x, w₁), x .* dot(x, w₂)
+    @test maximum(abs, F' * [rowsOf(y¹); rowsOf(y²)]) <=
+          1e2 * eps() * norm(x)^2 * (norm(w₁) + norm(w₂))^2
+    # The lifted program of the Lagrangian test above at its first
+    # multipliers, its slot's quadratic held to them as real equalities on
+    # the rows of y¹ and y² (blocks 4 to 9, complex): solved and checked on
+    # S, against the program reduced to S in BigFloat.
+    cases = complexLiftedFamilies(rng, Float64; directions = (w₁, w₂))
+    families = [Quadratics._familyWith(family; into)
+                for (_, family, _, into) in cases]
+    N = sum(sizes)
+    objective = realified(Quadratic{C}(
+        N; blockSizes = sizes, b = randn(rng, C, N), D = 30 .+ rand(rng, N),
+        lowRank = LowRank(randn(rng, C, N), randn(rng, C), 0.5)))
+    L = Lagrangian(objective, families; evalSlots = 1,
+                   multipliers = 0.05 .* randn(rng, length(families)))
+    assemble!(L, 1)
+    q = quadratic(L, 1)
+    identities = Equalities(F; support = collect(4:9))
+    held = Quadratic{Float64}(q.n; c = q.c, b = q.b, D = q.D,
+                              couplings = q.couplings,
+                              lowRank = [q.lowRank; identities],
+                              blockSizes = sizes, fields = q.layout.fields,
+                              completeSquares = false)
+    @test Quadratics.isMixed(held) && equalityCount(held) == 4
+    Q̂, _ = denseMixed(mixedDataOf(q))
+    F̂ = zeros(BigFloat, 1 + 2N, 4)
+    F̂[1 .+ (2sum(sizes[1:3])+1 : 2N), :] .= F
+    ref = programOnS(Q̂, Tuple{Int, Matrix{BigFloat}}[], F̂,
+                     zeros(BigFloat, 2N, 0), BigFloat[])
+    result = solve(held)
+    @test result.status === :converged &&
+          relativeError(result.x, ref.x) <= 1e3 * ref.condition * eps()
+    @test maximum(abs, equalityErrors(held, result.x)) <= 1e3 * eps()
+    check = definiteCheck(held; method = DirectEigen(Float64))
+    @test abs(check.λ - ref.values[1]) <= 1e3 * eps() * normBound(held)
+    # A Lagrangian whose objective is mixed and held to equalities is not
+    # built yet (developer notes §10, "Equalities: the program on S").
+    plain = realified(Quadratic{C}(N; blockSizes = sizes, D = ones(N)))
+    heldObjective = Quadratic{Float64}(
+        2N; D = plain.D, lowRank = identities, blockSizes = sizes,
+        fields = plain.layout.fields)
+    @test_throws ArgumentError Lagrangian(heldObjective, families;
+                                          multipliers = ones(length(families)))
 end
 
 # =============================================================================
@@ -687,6 +1198,111 @@ end
         worst = liftedProbe(seed, Float64)
         worst <= 1 || @info "liftedProbe($seed, Float64) is $worst times " *
                             "its tolerance"
+        @test worst <= 1
+    end
+end
+
+# A random complex lift in a Lagrangian, as `liftedProbe` draws a real one,
+# and how far its operations are from the copies formed densely, in units
+# of the tolerance (at most 1 passes): x on two or three complex blocks, a
+# complex pointwise structure on two of them in either order, parts of its
+# data zero at random, two complex directions, each dense or a coordinate's
+# times a phase, the three kinds of copy, a field's definitions and the base
+# itself, and up to two wall sources. A finding is reproduced by
+# `complexLiftedProbe(seed)`.
+function complexLiftedProbe(seed; to = identity)
+    rng = Xoshiro(seed)
+    T, C = Float64, ComplexF64
+    tol = 1e2 * eps(T)
+    n, extra = rand(rng, 2:4), rand(rng, 0:2)
+    sizes = extra > 0 ? [extra, n, n] : [n, n]
+    Kx, nx = length(sizes), sum(sizes)
+    at = shuffle(rng, [Kx - 1, Kx])
+    sometimes(v) = rand(rng) < 0.25 ? zero(v) : v
+    D = rnd(rng, T, n, 2)
+    rand(rng) < 0.25 && (D[:, rand(rng, 1:2)] .= 0)
+    coupled = rand(rng, Bool)
+    data = (c = sometimes(rnd(rng, T, n)), B = sometimes(rnd(rng, C, n, 2)),
+            D, pairs = coupled ? [(1, 2)] : Tuple{Int, Int}[],
+            Ξ = rnd(rng, C, n, coupled ? 1 : 0))
+    base = PointwiseFamily(
+        n; fields = [:complex, :complex], c = data.c,
+        b = [data.B[:, 1], data.B[:, 2]], d = [data.D[:, 1], data.D[:, 2]],
+        couplings = coupled ? [(1, 2) => data.Ξ[:, 1]] : (),
+        label = :equality)
+    direction() = rand(rng) < 0.3 ?
+                  cis(2π * rand(rng)) .* C.(1:nx .== rand(rng, 1:nx)) :
+                  rnd(rng, C, nx)
+    w₁, w₂ = direction(), direction()
+    w₁ == w₂ && (w₂ = rnd(rng, C, nx))
+    x, y¹, y² = 1:Kx, Kx+1:2Kx, 2Kx+1:3Kx
+    lifted(a, b) = LiftedFamily(base, a, b; blockSizes = sizes, at)
+    dense(a, b) = denseComplexLifted(data, sizes, at, a, b)
+    structure = [realifiedForm((Q, abs.(Q)))
+                 for Q in (denseComplexStructure(data, i) for i in 1:n)]
+    cases = [(lifted(nothing, w₂), dense(nothing, w₂), [x; y²[at]]),
+             (lifted(w₁, w₁), dense(w₁, w₁), [x; y¹[at]]),
+             (lifted(w₁, w₂), dense(w₁, w₂), [x; y¹[at]; y²[at]]),
+             (DefinitionFamily(w₂; blockSizes = sizes),
+              denseComplexDefinitions(w₂), [x; y²]),
+             (base, structure, x[at])]
+    N, F, K = 3nx, length(cases), rand(rng, 0:2)
+    objective = realified(Quadratic{C}(N; blockSizes = repeat(sizes, 3),
+                                       b = rnd(rng, C, N),
+                                       D = 30 .+ rand(rng, T, N)))
+    families = [Quadratics._familyWith(family; into)
+                for (family, _, into) in cases]
+    λ = T.(0.02 .+ 0.03 .* rand(rng, F)) .* rand(rng, (-1, 1), F)
+    L = Lagrangian(to(objective), families; multipliers = λ, evalSlots = 1,
+                   wallCapacity = max(K, 1))
+    r = [rnd(rng, T, family.count) for family in families]
+    foreach(f -> updateRepresentative!(L, f, r[f]), 1:F)
+    foreach(_ -> addWallSource!(L, to(rnd(rng, T, 2N));
+                                μ = 0.1 + 0.3 * rand(rng)), 1:K)
+    solved!(L, 1)
+    constraints = [placedConstraints(cases[f][2], L.objective.layout,
+                                     L.into[f]) for f in 1:F]
+    # The largest excess of |found − value| over the tolerance times the
+    # terms; an entry with no term must be zero.
+    excess(found, value, terms) = maximum(
+        (t > 0 ? Float64(abs(a - b) / (tol * t)) : a == b ? 0.0 : Inf)
+        for (a, b, t) in zip(big.(Array(found)), value, terms); init = 0.0)
+    Q̂, M̂ = denseMixed(mixedDataOf(L.objective))
+    for f in 1:F, i in eachindex(r[f])
+        weight = big(λ[f]) * big(r[f][i])
+        Q̂ .+= weight .* constraints[f][i][1]
+        M̂ .+= abs(weight) .* constraints[f][i][2]
+    end
+    worst = excess(denseMixed(mixedDataOf(quadratic(L, 1)))[1], Q̂, M̂)
+    point, Y = Array(moments(L, 1)[1]), scaledFields(L, 1)
+    Z = rnd(rng, T, 2N, 1 + K)
+    for f in 1:F
+        count = L.families[f].count
+        ref = denseOperations(constraints[f], point, Y, Z)
+        P = pairings!(to(zeros(T, count, 1 + K, 1 + K)), L, 1, f)
+        dE = errorsAlong!(to(zeros(T, count, 1 + K)), L, 1, f, to(Z))
+        norms = gradientNorms!(to(zeros(T, count, 1 + K)), L, 1, f)
+        worst = max(worst, excess(P, ref.P, ref.Pterms),
+                    excess(dE, ref.dE, ref.dEterms),
+                    excess(norms, ref.N, ref.Nterms))
+        if K > 0
+            cross = crossPairings!(zeros(T, K, K), L, 1, f)
+            largest(A) = [maximum(abs.(A[:, 1 + k, 1 + l]))
+                          for k in 1:K, l in 1:K]
+            worst = max(worst, excess(cross, largest(ref.P),
+                                      largest(ref.Pterms)))
+        end
+    end
+    return worst
+end
+
+@testset "complex lifted programs at random: the slot's quadratic and \
+          every operation of the families against the copies formed \
+          densely" begin
+    for seed in 1:(EXTENDED ? 200 : 12)
+        worst = complexLiftedProbe(seed)
+        worst <= 1 || @info "complexLiftedProbe($seed) is $worst times its " *
+                            "tolerance"
         @test worst <= 1
     end
 end
