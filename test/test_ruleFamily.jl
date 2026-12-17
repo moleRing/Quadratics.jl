@@ -152,6 +152,44 @@ DEBUGGING &&
     end
 end
 
+DEBUGGING &&
+@testset "a rule family and its lifted copies built from data on a device \
+          ($(B.name), $T)" for B in BACKENDS[2:end], T in mixedTypes(B)
+    # Built where their data live, as a program on a device builds them:
+    # the rule, Θ, c and b on the device, the Gram formed there, and the
+    # directions there or on the host, against the same dense copies.
+    rng = Xoshiro(1706)
+    tol = 1e2 * eps(T)
+    n, r = 4, 2
+    ports = [rnd(rng, T, n, n) ./ sqrt(n)]
+    data = (c = rnd(rng, T, n), b = rnd(rng, T, n),
+            Θ = randomPortBlocks(rng, T, n, r), ports)
+    base = RuleFamily(B.to(DensePortRule(ports...)), B.to(data.Θ);
+                      c = B.to(data.c), b = B.to(data.b), label = :equality)
+    G = base.errors!.data.G
+    L = vcat([Matrix{T}(I, n, n)], ports)
+    @test G isa B.array &&
+          all(abs(Array(G)[i, j, l] - dot(L[l][i, :], L[j][i, :])) <=
+              tol * dot(abs.(L[j][i, :]), abs.(L[l][i, :]))
+              for i in 1:n, j in 1:r, l in 1:r)
+    w₁, w₂ = rnd(rng, T, n), rnd(rng, T, n)
+    cases = (("base", base, [denseRuleStructure(data, i) for i in 1:n]),
+             ("point", LiftedFamily(base, nothing, B.to(w₂)),
+              denseRuleCopies(data, [n], nothing, w₂)),
+             ("square, the device and the host",
+              LiftedFamily(base, B.to(w₁), w₁),
+              denseRuleCopies(data, [n], w₁, w₁)),
+             ("cross", LiftedFamily(base, B.to(w₁), B.to(w₂)),
+              denseRuleCopies(data, [n], w₁, w₂)))
+    for (name, family, dense) in cases
+        @test Quadratics._deviceArray(family.representative) isa B.array
+        reference, terms = weighted(dense, ones(n))
+        found, _ = exactly(() -> denseHomogeneous(family.representative), T)
+        @test size(found) == size(reference) &&
+              all(abs.(found .- reference) .<= tol .* terms)
+    end
+end
+
 # A lift of a rule family in a Lagrangian on [x; y¹; …; yᵐ] (x's blocks,
 # then each field's rule block): the objective a positive diagonal, a linear
 # part, a factor group and a rule term on x's rule block, and the families
