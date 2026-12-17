@@ -62,7 +62,7 @@ end
 
 # The two shapes: the pixels n, the ports r, x's blocks (the rule's last)
 # and the copies, pairs (a, b) of columns, 0 the point's and f field f's.
-const RULE_SHAPES = [
+const RULE_FAMILY_SHAPES = [
     (n = 5, r = 2, sizes = [5], fields = 2,
      copies = [(0, 1), (0, 2), (1, 1), (2, 2), (1, 2)]),
     (n = 4, r = 3, sizes = [2, 4], fields = 3,
@@ -102,7 +102,7 @@ DEBUGGING &&
           densely ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(1701)
     tol = 1e2 * eps(T)
-    for shape in RULE_SHAPES
+    for shape in RULE_FAMILY_SHAPES
         (; cases, data) = ruleFamilies(rng, T, shape)
         # The Gram of the ports' rows at each pixel, against the matrices'.
         G = first(cases)[2].errors!.data.G
@@ -283,7 +283,7 @@ end
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(1702)
     tol = 1e2 * eps(real(T))
-    shape = first(RULE_SHAPES)
+    shape = first(RULE_FAMILY_SHAPES)
     (; L, constraints, λ, weights) = ruleLagrangian(rng, B, T, shape)
     solved!(L, 1)
     # The objective and every family's term, the rule over every field
@@ -318,7 +318,7 @@ DEBUGGING &&
     RealT = real(T)
     tol = 1e2 * eps(RealT)
     K = 2
-    for shape in RULE_SHAPES
+    for shape in RULE_FAMILY_SHAPES
         (; L, constraints, λ, weights) = ruleLagrangian(rng, B, T, shape; K)
         solved!(L, 1)
         @test only(quadratic(L, 1).rules).blocks ==
@@ -363,7 +363,7 @@ DEBUGGING &&
 @testset "at a lifted point a rule family's copy is the scalars' product \
           times the constraint" begin
     rng = Xoshiro(1703)
-    for shape in RULE_SHAPES
+    for shape in RULE_FAMILY_SHAPES
         (; cases, data, ws) = ruleFamilies(rng, Float64, shape)
         (; n, sizes) = shape
         nx = sum(sizes)
