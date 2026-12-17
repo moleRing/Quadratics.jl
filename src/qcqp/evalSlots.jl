@@ -140,13 +140,19 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
                 method, q, s.x, view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K), ws;
                 deflation, restricted)
         end
-    elseif K == 0
-        stationary = solve!(s.x, q; method, workspace = ws, deflation)
-        fields = nothing
     else
-        stationary, fields = solve!(s.x, view(s.Ŷ, :, 1:K), q,
-                                    view(L.Ŵ, :, 1:K); method, workspace = ws,
-                                    deflation)
+        # The slot's plan spares the iterative methods planning q again for
+        # ‖A‖ (a mixed slot's is its realification's business).
+        plan = isMixed(q) ? nothing : s.blockPlan
+        if K == 0
+            stationary = solve!(s.x, q; method, workspace = ws, deflation,
+                                plan)
+            fields = nothing
+        else
+            stationary, fields = solve!(s.x, view(s.Ŷ, :, 1:K), q,
+                                        view(L.Ŵ, :, 1:K); method,
+                                        workspace = ws, deflation, plan)
+        end
     end
     s.stationary, s.fields = stationary, fields
     s.stage = :solved
@@ -1555,9 +1561,13 @@ _keptRule(rule::_RealifiedRule)::RulePart = rule.rule
 # a compressed constraint or an evaluation slot's sum), its rules' norms read
 # from the Lagrangian's kept ones: the same value bit for bit. A mixed one's
 # through its realification, as normBound's.
-_keptNormBound(L::Lagrangian, q::Quadratic)::Real =
-    isMixed(q) ? _keptNormBound(L, _realification(q)) :
-                 _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q))
+_keptNormBound(L::Lagrangian, q::Quadratic;
+               plan::Union{Nothing, BlockPlan} = nothing)::Real =
+    isMixed(q) ? _keptNormBound(L, _realification(q);
+                                plan = plan === nothing || _isChunked(plan) ?
+                                       nothing : plan) :
+                 _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q),
+                            plan)
 
 # normBound of an evaluation slot's quadratic likewise, its factored term
 # from the Gram matrix the slot keeps where it keeps one (`_slotGram`): the
@@ -1573,9 +1583,9 @@ function _slotNormBound(L::Lagrangian, s::_EvalSlot)::Real
         s.setup isa _ChunkedSetup && return _setupNormA(s.setup)
         return last(_chunkQuadratics(q, s.blockPlan)).normA
     end
-    _keepsGram(q) || return _keptNormBound(L, q)
+    _keepsGram(q) || return _keptNormBound(L, q; plan = s.blockPlan)
     kept = _slotGram(s)
-    kept === nothing && return _keptNormBound(L, q)
+    kept === nothing && return _keptNormBound(L, q; plan = s.blockPlan)
     RealT = real(eltype(q))
     return RealT(_pointwiseNorm(q) + RealT(kept.factored))
 end
