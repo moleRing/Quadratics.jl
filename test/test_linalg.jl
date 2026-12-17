@@ -356,6 +356,25 @@ end
     end
 end
 
+@testset "the inertia's factors and their certificate" begin
+    # The LBLᴴ factors on every CPU backend, PAPᵀ = LBLᴴ with the inertia
+    # hermitianInertia counts, and the certificate that this inertia is A's
+    # (developer notes §6, "Certified counts"): it holds far from
+    # singularity.
+    rng = Xoshiro(29)
+    for T in MACHINE_TYPES, backend in (CPU_BACKENDS..., JuliaBackend())
+        H = rnd(rng, T, 12, 12)
+        H = H + H'
+        F = Quadratics._factorLBLt(backend, H)
+        s = F.s[1:end-1]
+        B = diagm(0 => T.(F.d), -1 => s, 1 => conj.(s))
+        @test F.L * B * F.L' ≈ H[F.p, F.p] rtol = tolerance(T)
+        @test istril(F.L) && all(isone, diag(F.L))
+        @test F.inertia == hermitianInertia(backend, H)
+        @test Quadratics._inertiaCertificate(H, F; inverse = true) <= 1 / 2
+    end
+end
+
 DEBUGGING &&
 @testset "BigFloat reference: Float64 errors at the expected scale" begin
     # The pure-Julia BigFloat pipeline as a reference for the faer Float64 one:

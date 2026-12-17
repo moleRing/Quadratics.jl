@@ -122,6 +122,22 @@ struct LUFactorization{T, B<:LinearAlgebraBackend, P}
     info::Int
 end
 
+# Internal: the factorization PAPᵀ = LBLᴴ of a Hermitian matrix A by
+# symmetric pivoting, B block diagonal with 1 × 1 and 2 × 2 blocks, with its
+# factors in one form for every backend (`_factorLBLt`,
+# src/linalg/backends.jl), for the certificate of its inertia (developer
+# notes §6, "Certified counts"): L unit lower triangular (zero above the
+# diagonal), B's real diagonal `d` and its subdiagonal `s` (a nonzero s[i]
+# marks the 2 × 2 block at (i, i + 1)), the permutation `p`, (PAPᵀ)ᵢⱼ =
+# A[p[i], p[j]], and the inertia (i₊, i₋, i₀) of B.
+struct _LBLtFactors{T, RealT}
+    L::Matrix{T}
+    d::Vector{RealT}
+    s::Vector{T}
+    p::Vector{Int}
+    inertia::NTuple{3, Int}
+end
+
 # =============================================================================
 # 2. Workspaces (src/workspace.jl)
 # =============================================================================
