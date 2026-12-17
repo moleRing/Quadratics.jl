@@ -421,7 +421,8 @@ end
 # LiftedFamily: a copy is the pairing of its two homogeneous columns ĥ_a and
 # ĥ_b of the factor's column under Q̂ᵢ, so its derivative along δẑ = (0, z)
 # is twice the pairing of the column with z (`_addLiftedPairings!`,
-# src/qcqp/families.jl).
+# src/qcqp/families.jl): for the complex lift, the real and imaginary parts
+# of a complex copy's, each real-bilinear in the realified rows.
 function _errorsAlong!(dE::AbstractMatrix, errors::_LiftedErrors, family,
                        x::AbstractVector, Y::AbstractMatrix,
                        Z::AbstractMatrix,
@@ -445,12 +446,22 @@ end
 # y. The point's column has no direction: its blocks are x's own, where
 # βₖᵢ(ĥ_b) meets τᵢ(ĥ_a)w, the two added before squaring and the rest of w
 # apart, so that nothing cancels in the sum.
+#
+# For the complex lift the scalar xᴴw is antilinear, so a direction meets
+# conj(τ): with 2S(ẑ, δẑ) = (w_aᴴζ)τ_b + ηᴴβ_b + conj(τ_a)(ζᴴw_b) + β_aᴴη′
+# for δẑ = (0, ζ, η, η′), the real part's gradient is
+# ½(conj(τ_b)w_a + conj(τ_a)w_b; β_b; β_a) and the imaginary part's
+# ½(i(conj(τ_b)w_a − conj(τ_a)w_b); −iβ_b; iβ_a), the point's column's
+# ½(β_b + conj(τ_a)w on x; β_a on y) and the same times −i, i
+# (`_complexLiftedNorms!`); a field's column with itself, |τ|²‖w‖² + Σ|β|²,
+# as for real data.
 function _gradientNorms!(N::AbstractMatrix, errors::_LiftedErrors, family,
                          x::AbstractVector, Y::AbstractMatrix,
                          workspace::Workspace)::AbstractMatrix
     data = errors.data
     K = size(Y, 2)
     S = promote_type(eltype(Y), eltype(data.c))
+    data.complex && (S = complex(S))         # the coordinates of the rows
     scratch = ntuple(j -> workspaceArray(workspace, (:underlying, :lifted, j),
                                          Y, S, family.count, 1 + K), 3)
     _liftedNorms!(view(N, :, 1), data, _liftedColumns(data, x, 1),
@@ -463,7 +474,9 @@ end
 
 # DefinitionFamily: q̂ᵢ(ẑ) = Re[conj(z₀)ηᵢ − conj(ξᵢ)(wᵀξ)], so along
 # δẑ = (0, ζ, θ) the derivative is Re[conj(z₀)θᵢ − conj(ξᵢ)(wᵀζ)
-# − conj(ζᵢ)(wᵀξ)], and ĝᵢ = ½[z₀eᵢ on y; −(ξᵢw + (wᵀξ)eᵢ) on x].
+# − conj(ζᵢ)(wᵀξ)], and ĝᵢ = ½[z₀eᵢ on y; −(ξᵢw + (wᵀξ)eᵢ) on x]. For the
+# complex lift, q̂ᵢ(ẑ) = z₀ηᵢ − ξᵢ(ξᴴw), its derivative z₀θᵢ − ξᵢ(ζᴴw)
+# − ζᵢ(ξᴴw), real parts in the rows 1:n and imaginary parts in n+1:2n.
 function _errorsAlong!(dE::AbstractMatrix, errors::_DefinitionErrors, family,
                        x::AbstractVector, Y::AbstractMatrix,
                        Z::AbstractMatrix,
@@ -471,6 +484,24 @@ function _errorsAlong!(dE::AbstractMatrix, errors::_DefinitionErrors, family,
     w = errors.w
     nx, K = length(w), size(Y, 2)
     ζ = view(Z, 1:nx, :)
+    if errors.complex
+        re, im = 1:nx, nx+1:2nx
+        s = _columnSums(_innerTerm, ζ, w)               # ζₖᴴw, 1 × (1 + K)
+        ξ₀, θ = view(x, 1:nx), view(Z, nx+1:2nx, 1)
+        t₀ = _sumOf(_innerTerm, ξ₀, w)                   # xᴴw
+        view(dE, re, 1) .= real.(θ .- ξ₀ .* view(s, :, 1) .-
+                                 view(ζ, :, 1) .* t₀)
+        view(dE, im, 1) .= imag.(θ .- ξ₀ .* view(s, :, 1) .-
+                                 view(ζ, :, 1) .* t₀)
+        K == 0 && return dE
+        ξ = view(Y, 1:nx, :)
+        t = _columnSums(_innerTerm, ξ, w)                # ξₖᴴw, 1 × K
+        view(dE, re, 2:1+K) .= .-real.(ξ .* view(s, :, 2:1+K) .+
+                                       view(ζ, :, 2:1+K) .* t)
+        view(dE, im, 2:1+K) .= .-imag.(ξ .* view(s, :, 2:1+K) .+
+                                       view(ζ, :, 2:1+K) .* t)
+        return dE
+    end
     s = _columnSums(_innerTerm, w, ζ)                    # wᵀζₖ, 1 × (1 + K)
     t₀ = _sumOf(_innerTerm, w, view(x, 1:nx))            # wᵀx
     view(dE, :, 1) .= real.(view(Z, nx+1:2nx, 1) .-
@@ -485,7 +516,10 @@ function _errorsAlong!(dE::AbstractMatrix, errors::_DefinitionErrors, family,
 end
 
 # ‖ĝᵢ‖² = ¼[|z₀|² + |ξᵢ|²(‖w‖² − wᵢ²) + |ξᵢwᵢ + wᵀξ|²]: coordinate i of x,
-# where the two terms of ĝᵢ meet, and the rest of w apart.
+# where the two terms of ĝᵢ meet, and the rest of w apart. For the complex
+# lift the real part's gradient is ½[z₀eᵢ on y; −(ξᵢw + (wᴴξ)eᵢ) on x] and
+# the imaginary part's ½[iz₀eᵢ; i(ξᵢw − (wᴴξ)eᵢ)], so the real parts' rows
+# have the same form, with |wᵢ|², and the imaginary parts' |ξᵢwᵢ − wᴴξ|².
 function _gradientNorms!(N::AbstractMatrix, errors::_DefinitionErrors, family,
                          x::AbstractVector, Y::AbstractMatrix,
                          workspace::Workspace)::AbstractMatrix
@@ -494,13 +528,20 @@ function _gradientNorms!(N::AbstractMatrix, errors::_DefinitionErrors, family,
     w² = real(_sumOf(abs2, w))
     ξ₀ = view(x, 1:nx)
     t₀ = _sumOf(_innerTerm, w, ξ₀)
-    view(N, :, 1) .= (1 .+ abs2.(ξ₀) .* max.(w² .- abs2.(w), 0) .+
-                      abs2.(ξ₀ .* w .+ t₀)) ./ 4
+    re = errors.complex ? (1:nx) : (:)
+    view(N, re, 1) .= (1 .+ abs2.(ξ₀) .* max.(w² .- abs2.(w), 0) .+
+                       abs2.(ξ₀ .* w .+ t₀)) ./ 4
+    errors.complex &&
+        (view(N, nx+1:2nx, 1) .= (1 .+ abs2.(ξ₀) .* max.(w² .- abs2.(w), 0) .+
+                                  abs2.(ξ₀ .* w .- t₀)) ./ 4)
     K == 0 && return N
     ξ = view(Y, 1:nx, :)
     t = _columnSums(_innerTerm, w, ξ)
-    view(N, :, 2:1+K) .= (abs2.(ξ) .* max.(w² .- abs2.(w), 0) .+
-                          abs2.(ξ .* w .+ t)) ./ 4
+    view(N, re, 2:1+K) .= (abs2.(ξ) .* max.(w² .- abs2.(w), 0) .+
+                           abs2.(ξ .* w .+ t)) ./ 4
+    errors.complex &&
+        (view(N, nx+1:2nx, 2:1+K) .= (abs2.(ξ) .* max.(w² .- abs2.(w), 0) .+
+                                      abs2.(ξ .* w .- t)) ./ 4)
     return N
 end
 

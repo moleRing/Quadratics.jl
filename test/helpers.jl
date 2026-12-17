@@ -1217,3 +1217,31 @@ function complexQuadratic(data, ::Type{T} = Float64; factorization = true,
                                  blockSizes = data.sizes,
                                  completeSquares = false)
 end
+
+# The reference's data (mixedReference.jl) of a mixed quadratic's stored
+# parts, read on the host as they are stored: c, b and the diagonal on the
+# rows, the complex groups on their supports' coordinates and the real ones
+# on their rows, the couplings on coordinates; `denseMixed` of it is the
+# quadratic's realified homogeneous matrix built from its parts by loops,
+# with the magnitudes of each entry's terms (the lifted families of complex
+# data and their slots, test_lifted.jl and test_stress.jl).
+function mixedDataOf(q)
+    qc = adapt(Array, q)
+    (Quadratics.isMixed(qc) && qc.offsets === nothing &&
+     qc.rules === nothing) ||
+        throw(ArgumentError("mixedDataOf: a mixed quadratic without " *
+                            "offsets or rules"))
+    layout = qc.layout
+    groups, groupsRows = [], []
+    for g in something(qc.lowRank, [])
+        push!(eltype(g) <: Complex ? groups : groupsRows,
+              (U = g.U, β = g.β, C = g.C, support = g.support))
+    end
+    couplings = [(k = x.k, l = x.l, rows = x.rows, cols = x.cols, ξ = x.ξ,
+                  ports = x.ports) for x in something(qc.couplings, [])]
+    return (sizes = [Quadratics.blockSize(layout, k)
+                     for k in 1:blockCount(layout)],
+            fields = layout.fields, c = qc.c, bRows = qc.b,
+            DRows = qc.D === nothing ? nothing : qc.D.diag, groups,
+            groupsRows, couplings)
+end

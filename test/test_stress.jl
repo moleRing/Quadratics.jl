@@ -5,7 +5,8 @@
 # indefinite, graded or products, couplings between blocks, scales from
 # 10⁻¹⁰⁰ to 10¹⁰⁰), the same on mixed real and complex quadratics, with and
 # without rule parts, subset-sum Lagrangians tuned to the wall, level one
-# and level one lifted along a direction, and quadratics with rule parts.
+# and level one lifted along a direction, a complex program lifted by the
+# complex lift there too, and quadratics with rule parts.
 # The references are independent of the package: the dense homogeneous
 # matrix built from the stored parts by loops, in BigFloat (for mixed
 # quadratics the realified one built from their data, denseMixed), and its
@@ -18,7 +19,7 @@
 # Julia 1.11 and later (`STRESS_EXTENDED`). Helpers (rnd, levelOne,
 # ruleQuadratic, denseHomogeneous, denseRuleA, …) come from helpers.jl.
 
-using Quadratics: LiftedFamily, DefinitionFamily
+using Quadratics: LiftedFamily, DefinitionFamily, realified
 
 struct StressFinding
     kind::String
@@ -644,10 +645,13 @@ end
 # coordinates with graded multipliers, the binary family's multiplier tuned
 # by bisection so that the exact λ_min is `target`·d_max; with `large`, weights
 # of 10⁵ to 10⁶, and with `fold`, two families folded and written again; with
-# `lifted`, level one lifted along a direction instead (`liftedWallCase`).
+# `lifted`, level one lifted along a direction instead (`liftedWallCase`),
+# and with `complexLift` a complex program lifted by the complex lift
+# (`complexLiftedWallCase`).
 function wallCase(seed, T; target = 1e-10, large = false, fold = false,
-                  lifted = false)
+                  lifted = false, complexLift = false)
     lifted && return liftedWallCase(seed, T; target)
+    complexLift && return complexLiftedWallCase(seed, T; target)
     rng = Xoshiro(seed)
     n = rand(rng, 3:9)
     s = large ? Float64.(rand(rng, 10^5:10^6, n)) :
@@ -735,6 +739,71 @@ function liftedWallCase(seed, T; target = 1e-10)
     return at(hi)
 end
 
+# A complex program on n = 3 to 6 coordinates lifted by the complex lift
+# along a unit direction w, a coordinate's times a phase or dense (developer
+# notes §10, "Lifted copies"): the binary constraint's complex form, the
+# circles |xᵢ − bᵢ|² = |bᵢ|² with |bᵢ| = ½ at random phases,
+# 2Re(conj(bᵢ)xᵢ) − |xᵢ|² = 0, the objective −|sᴴx − v|², the variable
+# [x; y] with y = x(xᴴw) on complex blocks, and as in `liftedWallCase` the
+# base family, its copies between the point's column and the field's and of
+# the field's column with itself, and the field's definitions, at graded
+# multipliers, the base's multiplier λ₁ tuned so that the exact λ_min of the
+# realified quadratic is `target`·d_max, the square copy's tied to it as
+# λ₁/n. The two add λ₁ times [diag(r) −M/n; −Mᵀ/n I/n] on the rows, with
+# r ≥ ½ the base's weights and M the improper coupling of
+# 2Re((wᴴx)(bᴴy)), ‖M‖ = ‖w‖‖b‖ = √n/2, whose Schur complement on x,
+# diag(r) − MMᵀ/n ⪰ I/4, is definite. At the extended tier's count the
+# probe finds seed 32, at every target: DirectEigen's bracket off by
+# 7.3·10³ ε·d_max, a finding of the direct methods' factored part, not of
+# the lift, open (developer notes §10, "Lifted copies", "At the wall").
+function complexLiftedWallCase(seed, T; target = 1e-10)
+    rng = Xoshiro(seed)
+    C = complex(T)
+    n = rand(rng, 3:6)
+    s = Float64.(rand(rng, 1:40, n))
+    v = floor(sum(s) / 2) + 1
+    b = cis.(2π .* rand(rng, n)) ./ 2
+    base = DiagonalFamily{C}(zeros(T, n), C.(b), ones(T, n);
+                             label = :equality,
+                             weights = 0.5 .+ rand(rng, n))
+    w = rand(rng, Bool) ? cis(2π * rand(rng)) .* C.(1:n .== rand(rng, 1:n)) :
+                          rnd(rng, C, n)
+    w = w ./ norm(w)
+    objective = realified(Quadratic{C}(
+        2n; blockSizes = [n, n],
+        lowRank = LowRank(C.(s), C(-v); support = [1])))
+    placed(family, into) = Quadratics._familyWith(family; into)
+    families = [placed(base, [1]),
+                placed(LiftedFamily(base, nothing, w), [1, 2]),
+                placed(LiftedFamily(base, w, w), [1, 2]),
+                placed(DefinitionFamily(w), [1, 2])]
+    graded() = rand(rng, (-1, 1)) * 10.0^(rand(rng) * 10 - 9)
+    λ = [1.0, graded(), 1.0 / n, graded()]
+    L = Lagrangian(objective, families; multipliers = λ, evalSlots = 1)
+    function at(λ₁)
+        m = multipliers(L, 1)
+        m[1], m[3] = λ₁, λ₁ / n
+        setMultipliers!(L, 1, m)
+        assemble!(L, 1)
+        q = quadratic(L, 1)
+        Q, _ = directMixed(mixedDataOf(q))
+        Q = (Q + transpose(Q)) / 2
+        A = -Q[2:end, 2:end]
+        values = real.(hermitianEigen(JuliaBackend(), A)[1])
+        return q, Q, values, maximum(abs, Array(q.D.diag))
+    end
+    lo, hi = -1e3, 1e9
+    for _ in 1:200
+        mid = (lo + hi) / 2
+        (mid == lo || mid == hi) && break
+        _, _, values, dMax = at(mid)
+        values[1] > target * dMax ? (hi = mid) : (lo = mid)
+    end
+    # The case's own matrix by the reference's checked route.
+    q, _, values, dMax = at(hi)
+    return q, first(denseMixed(mixedDataOf(q))), values, dMax
+end
+
 # The direct methods resolve the sign of λ_min relative to d_max, not ‖A‖,
 # and Lanczos's sign counts with them.
 function wallProbe(seed, T; options...)
@@ -788,7 +857,8 @@ function wallProbe(seed, T; options...)
     return findings
 end
 
-@testset "stress: subset-sum Lagrangians, and lifted ones, at the wall" begin
+@testset "stress: subset-sum Lagrangians, and lifted ones, real and \
+          complex, at the wall" begin
     count = STRESS_EXTENDED ? 40 : 3
     targets = STRESS_EXTENDED ?
               (1e-3, 1e-8, 1e-12, 3e-14, 0.0, -3e-14, -1e-12, -1e-8, -1e-3) :
@@ -796,7 +866,8 @@ end
     cases = vcat([(; target) for target in targets],
                  [(; target, large = true) for target in (1e-12, -1e-12)],
                  [(; target, fold = true) for target in (1e-12, -1e-12)],
-                 [(; target, lifted = true) for target in targets])
+                 [(; target, lifted = true) for target in targets],
+                 [(; target, complexLift = true) for target in targets])
     for options in cases
         findings = stressCampaign(seed -> wallProbe(seed, Float64; options...),
                                   1:count)

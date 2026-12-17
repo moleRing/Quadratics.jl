@@ -771,15 +771,18 @@ end
 
 # DefinitionFamily: −yᴴA_{f,i}y = −Re[conj(ξᵢ)(wᵀξ)] for a field (ξ, η), a
 # product family's form with s = 1 on x's rows, so the cross pairing is
-# |Re[conj(ξₖᵢ)(wᵀξₗ) + conj(ξₗᵢ)(wᵀξₖ)]|/2.
+# |Re[conj(ξₖᵢ)(wᵀξₗ) + conj(ξₗᵢ)(wᵀξₖ)]|/2. For the complex lift the
+# fields pair to −[ξₖᵢ(ξₗᴴw) + ξₗᵢ(ξₖᴴw)]/2, the conjugate of the same sum
+# with wᴴξ: its real and imaginary parts, the larger of the two.
 function _crossPairings!(P::AbstractMatrix, errors::_DefinitionErrors,
                          family, x::AbstractVector, Y::AbstractMatrix,
                          workspace::Workspace)::AbstractMatrix
     K, w = size(Y, 2), errors.w
     rows = 1:length(w)
     h = vec(Array(_columnSums(_innerTerm, w, view(Y, rows, :))))   # wᵀξₖ
+    cross = errors.complex ? _complexProductCross : _productCross
     for k in 1:K
-        maxima = vec(Array(_columnMaxima(_productCross, true,
+        maxima = vec(Array(_columnMaxima(cross, true,
                                          view(Y, rows, k), h[k],
                                          view(Y, rows, k:K),
                                          _deviceRow(Y, h[k:K]))))
@@ -824,6 +827,11 @@ _diagonalCross(d::Real, a::Number, b::Number)::Real = abs(d * real(conj(a) * b))
 _productCross(s::Number, yₖ::Number, hₖ::Number, yₗ::Number,
               hₗ::Number)::Real =
     abs(real(conj(s * yₖ) * hₗ + conj(s * yₗ) * hₖ)) / 2
+function _complexProductCross(s::Number, yₖ::Number, hₖ::Number, yₗ::Number,
+                              hₗ::Number)::Real
+    z = conj(s * yₖ) * hₗ + conj(s * yₗ) * hₖ
+    return max(abs(real(z)), abs(imag(z))) / 2
+end
 _polarized(eₖ::Real, eₗ::Real, eₖₗ::Real)::Real = abs(eₖ + eₗ - eₖₗ) / 2
 _absReal(z::Number)::Real = abs(real(z))
 
@@ -1038,7 +1046,9 @@ end
 # DefinitionFamily: q̂ᵢ(ẑ) = Re[conj(z₀)ηᵢ − conj(ξᵢ)(wᵀξ)] for ẑ = (z₀, ξ, η),
 # so the columns k and l pair to
 # Re[conj(z₀ₖ)ηₗᵢ + conj(z₀ₗ)ηₖᵢ − conj(ξₖᵢ)(wᵀξₗ) − conj(ξₗᵢ)(wᵀξₖ)]/2,
-# with z₀ = 1 for the point's column and 0 for a field's.
+# with z₀ = 1 for the point's column and 0 for a field's. For the complex
+# lift, q̂ᵢ(ẑ) = z₀ηᵢ − ξᵢ(ξᴴw), real-bilinear in the realified rows: the
+# real and imaginary parts of [z₀ₖηₗᵢ + z₀ₗηₖᵢ − ξₖᵢ(ξₗᴴw) − ξₗᵢ(ξₖᴴw)]/2.
 function _upperPairings!(P::AbstractArray, errors::_DefinitionErrors, family,
                          x::AbstractVector, Y::AbstractMatrix,
                          workspace::Workspace)::AbstractArray
@@ -1046,6 +1056,23 @@ function _upperPairings!(P::AbstractArray, errors::_DefinitionErrors, family,
     K == 0 && return P
     nx = length(w)
     ξ₀, ξ = view(x, 1:nx), view(Y, 1:nx, :)
+    if errors.complex
+        re, im = 1:nx, nx+1:2nx
+        t₀ = _sumOf(_innerTerm, ξ₀, w)                   # xᴴw
+        t = _columnSums(_innerTerm, ξ, w)                # ξₗᴴw, 1 × K
+        η = view(Y, nx+1:2nx, :)
+        view(P, re, 1, 2:1+K) .= real.(η .- ξ₀ .* t .- ξ .* t₀) ./ 2
+        view(P, im, 1, 2:1+K) .= imag.(η .- ξ₀ .* t .- ξ .* t₀) ./ 2
+        for k in 1:K-1
+            later = k+1:K
+            ξₖ, tₖ = view(ξ, :, k), view(t, :, k)
+            view(P, re, 1 + k, 1 .+ later) .=
+                .-real.(ξₖ .* view(t, :, later) .+ view(ξ, :, later) .* tₖ) ./ 2
+            view(P, im, 1 + k, 1 .+ later) .=
+                .-imag.(ξₖ .* view(t, :, later) .+ view(ξ, :, later) .* tₖ) ./ 2
+        end
+        return P
+    end
     t₀ = _sumOf(_innerTerm, w, ξ₀)                       # wᵀx
     t = _columnSums(_innerTerm, w, ξ)                    # wᵀξₗ, 1 × K
     view(P, :, 1, 2:1+K) .= real.(view(Y, nx+1:2nx, :) .- conj.(ξ₀) .* t .-
