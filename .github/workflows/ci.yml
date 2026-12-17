@@ -58,6 +58,7 @@ jobs:
           # in one, or every job fails here.
           A="test_lagrangian.jl test_mixedRules.jl test_equalities.jl"
           A="$A test_certificate.jl test_manual.jl"
+          A="$A test_ruleFields.jl"
           B="test_solve.jl test_mixed.jl test_quadratic.jl test_rules.jl"
           B="$B test_underlying.jl test_conformance.jl"
           C="test_barrierModel.jl test_retract.jl test_heldLagrangian.jl"
