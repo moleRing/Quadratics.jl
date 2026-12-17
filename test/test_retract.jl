@@ -915,7 +915,7 @@ DEBUGGING &&
         X = retract(L, blocks)
         ruled = 1 in blocks
         at = findfirst(==(1), blocks)
-        @test ruled ? only(X.objective.rules).blocks == at:something(at, 0) &&
+        @test ruled ? only(X.objective.rules).blocks == (at:at) &&
                       only(X.objective.rules).rule ===
                       only(L.objective.rules).rule :
                       X.objective.rules === nothing
