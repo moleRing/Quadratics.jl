@@ -375,12 +375,15 @@ end
     end
     # Rounding decides: [3 a; ā c] has the Schur complement c − 1/3 for
     # |a| = 1 and c = fl(1/3), which the working precision rounds to an
-    # exact zero pivot and the extended one certifies (negative in Float64,
-    # positive in Float32, whose 1/3 rounds up).
+    # exact zero pivot. No extended precision factors it again (developer
+    # notes §6, "Certified counts"): the count is uncertain, its bounds
+    # holding the true one (1 in Float64, 0 in Float32, whose 1/3 rounds
+    # up).
     for T in (Float32, Float64, ComplexF64)
         A = T[3 (T <: Complex ? im : 1); (T <: Complex ? -im : 1) 1/3]
         expected = big(real(A[2, 2])) < big(1) / 3 ? 1 : 0
-        @test Quadratics._negativeInertia(A) == Quadratics._Count(expected)
+        c = Quadratics._negativeInertia(A)
+        @test c.low == 0 && c.high == 1 && c.low <= expected <= c.high
     end
     # An exact zero eigenvalue, which no precision certifies: its bounds.
     c = Quadratics._negativeInertia([1.0 1.0; 1.0 1.0])

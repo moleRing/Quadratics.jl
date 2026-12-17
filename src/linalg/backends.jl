@@ -377,6 +377,9 @@ end
 # in the order N; `_eliminationConstant`), so B has A's inertia when no
 # eigenvalue of LBLᴴ − tΔA = L(B − tL⁻¹ΔAL⁻ᴴ)Lᴴ crosses zero for t in
 # [0, 1], which holds when the spectral radius of B⁻¹L⁻¹ΔAL⁻ᴴ is below one.
+# With `formation`, a bound E on A's distance to the matrix A* it was formed
+# to be (z ↦ Ez, z ≥ 0; developer notes §6, "The bordered matrix's
+# formation"), Γ + PEPᵀ takes Γ's place, and the inertia certified is A*'s.
 # With |L⁻¹| ≤ M(L)⁻¹ for L's comparison matrix M(L) (unit diagonal, −|lᵢⱼ|
 # below it) and the similarity by S, block by block the square root of the
 # block's smallest eigenvalue in magnitude (so that a small pivot is weighed
@@ -395,7 +398,7 @@ end
 # Returns κ (Inf where B has a zero eigenvalue or κ is not finite): κ ≤ 1/2
 # certifies the inertia, the half covering the rounding of κ itself.
 function _inertiaCertificate(A::AbstractMatrix, F::_LBLtFactors;
-                             inverse::Bool = false)::Real
+                             inverse::Bool = false, formation = nothing)::Real
     (; L, d, s, p) = F
     N = length(d)
     RealT = eltype(d)
@@ -423,6 +426,7 @@ function _inertiaCertificate(A::AbstractMatrix, F::_LBLtFactors;
                                             false))
     x = _eliminationConstant(RealT, N) .*
         (_absPermutedTimes(A, p, z) .+ LBLz)
+    formation === nothing || (x .+= _permutedBound(formation, p, z))
     y = _absBlockTimes(F, blocks, scale .* inverseTimes(x), true)
     κ = maximum(y)
     return isfinite(κ) ? κ : RealT(Inf)
@@ -435,9 +439,10 @@ end
 # σ_max(L)², σ_min(L)⁻² = ‖L⁻¹‖₂² ≤ ‖M(L)⁻¹‖₁‖M(L)⁻¹‖_∞. So with
 # t = η‖M(L)⁻¹‖₁‖M(L)⁻¹‖_∞, the eigenvalues of B below −t are A's negative
 # ones and those above t positive: (#{μ < −t}, #{μ ≤ t}) over B's
-# eigenvalues μ.
-function _inertiaBounds(A::AbstractMatrix,
-                        F::_LBLtFactors)::Tuple{Int, Int}
+# eigenvalues μ. With `formation` (as for `_inertiaCertificate`),
+# η = ‖Γ + E‖_∞ and the bounds are those of A*.
+function _inertiaBounds(A::AbstractMatrix, F::_LBLtFactors;
+                        formation = nothing)::Tuple{Int, Int}
     (; L, d, s, p) = F
     N = length(d)
     RealT = eltype(d)
@@ -447,8 +452,10 @@ function _inertiaBounds(A::AbstractMatrix,
     LBL1 = _absLowerTimes(L, _absBlockTimes(F, blocks,
                                             _absLowerAdjointTimes(L, ones₁),
                                             false))
-    η = _eliminationConstant(RealT, N) *
-        maximum(_absPermutedTimes(A, p, ones₁) .+ LBL1)
+    x = _eliminationConstant(RealT, N) .*
+        (_absPermutedTimes(A, p, ones₁) .+ LBL1)
+    formation === nothing || (x .+= _permutedBound(formation, p, ones₁))
+    η = maximum(x)
     t = η * maximum(_comparisonSolve!(ones(RealT, N), L)) *
         maximum(_comparisonAdjointSolve!(ones(RealT, N), L))
     isfinite(t) || return 0, N
@@ -475,6 +482,15 @@ end
 # whose sums round by 3u² and ε = 4u², 0.75Nε and 33ε.
 _eliminationConstant(::Type{RealT}, N::Integer) where {RealT} =
     ((2N + 40) * eps(RealT))::RealT
+
+# (PEPᵀ)z for a bound E on A's entries (z ↦ Ez) and an LBLᴴ factorization's
+# permutation p, (PAPᵀ)ᵢⱼ = A[p[i], p[j]].
+function _permutedBound(formation, p::Vector{Int},
+                        z::AbstractVector)::Vector
+    y = similar(z)
+    y[p] .= z
+    return formation(y)[p]
+end
 
 # The blocks of an LBLᴴ factorization's B, (first row, order).
 function _lbltBlocks(F::_LBLtFactors)::Vector{Tuple{Int, Int}}

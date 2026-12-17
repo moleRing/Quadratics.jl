@@ -756,9 +756,10 @@ end
 # r ≥ ½ the base's weights and M the improper coupling of
 # 2Re((wᴴx)(bᴴy)), ‖M‖ = ‖w‖‖b‖ = √n/2, whose Schur complement on x,
 # diag(r) − MMᵀ/n ⪰ I/4, is definite. At the extended tier's count the
-# probe finds seed 32, at every target: DirectEigen's bracket off by
-# 7.3·10³ ε·d_max, a finding of the direct methods' factored part, not of
-# the lift, open (developer notes §10, "Lifted copies", "At the wall").
+# probe found seed 32, at every target: DirectEigen's bracket off by
+# 7.3·10³ ε·d_max, the rounding of the bordered matrix's formation, which
+# the counts' certificate now covers (developer notes §6, "The bordered
+# matrix's formation"; the testset after the campaigns below).
 function complexLiftedWallCase(seed, T; target = 1e-10)
     rng = Xoshiro(seed)
     C = complex(T)
@@ -877,6 +878,44 @@ end
                                   1:count)
         printFindings(findings, "the wall, $options")
         @test isempty(findings)
+    end
+end
+
+@testset "stress: the complex lift at the wall, seed 32: DirectEigen's \
+          bracket holds the compressed form's λ_min" begin
+    # The extended tier's finding of 2026-12-17: the brackets missed λ_min by
+    # 7.3·10³ ε·d_max at every target, the rounding of the bordered matrix's
+    # formation in its cancelling core. With the formation in the counts'
+    # certificate the bracket holds λ_min of the compressed form as stored
+    # (diag(d) + UΛUᴴ from the stored pieces), and A's to within the
+    # compression's own rounding, which reaches 40 ε·d_max at −10⁻³; the
+    # counts within about ε‖A‖ of zero are left with bounds, and the bracket
+    # is that wide (developer notes §6, "The bordered matrix's formation",
+    # "Without the extended precision").
+    targets = STRESS_EXTENDED ?
+              (1e-3, 1e-8, 1e-12, 3e-14, 0.0, -3e-14, -1e-12, -1e-8, -1e-3) :
+              (1e-8, 0.0, -1e-3)
+    for target in targets
+        q, _, λ, dMax = complexLiftedWallCase(32, Float64; target)
+        qr = Quadratics._realification(q)
+        systems = Quadratics._ShiftedSystems(qr, DirectEigen(Float64),
+                                             Quadratics.Workspace())
+        _, compressed, _ = Quadratics._shifted(systems, 0.0)
+        (; layout, d, groups, Λhost) = compressed
+        μ = setprecision(BigFloat, 256) do
+            M = Matrix{BigFloat}(Diagonal(big.(Array(d))))
+            for g in groups
+                rows = Quadratics._globalRows(layout, g.support)
+                U = big.(Array(g.U))
+                M[rows, rows] .+= U * Diagonal(big.(Λhost[g.columns])) * U'
+            end
+            minimum(hermitianEigenvalues(JuliaBackend(), (M + M') / 2))
+        end
+        for x in (q, qr)
+            lo, hi = definiteCheck(x; method = DirectEigen(Float64)).bracket
+            @test lo <= μ <= hi
+            @test max(lo - λ[1], λ[1] - hi) <= 1e2 * eps() * dMax
+        end
     end
 end
 

@@ -427,7 +427,10 @@ end
 # eigenvalues at their reduced parameters, those of B, less i₊(Λ). A count
 # from a factorization that perturbed pivots is that of a nearby matrix and
 # certifies nothing: it throws. B's inertia is certified as a bordered
-# system's (`_negativeInertia`); the rules' counts are their factorizations'.
+# system's (`_negativeInertia`), for the matrix of its pieces: B₀'s, and
+# each rule block's WᴴZ as W and Z were formed (`_coupledFormation`); the
+# rules' counts, their reduced parameters and their solves Z are their
+# factorizations' (developer notes §6, "The bordered matrix's formation").
 function _inertiaCount(compressed::_Compressed,
                        system::_CoupledSystem)::_Count
     system.counted || throw(RuleUnsupportedError(
@@ -437,10 +440,24 @@ function _inertiaCount(compressed::_Compressed,
         "counts", "a rule's factorization perturbed $(system.perturbed) " *
         "pivots, so its inertia is that of a nearby matrix and certifies " *
         "nothing; the solves still hold"))
-    negativeB = isempty(system.B) ? _Count(0) : _negativeInertia(system.B)
+    negativeB = isempty(system.B) ? _Count(0) :
+                _negativeInertia(system.B, _coupledFormation(system),
+                                 system.equilibration)
     return _offsetCount(negativeB,
                         system.package.negativeRest + system.negativeRules -
                         count(>(0), compressed.Λhost))
+end
+
+# The pieces of a coupled system's B before its equilibration
+# (`_Formation`): the package's B₀, and each rule block's (WᴴZ + ZᴴW)/2
+# taken off it over all of B's rows.
+function _coupledFormation(system::_CoupledSystem)::_Formation
+    f = system.package.formation
+    rows = 1:size(system.B, 1)
+    products = Any[f.products;
+                   [(block.W, block.Z, rows) for block in system.rules]]
+    return _Formation(f.compressed, f.σ, f.small, f.loose, f.S, f.dS, f.terms,
+                      products, f.workspace)
 end
 
 # Solve (A − σ)X = rhs (the stationarity system with the groups' offsets when
