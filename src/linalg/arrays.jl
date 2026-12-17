@@ -3,9 +3,10 @@
 # temporaries (developer notes §9). All are broadcasts and reductions, so they
 # run on GPU arrays.
 
-# The entries of the broadcast that `_columnSums` forms at a time on the host:
-# the temporary's size only, the sums being the same bits for any block of
-# columns (Base sums each column of an array on its own).
+# The entries of the broadcast that `_columnSums` forms at a time on the host
+# where it forms the array, under 17 rows: the temporary's size only, the
+# sums being the same bits for any block of columns (Base sums each column
+# of an array on its own).
 const _COLUMN_SUM_ENTRIES = 2^20
 
 # -----------------------------------------------------------------------------
@@ -128,22 +129,50 @@ end
 
 # The sums of f(args…) over the columns of their broadcast, as a 1 × m
 # array on the arguments' device. On a device one reduction of the broadcast
-# along its first dimension, which forms no n × m array; on the host the
-# reduction of the array formed, Base's columns pairwise, as before, a block
-# of columns at a time (at most `_COLUMN_SUM_ENTRIES` entries, or one
-# column), which changes no bit. The device's order along the columns is not
-# the formed array's for every shape, so its results move within rounding
-# (developer notes §9).
+# along its first dimension, which forms no n × m array; the device's order
+# along the columns is not the formed array's for every shape, so its
+# results move within rounding (developer notes §9). On the host the sums
+# of the array formed, Base's along `dims = 1`, to the bit: from 17 rows on
+# without forming it, a column at a time (`_columnSumsByColumn`), where the
+# array formed would be an Array (Base's default style: numbers, arrays and
+# their views, not a structured matrix, whose broadcast forms its own kind);
+# otherwise, and under 17 rows, where Base orders a column's sum otherwise,
+# the array is formed, a block of columns at a time (at most
+# `_COLUMN_SUM_ENTRIES` entries, or one column).
 function _columnSums(f::F,
                      args::Vararg{Any, N})::AbstractMatrix where {F, N}
     broadcast = _lazy(f, args...)
     _isDeviceBroadcast(broadcast) && return sum(broadcast; dims = 1)
     n, m = length(axes(broadcast, 1)), length(axes(broadcast, 2))
+    T = Broadcast.combine_eltypes(broadcast.f, broadcast.args)
+    n > 16 && _formsMatrix(broadcast) && isconcretetype(T) &&
+        return _columnSumsByColumn(T, broadcast, args...)
     width = max(1, _COLUMN_SUM_ENTRIES ÷ max(n, 1))
     width >= m && return sum(f.(args...); dims = 1)
     return reduce(hcat, [sum(f.(map(arg -> _columnsOf(arg, block), args)...);
                              dims = 1)
                          for block in Iterators.partition(1:m, width)])
+end
+
+# Base's sums along `dims = 1` of a broadcast's array of n > 16 rows and
+# element type T (the type Base forms it in), without the array: Base sums
+# each of its columns on its own, `mapreduce_impl` over the column (pairwise,
+# in blocks of 1024) added to zero, its result's start. Each column is
+# formed in turn into one vector and summed there as a vector, which is the
+# same reduction (the same on Julia 1.10 to 1.13, whose sources agree), and
+# its loop is vectorized as the array's: a lazy sum of the column's
+# broadcast, which would form nothing, is vectorized otherwise and moves a
+# third of the sums (developer notes §9, "Host column sums").
+function _columnSumsByColumn(::Type{T}, broadcast::Broadcast.Broadcasted,
+                             args::Vararg{Any, N})::Matrix{T} where {T, N}
+    column = Vector{T}(undef, length(axes(broadcast, 1)))
+    sums = Matrix{T}(undef, 1, length(axes(broadcast, 2)))
+    for j in axes(broadcast, 2)
+        column .= _lazy(broadcast.f, map(arg -> _columnOf(arg, j), args)...)
+        s = sum(column)
+        sums[1, j] = zero(s) + s
+    end
+    return sums
 end
 
 # The largest values of f(args…) over the columns of their broadcast, as a
@@ -169,6 +198,12 @@ end
 _isDeviceBroadcast(::Broadcast.Broadcasted{<:AbstractGPUArrayStyle})::Bool =
     true
 _isDeviceBroadcast(::Broadcast.Broadcasted)::Bool = false
+
+# Whether a broadcast forms a Matrix when it is materialized (Base's default
+# style in two dimensions), by dispatch as above.
+_formsMatrix(::Broadcast.Broadcasted{Broadcast.DefaultArrayStyle{2}})::Bool =
+    true
+_formsMatrix(::Broadcast.Broadcasted)::Bool = false
 
 _zeroEntry(argument)::Number = zero(eltype(argument))
 
