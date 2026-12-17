@@ -211,7 +211,8 @@ function denseHomogeneous(q)
             add!(1 + i, 1 + i, -big(qc.D.diag[i]))
         end
     end
-    ruleOn = Dict(term.block => term for term in something(qc.rules, ()))
+    ruleOn = Dict(block => term for term in something(qc.rules, ())
+                  for block in term.blocks)
     for x in something(qc.couplings, ())
         k, l = rows(x.k), rows(x.l)
         if x.ports == (1, 1)
@@ -245,9 +246,10 @@ function denseHomogeneous(q)
         M[index, index] .+= abs.(Û) * abs.(C) * abs.(Û)'
     end
     for term in something(qc.rules, ())
-        R = denseRule(term.rule, term.ϑ, BigFloat)
-        Q[rows(term.block), rows(term.block)] .-= R
-        M[rows(term.block), rows(term.block)] .+= abs.(R)
+        R = denseTermRule(term, BigFloat)
+        index = reduce(vcat, [collect(rows(k)) for k in term.blocks])
+        Q[index, index] .-= R
+        M[index, index] .+= abs.(R)
     end
     return Q, M
 end
@@ -705,6 +707,25 @@ function denseRule(rule::DensePortRule, ϑ::PortParameter, W = nothing)
 end
 portMatrix(rule::DensePortRule, j, W = nothing) =
     _as(W, Array(rule.ports[j - 1]))
+# The dense operator of a rule term: its rule's R(ϑ) on one block, and over
+# variable fields the blocks R_fg = Σⱼₗ Lⱼᴴ Diagonal(ϑ[:, (f − 1)r + j,
+# (g − 1)r + l]) Lₗ from the port matrices, first principles for the
+# package's batched products.
+function denseTermRule(term::Quadratics.RuleTerm, W = nothing)
+    length(term.blocks) == 1 && return denseRule(term.rule, term.ϑ, W)
+    blocks = _as(W, Array(term.ϑ.blocks))
+    m, fields = size(blocks, 1), length(term.blocks)
+    r = size(blocks, 2) ÷ fields
+    Φ = [j == 1 ? Matrix{eltype(blocks)}(I, m, m) :
+                  portMatrix(term.rule, j, W) for j in 1:r]
+    R = zeros(eltype(blocks), fields * m, fields * m)
+    for f in 1:fields, g in 1:fields, j in 1:r, l in 1:r
+        R[(f - 1) * m .+ (1:m), (g - 1) * m .+ (1:m)] .+=
+            Φ[j]' * Diagonal(blocks[:, (f - 1) * r + j, (g - 1) * r + l]) *
+            Φ[l]
+    end
+    return R
+end
 # A complex rule in a mixed quadratic's realification (realified.jl): R(ϑ)
 # and its ports on interleaved rows, with the improper part's
 # Bx̄ = Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)), from the rule's matrices.

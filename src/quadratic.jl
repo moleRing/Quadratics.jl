@@ -437,15 +437,18 @@ optimization variable (the design variable and its auxiliaries):
   then P = D + Ξ, and q gains −xᴴΞx = −2 Re Σ conj(x_r) ξ x_c over the coupled
   pairs. Couplings with equal patterns merge.
 - `rules`: rule parts, a [`RuleTerm`](@ref)`(block, rule, ϑ)` or a vector of
-  them, at most one per block: block b gains −x_bᴴR(ϑ)x_b in addition to its
+  them, no two on one block: block b gains −x_bᴴR(ϑ)x_b in addition to its
   stored parts, R(ϑ) known only through the rule's own code (developer notes
-  §11). The parameters are converted to T and copied; the rules are shared.
+  §11), and a term over a range of blocks acts on them as variable fields
+  ([`RuleTerm`](@ref)). The parameters are converted to T and copied; the
+  rules are shared.
   Couplings attach to a rule's input (port 1) or, for a [`PortRule`](@ref),
   to its outputs (`PointwiseCoupling(…; ports)`).
 - `labels`: a symmetric K × K matrix of `:matrix` or `:rule` (all `:matrix` by
   default); `:rule` marks a block with a rule part in addition to its stored
-  parts. A block with a rule term is labelled `:rule`; a `:rule` label
-  without one (or off the diagonal) makes every operation throw
+  parts. A block with a rule term is labelled `:rule`, and so is each pair
+  of the blocks of a rule over variable fields; a `:rule` label without a
+  term (off the diagonal, outside such a rule) makes every operation throw
   [`RuleUndefinedError`](@ref).
 
 The factored part is stored as factor groups: group g keeps U_g on the rows
@@ -570,7 +573,8 @@ function Base.copy(q::Quadratic{T})::Quadratic{T} where {T}
                for part in q.offsets]
     # The rules are shared, their parameters copied.
     rules = q.rules === nothing ? nothing :
-            [RuleTerm(term.block, term.rule, copy(term.ϑ)) for term in q.rules]
+            [RuleTerm(term.blocks, term.rule, copy(term.ϑ))
+             for term in q.rules]
     return Quadratic{T}(q, q.c, b, D, groups, couplings, offsets, rules)
 end
 
@@ -631,8 +635,9 @@ function Adapt.adapt_structure(to, q::Quadratic)::Quadratic
                             adapt(indices, x.globalCols), x.ports))
                  for (ξ, x) in zip(ξs, q.couplings)]
     rules = rules === nothing ? nothing :
-            [RuleTerm(term.block, term.rule,
-                      _parameterAs(_isComplexBlock(q.layout, term.block) ?
+            [RuleTerm(term.blocks, term.rule,
+                      _parameterAs(_isComplexBlock(q.layout,
+                                                   first(term.blocks)) ?
                                    complex(T) : T, term.ϑ, like))
              for term in rules]
     pointwise = q.pointwise === nothing ? nothing :
@@ -665,7 +670,7 @@ function Base.show(io::IO, q::Quadratic{T})::Nothing where {T}
                       " (largest component $(structure.largest))"))
     end
     for term in something(q.rules, ())
-        push!(parts, "$(nameof(typeof(term.rule))) on block $(term.block)")
+        push!(parts, "$(nameof(typeof(term.rule))) on $(_blocksName(term))")
     end
     print(io, "Quadratic{$T}(n = $(q.n)")
     if isMixed(q)                 # coordinates by field, and the blocks'
@@ -1289,8 +1294,8 @@ function _evaluationScale(q::Quadratic{T}, x::AbstractVector,
         end
     end
     if q.rules !== nothing
-        squares = sum(term -> RealT(sum(abs2, _ruleRows(x, blockRange(
-                          q.layout, term.block)))), q.rules)
+        squares = sum(term -> RealT(sum(abs2, _ruleRows(x, _termRows(
+                          q.layout, term)))), q.rules)
         scale += (rulesBound === nothing ? _rulesNormBound(q) : rulesBound) *
                  squares
     end
@@ -1361,7 +1366,8 @@ function _quadraticStructures(layout::BlockLayout, labels::Matrix{Symbol},
     # structure of its coordinates, which its own products read.
     if isMixed(layout)
         rules === nothing ||
-            foreach(term -> (labels[term.block, term.block] = :rule), rules)
+            foreach(term -> (labels[term.blocks, term.blocks] .= :rule),
+                    rules)
         ruleStructure = rules === nothing ? nothing :
             _ruleStructure(_coordinateLayout(layout), couplings, rules,
                            like === nothing ? Int[] : like)
@@ -1375,7 +1381,7 @@ function _quadraticStructures(layout::BlockLayout, labels::Matrix{Symbol},
                                         first(couplings).ξ)
         return (; pointwise, ruleStructure = nothing)
     end
-    foreach(term -> (labels[term.block, term.block] = :rule), rules)
+    foreach(term -> (labels[term.blocks, term.blocks] .= :rule), rules)
     ruleStructure = _ruleStructure(layout, couplings, rules,
                                    like === nothing ? Int[] : like)
     return (; pointwise = _packagePointwise(layout, couplings, lowRank,
@@ -1810,12 +1816,14 @@ function _checkRules(q::Quadratic, operation::String)::Nothing
 end
 
 # The first block (k, l), k ≤ l, labelled :rule without a rule term (the
-# terms `rules`, or nothing), or nothing.
+# terms `rules`, or nothing), or nothing: a term defines its blocks' pairs,
+# off the diagonal those of a rule over variable fields.
 function _firstUndefinedRule(labels::AbstractMatrix{Symbol},
                              rules)::Union{Nothing, Tuple{Int, Int}}
-    defined = Set{Int}(term.block for term in something(rules, ()))
+    defined = Set{Tuple{Int, Int}}((k, l) for term in something(rules, ())
+                                   for k in term.blocks for l in term.blocks)
     for k in axes(labels, 1), l in k:size(labels, 2)
-        labels[k, l] === :rule && !(k == l && k in defined) && return (k, l)
+        labels[k, l] === :rule && !((k, l) in defined) && return (k, l)
     end
     return nothing
 end

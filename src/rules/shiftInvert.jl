@@ -350,10 +350,11 @@ function _shiftInvertStart(q::Quadratic{T}, blockSize, warmStart,
         _orthonormalize(_copyAs(T, _asMatrix(warmStart)))
     for term in something(q.rules, ())
         size(X, 2) >= target && break
+        length(term.blocks) == 1 || continue    # a rule's witnesses: one field
         W = ruleWitnesses(term.rule, term.ϑ, target - size(X, 2))
         (W === nothing || size(W, 2) == 0) && continue
         embedded = _zerosLike(proto, T, q.n, size(W, 2))
-        _rowView(embedded, blockRange(q.layout, term.block)) .= W
+        _rowView(embedded, blockRange(q.layout, first(term.blocks))) .= W
         X = hcat(X, _orthonormalize(_projectOut(embedded, X)))
     end
     # Five attempts, a guard: one filled every block measured in Float64 and

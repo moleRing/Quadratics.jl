@@ -66,7 +66,7 @@ function realified(q::Quadratic{T})::Quadratic where {T}
     # The rules are shared, their parameters copied (complex blocks keep
     # them in Complex{RealT}).
     rules = q.rules === nothing ? nothing :
-            [RuleTerm(term.block, term.rule, copy(term.ϑ))
+            [RuleTerm(term.blocks, term.rule, copy(term.ϑ))
              for term in q.rules]
     labels = copy(q.labels)
     (; pointwise, ruleStructure) = _quadraticStructures(
@@ -363,7 +363,7 @@ function _mixedStructure(layout::BlockLayout, groups, couplings,
     couplings === nothing && rules === nothing && return nothing
     rowsLayout = _rowsLayout(layout)
     ruleOf = zeros(Int, blockCount(layout))
-    foreach(((r, term),) -> (ruleOf[term.block] = r),
+    foreach(((r, term),) -> (ruleOf[term.blocks] .= r),
             enumerate(something(rules, ())))
     patterns = _RealifiedCoupling[]
     firstPatterns = Int[]          # each coupling's first realified pattern
@@ -422,8 +422,8 @@ end
 # complex rule on a complex block realified (two rows per pixel), its
 # parameter as it is (the structure reads only which ports it absorbs).
 _realifiedTerms(layout::BlockLayout, rules::Vector)::Vector{RuleTerm} =
-    [_isComplexBlock(layout, term.block) ?
-     RuleTerm(term.block, _RealifiedRule(term.rule), term.ϑ) : term
+    [_isComplexBlock(layout, _termBlock(term, "a mixed quadratic")) ?
+     RuleTerm(term.blocks, _RealifiedRule(term.rule), term.ϑ) : term
      for term in rules]
 
 # The realified rows whose component's pivots are paired, with proper
@@ -738,8 +738,9 @@ function _realifiedRules(q::Quadratic; phases::Bool = true)::Tuple
     q.rules === nothing && return nothing, nothing
     structure = q.pointwise::_MixedStructure
     like = _typedPrototype(q)
-    terms = [_isComplexBlock(q.layout, term.block) ?
-             RuleTerm(term.block, _RealifiedRule(term.rule),
+    terms = [_isComplexBlock(q.layout,
+                             _termBlock(term, "a mixed quadratic")) ?
+             RuleTerm(term.blocks, _RealifiedRule(term.rule),
                       term.ϑ isa ImproperParameter ? term.ϑ :
                       _withoutImproper(term.ϑ,
                                        _complexArrayLike(term.ϑ, like))) :
@@ -789,7 +790,7 @@ function _realifiedPointwise(q::Quadratic, structure::_MixedStructure;
     plain = structure.plain[]
     plain === nothing || return plain
     ruleOf = zeros(Int, blockCount(q.layout))
-    foreach(((r, term),) -> (ruleOf[term.block] = r),
+    foreach(((r, term),) -> (ruleOf[term.blocks] .= r),
             enumerate(something(q.rules, ())))
     plain = _realifiedPackagePointwise(
         _rowsLayout(q.layout), structure.couplings,

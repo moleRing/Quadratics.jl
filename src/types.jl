@@ -376,22 +376,47 @@ end
 
 """
     RuleTerm(block, rule, ϑ)
+    RuleTerm(blocks, rule, ϑ)                # over variable fields
 
 A rule part of a quadratic: the rule `rule` (a [`RulePart`](@ref)) with its
 parameter `ϑ` on block `block`, entering the quadratic as −x_bᴴR(ϑ)x_b in
 addition to its stored parts on that block. Give it to [`Quadratic`](@ref) as
-`rules` (one term, or a vector with at most one per block). The rule is
+`rules` (one term, or a vector of them, no two on one block). The rule is
 shared, not copied, by `copy`, weighted sums and placement; the parameter is
 the quadratic's own. Terms that a weighted sum puts on one block must share
 their rule (the same object, or rules equal by `==`), and their parameters
 combine; the reference rules compare their matrices, so that copies made by
 moving terms to a device one by one still combine.
+
+Over a range `blocks` of adjacent blocks of one size, a [`PortRule`](@ref)
+acts on m + 1 *variable fields* at once (developer notes §11, "The rule over
+variable fields"): block f of the range holds field f, x's first, each over
+the rule's pixels, and the parameter, a [`PortParameter`](@ref) of order
+(m + 1)r per pixel for the rule's r ports, couples them: port j of field f is
+its index (f − 1)r + j, and the term enters as −Σ_fg x_fᴴR_fg(ϑ)x_g with
+
+    R_fg(ϑ) = Σⱼₗ Lⱼᴴ Diagonal(ϑ.blocks[:, (f − 1)r + j, (g − 1)r + l]) Lₗ.
+
+Its products apply each port to every field in one call. The field
+`blocks` is the range (`b:b` for one block).
 """
 struct RuleTerm{R<:RulePart, P}
-    block::Int
+    blocks::UnitRange{Int}
     rule::R
     ϑ::P
+    # Internal: the fields as given; `_resolveRules` checks them against a
+    # layout (src/rules/structure.jl).
+    function RuleTerm{R, P}(blocks::UnitRange{Int}, rule, ϑ
+                            )::RuleTerm{R, P} where {R<:RulePart, P}
+        return new{R, P}(blocks, rule, ϑ)
+    end
 end
+
+RuleTerm(block::Integer, rule::RulePart, ϑ)::RuleTerm =
+    RuleTerm(Int(block):Int(block), rule, ϑ)
+(RuleTerm(blocks::AbstractUnitRange{<:Integer}, rule::R, ϑ::P
+          )::RuleTerm{R, P}) where {R<:RulePart, P} =
+    RuleTerm{R, P}(UnitRange{Int}(blocks), rule, ϑ)
 
 """
     RuleCouplingError(message)
@@ -931,10 +956,11 @@ struct SumPlan
     # offsets are compared when the plan is built and copied at every sum,
     # like fixed columns, so they must not change in between.
     offsets::Vector{Tuple{Vector{Int}, Vector{Tuple{Int, Int}}}}
-    # The rule parts, one per container block that has one, in order of first
-    # appearance: the block and its members (term, rule term), which share
-    # one rule, so that the sum's parameter is Σₜ αₜϑₜ.
-    rules::Vector{Tuple{Int, Vector{Tuple{Int, Int}}}}
+    # The rule parts, one per container block that has one (or range of
+    # blocks, for a rule over variable fields), in block order: the blocks
+    # and the members (term, rule term), which share one rule, so that the
+    # sum's parameter is Σₜ αₜϑₜ.
+    rules::Vector{Tuple{UnitRange{Int}, Vector{Tuple{Int, Int}}}}
 end
 
 # =============================================================================
