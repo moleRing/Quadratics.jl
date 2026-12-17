@@ -89,6 +89,7 @@ const TEST_FILES = [
     "test_ruleParameter.jl",   # a rule with a parameter of its own
     "test_mixedRules.jl",      # rules on mixed layouts
     "test_ruleFields.jl",      # a rule over variable fields
+    "test_ruleFamily.jl",      # a rule family and its lifted copies
     "test_retract.jl",         # retraction, the inverse of embedding
     "test_equalities.jl",      # the equalities a quadratic is held to
     "test_heldLagrangian.jl",  # the Lagrangian of a program held to them

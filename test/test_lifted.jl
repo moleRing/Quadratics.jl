@@ -31,26 +31,6 @@ function denseStructure(data, i)
     return Q
 end
 
-# The map H from a lifted family's homogeneous variable, (1, x, y, (y′)) on
-# N rows, to a homogeneous column of the structure: the point's, (1, x_F)
-# with x_F the structure's blocks of x (rows `at`), or the column of field
-# `field` along w, (wᵀx, the field's blocks).
-function columnMap(n, m, nx, N, at; w = nothing, field = 0)
-    H = zeros(BigFloat, 1 + m * n, 1 + N)
-    if w === nothing
-        H[1, 1] = 1
-        for k in 1:m, i in 1:n
-            H[1 + (k-1)*n + i, 1 + at[k][i]] = 1
-        end
-    else
-        H[1, 2:1+nx] .= w
-        for k in 1:m, i in 1:n
-            H[1 + (k-1)*n + i, 1 + nx + ((field-1)*m + k - 1)*n + i] = 1
-        end
-    end
-    return H
-end
-
 # The lifted copies of a structure's constraints between two columns, each
 # as its homogeneous matrix on the family's variable,
 # P̂ᵢ = ½(HₐᵀQ̂ᵢH_b + H_bᵀQ̂ᵢHₐ), with the magnitudes of its entries' terms:
@@ -132,10 +112,6 @@ function liftedFamilies(rng, ::Type{RealT}; n = 3,
         ("definitions", DefinitionFamily(w₁; blockSizes = sizes),
          denseDefinitions(w₁), [x; y¹])]
 end
-
-# Σᵢ rᵢ times dense constraints, and the magnitudes of the sum's terms.
-weighted(dense, r) = (sum(big(r[i]) .* dense[i][1] for i in eachindex(r)),
-                      sum(abs(big(r[i])) .* dense[i][2] for i in eachindex(r)))
 
 DEBUGGING &&
 @testset "lifted copies and definitions: the representative, the combine \
@@ -220,49 +196,6 @@ DEBUGGING &&
         @test size(found) == size(reference) &&
               all(abs.(found .- reference) .<= tol .* terms)
     end
-end
-
-# The dense constraints of a family placed on a Lagrangian's variable: the
-# family's blocks `into` of `layout`.
-function placedConstraints(dense, layout, into)
-    N = sum(layout.sizes)
-    rows = reduce(vcat, [collect(blockRange(layout, b)) for b in into])
-    index = [1; 1 .+ rows]
-    return map(dense) do (P, M)
-        Q, terms = zeros(BigFloat, N + 1, N + 1), zeros(BigFloat, N + 1, N + 1)
-        Q[index, index] .= P
-        terms[index, index] .= M
-        (Q, terms)
-    end
-end
-
-# Everything a Lagrangian gives of a family at the factor [x Y] and along
-# the motion Z, from the family's dense constraints on the Lagrangian's
-# variable: the point errors, the pairings, the largest cross pairings,
-# the derivative along Z and the gradients' norms, each with the magnitudes
-# of its terms.
-function denseOperations(constraints, x, Y, Z)
-    K = size(Y, 2)
-    W = eltype(x) <: Complex || eltype(Y) <: Complex ? Complex{BigFloat} :
-                                                         BigFloat
-    Ẑ = [one(W) zeros(W, 1, K); W.(x) W.(Y)]
-    Zb = W.(Z)
-    count = length(constraints)
-    P, Pterms = zeros(BigFloat, count, 1 + K, 1 + K),
-                zeros(BigFloat, count, 1 + K, 1 + K)
-    dE, dEterms, N, Nterms = (zeros(BigFloat, count, 1 + K) for _ in 1:4)
-    for (i, (Q, M)) in enumerate(constraints)
-        P[i, :, :] .= real.(Ẑ' * Q * Ẑ)
-        Pterms[i, :, :] .= abs.(Ẑ)' * M * abs.(Ẑ)
-        g, gTerms = (Q * Ẑ)[2:end, :], (M * abs.(Ẑ))[2:end, :]
-        for k in 1:1+K
-            dE[i, k] = 2 * real(dot(g[:, k], Zb[:, k]))
-            dEterms[i, k] = 2 * dot(gTerms[:, k], abs.(Zb[:, k]))
-            N[i, k] = sum(abs2, g[:, k])
-            Nterms[i, k] = sum(abs2, gTerms[:, k])
-        end
-    end
-    return (; P, Pterms, dE, dEterms, N, Nterms)
 end
 
 DEBUGGING &&
