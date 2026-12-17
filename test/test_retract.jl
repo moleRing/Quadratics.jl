@@ -120,7 +120,8 @@ DEBUGGING &&
         # The rule goes with its block, and its parameter is a copy.
         if 1 in blocks
             term = only(q′.rules)
-            @test term.block == findfirst(==(1), blocks) &&
+            at = findfirst(==(1), blocks)
+            @test term.blocks == at:at &&
                   term.rule === only(q.rules).rule &&
                   term.ϑ !== only(q.rules).ϑ
         else
@@ -913,8 +914,8 @@ DEBUGGING &&
                     if all(in(blocks), L.into[f])]
         X = retract(L, blocks)
         ruled = 1 in blocks
-        @test ruled ? only(X.objective.rules).block ==
-                      findfirst(==(1), blocks) &&
+        at = findfirst(==(1), blocks)
+        @test ruled ? only(X.objective.rules).blocks == at:something(at, 0) &&
                       only(X.objective.rules).rule ===
                       only(L.objective.rules).rule :
                       X.objective.rules === nothing

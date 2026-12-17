@@ -336,7 +336,8 @@ function Base.show(io::IO, plan::SumPlan)::Nothing
     parts == 0 || print(io, ", ", parts, " diagonal part",
                         parts == 1 ? "" : "s", " with offsets")
     isempty(plan.rules) || print(io, ", rule terms on blocks ",
-                                 [block for (block, _) in plan.rules])
+                                 [length(blocks) == 1 ? first(blocks) :
+                                  blocks for (blocks, _) in plan.rules])
     print(io, ")")
 end
 
@@ -492,23 +493,39 @@ function _sumPlan(α, terms, blockSizes, operation::String;
                    couplings, offsets, _rulePlan(quadratics, maps))
 end
 
-# The rule terms of a sum: per container block (in block order) the members
-# (term, rule term) placed there, which must share one rule.
+# The rule terms of a sum: per container block, or range of blocks for a
+# rule over variable fields (in block order), the members (term, rule term)
+# placed there, which must share one rule and, over variable fields, their
+# blocks: a term's fields stay adjacent, in their order.
 function _rulePlan(quadratics, maps
-                   )::Vector{Tuple{Int, Vector{Tuple{Int, Int}}}}
-    plan = Tuple{Int, Vector{Tuple{Int, Int}}}[]
-    position = Dict{Int, Int}()
+                   )::Vector{Tuple{UnitRange{Int}, Vector{Tuple{Int, Int}}}}
+    plan = Tuple{UnitRange{Int}, Vector{Tuple{Int, Int}}}[]
+    position = Dict{Int, Int}()           # a container block's plan entry
     for (t, q) in enumerate(quadratics), (r, term) in enumerate(something(
                                                        q.rules, ()))
-        block = maps[t][term.block]
-        i = get!(position, block) do
-            push!(plan, (block, Tuple{Int, Int}[]))
-            length(plan)
+        placed = maps[t][term.blocks]
+        blocks = first(placed):last(placed)
+        placed == blocks || throw(ArgumentError(
+            "a rule over variable fields keeps its blocks adjacent and in " *
+            "order: term $t places $(_blocksName(term)) on the blocks " *
+            "$placed of the sum"))
+        i = get(position, first(blocks), 0)
+        if i == 0
+            push!(plan, (blocks, Tuple{Int, Int}[]))
+            i = length(plan)
         end
+        (plan[i][1] == blocks &&
+         all(b -> get(position, b, i) == i, blocks)) || throw(ArgumentError(
+            "the terms put rules on the blocks $(plan[i][1]) and $blocks of " *
+            "the sum, which overlap; terms that meet must have the same " *
+            "blocks"))
+        foreach(b -> (position[b] = i), blocks)
+        block = length(blocks) == 1 ? "block $(first(blocks))" :
+                                      "blocks $blocks"
         lead = isempty(plan[i][2]) ? term.rule :
                _ruleTerm(quadratics, first(plan[i][2])).rule
         _sameRule(lead, term.rule) || throw(ArgumentError(
-            "the terms put different rules on block $block of the sum; " *
+            "the terms put different rules on $block of the sum; " *
             "terms on one block must share their rule (the same object, " *
             "or rules equal by ==), whose parameters then combine. Terms " *
             "moved to a device one by one each carry a copy of the rule: " *
@@ -516,7 +533,7 @@ function _rulePlan(quadratics, maps
             "for the rule"))
         push!(plan[i][2], (t, r))
     end
-    return sort!(plan; by = first)
+    return sort!(plan; by = entry -> first(entry[1]))
 end
 
 _checkWeights(α, plan::SumPlan)::Nothing =
@@ -856,15 +873,16 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     _sumCouplings!(dest.couplings, α, plan)
     for (term, (_, members)) in zip(something(dest.rules, ()), plan.rules)
         # A complex block of a mixed sum keeps its parameter in Complex{T}.
-        Tb = _isComplexBlock(dest.layout, term.block) ? complex(T) : T
+        Tb = _isComplexBlock(dest.layout, first(term.blocks)) ? complex(T) :
+                                                                 T
         if _freshParameter(term.ϑ, Tb)
             ϑ = _parameterAs(Tb, _ruleTerm(plan.terms, first(members)).ϑ,
                              nothing)
             _copyParameter!(term.ϑ, _combineMembers!(ϑ, α, plan, members))
         else
             _combineMembers!(term.ϑ, α, plan, members) === term.ϑ ||
-                error("internal: the sum's parameter on block " *
-                      "$(term.block) is not dest's")
+                error("internal: the sum's parameter on " *
+                      "$(_blocksName(term)) is not dest's")
         end
     end
     dest.c = c
@@ -911,9 +929,10 @@ function _checkDestination(dest::Quadratic, plan::SumPlan)::Nothing
     patterns == sumPatterns || throw(ArgumentError(
         "dest's coupling patterns differ from the sum's (blocks, rows, " *
         "columns and ports, in order of first appearance)"))
-    destRules = [(term.block, term.rule) for term in something(dest.rules, ())]
-    sumRules = [(block, _ruleTerm(plan.terms, first(members)).rule)
-                for (block, members) in plan.rules]
+    destRules = [(term.blocks, term.rule)
+                 for term in something(dest.rules, ())]
+    sumRules = [(blocks, _ruleTerm(plan.terms, first(members)).rule)
+                for (blocks, members) in plan.rules]
     (length(destRules) == length(sumRules) &&
      all(((a, b),) -> a[1] == b[1] && _sameRule(a[2], b[2]),
          zip(destRules, sumRules))) || throw(ArgumentError(
@@ -1315,17 +1334,34 @@ function _copyParameter!(dest::ImproperParameter, ϑ)::ImproperParameter
     return dest
 end
 
+# The blocks a rule term keeps where `map` sends each block to its place, 0
+# for a block that leaves: all of them, adjacent and in order. A rule over
+# variable fields does not lose a field yet (its parameter's rows and
+# columns would leave with it: the plan's W13, growth and retirement).
+function _keptBlocks(map::AbstractVector{<:Integer},
+                     term::RuleTerm)::UnitRange{Int}
+    placed = map[term.blocks]
+    all(>(0), placed) || throw(RuleUnsupportedError("retract",
+        "the rule over variable fields on $(_blocksName(term)) loses some " *
+        "of its fields; a field's retirement is not supported yet"))
+    blocks = first(placed):last(placed)
+    placed == blocks || throw(ArgumentError(
+        "a rule over variable fields keeps its blocks adjacent and in " *
+        "order; $(_blocksName(term)) go to the blocks $placed"))
+    return blocks
+end
+
 # The rule terms of the sum: on each block the shared rule with the
 # parameter Σₜ αₜϑₜ, formed in the sum's element type T.
 function _sumRules(α, plan::SumPlan,
                    ::Type{T})::Union{Nothing, Vector{<:RuleTerm}} where {T}
     isempty(plan.rules) && return nothing
-    return map(plan.rules) do (block, members)
+    return map(plan.rules) do (blocks, members)
         lead = _ruleTerm(plan.terms, first(members))
         # A complex block of a mixed sum keeps its parameter in Complex{T}.
-        ϑ = _parameterAs(_isComplexBlock(plan.layout, block) ? complex(T) : T,
-                         lead.ϑ, nothing)
-        RuleTerm(block, lead.rule, _combineMembers!(ϑ, α, plan, members))
+        ϑ = _parameterAs(_isComplexBlock(plan.layout, first(blocks)) ?
+                         complex(T) : T, lead.ϑ, nothing)
+        RuleTerm(blocks, lead.rule, _combineMembers!(ϑ, α, plan, members))
     end
 end
 
@@ -1404,9 +1440,9 @@ function _retractedParts(q::Quadratic, kept::Vector{Int}, v,
     b = q.b === nothing ? nothing : _keptRows(q.b, runs, n)
     D = q.D === nothing ? nothing : Diagonal(_keptRows(q.D.diag, runs, n))
     rules = q.rules === nothing ? RuleTerm[] :
-            [RuleTerm(map[term.block], term.rule, copy(term.ϑ))
-             for term in q.rules if map[term.block] > 0]
-    sort!(rules; by = term -> term.block)
+            [RuleTerm(_keptBlocks(map, term), term.rule, copy(term.ϑ))
+             for term in q.rules if any(>(0), map[term.blocks])]
+    sort!(rules; by = term -> first(term.blocks))
     return (; layout, runs, b, D,
             offsets = _keptOffsets(q, layout, map, runs),
             lowRank = _keptGroups(q, layout, map, v, within,

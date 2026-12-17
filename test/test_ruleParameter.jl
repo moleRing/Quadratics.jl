@@ -293,7 +293,7 @@ end
         @test denseRuleA(scale(-2, q)) ≈ -2 * A rtol = tolerance(T)
         # Placement: the rule moves with its block.
         e = embed(q, reverse(q.layout.sizes), [3, 2, 1])
-        @test only(e.rules).block == 3 && only(e.rules).ϑ isa OwnParameter
+        @test only(e.rules).blocks == 3:3 && only(e.rules).ϑ isa OwnParameter
         permutation = vcat((collect(Quadratics.blockRange(qc.layout, k))
                             for k in [3, 2, 1])...)
         @test denseRuleA(e) ≈ A[permutation, permutation] rtol = tolerance(T)

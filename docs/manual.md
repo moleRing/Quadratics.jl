@@ -1187,7 +1187,8 @@ Quad.parameterSize(ϑp), Quad.portCount(port)  # (3, 2)
 
 ### 7.2 Rule terms in a quadratic
 
-`RuleTerm(block, rule, ϑ)` puts a rule on a block: `rules` in the constructor, one term or a vector of them, at most one per block, and the block is labelled `:rule`.
+`RuleTerm(block, rule, ϑ)` puts a rule on a block: `rules` in the constructor, one term or a vector of them, no two on one block, and the block is labelled `:rule`.
+`RuleTerm(blocks, rule, ϑ)`, over a range of adjacent blocks of one size, puts a port rule on several *variable fields* at once (developer notes §11, "The rule over variable fields"): field $f$ on `blocks[f]`, each over the rule's pixels, its parameter a `PortParameter` of order $(m + 1)r$ per pixel for $m + 1$ fields and $r$ ports, port $j$ of field $f$ at index $(f - 1)r + j$, so that the term is $`-\sum_{fg}\mathbf{x}_{f}^{\dagger}\mathbf{R}_{fg}\mathbf{x}_{g}`$ with $`\mathbf{R}_{fg} = \sum_{jl}\mathbf{L}_{j}^{\dagger}\mathrm{Diag}(\boldsymbol{\vartheta}_{(f-1)r+j,(g-1)r+l})\mathbf{L}_{l}`$. So far its products and everything built on them take it (`ConjugateGradient`, `PreconditionedLanczos`, its default check); the direct methods and `TwoPathDavidson` throw `RuleUnsupportedError`.
 The parameter is copied and converted to the quadratic's element type; the rule is shared by `copy`, `weightedSum` and `place`.
 Couplings attach to a rule's input as to any block, and to a port rule's outputs with `ports`: `PointwiseCoupling(k, l, rows, cols, ξ; ports = (1, 2))` couples coordinate $r_{i}$ of block $k$ to $`(\mathbf{L}_{2}\mathbf{x}_{l})_{c_{i}}`$, as a density couples to its field $`\mathbf{G}_{0}\mathbf{p}`$.
 `evaluate`, `pair`, `hPair`, `hMul`, `applyA`, `normBound`, `weightedSum` and `place` take the rule parts through their products; `traceInner` throws `RuleUnsupportedError`, since a rule gives products, not entries.

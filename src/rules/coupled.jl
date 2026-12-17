@@ -73,7 +73,8 @@ function _ruleBase(q::Quadratic{T}, method, workspace::Workspace, pairs,
                    norms::Vector{_RuleNorms})::_RuleBase where {T}
     RealT = real(T)
     structure = q.ruleStructure
-    rows = [blockRange(q.layout, term.block) for term in q.rules]
+    rows = [blockRange(q.layout, _termBlock(term, "the direct methods"))
+            for term in q.rules]
     mask = fill!(similar(_prototype(q), Bool, q.n), false)
     foreach(range -> fill!(view(mask, range), true), rows)
     # One column per (rule, port) that receives couplings: gⱼ[k] = a, the
@@ -523,7 +524,7 @@ function _checkCountable(q::Quadratic, method, base::_RuleBase)::Nothing
     for (r, term) in enumerate(q.rules)
         hasRuleFactorization(term.rule) || throw(RuleUnsupportedError(
             nameof(typeof(method)) |> string,
-            "the rule on block $(term.block) " *
+            "the rule on $(_blocksName(term)) " *
             "($(_ruleName(term.rule))) provides no factorization; the " *
             "direct counts need one. Solve with DirectSolve (it then " *
             "eliminates the package side and solves the rule block by " *
@@ -534,7 +535,7 @@ function _checkCountable(q::Quadratic, method, base::_RuleBase)::Nothing
         kept && forced.count <= method.ruleSchurLimit && continue
         throw(RuleUnsupportedError(
             nameof(typeof(method)) |> string,
-            "the complex rule on block $(term.block) " *
+            "the complex rule on $(_blocksName(term)) " *
             "($(_ruleName(term.rule))) factors proper parameters only " *
             "(hasImproperFactorization is false), and " *
             (kept ?
@@ -786,7 +787,8 @@ function _keptProper(q::Quadratic, r::Integer)::Bool
      !hasImproperFactorization(term.rule) && !_factorsEverywhere(q, r) &&
      _isProper(term.ϑ)) || return false
     q.D === nothing && return true
-    d = _rowView(q.D.diag, blockRange(q.layout, term.block))
+    d = _rowView(q.D.diag, blockRange(q.layout,
+                                      _termBlock(term, "a mixed quadratic")))
     return all(_rowView(d, 1:2:length(d)) .== _rowView(d, 2:2:length(d)))
 end
 

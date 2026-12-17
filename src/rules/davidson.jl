@@ -843,7 +843,8 @@ function _ownParameters(q::Quadratic)::Vector
     return map(q.rules) do term
         ϑ = copy(term.ϑ)
         q.D === nothing || _absorbDiagonal!(
-            ϑ, term.rule, q.D.diag[blockRange(q.layout, term.block)])
+            ϑ, term.rule, q.D.diag[blockRange(
+                q.layout, _termBlock(term, "TwoPathDavidson"))])
         ϑ
     end
 end
@@ -981,7 +982,7 @@ function _commutesWithJ(q::Quadratic, side)::Bool
         all(_rowView(d, 1:2:side.nx) .== _rowView(d, 2:2:side.nx)) ||
             return false
     end
-    ruleBlocks = [term.block for term in q.rules]
+    ruleBlocks = [_termBlock(term, "TwoPathDavidson") for term in q.rules]
     return all(group -> _groupCommutes(q.layout, group, ruleBlocks),
                something(q.lowRank, ()))
 end
@@ -1128,7 +1129,7 @@ function _spanProducts(q::Quadratic{T}, side, N::AbstractMatrix,
     outN, outiN = view(out, :, 1:d), view(out, :, d+1:2d)
     EN = E[:, 1:d]
     for (r, term) in enumerate(q.rules)
-        rows = blockRange(q.layout, term.block)
+        rows = blockRange(q.layout, _termBlock(term, "TwoPathDavidson"))
         Y, values = _productAndPortValues(q, r, _ruleRows(EN, rows))
         _rowView(outN, rows) .+= _realifiedRows(Y)
         for (rule, j, couplings) in _portCouplingGroups(q)

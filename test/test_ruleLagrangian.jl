@@ -399,7 +399,7 @@ DEBUGGING &&
     aux = DiagonalFamily(zeros(3), zeros(3), ones(3); label = :equality,
                          into = [1])
     E = embed(L, [3, 6, 4], [2, 3]; families = [aux], multipliers = [1.0])
-    @test only(quadratic(E, 1).rules).block == 2
+    @test only(quadratic(E, 1).rules).blocks == 2:2
     @test only(E.representatives[1].rules).rule ===
           only(L.representatives[1].rules).rule
     for k in 1:2

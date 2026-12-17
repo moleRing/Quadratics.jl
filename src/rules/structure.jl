@@ -16,13 +16,16 @@
 # =============================================================================
 
 # The rule terms of a new quadratic, checked against the layout and
-# converted: at most one per block, each parameter of its block's size and of
+# converted: no two on one block, each parameter of its block's size and of
 # the kind its rule takes, copied in the quadratic's element type on the
 # device of `like`. Returns nothing or the terms sorted by block. In a mixed
 # quadratic a block's size is its coordinates, a complex block's parameter
 # is stored in Complex{T} (a port parameter: the eliminations write complex
 # blocks into it), a real block takes a real rule, and an improper
-# parameter belongs to a complex block (developer notes §3 and §11).
+# parameter belongs to a complex block (developer notes §3 and §11). A term
+# over variable fields (`_checkFields`) is a port rule at a port parameter
+# of order (m + 1)r, on blocks of one size, in a quadratic that is not
+# mixed.
 function _resolveRules(::Type{T}, layout::BlockLayout, rules,
                        like)::Union{Nothing, Vector{<:RuleTerm}} where {T}
     rules === nothing && return nothing
@@ -32,24 +35,29 @@ function _resolveRules(::Type{T}, layout::BlockLayout, rules,
             "rules must be a RuleTerm, a vector of them, or nothing"))
     isempty(terms) && return nothing
     K = blockCount(layout)
-    blocks = [term.block for term in terms]
-    outside = findfirst(b -> !(1 <= b <= K), blocks)
-    outside === nothing || throw(ArgumentError(
-        "a rule term is on block $(blocks[outside]), but there are $K blocks"))
+    for term in terms
+        (!isempty(term.blocks) && 1 <= first(term.blocks) &&
+         last(term.blocks) <= K) || throw(ArgumentError(
+            "a rule term is on $(_blocksName(term)), but there are $K " *
+            "blocks"))
+    end
+    blocks = reduce(vcat, [collect(term.blocks) for term in terms])
     allunique(blocks) || throw(ArgumentError(
-        "at most one rule term per block; combine the rules of one block " *
+        "no two rule terms on one block; combine the rules of one block " *
         "into one rule"))
     resolved = map(terms) do term
+        length(term.blocks) > 1 && _checkFields(layout, term)
+        block = first(term.blocks)
         mixed = isMixed(layout)
-        m = mixed ? blockSize(layout, term.block) : layout.sizes[term.block]
+        m = mixed ? blockSize(layout, block) : layout.sizes[block]
         parameterSize(term.ϑ) == m || throw(DimensionMismatch(
-            "the rule term on block $(term.block) has a parameter of size " *
+            "the rule term on $(_blocksName(term)) has a parameter of size " *
             "$(parameterSize(term.ϑ)); the block has size $m"))
-        complexBlock = _isComplexBlock(layout, term.block)
+        complexBlock = _isComplexBlock(layout, block)
         if mixed
             complexBlock || _ruleEltype(term.rule) <: Real ||
                 throw(ArgumentError(
-                    "block $(term.block) is real and needs a real rule"))
+                    "block $block is real and needs a real rule"))
         else
             T <: Real && _ruleEltype(term.rule) <: Complex &&
                 throw(ArgumentError(
@@ -58,14 +66,62 @@ function _resolveRules(::Type{T}, layout::BlockLayout, rules,
         end
         term.ϑ isa ImproperParameter && !complexBlock && throw(ArgumentError(
             "an ImproperParameter belongs to a complex block of a mixed " *
-            "quadratic, whose operator is real-linear; block " *
-            "$(term.block) is not one"))
-        _checkParameterKind(term.rule, _properPart(term.ϑ))
+            "quadratic, whose operator is real-linear; block $block is not " *
+            "one"))
+        _checkParameterKind(term.rule, _properPart(term.ϑ),
+                            length(term.blocks))
         _checkImproperPorts(term.rule, term.ϑ)
-        RuleTerm(term.block, term.rule,
+        RuleTerm(term.blocks, term.rule,
                  _parameterAs(complexBlock ? complex(T) : T, term.ϑ, like))
     end
-    return sort(resolved; by = term -> term.block)
+    return sort(resolved; by = term -> first(term.blocks))
+end
+
+# A term over variable fields (`RuleTerm(blocks, …)`): a port rule (the
+# package forms its products from the ports, applied to every field) at a
+# port parameter, on blocks of one size, in a quadratic that is not mixed;
+# the parameter's order is checked with its kind (`_checkParameterKind`).
+function _checkFields(layout::BlockLayout, term::RuleTerm)::Nothing
+    term.rule isa PortRule || throw(ArgumentError(
+        "a rule over variable fields ($(_blocksName(term))) is a PortRule; " *
+        "got a $(nameof(typeof(term.rule)))"))
+    term.ϑ isa PortParameter || throw(ArgumentError(
+        "a rule over variable fields ($(_blocksName(term))) takes a " *
+        "PortParameter; got a $(nameof(typeof(term.ϑ)))"))
+    isMixed(layout) && throw(ArgumentError(
+        "a rule over variable fields ($(_blocksName(term))) is not " *
+        "supported in a mixed quadratic yet"))
+    sizes = layout.sizes[term.blocks]
+    allequal(sizes) || throw(DimensionMismatch(
+        "the variable fields of a rule share its pixels: " *
+        "$(_blocksName(term)) have the sizes $sizes"))
+    return nothing
+end
+
+# The blocks of a term, for messages: "block b", or "blocks a:b" for a term
+# over variable fields.
+_blocksName(term::RuleTerm)::String =
+    length(term.blocks) == 1 ? "block $(first(term.blocks))" :
+                               "blocks $(term.blocks)"
+
+# The rows of a term's blocks in a layout, adjacent: its variable fields,
+# one after another.
+function _termRows(layout::BlockLayout, term::RuleTerm)::UnitRange{Int}
+    start = first(blockRange(layout, first(term.blocks)))
+    return start:last(blockRange(layout, last(term.blocks)))
+end
+
+# The block of a rule term on one block, for an operation that does not
+# take a term over variable fields yet: such a term throws
+# RuleUnsupportedError, naming the operation (developer notes §11, "The rule
+# over variable fields": what it supports so far).
+function _termBlock(term::RuleTerm, operation::AbstractString)::Int
+    length(term.blocks) == 1 && return first(term.blocks)
+    throw(RuleUnsupportedError(operation,
+        "the rule over variable fields on $(_blocksName(term)) has its " *
+        "products, energies, norm bound and dense form, and the methods " *
+        "that need only these (ConjugateGradient, and the iterative " *
+        "checks); $operation does not take it yet"))
 end
 
 # An improper part over the rule's ports (empty for none).
@@ -80,20 +136,27 @@ end
 
 # The parameter kind a built-in rule takes: an operator rule a
 # DiagonalParameter, a port rule a PortParameter with one block entry per
-# pair of its ports. Any other rule takes what it defines applyRule! for.
-_checkParameterKind(rule::RulePart, ϑ)::Nothing = nothing
-function _checkParameterKind(rule::OperatorRule, ϑ)::Nothing
+# pair of its ports, of each of its `fields` variable fields (one but for a
+# term over variable fields). Any other rule takes what it defines
+# applyRule! for.
+_checkParameterKind(rule::RulePart, ϑ, fields::Integer = 1)::Nothing =
+    nothing
+function _checkParameterKind(rule::OperatorRule, ϑ,
+                             fields::Integer = 1)::Nothing
     ϑ isa DiagonalParameter || throw(ArgumentError(
         "an OperatorRule takes a DiagonalParameter; got a " *
         "$(nameof(typeof(ϑ)))"))
     return nothing
 end
-function _checkParameterKind(rule::PortRule, ϑ)::Nothing
+function _checkParameterKind(rule::PortRule, ϑ, fields::Integer = 1)::Nothing
     ϑ isa PortParameter || throw(ArgumentError(
         "a PortRule takes a PortParameter; got a $(nameof(typeof(ϑ)))"))
-    size(ϑ.blocks, 2) == portCount(rule) || throw(DimensionMismatch(
-        "the rule has $(portCount(rule)) ports, but its PortParameter's " *
-        "blocks are $(size(ϑ.blocks, 2)) × $(size(ϑ.blocks, 2))"))
+    order = fields * portCount(rule)
+    size(ϑ.blocks, 2) == order || throw(DimensionMismatch(
+        "the rule has $(portCount(rule)) ports" *
+        (fields == 1 ? "" : " on each of $fields variable fields") *
+        ", but its PortParameter's blocks are $(size(ϑ.blocks, 2)) × " *
+        "$(size(ϑ.blocks, 2)), not $order × $order"))
     return nothing
 end
 
@@ -103,8 +166,11 @@ function _checkPorts(layout::BlockLayout, couplings, rules)::Nothing
     couplings === nothing && return nothing
     portsOf = zeros(Int, blockCount(layout))
     portsOf .= 1
-    foreach(term -> (portsOf[term.block] = portCount(term.rule)),
-            something(rules, ()))
+    fieldsOf = ones(Int, blockCount(layout))
+    for term in something(rules, ())
+        portsOf[term.blocks] .= portCount(term.rule)
+        fieldsOf[term.blocks] .= length(term.blocks)
+    end
     for x in couplings, (block, port) in ((x.k, x.ports[1]),
                                           (x.l, x.ports[2]))
         port <= portsOf[block] || throw(ArgumentError(
@@ -112,6 +178,10 @@ function _checkPorts(layout::BlockLayout, couplings, rules)::Nothing
             (portsOf[block] == 1 ? "no rule with ports" :
                                    "a rule with $(portsOf[block]) ports") *
             " (port 1 is the block itself; see PortRule)"))
+        port >= 2 && fieldsOf[block] > 1 && throw(ArgumentError(
+            "a coupling uses port $port of block $block, a variable field " *
+            "of a rule over $(fieldsOf[block]) of them: couplings to such a " *
+            "rule's ports j ≥ 2 are not supported yet"))
     end
     return nothing
 end
@@ -132,7 +202,7 @@ function _ruleStructure(layout::BlockLayout, couplings, rules, like;
                         pairedRows = nothing)::_RuleStructure
     n = _dimension(layout)
     ruleOf = zeros(Int, blockCount(layout))
-    foreach(((r, term),) -> (ruleOf[term.block] = r), enumerate(rules))
+    foreach(((r, term),) -> (ruleOf[term.blocks] .= r), enumerate(rules))
     packageCouplings = Int[]
     ruleCouplings = NTuple{4, Int}[]
     problems = String[]
@@ -146,6 +216,11 @@ function _ruleStructure(layout::BlockLayout, couplings, rules, like;
         else                    # (coupling, rule, its port, the package side)
             push!(ruleCouplings, rk > 0 ? (c, rk, x.ports[1], x.l) :
                                           (c, rl, x.ports[2], x.k))
+            r = max(rk, rl)
+            length(rules[r].blocks) > 1 && push!(problems,
+                "a coupling joins block $(rk > 0 ? x.l : x.k) to the rule " *
+                "over variable fields on $(_blocksName(rules[r])) (its " *
+                "eliminations are not supported yet)")
         end
     end
 
@@ -173,8 +248,8 @@ function _ruleStructure(layout::BlockLayout, couplings, rules, like;
                      (first(ruleRows) - 1) % realFic + 1
         all(row -> (row - 1) % realFic + 1 == realFicRow, ruleRows) ||
             push!(problems, "a coupling reaches both rows of a pixel of " *
-                            "the realified rule on block " *
-                            "$(rules[r].block)")
+                            "the realified rule on " *
+                            "$(_blocksName(rules[r]))")
         push!(realFicOf, realFicRow)
         for (i, row) in zip(local₀, ruleRows)
             pixel = (row - 1) ÷ realFic + 1
@@ -183,10 +258,10 @@ function _ruleStructure(layout::BlockLayout, couplings, rules, like;
             existing == (r, pixel) || push!(problems,
                 "a component of the pointwise part touches " *
                 (existing[1] == r ? "pixels $(existing[2]) and $pixel of " *
-                                    "the rule on block $(rules[r].block)" :
-                                    "the rules on blocks " *
-                                    "$(rules[existing[1]].block) and " *
-                                    "$(rules[r].block)") *
+                                    "the rule on $(_blocksName(rules[r]))" :
+                                    "the rules on " *
+                                    "$(_blocksName(rules[existing[1]])) and " *
+                                    "$(_blocksName(rules[r]))") *
                 " (only per-pixel eliminations compose)")
             push!(get!(portsOf, component, Int[]),
                   realFic * (port - 1) + realFicRow)
@@ -204,7 +279,7 @@ function _ruleStructure(layout::BlockLayout, couplings, rules, like;
     properPixels = Union{Nothing, TB}[]
     for (r, term) in enumerate(rules)
         realFic = _ruleRealFic(term.rule)
-        m = layout.sizes[term.block] ÷ realFic
+        m = layout.sizes[first(term.blocks)] ÷ realFic     # its pixels
         lists = [Int[] for _ in 1:m]
         pixels = fill(m + 1, n)
         proper = trues(m)
@@ -229,7 +304,7 @@ function _ruleStructure(layout::BlockLayout, couplings, rules, like;
             portSet = Tuple(sort!(unique([_portOf(J, realFic)
                                           for J in set])))
             absorbsPorts(term.ϑ, portSet) || push!(problems,
-                "the parameter of the rule on block $(term.block) " *
+                "the parameter of the rule on $(_blocksName(term)) " *
                 "($(nameof(typeof(term.ϑ)))) cannot absorb couplings on " *
                 "the ports $portSet at one pixel")
             for (a, j) in enumerate(set), l in set[a:end]
@@ -336,9 +411,11 @@ _blockOf(layout::BlockLayout, i::Integer)::Int =
     searchsortedlast(layout.offsets, i - 1)
 
 # Whether a quadratic's rule parts compose for the direct methods; throws the
-# structured error otherwise.
+# structured error otherwise, and RuleUnsupportedError for a rule over
+# variable fields, which they do not take yet (`_termBlock`).
 function _checkComposable(q::Quadratic, operation::String)::Nothing
     q.ruleStructure === nothing && return nothing
+    foreach(term -> _termBlock(term, operation), q.rules)
     isempty(q.ruleStructure.problem) && return nothing
     throw(RuleCouplingError("$operation: $(q.ruleStructure.problem)"))
 end
