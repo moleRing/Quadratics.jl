@@ -176,8 +176,8 @@ _dense(X::AbstractArray)::DenseArray = X isa DenseArray ? X : copy(X)
 
 # LₗX of every column of Xm (m × fields·k: every field of every column) in
 # T, one product with port l.
-_fieldsPortValues(rule::RulePart, l::Integer, Xm::AbstractMatrix,
-                  ::Type{T}) where {T} =
+(_fieldsPortValues(rule::RulePart, l::Integer, Xm::AbstractMatrix,
+                   ::Type{T})::AbstractMatrix) where {T} =
     _applied(applyPort!, similar(Xm, T), rule, l, Xm)
 
 # W's columns of field f (every fields-th, from f) = Σ_gl ϑ[(f − 1)r + j,
