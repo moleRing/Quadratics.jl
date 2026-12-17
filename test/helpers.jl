@@ -557,6 +557,59 @@ end
 # The scaled fields Y = Ŷ diag(μ) of a solved slot, on the host.
 scaledFields(L, k) = Array(moments(L, k)[2]) .* transpose(wallSources(L)[2])
 
+# A program held to equalities, reduced to S, in BigFloat: the dense
+# homogeneous matrix Q̂ of its slot's quadratic and, for each active
+# multiplier, its index in the layout with its term's dense matrix on the
+# whole layout (`terms`), the equalities' dense columns F̂
+# (`denseEqualities`), and the unit wall sources Ŵ (n × K) of magnitudes μ.
+# With q(x) = c + 2Re(bᴴx) − xᴴAx the quadratic of Q̂, F and φ the
+# equalities' and Z an orthonormal basis of S's directions,
+# A_S⁺ = Z(ZᴴAZ)⁻¹Zᴴ inverts A there, and
+#
+# - `x`, `D`: the maximizer over S, x₀ + A_S⁺(b − Ax₀) from any x₀ ∈ S, and
+#   the dual value q(x);
+# - `Ŷ`, `R`: the unit fields A_S⁺Ŵ and the energy Σₖ μₖ²ŵₖᴴŷₖ;
+# - `values`: the eigenvalues of ZᴴAZ, ascending;
+# - `g`, `H`: the gradient and the Hessian of the penalized dual D + R in
+#   the active multipliers, by their indices in the layout: with the moment
+#   F̂ₘ = [(1, x) (0, μₖŷₖ)…] and term j's dense matrix Q̂ⱼ,
+#   gⱼ = tr(F̂ₘᴴQ̂ⱼF̂ₘ) and H_ij = 2 Re tr(ĜᵢᴴA_S⁺Ĝⱼ), Ĝⱼ the body of Q̂ⱼF̂ₘ;
+# - `condition`, `scale`: the condition number of the saddle-point matrix
+#   [A F; Fᴴ 0] in the 1-norm, and the size of the dual value's terms.
+function programOnS(Q̂, terms, F̂, Ŵ, μ)
+    c, A, b = real(Q̂[1, 1]), -Q̂[2:end, 2:end], Q̂[2:end, 1]
+    F, φ = F̂[2:end, :], conj.(F̂[1, :])
+    n, count = size(F)
+    W = eltype(Q̂)
+    Z = (qr(F).Q * Matrix{W}(I, n, n))[:, count+1:n]
+    restricted = Z' * A * Z
+    restricted = (restricted .+ restricted') ./ 2
+    values = hermitianEigen(JuliaBackend(), restricted)[1]
+    inverse = Z * (restricted \ Matrix(Z'))
+    x₀ = -F * ((F' * F) \ φ)
+    x = x₀ .+ inverse * (b .- A * x₀)
+    K = length(μ)
+    Ŷ = inverse * Ŵ
+    D = c + 2 * real(b' * x) - real(x' * A * x)
+    R = sum(k -> μ[k]^2 * real(Ŵ[:, k]' * Ŷ[:, k]), 1:K; init = zero(c))
+    moment = hcat(vcat(1, x), vcat(zeros(W, 1, K), Ŷ .* transpose(μ)))
+    g = Dict(index => real(tr(moment' * Q̂ⱼ * moment))
+             for (index, Q̂ⱼ) in terms)
+    bodies = Dict(index => (Q̂ⱼ * moment)[2:end, :] for (index, Q̂ⱼ) in terms)
+    H = Dict((i, j) => 2 * real(tr(bodies[i]' * inverse * bodies[j]))
+             for i in keys(bodies), j in keys(bodies))
+    saddle = [A F; F' zeros(W, count, count)]
+    condition = Float64(opnorm(saddle, 1) * opnorm(inv(saddle), 1))
+    scale = Float64(abs(c) + 2 * abs.(b)' * abs.(x) +
+                    abs.(x)' * abs.(A) * abs.(x))
+    return (; c, A, b, F, φ, Z, inverse, x, Ŷ, D, R, values, g, H, bodies,
+            condition, scale, n, count, active = first.(terms))
+end
+
+# The stored wall sources of a Lagrangian in BigFloat: the unit directions
+# and the magnitudes.
+storedSources(L) = (big.(Array(wallSources(L)[1])), big.(wallSources(L)[2]))
+
 # The underlying constraints of a built-in family, each a quadratic on the
 # family's own blocks built from the family's data: the reference of the
 # pairings (densePairings) and of the full dual's operations (a

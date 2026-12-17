@@ -110,55 +110,11 @@ function denseProgram(L, m)
 end
 
 # The program of a Lagrangian on S at the multipliers m, with the unit wall
-# sources Ŵ (n × K) of magnitudes μ, in BigFloat: with
-# q(x) = c + 2Re(bᴴx) − xᴴAx the slot's quadratic (`denseProgram`), F and φ
-# the equalities' (`denseEqualities`, F̂) and Z an orthonormal basis of S's
-# directions, A_S⁺ = Z(ZᴴAZ)⁻¹Zᴴ inverts A there, and
-#
-# - `x`, `D`: the maximizer over S, x₀ + A_S⁺(b − Ax₀) from any x₀ ∈ S, and
-#   the dual value q(x);
-# - `Ŷ`, `R`: the unit fields A_S⁺Ŵ and the energy Σₖ μₖ²ŵₖᴴŷₖ;
-# - `values`: the eigenvalues of ZᴴAZ, ascending;
-# - `g`, `H`: the gradient and the Hessian of the penalized dual D + R in
-#   the active multipliers, by their indices in the layout: with the moment
-#   F̂ₘ = [(1, x) (0, μₖŷₖ)…] and term j's dense matrix Q̂ⱼ,
-#   gⱼ = tr(F̂ₘᴴQ̂ⱼF̂ₘ) and H_ij = 2 Re tr(ĜᵢᴴA_S⁺Ĝⱼ), Ĝⱼ the body of Q̂ⱼF̂ₘ;
-# - `condition`, `scale`: the condition number of the saddle-point matrix
-#   [A F; Fᴴ 0] in the 1-norm, and the size of the dual value's terms.
-function referenceOnS(L, m, F̂, Ŵ, μ)
-    Q̂, terms = denseProgram(L, m)
-    c, A, b = real(Q̂[1, 1]), -Q̂[2:end, 2:end], Q̂[2:end, 1]
-    F, φ = F̂[2:end, :], conj.(F̂[1, :])
-    n, count = size(F)
-    W = eltype(Q̂)
-    Z = (qr(F).Q * Matrix{W}(I, n, n))[:, count+1:n]
-    restricted = Z' * A * Z
-    restricted = (restricted .+ restricted') ./ 2
-    values = hermitianEigen(JuliaBackend(), restricted)[1]
-    inverse = Z * (restricted \ Matrix(Z'))
-    x₀ = -F * ((F' * F) \ φ)
-    x = x₀ .+ inverse * (b .- A * x₀)
-    K = length(μ)
-    Ŷ = inverse * Ŵ
-    D = c + 2 * real(b' * x) - real(x' * A * x)
-    R = sum(k -> μ[k]^2 * real(Ŵ[:, k]' * Ŷ[:, k]), 1:K; init = zero(c))
-    moment = hcat(vcat(1, x), vcat(zeros(W, 1, K), Ŷ .* transpose(μ)))
-    g = Dict(index => real(tr(moment' * Q̂ⱼ * moment))
-             for (index, Q̂ⱼ) in terms)
-    bodies = Dict(index => (Q̂ⱼ * moment)[2:end, :] for (index, Q̂ⱼ) in terms)
-    H = Dict((i, j) => 2 * real(tr(bodies[i]' * inverse * bodies[j]))
-             for i in keys(bodies), j in keys(bodies))
-    saddle = [A F; F' zeros(W, count, count)]
-    condition = Float64(opnorm(saddle, 1) * opnorm(inv(saddle), 1))
-    scale = Float64(abs(c) + 2 * abs.(b)' * abs.(x) +
-                    abs.(x)' * abs.(A) * abs.(x))
-    return (; c, A, b, F, φ, Z, inverse, x, Ŷ, D, R, values, g, H, bodies,
-            condition, scale, n, count, active = first.(terms))
-end
-
-# The stored wall sources of a Lagrangian in BigFloat: the unit directions
-# and the magnitudes.
-storedSources(L) = (big.(Array(wallSources(L)[1])), big.(wallSources(L)[2]))
+# sources Ŵ (n × K) of magnitudes μ, in BigFloat: the slot's quadratic
+# summed from the stored parts (`denseProgram`), reduced to S with the
+# equalities F̂ (`denseEqualities`) by `programOnS` (helpers.jl), which
+# lists what it returns.
+referenceOnS(L, m, F̂, Ŵ, μ) = programOnS(denseProgram(L, m)..., F̂, Ŵ, μ)
 
 # The reference on S of a slot as it is: its multipliers and the stored
 # sources.

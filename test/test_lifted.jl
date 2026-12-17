@@ -2,9 +2,11 @@
 # notes §10, "Lifted copies"): the lifted copies of a pointwise structure's
 # constraints between two columns of the lift's moment (LiftedFamily) and
 # the definitions of a variable field (DefinitionFamily), against the copies
-# formed densely from first principles, in BigFloat.
+# formed densely from first principles, in BigFloat; and a lift in a
+# Lagrangian held to the identities between its fields (developer notes
+# §10, "Equalities"), against the program reduced to S.
 
-using Quadratics: LiftedFamily, DefinitionFamily, errorsAlong!,
+using Quadratics: LiftedFamily, DefinitionFamily, Equalities, errorsAlong!,
     gradientNorms!, crossPairings!, pairings!, updateRepresentative!
 
 # The homogeneous matrix Q̂ᵢ = [cᵢ bᵢᵀ; bᵢ −Aᵢ] of constraint i of a pointwise
@@ -88,13 +90,16 @@ end
 
 # A lift's families with their dense constraints: a pointwise structure on
 # two of x's three blocks, with a coupling, and a diagonal one on a third
-# of them, lifted along two dense directions. Each entry is (name, family,
-# its dense constraints, its blocks in the lifted variable
-# [x; y¹; y²], three blocks each).
-function liftedFamilies(rng, ::Type{RealT}; n = 3) where {RealT}
+# of them, lifted along two dense directions, random or the given pair
+# (on x's 2 + 2n rows). Each entry is (name, family, its dense
+# constraints, its blocks in the lifted variable [x; y¹; y²], three
+# blocks each).
+function liftedFamilies(rng, ::Type{RealT}; n = 3,
+                        directions = nothing) where {RealT}
     sizes, at = [2, n, n], [3, 2]
     nx = sum(sizes)
-    w₁, w₂ = rnd(rng, RealT, nx), rnd(rng, RealT, nx)
+    w₁, w₂ = directions === nothing ?
+             (rnd(rng, RealT, nx), rnd(rng, RealT, nx)) : directions
     data = (c = rnd(rng, RealT, n), B = rnd(rng, RealT, n, 2),
             D = rnd(rng, RealT, n, 2), pairs = [(1, 2)],
             Ξ = rnd(rng, RealT, n, 1))
@@ -352,6 +357,117 @@ DEBUGGING &&
                                fields = B.to(fields), point = B.to(point))
         @test all(abs.(big.(Array(norms)) .- ref.N) .<= tol .* ref.Nterms)
     end
+end
+
+@testset "a lift held to the identity between its fields: the program on \
+          S against its reduction, and below the identity's square \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    # The families above on [x; y¹; y²], the objective held to the identity
+    # w₁ᵀy² = w₂ᵀy¹ (one column, −w₂ on y¹'s blocks and w₁ on y²'s), and two
+    # wall sources, which the Lagrangian keeps on S's directions. The
+    # reference is the copies formed densely, weighted and placed, reduced
+    # to S (`programOnS`).
+    rng = Xoshiro(1605)
+    RealT = real(T)
+    K = 2
+    w₁, w₂ = rnd(rng, RealT, 8), rnd(rng, RealT, 8)
+    cases = liftedFamilies(rng, RealT; directions = (w₁, w₂))
+    sizes = repeat([2, 3, 3], 3)
+    N, F = sum(sizes), length(cases)
+    b₀, D₀ = rnd(rng, T, N), 30 .+ rand(rng, RealT, N)
+    group₀ = LowRank(rnd(rng, T, N), rnd(rng, T), RealT(0.5))
+    identity = Equalities(T.([-w₂; w₁]); support = collect(4:9))
+    objective = Quadratic{T}(N; blockSizes = sizes, b = b₀, D = D₀,
+                             lowRank = [group₀, identity])
+    families = [Quadratics._familyWith(family; into)
+                for (_, family, _, into) in cases]
+    λ = RealT.(0.02 .+ 0.03 .* rand(rng, F)) .* rand(rng, (-1, 1), F)
+    L = Lagrangian(B.to(objective), families; multipliers = λ, evalSlots = 1,
+                   wallCapacity = K)
+    r = [rnd(rng, RealT, family.count) for family in families]
+    foreach(f -> updateRepresentative!(L, f, r[f]), 1:F)
+    foreach(_ -> addWallSource!(L, B.to(rnd(rng, T, N));
+                                μ = 0.1 + 0.3 * rand(rng)), 1:K)
+    solved!(L, 1)
+    check = definiteCheck!(L, 1)
+    c = certificates(L, 1)
+
+    # The program from first principles: the objective's matrix and, at its
+    # multiplier, each family's representative Σᵢ rᵢP̂ᵢ, placed.
+    layout, m = L.objective.layout, big.(multipliers(L, 1))
+    program, magnitudes, terms = exactly(T) do
+        W = T <: Complex ? Complex{BigFloat} : BigFloat
+        Q̂, M̂ = denseHomogeneous(L.objective)
+        Q̂, M̂ = Matrix{W}(Q̂), Matrix{BigFloat}(M̂)
+        terms = Tuple{Int, Matrix{W}}[]
+        for f in 1:F
+            j = L.offsets[f] + 1
+            placed = placedConstraints(cases[f][3], layout, L.into[f])
+            term = sum(big(r[f][i]) .* placed[i][1] for i in eachindex(r[f]))
+            Q̂ .+= m[j] .* term
+            M̂ .+= sum(abs(m[j] * big(r[f][i])) .* placed[i][2]
+                      for i in eachindex(r[f]))
+            push!(terms, (j, Matrix{W}(term)))
+        end
+        Q̂, M̂, terms
+    end
+    F̂ = denseEqualities(L.objective)
+    ref = exactly(() -> programOnS(program, terms, F̂, storedSources(L)...),
+                  T)
+    κ = ref.condition
+    # The slot's quadratic is that program, held to the identity.
+    dense, _ = exactly(() -> denseHomogeneous(quadratic(L, 1)), T)
+    @test all(abs.(dense .- program) .<= 1e2 * ε(T) .* magnitudes)
+    @test sameEqualities(denseEqualities(quadratic(L, 1)), F̂, T; tol = 0)
+
+    # On S: the check, the point and fields, the certificates and the
+    # derivatives are the reduced program's.
+    x, Ŷ = moments(L, 1)
+    @test definiteness(L, 1) === :verified &&
+          within(check.λ, RealT(ref.values[1]); rtol = 1e3 * κ * ε(T))
+    @test relativeError(x, ref.x) <= 1e3 * κ * ε(T) &&
+          relativeError(Ŷ, ref.Ŷ) <= 1e3 * κ * ε(T)
+    @test c.certified && ref.D <= c.dual &&
+          c.rawDual - ref.D <= c.dualRounding + c.dualCorrection
+    @test within(c.rawDual, RealT(ref.D); atol = 1e3 * κ * ε(T) * ref.scale)
+    @test abs(c.energy - ref.R) <= c.energyError + 1e3 * κ * ε(T) * ref.R
+    g = gradient!(zeros(RealT, length(m)), L, 1)
+    @test all(abs(g[i] - ref.g[i]) <=
+              c.gradientError + 1e3 * ε(T) * (abs(ref.g[i]) + 1)
+              for i in ref.active)
+    H = hessian!(zeros(RealT, length(m), length(m)), L, 1)
+    HScale = maximum(abs(ref.H[i, j]) for i in ref.active, j in ref.active)
+    @test maximum(abs(H[i, j] - ref.H[i, j])
+                  for i in ref.active, j in ref.active) <=
+          1e3 * κ * ε(T) * HScale
+    # The identity holds at the point, to the rounding of its terms.
+    y¹, y² = big.(Array(x))[9:16], big.(Array(x))[17:24]
+    @test abs(dot(w₁, y²) - dot(w₂, y¹)) <=
+          100 * ε(T) * (dot(abs.(w₁), abs.(y²)) + dot(abs.(w₂), abs.(y¹)))
+
+    # Held exactly, the identity bounds the dual below what its square does
+    # at any multiplier ν ≥ 0: the same program with the constraint
+    # −(w₁ᵀy² − w₂ᵀy¹)² ≥ 0 in the identity's stead, the bound closing as
+    # ν grows.
+    square = ScalarConstraint{T}(
+        Quadratic{T}(N; blockSizes = sizes,
+                     lowRank = LowRank(T.([zeros(RealT, 8); -w₂; w₁])));
+        label = :inequality)
+    plain = Quadratic{T}(N; blockSizes = sizes, b = b₀, D = D₀,
+                         lowRank = [group₀])
+    gaps = map((0.0, 100.0)) do ν
+        S = Lagrangian(B.to(plain), [families; square];
+                       multipliers = [λ; ν], evalSlots = 1)
+        foreach(f -> updateRepresentative!(S, f, r[f]), 1:F)
+        solved!(S, 1)
+        definiteCheck!(S, 1)
+        cS = certificates(S, 1)
+        @test definiteness(S, 1) === :verified
+        @test c.rawDual <= cS.rawDual + cS.dualCorrection + cS.dualRounding +
+                           c.dualCorrection + c.dualRounding
+        cS.rawDual - c.rawDual
+    end
+    @test gaps[2] < gaps[1]
 end
 
 DEBUGGING &&
