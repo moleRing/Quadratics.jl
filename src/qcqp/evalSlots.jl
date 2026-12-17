@@ -1771,6 +1771,7 @@ _withoutStatusCounts(method::DirectSolve)::DirectSolve =
 
 _sameSetup(a::DirectSolve, b::DirectSolve)::Bool =
     a.smallDiagonal == b.smallDiagonal &&
+    a.smallPivot == b.smallPivot &&
     a.coreTolerance == b.coreTolerance &&
     a.pointwise == b.pointwise &&
     a.ruleTolerance == b.ruleTolerance &&

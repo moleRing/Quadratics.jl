@@ -1310,6 +1310,9 @@ struct DirectSolve <: SolveMethod
     # coordinates that join the small set to keep its reduced parameter
     # proper (src/rules/coupled.jl).
     ruleSchurLimit::Int
+    # The small set's pivot test (src/solve/bordered.jl, `_partition`): i
+    # joins S also when |dᵢ − σ| < smallPivot·aᵢ; 0 turns it off.
+    smallPivot::Float64
     function DirectSolve(smallDiagonal::Real, coreTolerance::Real,
                          singularTolerance::Real, refinementSteps::Integer,
                          pointwise::PointwiseFactorization,
@@ -1317,14 +1320,15 @@ struct DirectSolve <: SolveMethod
                          ruleTolerance::Real = sqrt(eps(Float64)),
                          ruleIterations::Integer = 1000,
                          ruleRefinementSteps::Integer = 10,
-                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
-                         )::DirectSolve
+                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT,
+                         smallPivot::Real = 0.0)::DirectSolve
         _checkNonnegative(; smallDiagonal, coreTolerance, singularTolerance,
                           refinementSteps, ruleTolerance, ruleIterations,
-                          ruleRefinementSteps, ruleSchurLimit)
+                          ruleRefinementSteps, ruleSchurLimit, smallPivot)
         return new(smallDiagonal, coreTolerance, singularTolerance,
                    refinementSteps, pointwise, statusCounts, ruleTolerance,
-                   ruleIterations, ruleRefinementSteps, ruleSchurLimit)
+                   ruleIterations, ruleRefinementSteps, ruleSchurLimit,
+                   smallPivot)
     end
 end
 
@@ -1425,16 +1429,19 @@ struct DirectEigen <: EigenMethod
     coreTolerance::Float64
     pointwise::PointwiseFactorization
     ruleSchurLimit::Int                 # as DirectSolve's
+    smallPivot::Float64                 # as DirectSolve's
     function DirectEigen(tolerance::Real, maxBisections::Integer,
                          inverseIterations::Integer, smallDiagonal::Real,
                          coreTolerance::Real,
                          pointwise::PointwiseFactorization,
-                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
-                         )::DirectEigen
+                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT,
+                         smallPivot::Real = 0.0)::DirectEigen
         _checkNonnegative(; tolerance, maxBisections, inverseIterations,
-                          smallDiagonal, coreTolerance, ruleSchurLimit)
+                          smallDiagonal, coreTolerance, ruleSchurLimit,
+                          smallPivot)
         return new(tolerance, maxBisections, inverseIterations,
-                   smallDiagonal, coreTolerance, pointwise, ruleSchurLimit)
+                   smallDiagonal, coreTolerance, pointwise, ruleSchurLimit,
+                   smallPivot)
     end
 end
 
@@ -1451,6 +1458,7 @@ struct PreconditionedLanczos <: EigenMethod
     pointwise::PointwiseFactorization
     signCounts::Bool
     singularTolerance::Float64
+    smallPivot::Float64                 # as DirectSolve's, for signCounts
     function PreconditionedLanczos(blockSize::Integer, tolerance::Real,
                                    krylovDimension::Integer,
                                    maxIterations::Integer,
@@ -1458,18 +1466,19 @@ struct PreconditionedLanczos <: EigenMethod
                                    preconditioner::Symbol,
                                    smallDiagonal::Real,
                                    pointwise::PointwiseFactorization,
-                                   signCounts::Bool, singularTolerance::Real
+                                   signCounts::Bool, singularTolerance::Real,
+                                   smallPivot::Real = 0.0
                                    )::PreconditionedLanczos
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         krylovDimension >= 2 * blockSize || throw(ArgumentError(
             "krylovDimension must be at least 2·blockSize = " *
             "$(2 * blockSize)"))
         _checkNonnegative(; tolerance, maxIterations, innerTolerance,
-                          smallDiagonal, singularTolerance)
+                          smallDiagonal, singularTolerance, smallPivot)
         _checkPreconditioner(preconditioner)
         return new(blockSize, tolerance, krylovDimension, maxIterations,
                    innerTolerance, preconditioner, smallDiagonal, pointwise,
-                   signCounts, singularTolerance)
+                   signCounts, singularTolerance, smallPivot)
     end
 end
 
@@ -1559,6 +1568,7 @@ struct TwoPathDavidson <: EigenMethod
     # Rayleigh–Ritz over the complex span of the basis where every rule
     # block is complex (plan R7: J without copies).
     complexSpan::Bool
+    smallPivot::Float64                 # as DirectSolve's
     function TwoPathDavidson(tolerance::Real, maxIterations::Integer,
                              blockSize::Integer, basisSize::Integer,
                              restartSize::Integer, paths::Symbol,
@@ -1569,10 +1579,12 @@ struct TwoPathDavidson <: EigenMethod
                              ownWeight::Real, marginResolution::Real,
                              smallDiagonal::Real, coreTolerance::Real,
                              pointwise::PointwiseFactorization,
-                             complexSpan::Bool = true)::TwoPathDavidson
+                             complexSpan::Bool = true,
+                             smallPivot::Real = 0.0)::TwoPathDavidson
         _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
                           newtonSteps, deflatedNewtonSteps, packageTolerance,
-                          poleMargin, smallDiagonal, coreTolerance)
+                          poleMargin, smallDiagonal, coreTolerance,
+                          smallPivot)
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         1 <= restartSize < basisSize || throw(ArgumentError(
             "need 1 ≤ restartSize < basisSize; got $restartSize and " *
@@ -1588,7 +1600,7 @@ struct TwoPathDavidson <: EigenMethod
                    restartSize, paths, couplingCorrection, newtonTolerance,
                    newtonSteps, deflatedNewtonSteps, packageTolerance,
                    poleMargin, ownWeight, marginResolution, smallDiagonal,
-                   coreTolerance, pointwise, complexSpan)
+                   coreTolerance, pointwise, complexSpan, smallPivot)
     end
 end
 
@@ -1677,6 +1689,7 @@ struct ShiftInvertDavidson <: EigenMethod
     # a cold start).
     startMethod::Union{Nothing, EigenMethod}
     ruleSchurLimit::Int                 # as DirectSolve's
+    smallPivot::Float64                 # as DirectSolve's
     function ShiftInvertDavidson(tolerance::Real, maxIterations::Integer,
                                  blockSize::Integer, basisSize::Integer,
                                  restartSize::Integer,
@@ -1689,12 +1702,13 @@ struct ShiftInvertDavidson <: EigenMethod
                                  smallDiagonal::Real, coreTolerance::Real,
                                  pointwise::PointwiseFactorization,
                                  startMethod::Union{Nothing, EigenMethod},
-                                 ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
+                                 ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT,
+                                 smallPivot::Real = 0.0
                                  )::ShiftInvertDavidson
         _checkNonnegative(; tolerance, maxIterations, innerTolerance,
                           borderTolerance, resolution, reshift,
                           minimumMargin, smallDiagonal, coreTolerance,
-                          ruleSchurLimit)
+                          ruleSchurLimit, smallPivot)
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         innerIterations >= 1 && borderIterations >= 1 || throw(ArgumentError(
             "innerIterations and borderIterations must be at least 1"))
@@ -1709,7 +1723,8 @@ struct ShiftInvertDavidson <: EigenMethod
                    restartSize, innerIterations, innerTolerance,
                    borderIterations, borderTolerance, gapFraction,
                    resolution, reshift, minimumMargin, smallDiagonal,
-                   coreTolerance, pointwise, startMethod, ruleSchurLimit)
+                   coreTolerance, pointwise, startMethod, ruleSchurLimit,
+                   smallPivot)
     end
 end
 
@@ -1737,15 +1752,16 @@ struct InertiaCount <: EigenMethod
     coreTolerance::Float64
     pointwise::PointwiseFactorization
     ruleSchurLimit::Int                 # as DirectSolve's
+    smallPivot::Float64                 # as DirectSolve's
     function InertiaCount(singularTolerance::Real, smallDiagonal::Real,
                           coreTolerance::Real,
                           pointwise::PointwiseFactorization,
-                          ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
-                          )::InertiaCount
+                          ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT,
+                          smallPivot::Real = 0.0)::InertiaCount
         _checkNonnegative(; singularTolerance, smallDiagonal, coreTolerance,
-                          ruleSchurLimit)
+                          ruleSchurLimit, smallPivot)
         return new(singularTolerance, smallDiagonal, coreTolerance, pointwise,
-                   ruleSchurLimit)
+                   ruleSchurLimit, smallPivot)
     end
 end
 
@@ -1899,8 +1915,9 @@ struct _Compressed{RealT, TD, TP, TG, TL, TGU, TR}
 end
 
 # The split of the coordinates into the small set S, |dᵢ − center| ≤
-# threshold (with rule parts also the rows that keep a rule's reduced
-# parameter proper, src/rules/coupled.jl), and the rest S̄, with what the
+# threshold or failing the pivot test (`_smallPivots`; with rule parts also
+# the rows that keep a rule's reduced parameter proper,
+# src/rules/coupled.jl), and the rest S̄, with what the
 # bordered systems need of S on the host. One partition serves every shift σ
 # with |dᵢ − σ| bounded away from zero on S̄.
 struct _Partition{TM, TS, T, RealT}

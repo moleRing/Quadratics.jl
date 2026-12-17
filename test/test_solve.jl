@@ -234,6 +234,46 @@ DEBUGGING &&
     @test solve(q, W).residual <= 1e-15
 end
 
+@testset "direct methods: the small set's pivot test (smallPivot)" begin
+    # d₁ = 1e-6 lies above the threshold √ε·d_max but is 1e-8 of what
+    # eliminating coordinate 1 couples (a₁ = 101), and A is within 3e-11 of
+    # singular along a direction through it: the elimination loses that
+    # direction, and the refinement, by the same elimination, does not
+    # restore it (in Float64 the solve's error is about 60%, and the count
+    # and λ_min move with it). With the pivot test coordinate 1 stays in
+    # the bordered system, and the solve, the counts and λ_min are accurate
+    # to the conditioning; at 0 the test is off, bit for bit.
+    δ, w = 1e-6, 100.0
+    d₃ = (1 + w) / ((δ + w) * (1 + w) - w^2) * (1 + 1e-10)
+    q = Quadratic(3; D = Diagonal([δ, 1.0, d₃]),
+                  lowRank = [LowRank(reshape([1.0, -1.0, 0.0], 3, 1), [0.0],
+                                     fill(w, 1, 1)),
+                             LowRank([1.0 0.0; 0.0 0.0; 0.0 1.0], [0.0, 0.0],
+                                     [0.0 -1.0; -1.0 0.0])])
+    A = exactSystem(q)[1]
+    λ = Float64(first(hermitianEigenvalues(JuliaBackend(), A)))
+    normA = Float64(last(hermitianEigenvalues(JuliaBackend(), A)))
+    W = [1.0 0.3; -0.5 1.0; 0.7 -0.2]
+    @test solve(q, W; method = DirectSolve(; smallPivot = 0)).x ==
+          solve(q, W).x
+    for τ in (1e-4, 1e-3, 1e-2)
+        result = solve(q, W; method = DirectSolve(; smallPivot = τ))
+        @test result.status === :converged && result.negativeCount == 0
+        for k in 1:2
+            x = big.(result.x[:, k])
+            @test Float64(norm(A * x - big.(W[:, k])) / (normA * norm(x))) <=
+                  10 * eps()
+        end
+        check = definiteCheck(q; method = DirectEigen(; smallPivot = τ))
+        @test abs(check.λ - λ) <= 100 * eps() * normA
+        @test definiteCheck(q; method = InertiaCount(; smallPivot = τ)
+                            ).status === :definite
+    end
+    @test DirectSolve().smallPivot == 0
+    @test DirectSolve(; smallPivot = 1e-3).smallPivot == 1e-3
+    @test_throws ArgumentError DirectSolve(; smallPivot = -1)
+end
+
 DEBUGGING &&
 @testset "direct solve: subset sum, level zero ($(B.name))" for
         B in REAL_BACKENDS

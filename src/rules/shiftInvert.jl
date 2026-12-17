@@ -23,8 +23,8 @@
                         basisSize, restartSize, innerIterations,
                         innerTolerance, borderIterations, borderTolerance,
                         gapFraction, resolution, reshift, minimumMargin,
-                        smallDiagonal, coreTolerance, pointwise, startMethod,
-                        ruleSchurLimit)
+                        smallDiagonal, smallPivot, coreTolerance, pointwise,
+                        startMethod, ruleSchurLimit)
 
 Experimental: kept until its use case, the factored regime on a real
 problem, decides (developer notes §11, "The group's call").
@@ -83,7 +83,7 @@ expansion: at most `innerIterations`, stopping once its residual falls by
 `borderTolerance = innerTolerance` (the border's MINRES at each shift),
 `gapFraction = 0.1`, `resolution = 0.5`, `reshift = 0.5`,
 `minimumMargin = 1e-6`, and the options of the package's direct solves,
-`smallDiagonal = √ε`, `coreTolerance = 100ε`,
+`smallDiagonal = √ε`, `smallPivot = 0`, `coreTolerance = 100ε`,
 `pointwise = PointwiseFactorization()` and `ruleSchurLimit = 2048`: on a
 mixed quadratic, a complex rule that factors proper parameters only is
 factored at its shifts beside real coordinates as in
@@ -111,19 +111,20 @@ ShiftInvertDavidson(T::Type{<:Number} = Float64;
                     borderIterations = innerIterations,
                     borderTolerance = innerTolerance, gapFraction = 0.1,
                     resolution = 0.5, reshift = 0.5, minimumMargin = 1e-6,
-                    smallDiagonal = sqrt(eps(real(T))),
+                    smallDiagonal = sqrt(eps(real(T))), smallPivot = 0.0,
                     coreTolerance = 100 * eps(real(T)),
                     pointwise = PointwiseFactorization(),
                     startMethod = TwoPathDavidson(
                         T; tolerance = max(1e-6, tolerance), paths = :reduced,
-                        smallDiagonal, coreTolerance, pointwise),
+                        smallDiagonal, smallPivot, coreTolerance, pointwise),
                     ruleSchurLimit = _RULE_SCHUR_LIMIT
                     )::ShiftInvertDavidson =
     ShiftInvertDavidson(tolerance, maxIterations, blockSize, basisSize,
                         restartSize, innerIterations, innerTolerance,
                         borderIterations, borderTolerance, gapFraction,
                         resolution, reshift, minimumMargin, smallDiagonal,
-                        coreTolerance, pointwise, startMethod, ruleSchurLimit)
+                        coreTolerance, pointwise, startMethod, ruleSchurLimit,
+                        smallPivot)
 
 function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
                         warmStart, rng,

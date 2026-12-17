@@ -6,9 +6,10 @@
 # =============================================================================
 
 """
-    DirectSolve(T = Float64; smallDiagonal, coreTolerance, singularTolerance,
-                refinementSteps, pointwise, statusCounts, ruleTolerance,
-                ruleIterations, ruleRefinementSteps, ruleSchurLimit)
+    DirectSolve(T = Float64; smallDiagonal, smallPivot, coreTolerance,
+                singularTolerance, refinementSteps, pointwise, statusCounts,
+                ruleTolerance, ruleIterations, ruleRefinementSteps,
+                ruleSchurLimit)
 
 The direct solve (developer notes §6). The core C is compressed to an
 invertible diagonal Λ₊; the coordinates whose diagonal entry is not small are
@@ -31,6 +32,13 @@ system.
   cost is O(n r²) and a dense solve of order |S| + r; `smallDiagonal = Inf`
   keeps every coordinate in the system, the dense bordered solve, as a
   reference.
+- `smallPivot = 0`: a pivot test beside it: coordinate i also joins S when
+  |dᵢ| < smallPivot·aᵢ, where aᵢ = Σⱼ |Λⱼ| |U₊ᵢⱼ|² (over the compressed
+  columns) is the magnitude of what eliminating it couples. A dᵢ above the
+  threshold can still be small against its own coupling, and eliminating
+  through it amplifies rounding by up to aᵢ/|dᵢ|, which the refinement,
+  through the same elimination, does not remove; the test caps that at
+  1/smallPivot. `0` turns it off.
 - `coreTolerance = 100ε`: the compression's resolution. Columns of a group
   that are parallel to within coreTolerance collapse into one, and in each
   connected component of a group's core a value, or an entry formed while
@@ -103,10 +111,12 @@ DirectSolve(T::Type{<:Number} = Float64; smallDiagonal = sqrt(eps(real(T))),
             pointwise = PointwiseFactorization(),
             statusCounts = true, ruleTolerance = sqrt(eps(real(T))),
             ruleIterations = 1000, ruleRefinementSteps = 10,
-            ruleSchurLimit = _RULE_SCHUR_LIMIT)::DirectSolve =
+            ruleSchurLimit = _RULE_SCHUR_LIMIT,
+            smallPivot = 0.0)::DirectSolve =
     DirectSolve(smallDiagonal, coreTolerance, singularTolerance,
                 refinementSteps, pointwise, statusCounts, ruleTolerance,
-                ruleIterations, ruleRefinementSteps, ruleSchurLimit)
+                ruleIterations, ruleRefinementSteps, ruleSchurLimit,
+                smallPivot)
 
 """
     ConjugateGradient(T = Float64; tolerance, maxIterations,
@@ -177,7 +187,8 @@ ConjugateGradient(T::Type{<:Number} = Float64;
 
 """
     DirectEigen(T = Float64; tolerance, maxBisections, inverseIterations,
-                smallDiagonal, coreTolerance, pointwise, ruleSchurLimit)
+                smallDiagonal, smallPivot, coreTolerance, pointwise,
+                ruleSchurLimit)
 
 The direct eigenvalue method (developer notes §6): Haynsworth inertia counts,
 `count(σ)` the number of eigenvalues of A below the shift σ, from the same
@@ -205,8 +216,8 @@ Defaults for the precision of `T` (ε = `eps(real(T))`, d_max as in
 - `inverseIterations = 3`: at most this many steps of inverse iteration, with
   the shift just below the bracket, stopping once
   ‖Aw − λw‖ ≤ tolerance·max(|λ|, d_max).
-- `smallDiagonal = √ε`, `coreTolerance = 100ε`: as in `DirectSolve`, for the
-  shifted diagonal dᵢ − σ.
+- `smallDiagonal = √ε`, `smallPivot = 0`, `coreTolerance = 100ε`: as in
+  `DirectSolve`, for the shifted diagonal dᵢ − σ.
 - `pointwise = PointwiseFactorization()`: with couplings, every count factors
   P − σ = T D_T Tᴴ and runs in its factor basis; the bracket starts from
   Gershgorin's bound for D + Ξ, and inverse iteration maps its iterates back,
@@ -230,17 +241,18 @@ function DirectEigen(T::Type{<:Number} = Float64; tolerance = 4 * eps(real(T)),
                      smallDiagonal = sqrt(eps(real(T))),
                      coreTolerance = 100 * eps(real(T)),
                      pointwise = PointwiseFactorization(),
-                     ruleSchurLimit = _RULE_SCHUR_LIMIT)::DirectEigen
+                     ruleSchurLimit = _RULE_SCHUR_LIMIT,
+                     smallPivot = 0.0)::DirectEigen
     return DirectEigen(tolerance, maxBisections, inverseIterations,
                        smallDiagonal, coreTolerance, pointwise,
-                       ruleSchurLimit)
+                       ruleSchurLimit, smallPivot)
 end
 
 """
     PreconditionedLanczos(T = Float64; blockSize, tolerance, krylovDimension,
                           maxIterations, innerTolerance, preconditioner,
                           smallDiagonal, pointwise, signCounts,
-                          singularTolerance)
+                          singularTolerance, smallPivot)
 
 Preconditioned block Lanczos with shift updates (after Morgan and Scott
 1993), through `applyA!` only (developer notes §7). For a shift σ and a
@@ -330,6 +342,8 @@ Defaults (ε = `eps(real(T))`):
   dense).
 - `singularTolerance = 100ε`: the window ±singularTolerance·d_max, as for
   `InertiaCount`.
+- `smallPivot = 0`: the small set's pivot test of those counts, as in
+  `DirectSolve`.
 """
 PreconditionedLanczos(T::Type{<:Number} = Float64; blockSize = 2,
                       tolerance = eps(real(T))^(2 / 3), krylovDimension = 40,
@@ -338,16 +352,16 @@ PreconditionedLanczos(T::Type{<:Number} = Float64; blockSize = 2,
                       smallDiagonal = sqrt(eps(real(T))),
                       pointwise = PointwiseFactorization(),
                       signCounts = true,
-                      singularTolerance = 100 * eps(real(T))
-                      )::PreconditionedLanczos =
+                      singularTolerance = 100 * eps(real(T)),
+                      smallPivot = 0.0)::PreconditionedLanczos =
     PreconditionedLanczos(blockSize, tolerance, krylovDimension,
                           maxIterations, innerTolerance, preconditioner,
                           smallDiagonal, pointwise, signCounts,
-                          singularTolerance)
+                          singularTolerance, smallPivot)
 
 """
-    InertiaCount(T = Float64; singularTolerance, smallDiagonal, coreTolerance,
-                 pointwise, ruleSchurLimit)
+    InertiaCount(T = Float64; singularTolerance, smallDiagonal, smallPivot,
+                 coreTolerance, pointwise, ruleSchurLimit)
 
 The definite check by inertia counts alone: the classification that
 [`DirectSolve`](@ref) makes for its status, without the solve, and the
@@ -371,18 +385,19 @@ is
   it would have set is ±Inf, `negativeCount` `nothing`;
 
 and its bracket says the same in numbers. Defaults, with ε = `eps(real(T))`:
-`singularTolerance = 100ε`, `smallDiagonal = √ε`, `coreTolerance = 100ε` and
-`ruleSchurLimit = 2048`, as in `DirectSolve` and [`DirectEigen`](@ref), and
-`pointwise = PointwiseFactorization()`.
+`singularTolerance = 100ε`, `smallDiagonal = √ε`, `smallPivot = 0`,
+`coreTolerance = 100ε` and `ruleSchurLimit = 2048`, as in `DirectSolve` and
+[`DirectEigen`](@ref), and `pointwise = PointwiseFactorization()`.
 """
 InertiaCount(T::Type{<:Number} = Float64;
              singularTolerance = 100 * eps(real(T)),
              smallDiagonal = sqrt(eps(real(T))),
              coreTolerance = 100 * eps(real(T)),
              pointwise = PointwiseFactorization(),
-             ruleSchurLimit = _RULE_SCHUR_LIMIT)::InertiaCount =
+             ruleSchurLimit = _RULE_SCHUR_LIMIT,
+             smallPivot = 0.0)::InertiaCount =
     InertiaCount(singularTolerance, smallDiagonal, coreTolerance, pointwise,
-                 ruleSchurLimit)
+                 ruleSchurLimit, smallPivot)
 
 # The result of a method without counts of its own beyond its fields: the
 # details empty.

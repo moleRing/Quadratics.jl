@@ -24,10 +24,14 @@ function _factorTimes!(out::AbstractMatrix, compressed::_Compressed,
 end
 
 # The diagonal of U₊ΛU₊ᴴ, on the device (an equality's columns, which add
-# nothing to A, left out: `_finiteCore`).
-function _factorDiagonal(compressed::_Compressed)::AbstractVector
+# nothing to A, left out: `_finiteCore`); with `absolute`, that of U₊|Λ|U₊ᴴ,
+# the magnitude of the factored part at each coordinate, which does not
+# cancel where the core is indefinite (`_smallPivots`).
+function _factorDiagonal(compressed::_Compressed;
+                         absolute::Bool = false)::AbstractVector
     (; layout, groups, d) = compressed
-    Λ = _finiteCore(compressed.Λ)
+    Λ = absolute ? abs.(_finiteCore(compressed.Λ)) :
+                   _finiteCore(compressed.Λ)
     diagonalOf(group)::AbstractVector =
         vec(sum(abs2.(group.U) .* transpose(view(Λ, group.columns));
                 dims = 2))
@@ -105,14 +109,16 @@ function _weightedGram(compressed::_Compressed, work)::Matrix
 end
 
 # The partition at `center` (the shifted diagonal's zero): the small set S
-# of the coordinates with |dᵢ − center| ≤ threshold, and those of `forced`
+# of the coordinates with |dᵢ − center| ≤ threshold, those that fail the
+# pivot test at `pivot` (`_smallPivots`; none at 0), and those of `forced`
 # (a device mask, or nothing: the rows that keep a rule's reduced parameter
 # proper, src/rules/coupled.jl), with U's rows on S.
 function _partition(compressed::_Compressed{RealT}, center::Real,
-                    threshold::Real; forced = nothing
+                    threshold::Real; forced = nothing, pivot::Real = 0
                     )::_Partition where {RealT}
     (; d) = compressed
     small = abs.(d .- RealT(center)) .<= threshold
+    pivot > 0 && (small .|= _smallPivots(compressed, center, pivot))
     forced === nothing || (small .|= forced)
     S = findall(small)
     isempty(S) && return _Partition(small, S,
@@ -121,6 +127,18 @@ function _partition(compressed::_Compressed{RealT}, center::Real,
                                     RealT[])
     return _Partition(small, S, _factorRows(compressed, S), Array(d[S]))
 end
+
+# The pivot test of the small set (the methods' `smallPivot`), a device
+# mask: the coordinates with |dᵢ − center| < pivot·aᵢ, where
+# aᵢ = Σⱼ |Λⱼ||U₊ᵢⱼ|² is the magnitude of what eliminating i through the
+# diagonal couples. Such an elimination amplifies the rounding of the
+# factored part by up to aᵢ/|dᵢ − center|, however large dᵢ − center is
+# against d_max, and the refinement, through the same elimination, does not
+# remove it (the plan's W17).
+_smallPivots(compressed::_Compressed{RealT}, center::Real,
+             pivot::Real) where {RealT} =
+    abs.(compressed.d .- RealT(center)) .<
+    RealT(pivot) .* _factorDiagonal(compressed; absolute = true)
 
 # The bordered system B of A − σI. The coordinates of S stay in the system;
 # those of S̄ are eliminated through the diagonal. With η = Λζ, stationarity
@@ -148,8 +166,9 @@ end
 # the solution (rescaled back) nor the inertia.
 _borderedSystem(compressed::_Compressed, σ::Real, threshold::Real,
                 workspace::Workspace = Workspace();
-                forSolving::Bool = true)::_BorderedSystem =
-    _borderedSystem(compressed, σ, _partition(compressed, σ, threshold),
+                forSolving::Bool = true, pivot::Real = 0)::_BorderedSystem =
+    _borderedSystem(compressed, σ, _partition(compressed, σ, threshold;
+                                              pivot),
                     workspace; forSolving)
 
 function _borderedSystem(compressed::_Compressed{RealT}, σ::Real,
@@ -346,9 +365,10 @@ _certainValue(c::_Count)::Union{Int, Nothing} =
     _isCertain(c) ? c.value : nothing
 
 _inertiaCount(compressed::_Compressed, σ::Real, threshold::Real,
-              workspace::Workspace = Workspace())::_Count =
+              workspace::Workspace = Workspace(); pivot::Real = 0)::_Count =
     _inertiaCount(compressed, _borderedSystem(compressed, σ, threshold,
-                                              workspace; forSolving = false))
+                                              workspace; forSolving = false,
+                                              pivot))
 
 # Solve (A − σI) X = rhs (offsets = false), or the stationarity system with
 # the groups' offsets β (offsets = true, solve(q)), through the bordered

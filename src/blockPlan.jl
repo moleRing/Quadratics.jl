@@ -766,7 +766,8 @@ function _borderedShift(border::_Border, quadratics, plan::BlockPlan, method,
              for (c, part) in enumerate(parts)]
     # (Not `system` or `count`, which the tasks above would share.)
     borderSystem = _borderSystem(border, σ, RealT(method.smallDiagonal) *
-                                            scales.dMax, terms, workspace)
+                                            scales.dMax, terms, workspace;
+                                 pivot = method.smallPivot)
     total = _inertiaCount(border.compressed, borderSystem)
     for part in parts                    # (a loop: see `_CountBracket`)
         total = total + part.count
@@ -777,7 +778,8 @@ function _borderedShift(border::_Border, quadratics, plan::BlockPlan, method,
 end
 
 # The border's bordered system at σ: over the loose coordinates of its small
-# set S_L (|dᵢ − σ| ≤ threshold) and the border's columns, those of S̄_L
+# set S_L (|dᵢ − σ| ≤ threshold, or failing the pivot test at `pivot`:
+# `_smallPivots`) and the border's columns, those of S̄_L
 # eliminated through the diagonal, with each chunk's Schur complement
 # `terms[c]` = Ũ_b,cᴴX_c (on the host, Hermitian to rounding, so taken as
 # its Hermitian part) taken off the core block at the chunk's columns; its
@@ -785,7 +787,8 @@ end
 # chunks' rows keep their own solutions (`_composedSolve!`). Equilibrated as
 # every bordered system (`_equilibration`).
 function _borderSystem(border::_Border, σ::Real, threshold::Real, terms,
-                       workspace::Workspace)::_BorderedSystem
+                       workspace::Workspace; pivot::Real = 0
+                       )::_BorderedSystem
     compressed = border.compressed
     (; layout, d, groups, Λhost) = compressed
     RealT = eltype(d)
@@ -793,6 +796,7 @@ function _borderSystem(border::_Border, σ::Real, threshold::Real, terms,
     σ = RealT(σ)
     loose = border.loose
     small = loose .& (abs.(d .- σ) .<= threshold)
+    pivot > 0 && (small .|= loose .& _smallPivots(compressed, σ, pivot))
     inverseDiagonal = _scratch(workspace, :inverseDiagonal, d, RealT,
                                length(d))
     inverseDiagonal .= ifelse.(loose .& .!small, inv.(d .- σ), zero(RealT))
