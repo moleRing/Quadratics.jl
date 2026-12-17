@@ -11,7 +11,10 @@ on:
 env:
   # The extended test tier, nightly and on demand.
   QUADRATICS_EXTENDED: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
-  JULIA_NUM_THREADS: '2'           # so that the threaded paths (chunks of the sparse engine) run
+  # The tests' standard thread count, four (test/runtests.jl sets four BLAS
+  # threads); several Julia threads also run the threaded paths (chunks of
+  # the sparse engine).
+  JULIA_NUM_THREADS: '4'
 
 jobs:
   test:

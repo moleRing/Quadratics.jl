@@ -47,11 +47,20 @@ include("helpers.jl")
 @info "Test tier: " * (EXTENDED ? "extended" : "default") *
       " (set QUADRATICS_EXTENDED=true for the extended tier)"
 CUDA_TESTS && @info "CuArray backend on $(CUDA.name(CUDA.device()))"
+# The standard thread count of the tests (2026-12-17): four BLAS threads,
+# set here and not by OPENBLAS_NUM_THREADS, which OpenBLAS caps at the
+# machine's processors. Its default count is the machine's, and the count
+# can steer a path (the plan's W8, "BLAS threads"), so every machine runs
+# the same one and a figure that drifts means something; CI runs four Julia
+# threads as well.
+const TEST_THREADS = 4
+BLAS.set_num_threads(TEST_THREADS)
 # The processor, for reading a run of the continuous integration: its
 # runners differ in their vector units, and with them the rounding of faer's
-# and OpenBLAS's kernels (developer notes §8).
+# and OpenBLAS's kernels (developer notes §8), and the thread counts.
 @info "CPU: $(Sys.cpu_info()[1].model) ($(Sys.CPU_NAME)), " *
-      "$(Threads.nthreads()) threads"
+      "$(Sys.CPU_THREADS) logical processors; $(Threads.nthreads()) Julia " *
+      "threads, $(BLAS.get_num_threads()) BLAS threads"
 
 # The test files, in the order of a whole run. A run may name some of them,
 # `Pkg.test(test_args = ["test_solve.jl"])` or, from an environment with the
