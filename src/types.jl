@@ -1350,7 +1350,7 @@ struct ConjugateGradient <: SolveMethod
                                )::ConjugateGradient
         _checkNonnegative(; tolerance, maxIterations, curvatureTolerance,
                           stiffness, coreTolerance)
-        _checkPreconditioner(preconditioner)
+        _checkPreconditioner(preconditioner; auto = true)
         return new(tolerance, maxIterations, curvatureTolerance,
                    preconditioner, pointwise, stiffness, coreTolerance)
     end
