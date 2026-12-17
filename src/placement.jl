@@ -77,7 +77,11 @@ blocks). With E the other blocks and v their values, the parts are:
   β + U_Eᴴv; a group on E alone is dropped, its value being in c, and groups
   whose supports become one merge (copies only).
 - Couplings between two of `blocks`, moved as placement moves them, and the
-  rule terms on `blocks`, each rule shared and its parameter copied.
+  rule terms on `blocks`, each rule shared and its parameter copied. A rule
+  over variable fields keeps the fields on `blocks` (adjacent and in order
+  in the result), its parameter their ports' rows and columns; with `at`,
+  its cross terms with the fields that leave go into b with the couplings'
+  products, and the fields that leave give c their part of its value.
 - Equality groups ([`Equalities`](@ref)): with `equalities = :held`, the
   default, as the factor groups, so that an equality that reaches E holds
   on `blocks` with E at its values, F_Bᴴx_B + (φ + F_Eᴴv) = 0; with
@@ -116,7 +120,7 @@ function retract(q::Quadratic{T}, blocks::AbstractVector{<:Integer};
     # a copy, the sign of a zero included.
     fixed = _fixedValue(q, setdiff(_allBlocks(q.layout), kept), v, like)
     c = iszero(fixed) ? q.c : q.c + fixed
-    b = _fixedLinear(q, parts, v)
+    b = _fixedLinear(q, parts, v, kept)
     # A result with no part left holds a zero b on q's device, which keeps
     # it there (a Lagrangian takes its device from its objective).
     if like !== nothing && b === nothing &&
@@ -171,10 +175,16 @@ combine as follows:
   patterns merge, ξ = Σₜ αₜξₜ, so a Lagrangian over many constraints that
   share a pattern stores one coupling; the others are appended in order of
   first appearance.
-- Rule terms: a rule term on block k moves to block into[k]. Terms on one
-  container block must share their rule (the same object or an equal one,
-  `===` or `==`), and their parameters combine, ϑ = Σₜ αₜϑₜ (R is linear in
-  ϑ); the rule itself is shared, not copied.
+- Rule terms: a rule term on block k moves to block into[k], and one over
+  variable fields to the blocks its own go to, which stay adjacent and in
+  order. Terms on one container block must share their rule (the same
+  object or an equal one, `===` or `==`), and their parameters combine,
+  ϑ = Σₜ αₜϑₜ (R is linear in ϑ); the rule itself is shared, not copied.
+  Terms whose blocks overlap meet in one rule over the blocks of them all,
+  each parameter at its own fields' ports and zero elsewhere: x's rule
+  beside a rule over x and a variable field is the rule over both, which is
+  how a field enters (developer notes §11, "The rule over variable
+  fields").
 - Equality groups ([`Equalities`](@ref)): every term's are the sum's,
   whatever its weight (they hold the variable and are no part of the
   function). They merge by support as the factor groups do, among
@@ -490,50 +500,95 @@ function _sumPlan(α, terms, blockSizes, operation::String;
     return SumPlan(layout, quadratics, maps, onContainer,
                    any(q -> q.b !== nothing, quadratics),
                    any(q -> q.D !== nothing, quadratics), groups, merges,
-                   couplings, offsets, _rulePlan(quadratics, maps))
+                   couplings, offsets,
+                   _rulePlan(quadratics, maps, layout))
 end
 
 # The rule terms of a sum: per container block, or range of blocks for a
 # rule over variable fields (in block order), the members (term, rule term)
-# placed there, which must share one rule and, over variable fields, their
-# blocks: a term's fields stay adjacent, in their order.
-function _rulePlan(quadratics, maps
+# placed there, which share one rule. A term's fields stay adjacent and in
+# order; terms whose blocks overlap meet in one rule over the blocks of them
+# all, each member's parameter at its own fields' ports (`_combinePlaced!`):
+# x's rule beside a lifted family's over x and its variable fields is the
+# rule over them all, x's parameter on x's ports alone. Such a rule is a
+# port rule at port parameters, on blocks of one size, in a sum that is not
+# mixed (`_checkFields`'s conditions).
+function _rulePlan(quadratics, maps, layout::BlockLayout
                    )::Vector{Tuple{UnitRange{Int}, Vector{Tuple{Int, Int}}}}
-    plan = Tuple{UnitRange{Int}, Vector{Tuple{Int, Int}}}[]
-    position = Dict{Int, Int}()           # a container block's plan entry
+    placed = Tuple{UnitRange{Int}, Int, Int}[]    # (blocks, term, rule term)
     for (t, q) in enumerate(quadratics), (r, term) in enumerate(something(
                                                        q.rules, ()))
-        placed = maps[t][term.blocks]
-        blocks = first(placed):last(placed)
-        placed == blocks || throw(ArgumentError(
+        at = maps[t][term.blocks]
+        blocks = first(at):last(at)
+        at == blocks || throw(ArgumentError(
             "a rule over variable fields keeps its blocks adjacent and in " *
-            "order: term $t places $(_blocksName(term)) on the blocks " *
-            "$placed of the sum"))
-        i = get(position, first(blocks), 0)
-        if i == 0
-            push!(plan, (blocks, Tuple{Int, Int}[]))
-            i = length(plan)
-        end
-        (plan[i][1] == blocks &&
-         all(b -> get(position, b, i) == i, blocks)) || throw(ArgumentError(
-            "the terms put rules on the blocks $(plan[i][1]) and $blocks of " *
-            "the sum, which overlap; terms that meet must have the same " *
-            "blocks"))
-        foreach(b -> (position[b] = i), blocks)
-        block = length(blocks) == 1 ? "block $(first(blocks))" :
-                                      "blocks $blocks"
-        lead = isempty(plan[i][2]) ? term.rule :
-               _ruleTerm(quadratics, first(plan[i][2])).rule
-        _sameRule(lead, term.rule) || throw(ArgumentError(
-            "the terms put different rules on $block of the sum; " *
-            "terms on one block must share their rule (the same object, " *
-            "or rules equal by ==), whose parameters then combine. Terms " *
-            "moved to a device one by one each carry a copy of the rule: " *
-            "move the rule once and build the terms with it, or define == " *
-            "for the rule"))
-        push!(plan[i][2], (t, r))
+            "order: term $t places $(_blocksName(term)) on the blocks $at " *
+            "of the sum"))
+        push!(placed, (blocks, t, r))
     end
-    return sort!(plan; by = entry -> first(entry[1]))
+    # Sorted by first block, then in term order: overlapping ranges are
+    # then runs, each merged into the range of them all.
+    sort!(placed; by = entry -> (first(entry[1]), entry[2], entry[3]))
+    plan = Tuple{UnitRange{Int}, Vector{Tuple{Int, Int}}}[]
+    for (blocks, t, r) in placed
+        if !isempty(plan) && first(blocks) <= last(plan[end][1])
+            members = plan[end][2]
+            plan[end] = (first(plan[end][1]):max(last(plan[end][1]),
+                                                 last(blocks)), members)
+            push!(members, (t, r))
+        else
+            push!(plan, (blocks, [(t, r)]))
+        end
+    end
+    for (blocks, members) in plan
+        lead = _ruleTerm(quadratics, first(members))
+        name = length(blocks) == 1 ? "block $(first(blocks))" :
+                                     "blocks $blocks"
+        for member in members
+            _sameRule(lead.rule, _ruleTerm(quadratics, member).rule) ||
+                throw(ArgumentError(
+                    "the terms put different rules on $name of the sum; " *
+                    "terms on one block must share their rule (the same " *
+                    "object, or rules equal by ==), whose parameters then " *
+                    "combine. Terms moved to a device one by one each " *
+                    "carry a copy of the rule: move the rule once and build " *
+                    "the terms with it, or define == for the rule"))
+        end
+        length(blocks) > 1 || continue
+        _checkFields(layout, RuleTerm(blocks, lead.rule, lead.ϑ))
+        all(member -> _ruleTerm(quadratics, member).ϑ isa PortParameter,
+            members) || throw(ArgumentError(
+            "the rule over variable fields on $name of the sum takes port " *
+            "parameters"))
+    end
+    return plan
+end
+
+# The blocks of the sum that a member (term, rule term) of a rule part
+# takes, adjacent (`_rulePlan`).
+function _memberBlocks(plan::SumPlan, member::Tuple{Int, Int})::UnitRange{Int}
+    at = plan.maps[member[1]][_ruleTerm(plan.terms, member).blocks]
+    return first(at):last(at)
+end
+
+# Whether a rule part of the sum on `blocks` has a member on part of them
+# alone, whose parameter goes at its fields' ports (`_combinePlaced!`).
+_placesFields(plan::SumPlan, members, blocks::UnitRange{Int})::Bool =
+    any(member -> _memberBlocks(plan, member) != blocks, members)
+
+# The parameter a rule part of the sum is formed in, in S: the first
+# member's kind (`_parameterAs`), or, for a part whose members take part of
+# its blocks, a zero port parameter of its order (the rule's ports on each
+# of its fields) on the first member's device.
+function _sumParameter(::Type{S}, plan::SumPlan, members,
+                       blocks::UnitRange{Int})::Any where {S}
+    lead = _ruleTerm(plan.terms, first(members))
+    _placesFields(plan, members, blocks) ||
+        return _parameterAs(S, lead.ϑ, nothing)
+    order = length(blocks) * portCount(lead.rule)
+    zero = fill!(similar(lead.ϑ.blocks, S, size(lead.ϑ.blocks, 1), order,
+                         order), 0)
+    return PortParameter{S, typeof(zero)}(zero)
 end
 
 _checkWeights(α, plan::SumPlan)::Nothing =
@@ -871,16 +926,17 @@ function _weightedSum!(dest::Quadratic, α, plan::SumPlan)::Quadratic
     end
     _sumGroups!(dest.lowRank, α, plan, aliased)
     _sumCouplings!(dest.couplings, α, plan)
-    for (term, (_, members)) in zip(something(dest.rules, ()), plan.rules)
+    for (term, (blocks, members)) in zip(something(dest.rules, ()),
+                                         plan.rules)
         # A complex block of a mixed sum keeps its parameter in Complex{T}.
         Tb = _isComplexBlock(dest.layout, first(term.blocks)) ? complex(T) :
                                                                  T
         if _freshParameter(term.ϑ, Tb)
-            ϑ = _parameterAs(Tb, _ruleTerm(plan.terms, first(members)).ϑ,
-                             nothing)
-            _copyParameter!(term.ϑ, _combineMembers!(ϑ, α, plan, members))
+            ϑ = _sumParameter(Tb, plan, members, blocks)
+            _copyParameter!(term.ϑ,
+                            _combineMembers!(ϑ, α, plan, members, blocks))
         else
-            _combineMembers!(term.ϑ, α, plan, members) === term.ϑ ||
+            _combineMembers!(term.ϑ, α, plan, members, blocks) === term.ϑ ||
                 error("internal: the sum's parameter on " *
                       "$(_blocksName(term)) is not dest's")
         end
@@ -1334,21 +1390,38 @@ function _copyParameter!(dest::ImproperParameter, ϑ)::ImproperParameter
     return dest
 end
 
-# The blocks a rule term keeps where `map` sends each block to its place, 0
-# for a block that leaves: all of them, adjacent and in order. A rule over
-# variable fields does not lose a field yet (its parameter's rows and
-# columns would leave with it: the plan's W13, growth and retirement).
-function _keptBlocks(map::AbstractVector{<:Integer},
-                     term::RuleTerm)::UnitRange{Int}
-    placed = map[term.blocks]
-    all(>(0), placed) || throw(RuleUnsupportedError("retract",
-        "the rule over variable fields on $(_blocksName(term)) loses some " *
-        "of its fields; a field's retirement is not supported yet"))
+# A rule term with the fields it keeps where `map` sends each block to its
+# place, 0 for a block that leaves (at least one kept): on the blocks they
+# go to, adjacent and in order, its rule shared; its parameter copied, or,
+# where some of its fields leave, their ports' rows and columns removed
+# (`_keptFields`), the cross terms with them through the rule being the
+# caller's (retract moves them into b, `_fixedLinear`).
+function _keptTerm(map::AbstractVector{<:Integer}, term::RuleTerm)::RuleTerm
+    at = map[term.blocks]
+    kept = findall(>(0), at)
+    placed = at[kept]
     blocks = first(placed):last(placed)
     placed == blocks || throw(ArgumentError(
         "a rule over variable fields keeps its blocks adjacent and in " *
         "order; $(_blocksName(term)) go to the blocks $placed"))
-    return blocks
+    length(kept) == length(term.blocks) &&
+        return RuleTerm(blocks, term.rule, copy(term.ϑ))
+    return RuleTerm(blocks, term.rule,
+                    _keptFields(term.ϑ, portCount(term.rule), kept))
+end
+
+# A port parameter of a rule over variable fields restricted to the fields
+# `kept` (in order): their ports' rows and columns, port j of field f at
+# (f − 1)r + j, copied block by block (ranges: no gather on a device).
+function _keptFields(ϑ::PortParameter, r::Integer,
+                     kept::AbstractVector{<:Integer})::PortParameter
+    m, order = size(ϑ.blocks, 1), length(kept) * r
+    blocks = similar(ϑ.blocks, m, order, order)
+    for (a, f) in enumerate(kept), (b, g) in enumerate(kept)
+        view(blocks, :, (a - 1) * r .+ (1:r), (b - 1) * r .+ (1:r)) .=
+            view(ϑ.blocks, :, (f - 1) * r .+ (1:r), (g - 1) * r .+ (1:r))
+    end
+    return PortParameter{eltype(blocks), typeof(blocks)}(blocks)
 end
 
 # The rule terms of the sum: on each block the shared rule with the
@@ -1359,9 +1432,10 @@ function _sumRules(α, plan::SumPlan,
     return map(plan.rules) do (blocks, members)
         lead = _ruleTerm(plan.terms, first(members))
         # A complex block of a mixed sum keeps its parameter in Complex{T}.
-        ϑ = _parameterAs(_isComplexBlock(plan.layout, first(blocks)) ?
-                         complex(T) : T, lead.ϑ, nothing)
-        RuleTerm(blocks, lead.rule, _combineMembers!(ϑ, α, plan, members))
+        ϑ = _sumParameter(_isComplexBlock(plan.layout, first(blocks)) ?
+                          complex(T) : T, plan, members, blocks)
+        RuleTerm(blocks, lead.rule,
+                 _combineMembers!(ϑ, α, plan, members, blocks))
     end
 end
 
@@ -1371,7 +1445,10 @@ end
 # combined as improper ones, those without an improper part with an empty
 # one, and ϑ returned as one (a new one where ϑ was proper, which an
 # in-place sum's dest never is: `_checkDestination`).
-function _combineMembers!(ϑ, α, plan::SumPlan, members)::Any
+function _combineMembers!(ϑ, α, plan::SumPlan, members,
+                         blocks::UnitRange{Int})::Any
+    _placesFields(plan, members, blocks) &&
+        return _combinePlaced!(ϑ, α, plan, members, blocks)
     sources = [_ruleTerm(plan.terms, member).ϑ for member in members]
     if ϑ isa ImproperParameter ||
        any(source -> source isa ImproperParameter, sources)
@@ -1381,6 +1458,24 @@ function _combineMembers!(ϑ, α, plan::SumPlan, members)::Any
                    _withoutImproper(source, ϑ.K) for source in sources]
     end
     combineParameters!(ϑ, [α[t] for (t, _) in members], sources)
+    return ϑ
+end
+
+# ϑ = Σₜ αₜϑₜ for a rule part of the sum over the variable fields `blocks`
+# whose members take part of them (`_placesFields`): each member's port
+# parameter added at its own fields' ports, port j of the part's field f
+# at (f − 1)r + j, zero where no member reaches (developer notes §11, "The
+# rule over variable fields"); returns ϑ.
+function _combinePlaced!(ϑ::PortParameter, α, plan::SumPlan, members,
+                         blocks::UnitRange{Int})::PortParameter
+    fill!(ϑ.blocks, 0)
+    r = size(ϑ.blocks, 2) ÷ length(blocks)
+    for member in members
+        source = _ruleTerm(plan.terms, member).ϑ
+        at = _memberBlocks(plan, member)
+        ports = (first(at) - first(blocks)) * r .+ (1:(length(at) * r))
+        view(ϑ.blocks, :, ports, ports) .+= α[member[1]] .* source.blocks
+    end
     return ϑ
 end
 
@@ -1440,8 +1535,8 @@ function _retractedParts(q::Quadratic, kept::Vector{Int}, v,
     b = q.b === nothing ? nothing : _keptRows(q.b, runs, n)
     D = q.D === nothing ? nothing : Diagonal(_keptRows(q.D.diag, runs, n))
     rules = q.rules === nothing ? RuleTerm[] :
-            [RuleTerm(_keptBlocks(map, term), term.rule, copy(term.ϑ))
-             for term in q.rules if any(>(0), map[term.blocks])]
+            [_keptTerm(map, term) for term in q.rules
+             if any(>(0), map[term.blocks])]
     sort!(rules; by = term -> first(term.blocks))
     return (; layout, runs, b, D,
             offsets = _keptOffsets(q, layout, map, runs),
@@ -1619,14 +1714,23 @@ end
 # the couplings between the kept blocks and the others: the couplings and
 # rule terms of q alone applied to v (`_couplingsAlone`), whose rows on the
 # kept blocks, where v is zero, only those couplings reach.
-function _fixedLinear(q::Quadratic, parts::NamedTuple,
-                      v)::Union{Nothing, AbstractVector}
-    (v === nothing || q.couplings === nothing) && return parts.b
+function _fixedLinear(q::Quadratic, parts::NamedTuple, v,
+                      kept::Vector{Int})::Union{Nothing, AbstractVector}
+    (v === nothing || (q.couplings === nothing && !_splitsFields(q, kept))) &&
+        return parts.b
     y = _keptRows(applyA(_couplingsAlone(q), v), parts.runs,
                   _dimension(parts.layout))
     return parts.b === nothing ? (y .= zero(eltype(y)) .- y) :
                                  (parts.b .-= y)
 end
+
+# Whether retracting q onto `kept` leaves a rule over variable fields with
+# some of its fields, its cross terms with the others through the rule then
+# going into b (`_fixedLinear`).
+_splitsFields(q::Quadratic, kept::Vector{Int})::Bool =
+    q.rules !== nothing &&
+    any(term -> 0 < count(in(kept), term.blocks) < length(term.blocks),
+        q.rules)
 
 # q's couplings and rule terms alone, on its layout (its parts shared): the
 # quadratic whose product with fixed values gives the couplings' products.

@@ -85,12 +85,15 @@ end
     keep = [1:np; np + 2 .+ (1:2m)]
     @test Ap[keep, keep] ≈ A rtol = tolerance(T)
     @test_throws ArgumentError embed(q, [np, m, 2, m], [1, 2, 4])
-    # Retracted keeping every field (the package block fixed at zero); a
-    # field's retirement is not supported yet.
+    # Retracted keeping every field (the package block fixed at zero), and
+    # keeping one, which leaves a rule on one block with that field's ports.
     kept = retract(q, [2, 3])
     @test only(kept.rules).blocks == 1:2
     @test denseRuleA(kept) ≈ A[np+1:end, np+1:end] rtol = tolerance(T)
-    @test_throws RuleUnsupportedError retract(q, [1, 2])
+    one = retract(q, [1, 2])
+    @test only(one.rules).blocks == 2:2 &&
+          size(only(one.rules).ϑ.blocks) == (m, r, r)
+    @test denseRuleA(one) ≈ A[1:np+m, 1:np+m] rtol = tolerance(T)
     # Refused at construction: an operator rule, a parameter of one field's
     # order, fields of different sizes, a coupling to a field's port 2, two
     # terms on one block, a mixed quadratic.
@@ -127,4 +130,65 @@ end
     x = randn(rng, np + 2m)
     @test applyA(coupled, x) ≈ denseRuleA(coupled) * x rtol = tolerance(T)
     @test_throws RuleUnsupportedError solve(coupled)
+end
+
+@testset "a rule over variable fields: a field's entry by a sum and its \
+          retirement by retract" begin
+    rng = Xoshiro(1303)
+    T = Float64
+    m, r, np = 4, 2, 2
+    rule = DensePortRule(randn(rng, m, m))
+    sizes = [np, m, m, m]
+    n = np + 3m
+    # x's rule (block 2) beside a family's over x and one field (blocks 2:3)
+    # and another's over all three fields: the sum is the rule over 2:4,
+    # each parameter at its own fields' ports.
+    q₁ = Quadratic(n; D = ones(n), blockSizes = sizes,
+                   rules = RuleTerm(2, rule, PortParameter(
+                       randomPortBlocks(rng, T, m, r))))
+    q₂ = Quadratic(n; blockSizes = sizes,
+                   rules = RuleTerm(2:3, rule, PortParameter(
+                       randomPortBlocks(rng, T, m, 2r))))
+    q₃ = Quadratic(n; blockSizes = sizes,
+                   rules = RuleTerm(2:4, rule, PortParameter(
+                       randomPortBlocks(rng, T, m, 3r))))
+    α = [1.0, 0.5, -0.25]
+    sum = weightedSum(α, [q₁, q₂, q₃])
+    @test only(sum.rules).blocks == 2:4
+    A = α[1] * denseRuleA(q₁) + α[2] * denseRuleA(q₂) + α[3] * denseRuleA(q₃)
+    @test denseRuleA(sum) ≈ A rtol = tolerance(T)
+    x = randn(rng, n)
+    @test applyA(sum, x) ≈ A * x rtol = tolerance(T)
+    # In place, by the sum's plan, to the bit.
+    plan = sumPlan([q₁, q₂, q₃])
+    again = weightedSum(α, plan)
+    weightedSum!(again, [2.0, -1.0, 0.5], plan)
+    @test only(again.rules).ϑ.blocks ==
+          only(weightedSum([2.0, -1.0, 0.5], plan).rules).ϑ.blocks
+    # Terms with different rules that overlap are refused.
+    other = Quadratic(n; blockSizes = sizes,
+                      rules = RuleTerm(3, DensePortRule(randn(rng, m, m)),
+                                       PortParameter(
+                                           randomPortBlocks(rng, T, m, r))))
+    @test_throws ArgumentError weightedSum([1.0, 1.0], [q₃, other])
+
+    # A field's retirement: the rule over 2:4 retracted onto x and the last
+    # field, the middle one fixed at v; the value is q's at every point.
+    q = Quadratic(n; c = 0.3, b = randn(rng, n), D = 40 .+ rand(rng, n),
+                  blockSizes = sizes,
+                  rules = RuleTerm(2:4, rule, PortParameter(
+                      randomPortBlocks(rng, T, m, 3r))),
+                  couplings = PointwiseCoupling(1, 2, 1:2, 1:2,
+                                                randn(rng, 2)))
+    at = randn(rng, n)
+    for kept in ([1, 2, 4], [2, 4], [3, 4], [2])
+        fixed = retract(q, kept; at)
+        @test only(fixed.rules).blocks == (kept == [1, 2, 4] ? (2:3) :
+                                           length(kept) == 1 ? (1:1) : (1:2))
+        y = copy(at)
+        rows = reduce(vcat, [collect(blockRange(q, k)) for k in kept])
+        z = randn(rng, length(rows))
+        y[rows] .= z
+        @test evaluate(fixed, z) ≈ evaluate(q, y) rtol = 1e-12
+    end
 end
