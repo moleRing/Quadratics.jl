@@ -46,18 +46,36 @@ function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
     RealT = real(T)
     normA = isMixed(q) || plan === nothing ? normBound(q) :
             _normBound(q, _pointwiseNorm(q); plan = _planOf(q, plan))
-    factor = (method.preconditioner === :diagonal && q.pointwise !== nothing) ?
+    # |D| (with couplings, from the factorization at 0) for :diagonal, and
+    # for :auto where the pointwise part is positive definite, the case it
+    # is made for (`_positivePointwise`); none for :none, and for :auto
+    # where the part is not (developer notes §7, "The preconditioner").
+    preconditioned = method.preconditioner !== :none
+    factor = (preconditioned && q.pointwise !== nothing) ?
              _factorPointwise(q, zero(RealT), method.pointwise; workspace) :
              nothing
-    Minv = _diagonalPreconditioner(q, method.preconditioner, normA, factor)
+    if method.preconditioner === :auto && !_positivePointwise(q, factor)
+        factor, Minv = nothing, nothing
+    else
+        Minv = _diagonalPreconditioner(q, method.preconditioner, normA,
+                                       factor)
+    end
     # With rule parts, the rule rows take each rule's preconditioner.
-    rules = method.preconditioner === :diagonal && q.rules !== nothing ?
+    rules = preconditioned && q.rules !== nothing ?
             _rulePreconditioners(q) : nothing
     space, setupProducts = deflate ?
                            _deflationSpace(method, q, normA, deflation) :
                            (nothing, 0)
     return _CGSetup(normA, factor, Minv, rules, space, setupProducts)
 end
+
+# Whether the pointwise part is positive definite, where |D| is the
+# preconditioner of A = D + (rank r) that converges in r + 1 steps: every
+# diagonal entry positive, or with couplings every pivot of its
+# factorization at 0. Without a diagonal it is not.
+_positivePointwise(q::Quadratic, factor)::Bool =
+    factor !== nothing ? all(d -> real(d) > 0, factor.d) :
+    q.D !== nothing && all(d -> real(d) > 0, q.D.diag)
 
 # Conjugate gradients without a deflation space: the iteration of the
 # Hessian's quadrature (`_quadratureSolve!`) without a node, every column

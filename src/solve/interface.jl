@@ -304,9 +304,13 @@ function _checkNonnegative(; fields...)::Nothing
     end
 end
 
-_checkPreconditioner(kind::Symbol)::Bool = kind in (:none, :diagonal) ||
+# A preconditioner's name: :none or :diagonal, and :auto where `auto`
+# (conjugate gradients').
+_checkPreconditioner(kind::Symbol; auto::Bool = false)::Bool =
+    kind in (:none, :diagonal) || (auto && kind === :auto) ||
     throw(ArgumentError(
-        "preconditioner must be :none or :diagonal; got :$kind"))
+        "preconditioner must be " * (auto ? ":auto, " : "") *
+        ":none or :diagonal; got :$kind"))
 
 # The checks of an output of solve!: the solution's shape (x⊛ for
 # W = nothing: a vector of length n; otherwise the shape of W) and element

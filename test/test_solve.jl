@@ -651,6 +651,25 @@ DEBUGGING &&
     # 1 steps.
     @test solve(q; method = ConjugateGradient(T; preconditioner = :diagonal)
                 ).iterations <= 2 + 2
+    # The default, :auto: |D| where D ≻ 0, as :diagonal to the bit; where D
+    # has entries of both signs none, as :none to the bit (developer notes
+    # §7, "The preconditioner"). Lanczos's preconditioner has no :auto.
+    @test ConjugateGradient(T).preconditioner === :auto
+    auto = solve(q; method = ConjugateGradient(T))
+    diagonal = solve(q; method = ConjugateGradient(T; preconditioner =
+                                                         :diagonal))
+    @test Array(auto.x) == Array(diagonal.x) &&
+          auto.iterations == diagonal.iterations
+    signs = real(T).([isodd(i) ? 1 : -1 for i in 1:n] .*
+                     (0.1 .+ rand(rng, n)))
+    qs = B.to(Quadratic{T}(n; b = rnd(rng, T, n), D = Diagonal(signs)))
+    auto = solve(qs; method = ConjugateGradient(T))
+    none = solve(qs; method = ConjugateGradient(T; preconditioner = :none))
+    @test auto.status === none.status &&
+          auto.iterations == none.iterations &&
+          Array(auto.x) == Array(none.x)
+    @test_throws ArgumentError PreconditionedLanczos(T; preconditioner =
+                                                         :auto)
 
     # Indefinite: negative curvature, with a direction of negative Rayleigh
     # quotient.

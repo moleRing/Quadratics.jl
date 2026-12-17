@@ -150,11 +150,16 @@ Defaults for the precision of `T` (ε = `eps(real(T))`):
 - `curvatureTolerance = 100ε`: curvature within this of zero, relative to
   ‖A‖ (to the deflated operator's scale where columns are deflated), is
   unresolved, and below it negative.
-- `preconditioner = :diagonal`: `:none`, or `:diagonal` for |D| (‖A‖ where
-  dᵢ = 0). With |D|, A = D + (rank r) converges in at most r + 1 iterations
-  in exact arithmetic when D ≻ 0. With couplings the preconditioner is
-  T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization P = T D_T Tᴴ at σ = 0, the
-  absolute-value preconditioner of Gill, Murray, Ponceleón and Saunders.
+- `preconditioner = :auto`: `:none`, `:diagonal` for |D| (‖A‖ where
+  dᵢ = 0), or `:auto`, |D| where D ≻ 0 and none otherwise. With |D|,
+  A = D + (rank r) converges in at most r + 1 iterations in exact
+  arithmetic when D ≻ 0; where D has entries of both signs, small ones
+  among them (a Lagrangian's), |D| can slow the iteration by orders, and
+  none does better there (developer notes §7). With couplings the
+  preconditioner is T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization P = T D_T Tᴴ at
+  σ = 0, the absolute-value preconditioner of Gill, Murray, Ponceleón and
+  Saunders, and `:auto` takes it where P ≻ 0. Rule rows take their rules'
+  preconditioners but with `:none`.
 - `pointwise = PointwiseFactorization()`: how that factorization is computed.
 
 - `stiffness = 1/√ε`: the factored columns of the direct methods'
@@ -178,7 +183,7 @@ is large; the direct method avoids this.
 ConjugateGradient(T::Type{<:Number} = Float64;
                   tolerance = eps(real(T))^(2 / 3), maxIterations = 1000,
                   curvatureTolerance = 100 * eps(real(T)),
-                  preconditioner = :diagonal,
+                  preconditioner = :auto,
                   pointwise = PointwiseFactorization(),
                   stiffness = inv(sqrt(eps(real(T)))),
                   coreTolerance = 100 * eps(real(T)))::ConjugateGradient =
