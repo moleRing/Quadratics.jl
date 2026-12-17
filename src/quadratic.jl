@@ -942,6 +942,14 @@ UᴴU and the cores on the host (equal to ‖UCUᴴ‖ for definite cores); and 
 each rule part [`ruleNormBound`](@ref), plus max|ξ|·‖Lⱼ‖ for each coupling
 on its port j. The solvers use it as the scale ‖A‖ of their tolerances and
 residuals.
+
+Where the block plan splits q into chunks ([`blockPlan`](@ref)), the factor
+groups' term is the plan's, as the direct methods take it there: the
+largest chunk's ‖U|C|Uᴴ‖ plus the border groups', from Gram matrices of
+the chunks' columns alone. It equals the whole's up to rounding without a
+border, since groups in different chunks share no block, and is at most
+twice it with one; a quadratic the plan keeps whole, small ones among
+them, has the whole's.
 """
 normBound(q::Quadratic)::Real =
     isMixed(q) ? normBound(_realification(q)) :
@@ -953,11 +961,14 @@ normBound(q::Quadratic)::Real =
 # no bounds each is an estimate from fifteen Lanczos steps, to form once.
 # `norms`, each rule term's norms that no parameter changes (`_RuleNorms`),
 # spare those products to a caller that holds them (a Lagrangian,
-# `_keptNormBound`; `_rulesNormBound`).
+# `_keptNormBound`; `_rulesNormBound`). `plan`, a caller's block plan of q
+# (`_factoredNorm`), or nothing for q's own.
 function _normBound(q::Quadratic{T}, pointwiseNorm::Real,
-                    ruleNorms = nothing; norms = nothing)::real(T) where {T}
+                    ruleNorms = nothing; norms = nothing,
+                    plan::Union{Nothing, BlockPlan} = nothing
+                    )::real(T) where {T}
     _checkRules(q, "normBound")
-    bound = pointwiseNorm + _factoredNorm(q)
+    bound = pointwiseNorm + _factoredNorm(q, plan)
     q.rules === nothing && return bound
     return bound + _rulesNormBound(q, ruleNorms; norms)
 end
@@ -2286,11 +2297,36 @@ function _gram(q::Quadratic, F̂::Lifted, includeLowRank::Bool,
     return conj.(F̂.top) .* transpose(Ĝ.top) .+ multiply(F̂.body', Ĝ.body)
 end
 
-# The factored part's term of normBound(q), ‖U|C|Uᴴ‖ of its stacked groups
-# (`_factoredScale`); zero when the part is absent.
-function _factoredNorm(q::Quadratic{T})::real(T) where {T}
+# The factored part's term of normBound(q): where the block plan keeps q
+# whole, ‖U|C|Uᴴ‖ of its stacked groups (`_wholeFactoredNorm`); where it
+# splits q into chunks, the plan's bound, the largest chunk's term plus the
+# border's (`_plannedFactoredNorm`), as the direct methods take it on the
+# block path, without the dense Gram matrix of every group's columns that
+# costs O(p²) memory and O(p³) time in their total rank p (developer notes
+# §6, "Block plans"). `plan` is a caller's plan of q (a whole one takes the
+# whole's term), or nothing for q's own, `blockPlan(q)`. Zero when the part
+# is absent.
+function _factoredNorm(q::Quadratic{T},
+                       plan::Union{Nothing, BlockPlan} = nothing
+                       )::real(T) where {T}
     # A mixed quadratic's groups on its realification, where Π acts.
-    isMixed(q) && return _factoredNorm(_realification(q))
+    if isMixed(q)
+        realified = _realification(q)
+        return plan !== nothing && !_isChunked(plan) ?
+               _wholeFactoredNorm(realified) : _factoredNorm(realified)
+    end
+    RealT = real(T)
+    (q.lowRank === nothing || _rank(q.lowRank) == 0) && return zero(RealT)
+    plan === nothing && (plan = blockPlan(q))
+    _isChunked(plan) && return RealT(_plannedFactoredNorm(q, plan))
+    return _wholeFactoredNorm(q)
+end
+
+# ‖U|C|Uᴴ‖ of q's stacked groups (`_factoredScale`), from the Gram matrix of
+# all their columns: the factored part's term of a quadratic kept whole, and
+# of each chunk of a plan.
+function _wholeFactoredNorm(q::Quadratic{T})::real(T) where {T}
+    isMixed(q) && return _wholeFactoredNorm(_realification(q))
     RealT = real(T)
     (q.lowRank === nothing || _rank(q.lowRank) == 0) && return zero(RealT)
     return RealT(_factoredScale(q.lowRank,

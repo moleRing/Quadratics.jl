@@ -1796,13 +1796,32 @@ function _chunkQuadratics(q::Quadratic, plan::BlockPlan)::Tuple
     pointwiseNorm = _pointwiseNorm(q)
     made = _inRuns(plan) do c
         chunk = _chunkQuadratic(q, plan.chunks[c])
-        (chunk, _factoredNorm(chunk))
+        (chunk, _wholeFactoredNorm(chunk))
     end
     quadratics = Quadratic[first(made_c) for made_c in made]
     border = isempty(plan.border) ? 0 : _borderNorm(q, plan.border)
     return quadratics, _chunkScales(q, pointwiseNorm,
                                     [last(made_c) for made_c in made], border)
 end
+
+# The factored part's term of normBound(q) by the chunks of `plan`
+# (`_factoredNorm`), each chunk's from its own groups' Gram matrix: as the
+# direct methods take it on the block path (`_chunkScales`).
+function _plannedFactoredNorm(q::Quadratic{T},
+                              plan::BlockPlan)::real(T) where {T}
+    norms = _inRuns(plan) do c
+        _wholeFactoredNorm(_chunkQuadratic(q, plan.chunks[c]))
+    end
+    border = isempty(plan.border) ? 0 : _borderNorm(q, plan.border)
+    return _chunkFactored(real(T), norms, border)
+end
+
+# The factored part's term from the chunks' and the border's: the largest
+# chunk's, the chunks' groups sharing no block, plus the border's (the
+# triangle inequality); at most twice the whole's ‖U|C|Uᴴ‖, each term being
+# at most that (a sum of semidefinite parts).
+_chunkFactored(::Type{RealT}, factoredNorms, border::Real) where {RealT} =
+    RealT(maximum(factoredNorms; init = zero(RealT)) + RealT(border))
 
 # The border groups' term of normBound, ‖U_b|C_b|U_bᴴ‖ (`_factoredScale`).
 function _borderNorm(q::Quadratic{T}, border::Vector{Int})::real(T) where {T}
@@ -2036,7 +2055,7 @@ end
 function _chunkScales(q::Quadratic{T}, pointwiseNorm::Real, factoredNorms,
                       border::Real = 0)::NamedTuple where {T}
     RealT = real(T)
-    factored = maximum(factoredNorms; init = zero(RealT)) + RealT(border)
+    factored = _chunkFactored(RealT, factoredNorms, border)
     normA = _checkFinite(pointwiseNorm + factored)
     scale = q.pointwise === nothing ? zero(RealT) : RealT(pointwiseNorm)
     dMax = pointwiseNorm > 0 ? RealT(pointwiseNorm) : factored
