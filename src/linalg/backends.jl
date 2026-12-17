@@ -374,7 +374,7 @@ end
 # "Certified counts"). The computed factors are those of PAPᵀ + ΔA, with
 # |ΔA| ≤ Γ = γ(|PAPᵀ| + |L||B||Lᴴ|) (Higham, Accuracy and Stability of
 # Numerical Algorithms, Theorem 11.3, whose constant is a linear polynomial
-# in the order N; γ = (2N + 4)ε here), so B has A's inertia when no
+# in the order N; `_eliminationConstant`), so B has A's inertia when no
 # eigenvalue of LBLᴴ − tΔA = L(B − tL⁻¹ΔAL⁻ᴴ)Lᴴ crosses zero for t in
 # [0, 1], which holds when the spectral radius of B⁻¹L⁻¹ΔAL⁻ᴴ is below one.
 # With |L⁻¹| ≤ M(L)⁻¹ for L's comparison matrix M(L) (unit diagonal, −|lᵢⱼ|
@@ -421,7 +421,8 @@ function _inertiaCertificate(A::AbstractMatrix, F::_LBLtFactors;
     LBLz = _absLowerTimes(L, _absBlockTimes(F, blocks,
                                             _absLowerAdjointTimes(L, z),
                                             false))
-    x = (2N + 4) * eps(RealT) .* (_absPermutedTimes(A, p, z) .+ LBLz)
+    x = _eliminationConstant(RealT, N) .*
+        (_absPermutedTimes(A, p, z) .+ LBLz)
     y = _absBlockTimes(F, blocks, scale .* inverseTimes(x), true)
     κ = maximum(y)
     return isfinite(κ) ? κ : RealT(Inf)
@@ -446,7 +447,7 @@ function _inertiaBounds(A::AbstractMatrix,
     LBL1 = _absLowerTimes(L, _absBlockTimes(F, blocks,
                                             _absLowerAdjointTimes(L, ones₁),
                                             false))
-    η = (2N + 4) * eps(RealT) *
+    η = _eliminationConstant(RealT, N) *
         maximum(_absPermutedTimes(A, p, ones₁) .+ LBL1)
     t = η * maximum(_comparisonSolve!(ones(RealT, N), L)) *
         maximum(_comparisonAdjointSolve!(ones(RealT, N), L))
@@ -460,6 +461,20 @@ function _inertiaBounds(A::AbstractMatrix,
     end
     return low, high
 end
+
+# The constant γ of an LBLᴴ factorization's componentwise backward error,
+# |PAPᵀ − LBLᴴ| ≤ γ(|PAPᵀ| + |L||B||Lᴴ|), at order N in the arithmetic of
+# RealT: (2N + 40)ε, which covers the three factorizations as they run,
+# faer's, LAPACK's sytrf/hetrf (blocked beyond order 64) and the Julia
+# reference, in Double64 too (developer notes §6, "The elimination's
+# constant"). To first order an entry's sums round it once per pivot in
+# real arithmetic and twice per part in complex (a complex product's fused
+# multiply–adds), ≈ 1.41Nε, and a 2 × 2 pivot's multipliers, which
+# Higham's analysis asks to be solved backward stably componentwise, add up
+# to 25ε (faer's complex) given the pivots' |ac| < α²|b|²; in Double64,
+# whose sums round by 3u² and ε = 4u², 0.75Nε and 33ε.
+_eliminationConstant(::Type{RealT}, N::Integer) where {RealT} =
+    ((2N + 40) * eps(RealT))::RealT
 
 # The blocks of an LBLᴴ factorization's B, (first row, order).
 function _lbltBlocks(F::_LBLtFactors)::Vector{Tuple{Int, Int}}
