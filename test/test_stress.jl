@@ -809,7 +809,18 @@ function complexLiftedWallCase(seed, T; target = 1e-10)
 end
 
 # The direct methods resolve the sign of λ_min relative to d_max, not ‖A‖,
-# and Lanczos's sign counts with them.
+# and Lanczos's sign counts with them, as far as their counts are certified.
+# Without the extended precision (W17 (a), merged for now: Sean,
+# 2026-12-17) a count is certified only where no eigenvalue lies within its
+# rounding, the bordered system's Γ with B's formation bound, about
+# (2N + 40)ε of its entries for order N (developer notes §6, "Certified
+# counts"), which scales with ‖A‖, not d_max: taken here as 10³ε‖A‖. Within
+# that of a shift the methods count at (0 and ±window) a count may carry
+# bounds and decide nothing, which is accepted (negativeCount nothing,
+# InertiaCount's and DirectSolve's :singular); a count that decides must be
+# right, and every bracket must hold λ_min. The revision planned (B formed
+# again in Double64 where the certificate fails at order ≤ 200) should
+# decide these again, and the probe then tighten back to τ.
 function wallProbe(seed, T; options...)
     findings = StressFinding[]
     report(kind, detail) = push!(findings, StressFinding(kind, seed, detail))
@@ -819,9 +830,11 @@ function wallProbe(seed, T; options...)
     λmin, normA = λ[1], maximum(abs, λ)
     τ = 1e3 * ε * big(dMax)                # the methods' own resolution
     window = 100 * ε * big(dMax)           # singularTolerance·d_max
+    certified = 1e3 * ε * big(normA)       # the counts' certified resolution
     negatives = count(v -> v < -τ, λ)
     ambiguous = count(v -> abs(v) <= τ, λ)
-    counted(count) = count === nothing ? ambiguous > 0 :
+    uncertified = any(v -> abs(v) <= window + certified, λ)
+    counted(count) = count === nothing ? ambiguous > 0 || uncertified :
                      negatives <= count <= negatives + ambiguous
     ratio = detail("λ_min/d_max %.3e, ‖A‖/d_max %.1e", λmin / dMax,
                      normA / dMax)
@@ -835,13 +848,14 @@ function wallProbe(seed, T; options...)
         report("InertiaCount :definite below its window", ratio)
     r.status === :notConcave && λmin > -window + τ &&
         report("InertiaCount :notConcave above its window", ratio)
-    r.status === :singular && abs(λmin) > window + τ &&
+    r.status === :singular && abs(λmin) > window + τ && !uncertified &&
         report("InertiaCount :singular outside its window", ratio)
     r = solve(q; method = DirectSolve(T))
     counted(r.negativeCount) || report("DirectSolve's negativeCount", ratio)
     expected = λmin > window + τ ? :converged :
                λmin < -window - τ ? :notConcave : nothing
-    (expected === nothing || r.status === expected) ||
+    (expected === nothing || r.status === expected ||
+     (r.status === :singular && uncertified)) ||
         report("DirectSolve's status", "$(r.status), " * ratio)
     if abs(λmin) > 1e-6 * dMax
         x = A \ rhs
