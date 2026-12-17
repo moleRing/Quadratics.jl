@@ -356,6 +356,28 @@ end
         @test (@allocated Quadratics._columnDots(X, Y)) < n
         @test (@allocated innerProduct(X, Y)) < n
     end
+    # On the host from 17 rows on, a column at a time and not the formed
+    # array, to the bit (sign of zero included): a vector against rows of
+    # a matrix, a column of zeros against −1 (+0, as Base starts a column's
+    # sum at +0), and n entries allocated where the array took n × c
+    # (developer notes §9, "Host column sums").
+    if B.name == "CPU"
+        for T in (Float64, ComplexF64), n in (16, 17, 1025)
+            a, W = rnd(rng, T, n), rnd(rng, T, n + 3, 4)
+            rows = view(W, 2:n+1, :)
+            sums = Quadratics._columnSums(Quadratics._innerTerm, a, rows)
+            @test isequal(sums, sum(Quadratics._innerTerm.(a, rows); dims = 1))
+            zero_ = Quadratics._columnSums(Quadratics._innerTerm, zeros(T, n),
+                                           -ones(T, n, 2))
+            @test isequal(zero_, sum(Quadratics._innerTerm.(zeros(T, n),
+                                                            -ones(T, n, 2));
+                                     dims = 1))
+        end
+        n, c = 10^5, 5
+        X, Y = randn(rng, n, c), randn(rng, n, c)
+        Quadratics._columnDots(X, Y)
+        @test (@allocated Quadratics._columnDots(X, Y)) < 2 * 8n
+    end
 end
 
 @testset "lazy sums: evaluate, pair and hPair form no array of size n" begin
