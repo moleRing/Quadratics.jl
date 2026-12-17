@@ -2322,28 +2322,40 @@ function _balancedGram(groups,
                        gram::AbstractMatrix)::Union{Nothing, Tuple}
     M = copy(gram)
     signs = Matrix[]
-    # The cores on the host, read from a device in one transfer.
+    # The cores on the host, read from a device in one transfer, each
+    # balanced by a function compiled for its type (`_allOnHost` returns
+    # `Array`s of no declared type, so the loop itself is not).
     cores = _allOnHost([group.C for group in groups])
     for (C, columns) in zip(cores, _groupColumns(groups))
-        all(isfinite, C) || return nothing
-        if isdiag(C)
-            c = real.(diag(C))
-            s = sqrt.(abs.(c))
-            M[columns, :] .*= s
-            M[:, columns] .*= transpose(s)
-            for (j, column) in enumerate(columns)
-                M[column, column] = real(gram[column, column]) * abs(c[j])
-            end
-            push!(signs, Matrix{eltype(C)}(Diagonal(sign.(c))))
-        else
-            λ, V = hermitianEigen(C)
-            S = V * Diagonal(sqrt.(abs.(λ))) * V'
-            M[columns, :] .= S * M[columns, :]
-            M[:, columns] .= M[:, columns] * S
-            push!(signs, V * Diagonal(sign.(λ)) * V')
-        end
+        _balanceByCore!(M, signs, gram, C, columns) || return nothing
     end
     return M, signs
+end
+
+# One group's part of `_balancedGram`: M's rows and columns of the group
+# balanced by its core C (on the host), and the core's signs pushed; false
+# where C is not finite.
+function _balanceByCore!(M::AbstractMatrix, signs::Vector{Matrix},
+                         gram::AbstractMatrix, C::AbstractMatrix,
+                         columns)::Bool
+    all(isfinite, C) || return false
+    if isdiag(C)
+        c = real.(diag(C))
+        s = sqrt.(abs.(c))
+        M[columns, :] .*= s
+        M[:, columns] .*= transpose(s)
+        for (j, column) in enumerate(columns)
+            M[column, column] = real(gram[column, column]) * abs(c[j])
+        end
+        push!(signs, Matrix{eltype(C)}(Diagonal(sign.(c))))
+    else
+        λ, V = hermitianEigen(C)
+        S = V * Diagonal(sqrt.(abs.(λ))) * V'
+        M[columns, :] .= S * M[columns, :]
+        M[:, columns] .= M[:, columns] * S
+        push!(signs, V * Diagonal(sign.(λ)) * V')
+    end
+    return true
 end
 
 # ‖C‖₂ = max_g ‖C_g‖₂ of factor groups (anything with a field C), on the
@@ -2353,12 +2365,24 @@ end
 # (normBound's factored term is `_factoredScale`).
 function _coreNorm(groups, ::Type{RealT})::RealT where {RealT}
     normC = zero(RealT)
-    # The cores on the host, read from a device in one transfer.
+    # The cores on the host, read from a device in one transfer, each one's
+    # norm by a function compiled for its type (as in `_balancedGram`).
     for C in _allOnHost([group.C for group in groups])
-        isempty(C) && continue
-        all(isfinite, C) || return RealT(Inf)
-        normC = max(normC, RealT(isdiag(C) ? maximum(abs ∘ real, diag(C)) :
-                                 maximum(abs, hermitianEigenvalues(C))))
+        normCore = _hostCoreNorm(C, RealT)
+        normCore === nothing && continue
+        normCore === missing && return RealT(Inf)
+        normC = max(normC, normCore)
     end
     return normC
+end
+
+# ‖C‖₂ of one core on the host, for `_coreNorm`: nothing for an empty core
+# and missing for one that is not finite.
+function _hostCoreNorm(C::AbstractMatrix,
+                       ::Type{RealT})::Union{Nothing, Missing,
+                                             RealT} where {RealT}
+    isempty(C) && return nothing
+    all(isfinite, C) || return missing
+    return RealT(isdiag(C) ? maximum(abs ∘ real, diag(C)) :
+                 maximum(abs, hermitianEigenvalues(C)))
 end
