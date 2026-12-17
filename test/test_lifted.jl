@@ -129,6 +129,7 @@ end
 weighted(dense, r) = (sum(big(r[i]) .* dense[i][1] for i in eachindex(r)),
                       sum(abs(big(r[i])) .* dense[i][2] for i in eachindex(r)))
 
+DEBUGGING &&
 @testset "lifted copies and definitions: the representative, the combine \
           rule and the fixed columns against the copies formed densely \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
@@ -176,6 +177,7 @@ weighted(dense, r) = (sum(big(r[i]) .* dense[i][1] for i in eachindex(r)),
     end
 end
 
+DEBUGGING &&
 @testset "lifted copies and definitions built from data on a device, or \
           on two ($(B.name), $T)" for B in BACKENDS[2:end],
                                      T in mixedTypes(B)
@@ -255,6 +257,7 @@ function denseOperations(constraints, x, Y, Z)
     return (; P, Pterms, dE, dEterms, N, Nterms)
 end
 
+DEBUGGING &&
 @testset "a lift in a Lagrangian: the slot's quadratic, the point errors, \
           the pairings, their derivative and the gradients' norms against \
           the copies formed densely ($(B.name), $T)" for B in BACKENDS,
@@ -351,6 +354,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "at a lifted point a copy is the scalars' product times the \
           constraint, and the definitions hold" begin
     rng = Xoshiro(1603)
@@ -391,6 +395,7 @@ end
     @test E[:, 1] ≈ z .- x .* dot(w, x) rtol = 1e-13
 end
 
+DEBUGGING &&
 @testset "lifted copies and definitions: the kinds, the labels and what \
           is refused" begin
     n = 3

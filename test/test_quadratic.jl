@@ -58,6 +58,7 @@
     @test_throws DimensionMismatch Lifted([1.0], zeros(3, 2))
 end
 
+DEBUGGING &&
 @testset "construction: the parts' kinds are checked before their element \
           types promote" begin
     for (name, wrong) in (("lowRank", [1.0, 2.0]), ("couplings", 3),
@@ -82,6 +83,7 @@ end
           ComplexF32
 end
 
+DEBUGGING &&
 @testset "complex quadratics" begin
     # complex even from real data
     q = ComplexQuadratic(3; b = [1.0, 2.0, 3.0])
@@ -99,6 +101,7 @@ end
     @test evaluate(q, x) ≈ imag(dot(s, x)) - sum(ρ .* abs2.(x))
 end
 
+DEBUGGING &&
 @testset "outer products: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(11)
     n = 6
@@ -136,6 +139,7 @@ end
     @test_throws ArgumentError LowRank([(r1, r1)]; weights = [1im])
 end
 
+DEBUGGING &&
 @testset "outer products: a vector of numbers is one \
           direction, a vector of pairs is outer products" begin
     u = [1.0, 2.0, 3.0]
@@ -146,6 +150,7 @@ end
     @test size(LowRank([(u, copy(u))]).U) == (3, 2)
 end
 
+DEBUGGING &&
 @testset "outer products: sides on different devices meet on the GPU" begin
     # The case that broke: a host side first and a device side after it
     # (scalar indexing on CUDA, a kernel error on JLArrays), or the reverse
@@ -176,6 +181,7 @@ end
                    adapt(JLArray, x)) ≈ expected rtol = tolerance(Float64)
 end
 
+DEBUGGING &&
 @testset "outer products: the level-one interval constraint" begin
     # (rᵀx)(1ᵀx − l) ≥ 0 from subsetSum.tex, written as q(x) ≥ 0.
     rng = Xoshiro(12)
@@ -185,6 +191,7 @@ end
     @test evaluate(q, x) ≈ dot(r, x) * (sum(x) - l)
 end
 
+DEBUGGING &&
 @testset "liftedFactor: Û = [βᴴ; U], whose −ÛCÛᴴ is the factored part of Q̂ \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(13)
@@ -223,6 +230,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "GPU storage: $(B.name)" for B in BACKENDS
     rng = Xoshiro(0)
     for T in B.eltypes
@@ -246,6 +254,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "evaluation and pairing: $(B.name), $T" for B in BACKENDS,
                                                      T in B.eltypes
     rng = Xoshiro(1)
@@ -290,6 +299,7 @@ end
 leafLength(n::Integer)::Integer = n <= 1024 ? n : leafLength(cld(n, 2))
 sumUnits(n::Integer)::Real = max(4, leafLength(n) / sqrt(n))
 
+DEBUGGING &&
 @testset "lazy sums: pairwise on the host, one reduction on the device \
           ($(B.name))" for B in BACKENDS
     # `_sumOf` reduces a broadcast without forming it (developer notes §9): on
@@ -320,6 +330,7 @@ sumUnits(n::Integer)::Real = max(4, leafLength(n) / sqrt(n))
     end
 end
 
+DEBUGGING &&
 @testset "lazy sums on a device: inner products and column sums of a \
           broadcast ($(B.name))" for B in BACKENDS
     # The device's inner product and the iterative methods' column sums
@@ -380,6 +391,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "lazy sums: evaluate, pair and hPair form no array of size n" begin
     # On the host, with every part whose sums formed arrays before: a
     # diagonal with offsets, a coupling through gathered rows and columns,
@@ -413,6 +425,7 @@ end
     @test (@allocated Quadratics._sumOf(energy, d, Z)) <= 32
 end
 
+DEBUGGING &&
 @testset "homogeneous matrix-vector product: $(B.name), $T" for B in BACKENDS,
                                                                 T in B.eltypes
     rng = Xoshiro(2)
@@ -434,6 +447,7 @@ end
     @test_throws ArgumentError hMul!(F̂, q, F̂)
 end
 
+DEBUGGING &&
 @testset "trace inner product: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(3)
     n = 5
@@ -463,6 +477,7 @@ end
                                                                    n + 1)))
 end
 
+DEBUGGING &&
 @testset "weighted sums: $(B.name), $T" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(4)
     n = 5
@@ -525,6 +540,7 @@ end
     @test H(scale!(2, q1)) ≈ 2 * Q1 rtol = tolerance(T)
 end
 
+DEBUGGING &&
 @testset "weighted sums in place: a core is written where it goes" begin
     # The core of a factor group is r × r: n × n for an objective stored by
     # its eigendecomposition. A sum into a quadratic that shares nothing
@@ -551,6 +567,7 @@ end
     @test H(q) ≈ expected rtol = tolerance(Float64)
 end
 
+DEBUGGING &&
 @testset "precision: squared residuals stay exact ($(B.name))" for B in BACKENDS
     # Subset sum at κ = 1: weights up to 2^40, target off by one from a subset
     # sum, so q(x) = −(sᵀx − v)² = −1 exactly. v² ≈ 2^87 cannot be stored in
@@ -579,6 +596,7 @@ end
     @test evaluate(lagrangian, B.to(x)) == -1.0
 end
 
+DEBUGGING &&
 @testset "precision: an expanded square is stored with its \
           offsets ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # The constructor moves a constant and linear part that complete a factor
@@ -686,6 +704,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "precision: the energy split's g′ is rounded at the size of what is \
           left ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # g′ = G − uηᵀ for a factor group of one column u, with G along u to 10⁻⁹
@@ -726,6 +745,7 @@ end
                                                   W)) == Array(product)
 end
 
+DEBUGGING &&
 @testset "diagonal offsets: the expanded quadratic's values, merged \
           like fixed columns ($(B.name), $T)" for B in BACKENDS,
                                                   T in B.eltypes
@@ -953,6 +973,7 @@ noWarning = Base.CoreLogging.Warn
                                                      adapt(JLArray, x))) == 2.0
 end
 
+DEBUGGING &&
 @testset "devices: parts on different devices meet on the GPU" begin
     rng = Xoshiro(15)
     n = 5

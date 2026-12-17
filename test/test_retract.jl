@@ -82,6 +82,7 @@ function largerLayout(rng, q)
     return sizes, fields, into
 end
 
+DEBUGGING &&
 @testset "retracting a quadratic ($(B.name), $T)" for B in BACKENDS,
                                                      T in B.eltypes
     rng = Xoshiro(7101)
@@ -176,6 +177,7 @@ end
     @test_throws RuleUndefinedError retract(undefinedRule, [1])
 end
 
+DEBUGGING &&
 @testset "retracting a quadratic in the high-precision tiers \
           ($T)" for T in (EXTENDED ? () : (Double64, BigFloat))
     rng = Xoshiro(7104)
@@ -191,6 +193,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "retracting a mixed quadratic ($(B.name), $T)" for B in BACKENDS,
                                                            T in mixedTypes(B)
     rng = Xoshiro(7102)
@@ -222,6 +225,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "retracting a Lagrangian ($(B.name), $T)" for B in BACKENDS,
                                                       T in B.eltypes
     rng = Xoshiro(7103)
@@ -822,6 +826,7 @@ function mixedProgram(rng, T)
     return objective, makers, underlying, counts
 end
 
+DEBUGGING &&
 @testset "retracting a mixed Lagrangian against the dense reference \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(7106)
@@ -889,6 +894,7 @@ function ruleProgram(rng, T)
     return objective, makers, underlying
 end
 
+DEBUGGING &&
 @testset "retracting a Lagrangian with a rule part ($(B.name), $T)" for
         B in BACKENDS, T in B.eltypes
     rng = Xoshiro(7107)
@@ -936,6 +942,7 @@ function floatArrays(x, found = Any[])
     return found
 end
 
+DEBUGGING &&
 @testset "retracting into the objective's element type and device \
           ($(B.name), $T)" for B in BACKENDS, T in machineTypes(B)
     # A Lagrangian on the host (its diagonal family given in another type
@@ -1050,6 +1057,7 @@ function sameCertificates(X, L, k, B, T)::Bool
                               atol = tolerance(T) * b.dualScale), names)
 end
 
+DEBUGGING &&
 @testset "retraction and embedding undo each other ($(B.name), $T)" for
         B in BACKENDS, T in B.eltypes
     # Embedding then retracting gives L back, and retracting then
@@ -1090,6 +1098,7 @@ end
     @test Qb[keep, keep] == QR && all(iszero, Qb[1 .+ others, :])
 end
 
+DEBUGGING &&
 @testset "retracting a mixed Lagrangian and embedding it back \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(7110)
@@ -1143,6 +1152,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "retracting a Lagrangian: what is chosen, copied and refused \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(7111)

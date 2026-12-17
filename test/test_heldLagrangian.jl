@@ -300,6 +300,7 @@ gramCondition(F) = cond(ComplexF64.(F' * F))
     @test abs(r.energy - ref.R) <= r.energyError + 1e3 * ε(T) * ref.R
 end
 
+DEBUGGING &&
 @testset "a slot indefinite off S and definite on it: verified there, and \
           the bound holds ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # A diagonal entry of −30 at a coordinate that an equality pins: A_λ has
@@ -347,6 +348,7 @@ end
 # Derivatives
 # =============================================================================
 
+DEBUGGING &&
 @testset "derivatives on S: the gradient, the Hessian, its products and \
           its columns' solves ($(B.name), $T)" for B in BACKENDS,
                                                   T in precisionTypes(B)
@@ -413,6 +415,7 @@ end
           1e3 * condition * ε(T) * HScale
 end
 
+DEBUGGING &&
 @testset "the reference's formulas for the derivatives on S against \
           central differences of its penalized dual" begin
     # The gradient and the Hessian that `referenceOnS` forms, from the
@@ -448,6 +451,7 @@ end
 # Wall sources and the barrier model
 # =============================================================================
 
+DEBUGGING &&
 @testset "wall sources on S: each kept on its directions, its term kept \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(8204)
@@ -544,6 +548,7 @@ end
                  rtol = 10 * ε(T))
 end
 
+DEBUGGING &&
 @testset "the barrier model on S: the update at a wall, the coverage, the \
           re-centring and the refresh ($(B.name), $T)" for B in BACKENDS,
                                                            T in B.eltypes
@@ -794,6 +799,7 @@ end
           offDirections(Fh, wallSources(Rh)[1]) <= 100 * ε(T)
 end
 
+DEBUGGING &&
 @testset "embedding and retraction carry the equalities and keep the \
           sources on S ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(8207)
@@ -1019,6 +1025,7 @@ end
 # What is refused
 # =============================================================================
 
+DEBUGGING &&
 @testset "a Lagrangian holds its objective's equalities by its methods, or \
           refuses ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(8208)

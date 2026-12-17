@@ -44,8 +44,10 @@ CUDA_TESTS && !CUDA.functional() &&
 # instances and the dense references), before any of them.
 include("helpers.jl")
 
-@info "Test tier: " * (EXTENDED ? "extended" : "default") *
-      " (set QUADRATICS_EXTENDED=true for the extended tier)"
+@info "Test tier: " *
+      (EXTENDED ? "extended" : DEBUGGING ? "debugging" : "standard") *
+      " (QUADRATICS_DEBUGGING=true for the debugging tier, " *
+      "QUADRATICS_EXTENDED=true for the extended one)"
 CUDA_TESTS && @info "CuArray backend on $(CUDA.name(CUDA.device()))"
 # The standard thread count of the tests (2026-12-17): four BLAS threads,
 # set here and not by OPENBLAS_NUM_THREADS, which OpenBLAS caps at the
@@ -65,7 +67,7 @@ BLAS.set_num_threads(TEST_THREADS)
 # The test files, in the order of a whole run. A run may name some of them,
 # `Pkg.test(test_args = ["test_solve.jl"])` or, from an environment with the
 # test dependencies, `julia test/runtests.jl test_solve.jl`: each runs after
-# helpers.jl alone, in a testset of its own.
+# helpers.jl alone, in a testset of its own, with the testsets of the tier.
 const TEST_FILES = [
     "test_quadratic.jl",       # quadratics: every operation, the devices
     "test_blocks.jl",          # blocks, factor groups, couplings, placement
@@ -92,13 +94,24 @@ const TEST_FILES = [
     "test_certificate.jl",     # the filtered one-sided certificate
     "test_stress.jl",          # randomized campaigns, dense references
     "test_manual.jl"]          # the manual's examples
+# The files whose every testset is a battery below the checks up the chain
+# (helpers.jl, the tiers): the debugging tier runs them, and so does a run
+# that names them.
+const DEBUGGING_FILES = [
+    "test_pointwise.jl", "test_blockPlan.jl", "test_lagrangianNeeds.jl",
+    "test_rules.jl", "test_ruleSolve.jl", "test_ruleParameter.jl",
+    "test_equalities.jl"]
+@assert DEBUGGING_FILES ⊆ TEST_FILES
 unknown = setdiff(ARGS, TEST_FILES)
 isempty(unknown) || error("no test file named $(join(unknown, ", ")); the " *
                           "files are $(join(TEST_FILES, ", "))")
 
+const RUN_FILES = isempty(ARGS) ?
+    filter(f -> DEBUGGING || !(f in DEBUGGING_FILES), TEST_FILES) :
+    filter(in(ARGS), TEST_FILES)
+
 @testset verbose = true "Quadratics" begin
-    @testset "$file" for file in filter(f -> isempty(ARGS) || f in ARGS,
-                                        TEST_FILES)
+    @testset "$file" for file in RUN_FILES
         include(file)
     end
 end

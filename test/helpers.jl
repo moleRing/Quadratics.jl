@@ -8,18 +8,30 @@
 # The tiers and the backends; random quadratics and tolerances
 # =============================================================================
 
-# The test tiers. Test time is almost all compilation, one specialization per
-# element type, backend and structure, so the tiers split by element type. The
-# default tier runs every battery twice: in Float64 on the CPU and in
-# ComplexF64 on JLArrays, so real and complex arithmetic, the host and a
-# device each run once. Outside src/linalg/ the package is one code path for
-# both kinds of array, the backends' own routines are tested in every element
-# type (test_linalg.jl), and compact testsets run every operation once in the
-# high-precision types. The extended tier (QUADRATICS_EXTENDED=true, run
-# nightly in CI) runs every battery in every element type, on both kinds of
-# array where the type allows, with the full grids of the precision
-# measurements behind the developer notes.
+# The test tiers. A check up the chain flags what goes wrong lower down it,
+# so the standard tier, the default, runs the checks at the top of each
+# chain: the Lagrangian and its slots against dense references, the lifted
+# and held programs, the barrier model's loop, the randomized campaigns and
+# the manual; and one compact check of each contract that nothing above
+# reaches (the public interface and its refusals, the backends, a device,
+# the high-precision types). The debugging tier (QUADRATICS_DEBUGGING=true)
+# adds the fine-grained batteries below them, which pinpoint an error: the
+# testsets marked DEBUGGING and the files of DEBUGGING_FILES (runtests.jl).
+# Test time is almost all compilation, one specialization per element type,
+# backend and structure, so the tiers split by element type as well: both
+# run every battery twice, in Float64 on the CPU and in ComplexF64 on
+# JLArrays, so real and complex arithmetic, the host and a device each run
+# once. Outside src/linalg/ the package is one code path for both kinds of
+# array; the debugging tier tests the backends' own routines in every
+# element type (test_linalg.jl), and compact testsets run every operation
+# once in the high-precision types. The extended tier
+# (QUADRATICS_EXTENDED=true, run nightly in CI) runs the debugging tier's
+# batteries in every element type, on both kinds of array where the type
+# allows, with the full grids of the precision measurements behind the
+# developer notes.
 const EXTENDED = get(ENV, "QUADRATICS_EXTENDED", "false") == "true"
+const DEBUGGING = EXTENDED ||
+                  get(ENV, "QUADRATICS_DEBUGGING", "false") == "true"
 
 # Backends: a name, an adaptor, the array type the backend keeps its arrays
 # in, whether its kernels may fuse a multiply and an add, and the element

@@ -160,6 +160,7 @@ end
 # The Lagrangian's primitives
 # =============================================================================
 
+DEBUGGING &&
 @testset "recombination: a unitary T keeps the certificates, the gradient \
           and the Hessian; a general T is a fresh solve \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
@@ -238,6 +239,7 @@ end
                                             nothing
 end
 
+DEBUGGING &&
 @testset "recombination: a T that cancels refines the fields it spoils \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(507)
@@ -295,6 +297,7 @@ end
         wallInstance(rng, T, B.to)[1], Matrix{T}(I, 3, 3); refineFactor = 0.5)
 end
 
+DEBUGGING &&
 @testset "wallGrams, wallRitz and slotCrossGram against dense Rayleigh–Ritz \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(502)
@@ -343,6 +346,7 @@ end
     @test_throws StaleEvalSlotError wallGrams(L, 2)
 end
 
+DEBUGGING &&
 @testset "wallRitz where the fields' norms are graded" begin
     # Sources along eigenvectors of eigenvalues 10⁻⁹ to 1: the fields' norms
     # span nine orders, and none is dependent.
@@ -365,6 +369,7 @@ end
     @test ritz.θ ≈ reference rtol = 1e-8
 end
 
+DEBUGGING &&
 @testset "crossPairings!: the closed forms against the polarization and the \
           constraints one by one ($(B.name), $T)" for B in BACKENDS,
                                                        T in B.eltypes
@@ -452,6 +457,7 @@ end
                                            point = B.to(zeros(T, n + 1)))
 end
 
+DEBUGGING &&
 @testset "a family's own crossPairings! is the one called" begin
     n = 5
     calls = Ref(0)
@@ -474,6 +480,7 @@ end
     @test embed(L, [n, 2], [1]).families[1].crossPairings! === own
 end
 
+DEBUGGING &&
 @testset "pairings!: the closed forms against the underlying constraints \
           formed densely, and the polarization ($(B.name), $T)" for B in
                                                                    BACKENDS,
@@ -607,6 +614,7 @@ end
                                               2, 1)
 end
 
+DEBUGGING &&
 @testset "a family's own pairings! is the one called, and gives \
           crossPairings!" begin
     n = 5
@@ -652,6 +660,7 @@ end
     @test Quadratics._familyInEltype(Float32, family).pairings! === own
 end
 
+DEBUGGING &&
 @testset "the weighted cross Grams from the terms' sum, with instances and \
           stores ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(523)
@@ -710,6 +719,7 @@ end
 # The barrier model
 # =============================================================================
 
+DEBUGGING &&
 @testset "re-centring: equal shares, the fields Ritz vectors, the shrink \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(504)
@@ -754,6 +764,7 @@ end
     @test_throws StaleEvalSlotError recentreWalls!(L, 2)
 end
 
+DEBUGGING &&
 @testset "the barrier model as the Lagrangian's option" begin
     rng = Xoshiro(520)
     n = 7
@@ -888,6 +899,7 @@ end
                                             direction = B.to(rnd(rng, T, n)))
 end
 
+DEBUGGING &&
 @testset "re-centring at eigenvector sources: the log barrier's weights, \
           and the majorizer tangent" begin
     # A_λ diagonal: eigenvector sources, μₖ² = rθₖ, slack zero, and the
@@ -920,6 +932,7 @@ end
               range(-0.4, 3; length = 50))
 end
 
+DEBUGGING &&
 @testset "truncation: the dropped outer products, point errors and energy \
           exactly ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(505)
@@ -994,6 +1007,7 @@ end
     @test sort(single.sources) == [1, 2]
 end
 
+DEBUGGING &&
 @testset "packing: exact on decoupled blocks; on coupled ones the gradient \
           kept at the anchor and the value offset by the objective's \
           pairing ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
@@ -1090,6 +1104,7 @@ end
     @test packWalls!(L, 1).packable == 0 && length(wallSources(L)[2]) == 2
 end
 
+DEBUGGING &&
 @testset "a pack dissolved at its blind spot, its constituents returned \
           ($(B.name))" for B in REAL_BACKENDS
     rng = Xoshiro(513)
@@ -1171,6 +1186,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "a memory full of the packs' constituents: the largest pack \
           frozen ($(B.name))" for B in REAL_BACKENDS
     rng = Xoshiro(522)
@@ -1227,6 +1243,7 @@ end
     @test_throws ArgumentError attach!(L; budget = 1, reserve = 0)
 end
 
+DEBUGGING &&
 @testset "the proactive rank-up: a cluster beyond K brings the memory's \
           bottom direction in" begin
     n = 8
@@ -1260,6 +1277,7 @@ end
     @test wallSources(L)[2][1:2] ≈ sqrt(2 / 3) .* μ₀ rtol = 1e-14
 end
 
+DEBUGGING &&
 @testset "the budgeted colouring: proper, and within the budgets" begin
     rng = Xoshiro(507)
     for _ in 1:20
@@ -1283,6 +1301,7 @@ end
     @test colours[1] == colours[2] != colours[3]
 end
 
+DEBUGGING &&
 @testset "crashes: the memory, the rank-up and its shares, the capacity \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(508)
@@ -1331,6 +1350,7 @@ end
     @test_throws ArgumentError observeWall!(L, 1; direction = nothing)
 end
 
+DEBUGGING &&
 @testset "a full model: its compaction try, then growth, then the alert \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(531)
@@ -1469,6 +1489,7 @@ end
     @test_throws ArgumentError crash!(L)
 end
 
+DEBUGGING &&
 @testset "growing the room for wall sources keeps the sources, the fields \
           and the model ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     RealT = real(T)
@@ -1579,6 +1600,7 @@ end
     @test out.dissolved == 1 && barrierReport(L).packSizes == [1, 1, 1]
 end
 
+DEBUGGING &&
 @testset "the memory's consolidation keeps the sources and ranks the rest \
           by Ritz values ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(509)
@@ -1620,6 +1642,7 @@ end
     @test norm(bottom - E * (E' * bottom)) < 1e2 * tol
 end
 
+DEBUGGING &&
 @testset "a coarser memory: ComplexF32 for a ComplexF64 Lagrangian" begin
     rng = Xoshiro(510)
     L, _, _ = wallInstance(rng, ComplexF64, identity; K = 3)
@@ -1636,6 +1659,7 @@ end
                                             memoryType = Float64)
 end
 
+DEBUGGING &&
 @testset "changes made without the model are adopted" begin
     rng = Xoshiro(511)
     L, _, _ = wallInstance(rng, Float64, identity; K = 2, capacity = 4)
@@ -1666,6 +1690,7 @@ function principalAngle(X₁, X₂)
                                0, 1)))
 end
 
+DEBUGGING &&
 @testset "the refresh: Rayleigh–Ritz over the memory and the fields, the \
           fields by products, equal shares ($(B.name), $T)" for B in BACKENDS,
                                                                  T in B.eltypes
@@ -1778,6 +1803,7 @@ end
     @test within(certificates(L, 1).energy, 1e-2) rtol = tol
 end
 
+DEBUGGING &&
 @testset "the refresh reaches a wall direction that only the memory holds; \
           over the memory alone ($(B.name), $T)" for B in BACKENDS,
                                                     T in B.eltypes
@@ -1847,6 +1873,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "the refresh: room made in a full memory, packs dissolved, a \
           coarser memory, the indicators, checks" begin
     rng = Xoshiro(532)
@@ -1944,6 +1971,7 @@ end
     @test_throws ArgumentError refreshWalls!(L, 2)
 end
 
+DEBUGGING &&
 @testset "the refresh at an unverified point past the wall: a negative \
           Ritz value throws and nothing changes" begin
     # A_λ = D with one negative entry: conjugate gradients from sources that
@@ -1973,6 +2001,7 @@ end
     @test L.evalSlots[1].stage === :solved
 end
 
+DEBUGGING &&
 @testset "the budget in place: raised by a factor, and set \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(533)
@@ -2060,6 +2089,7 @@ function clusterStep(d, J, λ₂, sources)
     return observeStep!(L, 1, 2), bm, L
 end
 
+DEBUGGING &&
 @testset "the cluster test on constructed spectra: an isolated bottom, an \
           avoided crossing, a triple cluster" begin
     e(k, n) = Float64.(1:n .== k)
@@ -2116,6 +2146,7 @@ end
     @test bm.angles ≈ fresh
 end
 
+DEBUGGING &&
 @testset "the cluster test across a representative update: the fields held \
           from the quadratic before ($(B.name), $T)" for B in BACKENDS,
                                                          T in B.eltypes
@@ -2199,6 +2230,7 @@ end
     @test observeStep!(L, 1, 2) == 0
 end
 
+DEBUGGING &&
 @testset "reports and checks" begin
     rng = Xoshiro(512)
     L, _, _ = wallInstance(rng, Float64, identity; K = 3, capacity = 4)
@@ -2239,6 +2271,7 @@ end
     @test_throws ArgumentError recentreWalls!(L, 2)
 end
 
+DEBUGGING &&
 @testset "with rule parts: the model through the rules' products" begin
     rng = Xoshiro(514)
     n = 6
@@ -2361,6 +2394,7 @@ end
     @test report.pataki == 4                          # p(p + 1)/2 ≤ 13
 end
 
+DEBUGGING &&
 @testset "wallCoverage: the barrier model's test, asked from outside \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(1217)

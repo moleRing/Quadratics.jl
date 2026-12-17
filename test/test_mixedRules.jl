@@ -85,6 +85,7 @@ end
 # Every operation against the reference
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed quadratics with rules against the reference ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -139,6 +140,7 @@ end
 # (the volume integral's case), the direct solves take MINRES on the rule's
 # block and the counting methods refuse. Definite and indefinite, with and
 # without a stored improper part.
+DEBUGGING &&
 @testset "the photonic shape: a field and its rule beside a real density \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -215,6 +217,7 @@ end
 # ΔK₁₂ (the branch j ≠ l of `_absorbRealFicPairs!`, which a density on one
 # port leaves alone), whose conjugation the counts cannot see and λ can
 # (the review's mutation of ΔΘ₁₂ moved λ by 0.7% to 2.4% of ‖A‖).
+DEBUGGING &&
 @testset "a density on two ports of the rule at each pixel \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -249,6 +252,7 @@ end
 # coupling sharing them with the rule's own, and an energy one with the port
 # alone (developer notes §11, "Port values shared"); against the dense
 # reference.
+DEBUGGING &&
 @testset "port values shared on mixed layouts ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -287,6 +291,7 @@ end
 # restarted too, its λ against the dense λ_min; inert where a rule's own
 # parameter is improper or a real rule block lies beside, the method there
 # the real one bit for bit.
+DEBUGGING &&
 @testset "J without copies ($(B.name), $T)" for B in BACKENDS,
                                                    T in mixedTypes(B)
     tol = tolerance(T)
@@ -465,6 +470,7 @@ end
 # value, solve and eigenvalue, the counts doubled. Its eliminations are
 # proper at every pixel (each complex coordinate's two rows pivot as a
 # pair), so a rule that factors proper parameters only still counts.
+DEBUGGING &&
 @testset "the complex-path oracle with rules ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -508,6 +514,7 @@ end
 # the solve takes MINRES on the rule's block and the counts refuse, naming
 # the limit. The counts at shifts between the dense eigenvalues, against
 # them, and at both a definite and an indefinite rule block.
+DEBUGGING &&
 @testset "a rule that factors proper parameters only, on mixed layouts \
           ($(B.name))" for B in BACKENDS
     for (c, shift) in enumerate((2.0, -0.5))
@@ -629,6 +636,7 @@ function mixedPixelData(rng, m)
                         couplings = vcat(data.couplings, [density])))
 end
 
+DEBUGGING &&
 @testset "a pixel with a proper and an improper component \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -660,6 +668,7 @@ end
 # Phase-normalized pairs beside a rule
 # =============================================================================
 
+DEBUGGING &&
 @testset "phase-normalized pairs beside a rule ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -698,6 +707,7 @@ end
 # What is refused
 # =============================================================================
 
+DEBUGGING &&
 @testset "rules on mixed layouts: what is refused" begin
     m = 3
     rng = MersenneTwister(51)
@@ -745,6 +755,7 @@ end
 # parameters combine, the improper parts with them (a term without one
 # counts as zero), and the sum's homogeneous matrix is the weighted sum of
 # the terms' references.
+DEBUGGING &&
 @testset "mixed sums with rules ($(B.name))" for B in BACKENDS
     rng = MersenneTwister(61)
     data₁ = mixedData(rng, Float64; rules = true, rows = false)
@@ -798,6 +809,7 @@ end
 
 # A complex quadratic with its rule embedded onto the complex block of a
 # mixed layout adds what its realification would.
+DEBUGGING &&
 @testset "a complex quadratic with a rule embedded into a mixed layout \
           ($(B.name))" for B in BACKENDS
     rng = MersenneTwister(71)
@@ -919,6 +931,7 @@ end
 # proper are not known before a slot is assembled) or is known by its
 # products. A slot's DirectEigen counts with the real block's rows in the
 # small set, and refuses with a ruleSchurLimit below their number.
+DEBUGGING &&
 @testset "a mixed rule Lagrangian's default definite check" begin
     methods = map(((true, identity), (true, ProperOnlyRule),
                    (false, identity))) do (factorization, wrap)

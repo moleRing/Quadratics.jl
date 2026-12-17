@@ -14,6 +14,7 @@ using Quadratics: blockField, blockSize, complexView, coordinates, isMixed,
 # Layouts with fields
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed layouts" begin
     layout = BlockLayout([2, 3, 1]; fields = [:real, :complex, :complex])
     @test isMixed(layout) && !isMixed(BlockLayout([2, 3, 1]))
@@ -62,6 +63,7 @@ end
 # Coordinates and realified rows
 # =============================================================================
 
+DEBUGGING &&
 @testset "coordinates and realified rows ($(B.name))" for B in BACKENDS
     rng = MersenneTwister(1)
     to = B.to
@@ -127,6 +129,7 @@ end
 # Construction
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed construction" begin
     rng = MersenneTwister(2)
     sizes, fields = [2, 3, 1], [:real, :complex, :complex]
@@ -267,12 +270,14 @@ end
 # The reference's own self-check (mixedReference.jl): its two routes, the
 # polarization of the value and the realified entries one by one, agree at
 # 256 bits, on two seeds (all twenty in the extended tier).
+DEBUGGING &&
 @testset "the mixed reference's self-check" begin
     worst = checkMixedReference(; seeds = EXTENDED ? (1:20) : (1:2),
                                 verbose = false)
     @test all(≤(1e-60), values(worst))
 end
 
+DEBUGGING &&
 @testset "mixed operations against the reference ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -332,6 +337,7 @@ end
 # Solves and definiteness checks, on the realification
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed solves and checks ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -398,6 +404,7 @@ end
 # Blocks 1 and 3 are coupled, and the global group joins every block, so
 # setting it aside leaves the chunks {1, 3}, {2} and {4}, and block 5
 # loose.
+DEBUGGING &&
 @testset "a mixed block plan and its border ($(B.name))" for B in BACKENDS
     rng = Xoshiro(95)
     core(r) = (M = randn(rng, r, r); Hermitian(M * M' / r))
@@ -475,6 +482,7 @@ end
 # improper on a pair of chunk 1, and the guards: a plain real quadratic of
 # the realification's pattern, its values realified and not, given complex
 # columns, and a complex quadratic of that pattern.
+DEBUGGING &&
 @testset "block plans of mixed quadratics: phases and proper chunks \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -655,6 +663,7 @@ function mixedChunkedLagrangian(rng, T, to; path, border = false)
                       wallCapacity = 3, blockPath = path)
 end
 
+DEBUGGING &&
 @testset "a mixed Lagrangian by chunks, proper ones complex \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     # Its solves, moments, Hessian, checks and certificates against the
@@ -754,6 +763,7 @@ end
 # of complex–complex pairs paired bitwise), and solves, counts and λ_min
 # against the plain realification and the reference; then D unequal on the
 # rows of a paired coordinate, which takes the plain structure.
+DEBUGGING &&
 @testset "phase-normalized pairs ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -876,6 +886,7 @@ end
 # A pure complex quadratic and its realification, `realified(q)`, the mixed
 # quadratic with every block complex, must agree on every value, solve and
 # eigenvalue, the realified counts doubling the complex ones (plan §5).
+DEBUGGING &&
 @testset "the complex-path oracle ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -910,6 +921,7 @@ end
 # has λ_min = 1 − 2γ < 0 where the form on V has λ_min = 1 − γ > 0. The
 # mixed quadratic must certify what the embedding calls violated, by every
 # method (in a real core every coefficient is real; plan §1.3).
+DEBUGGING &&
 @testset "the false violation of plan §1.3" begin
     γ, d, ξ = 0.6, 2.0, 0.1 + 0.05im
     group = LowRank(reshape([1.0, 1.0im], 2, 1), [0im], fill(-γ, 1, 1);
@@ -939,6 +951,7 @@ end
 # Sums, placement and embedding
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed sums and placement ($(B.name))" for B in BACKENDS
     rng = MersenneTwister(11)
     sizes, fields = [2, 3, 1], [:real, :complex, :complex]
@@ -1112,6 +1125,7 @@ end
 # mixed one with every block complex, whose complex families read the
 # complex coordinates of their blocks. Every operation agrees to rounding,
 # vectors realified: the oracle of the family boundary (developer notes §3).
+DEBUGGING &&
 @testset "a complex Lagrangian and its mixed form ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(41)
@@ -1370,6 +1384,7 @@ end
 # wall (the density's binary multiplier negative) alerts, and the update adds
 # the trial's bottom eigenvector, a vector of the rows, as a source and
 # solves the anchor inside the wall again, with the energy at the budget.
+DEBUGGING &&
 @testset "the barrier model on a mixed Lagrangian ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(43)
@@ -1408,6 +1423,7 @@ end
 # joins a complex field: its families read coordinates, its wall directions
 # are realified, and a decoupled real block of zero linear part leaves the
 # dual where it was.
+DEBUGGING &&
 @testset "a complex Lagrangian embedded into a mixed layout ($(B.name))" for
         B in BACKENDS
     rng = Xoshiro(47)
@@ -1437,6 +1453,7 @@ end
                                          objective = larger)
 end
 
+DEBUGGING &&
 @testset "mixed Lagrangians: what is refused" begin
     fields = [:real, :complex]
     q = Quadratic(6; D = ones(4), blockSizes = [2, 2], fields)
@@ -1476,6 +1493,7 @@ end
 # against the sum of the parts, and its closed-form cross pairings against
 # the polarization of its point errors; then families of one field, the
 # envelope, and the refusals.
+DEBUGGING &&
 @testset "PointwiseFamily across fields ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(53)

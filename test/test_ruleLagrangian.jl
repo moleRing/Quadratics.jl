@@ -142,6 +142,7 @@ end
 # Derivatives against central differences
 # =============================================================================
 
+DEBUGGING &&
 @testset "rule Lagrangian: the gradient and the Hessian against central \
           differences ($T)" for T in (EXTENDED ? (Double64, BigFloat) :
                                                   (Double64,))
@@ -206,6 +207,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "rule Lagrangian: a rule without a factorization, its counts \
           refused on a solved slot as on an assembled one ($(B.name), $T)" for
           B in BACKENDS, T in B.eltypes
@@ -238,6 +240,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "rule Lagrangian: the Davidson methods start from the slot's last \
           wall direction ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # definiteCheck!'s default start (warmStart = :auto) is the eigenvector
@@ -302,6 +305,7 @@ end
           abs(perturbed.λ - λmin) <= 1e-8 * max(abs(λmin), 1)
 end
 
+DEBUGGING &&
 @testset "rule Lagrangian: the slot carries the verification's vector to \
           its next check ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # Where the slot's eigenvector is the package's own (a package block
@@ -368,6 +372,7 @@ end
     @test steps[1] < steps[2]
 end
 
+DEBUGGING &&
 @testset "rule Lagrangian: a family in another element type keeps its \
           rule" begin
     rng = Xoshiro(730)
@@ -385,6 +390,7 @@ end
     @test denseRuleA(quadratic(L, 1)) ≈ expected rtol = 1e-13
 end
 
+DEBUGGING &&
 @testset "rule Lagrangian: embedded in a larger layout" begin
     # An auxiliary block placed first, with a decoupled family on it
     # (−|x_aux|² at λ = 1): every certificate is the original's, and the
@@ -405,6 +411,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "rule Lagrangian: the definite check's random start takes an rng \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # definiteCheck!(L, k; rng) draws the start's random vectors from rng, as

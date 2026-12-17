@@ -73,6 +73,7 @@ end
 # Constraint families
 # =============================================================================
 
+DEBUGGING &&
 @testset "families: construction, representatives and checks" begin
     rng = Xoshiro(302)
     n = 5
@@ -136,6 +137,7 @@ end
         count = 4, label = :equality, into = [3, 3])
 end
 
+DEBUGGING &&
 @testset "families: element types, and a Lagrangian adopts its families in \
           its own" begin
     rng = Xoshiro(320)
@@ -229,6 +231,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "families: update, combine rules against weightedSum, \
           point errors ($(B.name), $T)" for B in BACKENDS,
                                             T in B.eltypes
@@ -320,6 +323,7 @@ end
 # =============================================================================
 
 
+DEBUGGING &&
 @testset "assembly: the evaluation slot's quadratic is the plain \
           weighted sum, with 7 columns ($(B.name), $T)" for B in BACKENDS,
                                                             T in B.eltypes
@@ -368,6 +372,7 @@ end
           Array(only(q.lowRank).β)[1] == T(-(floor(sum(s) / 2) + 1))
 end
 
+DEBUGGING &&
 @testset "assembly: fixed columns untouched, \
           nothing rebuilt or reallocated" begin
     rng = Xoshiro(306)
@@ -407,6 +412,7 @@ end
     @test Uq[:, 3] == ones(n) && Uq[:, 5] == -ones(n)
 end
 
+DEBUGGING &&
 @testset "folding: the dual unchanged, the multipliers moved \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(307)
@@ -456,6 +462,7 @@ end
                                                     [1.0, 1, 1, 1, 1, 1]))
 end
 
+DEBUGGING &&
 @testset "the identity of developer notes §1, and g = rᵀe \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(308)
@@ -609,6 +616,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "certificates: the refinement's rounds in the extended type \
           ($(B.name), $T)" for B in BACKENDS, T in precisionTypes(B)
     # A stiff column beside a near-null direction, as at a wall's corner
@@ -658,6 +666,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "certificates: refined bounds rounded up into the working type" begin
     # Rounded to nearest, a bound a fraction of an ulp above a value of the
     # working type comes back as that value, below the bound (developer
@@ -737,6 +746,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "level one: point errors one by one" begin
     rng = Xoshiro(311)
     for n in (6, 9)
@@ -780,6 +790,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "families: written blocks and squared differences, \
           construction and checks" begin
     rng = Xoshiro(320)
@@ -848,6 +859,7 @@ end
     @test_throws ArgumentError DifferenceFamily([2, 2], Tuple[])
 end
 
+DEBUGGING &&
 @testset "families: written blocks and squared differences, update, \
           combine and point errors ($(B.name), $T)" for B in BACKENDS,
                                                        T in B.eltypes
@@ -1102,6 +1114,7 @@ function quadratureBoundsHold(H, R, report, active, n, ε; factor = 1)
                for i in active, j in active)
 end
 
+DEBUGGING &&
 @testset "the Hessian's columns: [x Y] lifted once per placement, each \
           term's product into G directly ($(B.name), $T)" for B in BACKENDS,
                                                               T in B.eltypes
@@ -1141,6 +1154,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "the Hessian's columns, public: every active multiplier, or those \
           chosen, in their order ($(B.name), $T)" for B in BACKENDS,
                                                        T in B.eltypes
@@ -1179,6 +1193,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "a slot's solve for the caller's right-hand sides: the kept \
           setup, against the solve of the slot's quadratic ($(B.name), $T)" for
         B in BACKENDS, T in B.eltypes
@@ -1252,6 +1267,7 @@ function directionByTerm(L, d)
     return Q̂
 end
 
+DEBUGGING &&
 @testset "the direction quadratic: Σⱼ dⱼqⱼ without the objective, the \
           derivative of the slot's quadratic ($(B.name), $T)" for B in BACKENDS,
                                                                   T in B.eltypes
@@ -1312,6 +1328,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "the Hessian's product leaves the objective out of its sum" begin
     # An objective stored by its eigendecomposition, an n × n factor, with
     # one diagonal family. Q(v) holds the family's parts alone: no factor
@@ -1341,6 +1358,7 @@ end
     @test directionQuadratic!(L, v).lowRank === nothing
 end
 
+DEBUGGING &&
 @testset "the kept setup: the Hessian and the direct checks start from the \
           solve's setup, bit for bit ($(B.name), $T)" for B in BACKENDS,
                                                           T in B.eltypes
@@ -1426,6 +1444,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "the kept Gram matrix: a slot's wide factor keeps it while its \
           columns stay and its norm while its cores do, bit for bit \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
@@ -1570,6 +1589,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "the energy split where the solve's form cancels: the subset-sum \
           Hessian at level zero, and a small diagonal entry under a stiff \
           column ($T)" for T in (Float64, Double64)
@@ -1663,6 +1683,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "level one at n = 400: the product cores rotate in a balanced \
           basis ($(B.name))" for B in REAL_BACKENDS
     # The interval families' cores [0 −½; −½ 0] join a written side of norm
@@ -1702,6 +1723,7 @@ end
           1e3 * eps() * report.cancellation
 end
 
+DEBUGGING &&
 @testset "the energy split's report: a singular A_λ, and the cancellation \
           near the wall" begin
     # A = ssᵀ (the binary multipliers zero): singular, so the bordered system
@@ -1743,6 +1765,7 @@ end
     @test factors[1] < factors[2] < factors[3]
 end
 
+DEBUGGING &&
 @testset "the preconditioned bound: a lower bound on λ_min(M⁻¹A), \
           certified by inertia ($T)" for T in (Float64, ComplexF64, Double64)
     # Against λ_min(M⁻¹A) from the preconditioner applied to the identity:
@@ -1824,6 +1847,7 @@ end
               DirectEigen(T), workspace) == 0
 end
 
+DEBUGGING &&
 @testset "conjugate gradients with quadrature bounds: each column's energy \
           bracketed ($T)" for T in (Float64, ComplexF64, Double64)
     # The Gauss rule ℓ and the Gauss–Radau bound b of each column against
@@ -1861,6 +1885,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "conjugate gradients with quadrature bounds: the curvature split \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # Without a certified node (μ = 0) a stop on the curvature tells a
@@ -1892,6 +1917,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "conjugate gradients with quadrature bounds: the block of active \
           columns ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # Only the active columns are multiplied: a column that stops leaves the
@@ -1972,6 +1998,7 @@ end
           all(key -> key[3][2] == c, blockArrays)
 end
 
+DEBUGGING &&
 @testset "the Hessian by conjugate gradients: bounds that hold, iterations \
           that follow the tolerance ($(B.name), $T)" for B in BACKENDS,
                                                          T in B.eltypes
@@ -2026,6 +2053,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "the Hessian by conjugate gradients where it cannot bound: \
           stagnation, no eigenvalue bound, negative curvature" begin
     # 40-bit weights make the column along s stiffer than conjugate
@@ -2350,6 +2378,7 @@ end
     @test length(blockPlan(embed(whole, [4, 4, 4, 3, 2], 1:4)).chunks) == 1
 end
 
+DEBUGGING &&
 @testset "the block path: a Lagrangian with a border against the whole, \
           its checks from the kept setup bit for bit ($(B.name), $T)" for
           B in BACKENDS, T in B.eltypes
@@ -2525,6 +2554,7 @@ end
                                               multipliers = [1.0])
 end
 
+DEBUGGING &&
 @testset "a solve sees negative directions, and never verifies" begin
     # Beyond the wall: the direct solve's count at zero, and conjugate
     # gradients' negative curvature, mark the evaluation slot violated; inside,
@@ -2608,6 +2638,7 @@ end
 # Walls
 # =============================================================================
 
+DEBUGGING &&
 @testset "walls: magnitudes without a solve, removal keeps the \
           rest ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(315)
@@ -2659,6 +2690,7 @@ end
     @test_throws BoundsError removeWallSource!(L, 1)
 end
 
+DEBUGGING &&
 @testset "embedding: a Lagrangian in a larger layout, as when \
           new moments enter ($(B.name), $T)" for B in BACKENDS,
                                                  T in B.eltypes
@@ -2741,6 +2773,7 @@ end
     @test_throws ArgumentError embed(L, [3, n], [2]; wallCapacity = 1)
 end
 
+DEBUGGING &&
 @testset "embedding into the objective's element type and device \
           ($(B.name), $T)" for B in BACKENDS, T in machineTypes(B)
     # A Lagrangian on the host, embedded with an objective in single
@@ -2793,6 +2826,7 @@ end
 # The dense Q̂ of a quadratic, from its parts (denseHomogeneous).
 denseForm(q) = denseHomogeneous(q)[1]
 
+DEBUGGING &&
 @testset "instances: the layout, and one term per family in a slot \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(380)
@@ -2854,6 +2888,7 @@ denseForm(q) = denseHomogeneous(q)[1]
     @test !solved!(L, 2).inCone
 end
 
+DEBUGGING &&
 @testset "instances: folds into the family's one compressed constraint \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(381)
@@ -2969,6 +3004,7 @@ end
     @test abs(value(L) - reference) <= tol * scale
 end
 
+DEBUGGING &&
 @testset "instances: derivatives against central differences \
           (Double64)" begin
     rng = Xoshiro(382)
@@ -3011,6 +3047,7 @@ end
     @test within(c.gap, sum(point .* g)) rtol = 1e-25
 end
 
+DEBUGGING &&
 @testset "instances: inactive until written, embedding, and checks" begin
     rng = Xoshiro(383)
     n = 7
@@ -3099,6 +3136,7 @@ end
                                      multipliers = [1.0], instances = 0)
 end
 
+DEBUGGING &&
 @testset "stores: one per instance is the families apart, through the \
           identity ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     # m instances and m stores, instance i folding into store i, are the
@@ -3162,6 +3200,7 @@ end
         1e2 * tol * norm(denseForm(directionQuadratic!(S, v)))
 end
 
+DEBUGGING &&
 @testset "stores: folds into the stores chosen, round-robin by default \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(385)
@@ -3257,6 +3296,7 @@ end
                                          instances = [2 => 1, 2 => (1 => 2)])
 end
 
+DEBUGGING &&
 @testset "stores: derivatives against central differences \
           (Double64)" begin
     rng = Xoshiro(386)
@@ -3301,6 +3341,7 @@ end
     @test within(c.gap, sum(point .* g)) rtol = 1e-25
 end
 
+DEBUGGING &&
 @testset "stores: inactive until folded into, embedding, and checks" begin
     rng = Xoshiro(387)
     n = 7
@@ -3507,6 +3548,7 @@ end
     @test davidson(:converged, (-Inf, -1.0)) === :violated
 end
 
+DEBUGGING &&
 @testset "evaluation slots: without rule parts the Davidson methods start \
           from the wall direction alone ($(B.name), $T)" for B in BACKENDS,
           T in B.eltypes
