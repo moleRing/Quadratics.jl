@@ -315,7 +315,7 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
                        cost.products, negativeCount,
                        systems.factorizationError[], coreRank,
                        (lower, min(RealT(λ), upper)),
-                       _details(cost, ruleVector))
+                       _details(cost, ruleVector), systems.reformations[])
 end
 
 # =============================================================================
@@ -523,7 +523,7 @@ function _shiftSystems(systems::_ShiftedSystems, method::ShiftInvertDavidson,
               !(system isa _CoupledSystem && system.perturbed > 0)
     below = nothing
     if counted
-        below = _inertiaCount(compressed, system)
+        below = _tallied(systems, _inertiaCount(compressed, system))
         cost.counts += 1
     end
     inner = system

@@ -417,13 +417,19 @@ end
             check = definiteCheck(q; method)
             @test check.bracket[1] <= λmin <= check.bracket[2]
             @test Quadratics._definitenessLabel(check) === label
+            # The bisection's last shifts lie within the rounding of λ_min
+            # on both paths, and their bordered systems were formed again.
+            @test check.reformations > 0
         end
-        for path in ((; smallDiagonal = Inf), (;))
+        for (dense, path) in ((true, (; smallDiagonal = Inf)), (false, (;)))
             count = definiteCheck(q; method = InertiaCount(Float64; path...))
             @test count.status === (λmin > 0 ? :definite : :notConcave)
             result = solve(q; method = DirectSolve(Float64; path...))
             @test (result.status, result.negativeCount) ==
                   (λmin > 0 ? (:converged, 0) : (:notConcave, 1))
+            # The counts about zero formed again on the dense path only.
+            @test (count.reformations > 0) == (result.reformations > 0) ==
+                  dense
         end
     end
     # Up the chain: a Lagrangian whose slot is the first, its diagonal a

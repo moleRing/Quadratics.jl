@@ -450,11 +450,11 @@ end
 _withSolution(r::SolveResult, X)::SolveResult =
     SolveResult(X, r.status, r.residual, r.iterations, r.products,
                 r.direction, r.negativeCount, r.factorizationError,
-                r.coreRank, r.equalityError)
+                r.coreRank, r.equalityError, r.reformations)
 _withEigenvector(r::EigenResult, w)::EigenResult =
     EigenResult(r.λ, w, r.residual, r.status, r.iterations, r.products,
                 r.negativeCount, r.factorizationError, r.coreRank, r.bracket,
-                r.details)
+                r.details, r.reformations)
 
 # A result with `iterations` and `products` more counted: the work of the
 # stages or rounds around the solve or check that gave it.
@@ -462,9 +462,10 @@ _withCounts(r::SolveResult, iterations::Integer,
             products::Integer)::SolveResult =
     SolveResult(r.x, r.status, r.residual, r.iterations + iterations,
                 r.products + products, r.direction, r.negativeCount,
-                r.factorizationError, r.coreRank, r.equalityError)
+                r.factorizationError, r.coreRank, r.equalityError,
+                r.reformations)
 _withCounts(r::EigenResult, iterations::Integer,
             products::Integer)::EigenResult =
     EigenResult(r.λ, r.w, r.residual, r.status, r.iterations + iterations,
                 r.products + products, r.negativeCount, r.factorizationError,
-                r.coreRank, r.bracket, r.details)
+                r.coreRank, r.bracket, r.details, r.reformations)

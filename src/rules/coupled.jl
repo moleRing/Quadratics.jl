@@ -324,7 +324,7 @@ function _ruleDirectSetup(method::DirectSolve, systems::_ShiftedSystems,
     if !system.counted || system.perturbed > 0
         negativeCount, status = nothing, :converged
     else
-        atZero = _inertiaCount(compressed, system)
+        atZero = _tallied(systems, _inertiaCount(compressed, system))
         window = method.singularTolerance * systems.dMax
         negativeCount, status =
             method.statusCounts ?

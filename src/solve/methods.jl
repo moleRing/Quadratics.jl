@@ -407,6 +407,20 @@ EigenResult(λ, w, residual::Real, status::Symbol, iterations::Integer,
     EigenResult(λ, w, residual, status, iterations, products, negativeCount,
                 factorizationError, coreRank, bracket, NamedTuple())
 
+# The results of methods that formed no bordered system again (`reformations`
+# 0): the iterative methods', and the direct ones' copied without it.
+EigenResult(λ, w, residual::Real, status::Symbol, iterations::Integer,
+            products::Integer, negativeCount, factorizationError::Real,
+            coreRank, bracket::Tuple, details::NamedTuple)::EigenResult =
+    EigenResult(λ, w, residual, status, iterations, products, negativeCount,
+                factorizationError, coreRank, bracket, details, 0)
+SolveResult(x, status::Symbol, residual::Real, iterations::Integer,
+            products::Integer, direction, negativeCount,
+            factorizationError::Real, coreRank,
+            equalityError::Real)::SolveResult =
+    SolveResult(x, status, residual, iterations, products, direction,
+                negativeCount, factorizationError, coreRank, equalityError, 0)
+
 function Base.show(io::IO, result::SolveResult)::Nothing
     print(io, "SolveResult(status = :", result.status, ", residual = ",
           result.residual, ", iterations = ", result.iterations,
