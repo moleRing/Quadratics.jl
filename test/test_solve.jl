@@ -447,6 +447,120 @@ end
     end
 end
 
+@testset "direct methods: the wall's span eliminated: $T" for T in
+        (Float64, ComplexF64)
+    # A = M − γvvᴴ, M = D + local groups on six blocks of four, v M's least
+    # eigenvector (rounded), γ so that Av = τv: λ_min = τ, the wall at
+    # 10⁻¹³‖A‖ above or below zero. With the wall's span named (`wall`), the
+    # solves, counts and checks run on A′ = ΠAΠ + sZZᴴ and the span's Schur
+    # complement (developer notes §6, "The wall's span eliminated"): the
+    # fields' energies against BigFloat, λ_min in DirectEigen's bracket, the
+    # verdicts of InertiaCount and of the solve's count, on the whole path
+    # and by blocks, from the exact span and one rotated by 10⁻⁸, on the CPU
+    # and on the devices (JLArrays, and a GPU in a run that has one).
+    rng = Xoshiro(71)
+    n, sizes = 24, fill(4, 6)
+    d = 1 .+ 9 .* rand(rng, n)
+    locals = [LowRank(randn(rng, T, 4, 1), [zero(T)],
+                      fill(T(1 + 9rand(rng)), 1, 1); support = [k])
+              for k in 1:6]
+    function exactOf(q)
+        A = setprecision(BigFloat, 256) do
+            applyA(q, Matrix{BigFloat}(I, q.n, q.n))
+        end
+        return (A + A') / 2
+    end
+    M = Quadratic(n; D = Diagonal(d), lowRank = locals, blockSizes = sizes)
+    setprecision(BigFloat, 256) do
+        values, vectors = hermitianEigen(JuliaBackend(), exactOf(M))
+        v = T.(vectors[:, 1])
+        normA = Float64(values[end])
+        for sign in (1, -1)
+            τ = sign * 1e-13 * normA
+            γ = (Float64(values[1]) - τ) / real(dot(v, v))
+            wallGroup = LowRank(reshape(v, :, 1), [zero(T)],
+                                fill(T(-γ), 1, 1))
+            q = Quadratic(n; D = Diagonal(d), blockSizes = sizes,
+                          lowRank = [locals; wallGroup])
+            A = exactOf(q)
+            λmin = minimum(hermitianEigenvalues(JuliaBackend(), A))
+            sources = [v randn(rng, T, n, 2)]
+            fields = A \ big.(sources)
+            energy = [dot(big.(sources[:, k]), fields[:, k]) for k in 1:3]
+            energyError(X) = maximum(abs(dot(big.(sources[:, k]),
+                                              big.(X[:, k])) - energy[k]) /
+                                     abs(energy[k]) for k in 1:3)
+            θ = 1e-8
+            other = randn(rng, T, n)
+            other .-= v .* (dot(v, other) / dot(v, v))
+            rotated = cos(θ) .* normalize(v) .+ sin(θ) .* normalize(other)
+            for Z in (v, rotated), path in (:whole, :blocks)
+                plan = blockPlan(q; path)
+                r = solve(q, sources; wall = Z, plan)
+                @test r.status === (sign > 0 ? :converged : :notConcave)
+                @test r.negativeCount == (sign > 0 ? 0 : 1)
+                @test energyError(r.x) <= 1e-10
+                check = definiteCheck(q; method = DirectEigen(T), wall = Z,
+                                      plan)
+                @test check.bracket[1] <= λmin <= check.bracket[2]
+                @test check.bracket[2] - check.bracket[1] <= 1e-15 * normA
+                @test check.negativeCount == (sign > 0 ? 0 : 1)
+                @test abs(dot(normalize(T.(vectors[:, 1])), check.w)) >=
+                      1 - 1e-6
+                count = definiteCheck(q; method = InertiaCount(T), wall = Z,
+                                      plan)
+                @test count.status === (sign > 0 ? :definite : :notConcave)
+            end
+            # On the devices, the solve and the check as on the CPU.
+            for B in BACKENDS[2:end]
+                qd = B.to(q)
+                rd = solve(qd, B.to(sources); wall = B.to(v))
+                @test rd.x isa B.array &&
+                      rd.negativeCount == (sign > 0 ? 0 : 1)
+                @test energyError(Array(rd.x)) <= 1e-10
+                checkd = definiteCheck(qd; method = DirectEigen(T),
+                                       wall = B.to(v))
+                @test checkd.w isa B.array &&
+                      checkd.bracket[1] <= λmin <= checkd.bracket[2]
+            end
+        end
+        # Without its span the call is the call without the keyword, bit for
+        # bit; a span of dependent columns, with the wrong rows, or complex
+        # for a real quadratic, is refused.
+        q = Quadratic(n; D = Diagonal(d), lowRank = locals, blockSizes = sizes)
+        sources = randn(rng, T, n, 2)
+        @test solve(q, sources; wall = nothing).x == solve(q, sources).x
+        @test_throws ArgumentError solve(q, sources; wall = [v v])
+        @test_throws DimensionMismatch solve(q, sources; wall = v[1:end-1])
+        T <: Real &&
+            @test_throws ArgumentError solve(q, sources; wall = complex.(v))
+        # The iterative methods ignore it.
+        @test solve(q, sources; method = ConjugateGradient(T), wall = v).x ==
+              solve(q, sources; method = ConjugateGradient(T)).x
+    end
+    # The stiff cases of the testset above (counts certified where the
+    # bordered systems' ...) on the dense path, which leaves them undecided:
+    # with their soft mode named, decided.
+    difference(n, i) = [j == i ? 1.0 : j == i + 1 ? -1.0 : 0.0 for j in 1:n]
+    for d in (T <: Real ? ([1.75, -0.826, -0.9240006000000001],
+                           [-1.39, 0.867, -0.477, 0.972, 1.546,
+                            -1.5179997000000003]) : ())
+        q = Quadratic(length(d); D = Diagonal(d), lowRank = [
+            LowRank(difference(length(d), i), 0, 1e10) for i in 1:length(d)-1])
+        A = setprecision(BigFloat, 256) do
+            applyA(q, Matrix{BigFloat}(I, q.n, q.n))
+        end
+        λmin = minimum(hermitianEigenvalues(JuliaBackend(), (A + A') / 2))
+        soft = ones(length(d))
+        check = definiteCheck(q; method = DirectEigen(Float64;
+                                                      smallDiagonal = Inf),
+                              wall = soft)
+        @test check.bracket[1] <= λmin <= check.bracket[2]
+        @test Quadratics._definitenessLabel(check) ===
+              (λmin > 0 ? :verified : :violated)
+    end
+end
+
 @testset "direct methods: the bordered matrix's formation and the bound \
           of its rounding" begin
     # B is formed from the compressed structure's pieces in the working
