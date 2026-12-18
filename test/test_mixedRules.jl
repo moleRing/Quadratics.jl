@@ -779,8 +779,9 @@ DEBUGGING &&
     scale = maximum(abs(α[1]) .* M₁ .+ abs(α[2]) .* M₂)
     @test maximum(abs, BigFloat.(Array(homogeneousMatrix(total))) -
                        expected) <= 1e3 * eps() * scale
+    complexBlocks = findall(==(:complex), data₁.fields)
     complexTerm = only(term for term in total.rules
-                       if term.block in findall(==(:complex), data₁.fields))
+                       if only(term.blocks) in complexBlocks)
     @test complexTerm.ϑ isa ImproperParameter
     # Into a destination of the sum's structure, by its plan.
     plan = sumPlan([q₁, q₂])
