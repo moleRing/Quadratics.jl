@@ -1976,11 +1976,15 @@ end
 # system (src/solve/bordered.jl; developer notes §6, "Certified counts"):
 # `value`, the count from its factorization, and bounds `low` ≤ the count ≤
 # `high` that hold for the bordered matrix of the stored pieces (`_Formation`;
-# as stored, without them), both `value` where its inertia is certified.
+# as stored, without them), both `value` where its inertia is certified;
+# `reformed`, how many of the bordered matrices behind it were formed again
+# in the extended precision where the working precision's certificate
+# failed ("The revision: B formed again").
 struct _Count
     value::Int
     low::Int
     high::Int
+    reformed::Int
 end
 
 # The bracket of λ_min that a bisection on counts builds (src/solve/direct.jl):
