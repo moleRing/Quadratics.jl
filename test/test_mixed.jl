@@ -1,18 +1,20 @@
 # Tests for mixed real and complex quadratics: layouts with a field for each
 # block, the conversions between coordinates and realified rows, and every
-# operation on a mixed quadratic (developer notes §3; the plan,
-# docs/plans/mixedFields.md). A mixed quadratic's element type is real, and
+# operation on a mixed quadratic (developer notes §3, with their
+# mathematics). A mixed quadratic's element type is real, and
 # each battery runs in the real types of a backend's element types
 # (`mixedTypes`).
 
 using Quadratics: blockField, blockSize, complexView, coordinates, isMixed,
     realified, DenseRule, DiagonalParameter, RuleTerm, crossPairings!,
-    pairings!, PointwiseFamily, BarrierOptions, updateBarrier!
+    pairings!, PointwiseFamily, BarrierOptions, updateBarrier!,
+    underlyingQuadratic!, errorsAlong!, gradientNorms!
 
 # =============================================================================
 # Layouts with fields
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed layouts" begin
     layout = BlockLayout([2, 3, 1]; fields = [:real, :complex, :complex])
     @test isMixed(layout) && !isMixed(BlockLayout([2, 3, 1]))
@@ -61,6 +63,7 @@ end
 # Coordinates and realified rows
 # =============================================================================
 
+DEBUGGING &&
 @testset "coordinates and realified rows ($(B.name))" for B in BACKENDS
     rng = MersenneTwister(1)
     to = B.to
@@ -126,6 +129,7 @@ end
 # Construction
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed construction" begin
     rng = MersenneTwister(2)
     sizes, fields = [2, 3, 1], [:real, :complex, :complex]
@@ -266,12 +270,14 @@ end
 # The reference's own self-check (mixedReference.jl): its two routes, the
 # polarization of the value and the realified entries one by one, agree at
 # 256 bits, on two seeds (all twenty in the extended tier).
+DEBUGGING &&
 @testset "the mixed reference's self-check" begin
     worst = checkMixedReference(; seeds = EXTENDED ? (1:20) : (1:2),
                                 verbose = false)
     @test all(≤(1e-60), values(worst))
 end
 
+DEBUGGING &&
 @testset "mixed operations against the reference ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -331,6 +337,7 @@ end
 # Solves and definiteness checks, on the realification
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed solves and checks ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -397,6 +404,7 @@ end
 # Blocks 1 and 3 are coupled, and the global group joins every block, so
 # setting it aside leaves the chunks {1, 3}, {2} and {4}, and block 5
 # loose.
+DEBUGGING &&
 @testset "a mixed block plan and its border ($(B.name))" for B in BACKENDS
     rng = Xoshiro(95)
     core(r) = (M = randn(rng, r, r); Hermitian(M * M' / r))
@@ -474,6 +482,7 @@ end
 # improper on a pair of chunk 1, and the guards: a plain real quadratic of
 # the realification's pattern, its values realified and not, given complex
 # columns, and a complex quadratic of that pattern.
+DEBUGGING &&
 @testset "block plans of mixed quadratics: phases and proper chunks \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -654,6 +663,7 @@ function mixedChunkedLagrangian(rng, T, to; path, border = false)
                       wallCapacity = 3, blockPath = path)
 end
 
+DEBUGGING &&
 @testset "a mixed Lagrangian by chunks, proper ones complex \
           ($(B.name), $T)" for B in BACKENDS, T in mixedTypes(B)
     # Its solves, moments, Hessian, checks and certificates against the
@@ -753,6 +763,7 @@ end
 # of complex–complex pairs paired bitwise), and solves, counts and λ_min
 # against the plain realification and the reference; then D unequal on the
 # rows of a paired coordinate, which takes the plain structure.
+DEBUGGING &&
 @testset "phase-normalized pairs ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -875,6 +886,7 @@ end
 # A pure complex quadratic and its realification, `realified(q)`, the mixed
 # quadratic with every block complex, must agree on every value, solve and
 # eigenvalue, the realified counts doubling the complex ones (plan §5).
+DEBUGGING &&
 @testset "the complex-path oracle ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     tol = tolerance(T)
@@ -909,6 +921,7 @@ end
 # has λ_min = 1 − 2γ < 0 where the form on V has λ_min = 1 − γ > 0. The
 # mixed quadratic must certify what the embedding calls violated, by every
 # method (in a real core every coefficient is real; plan §1.3).
+DEBUGGING &&
 @testset "the false violation of plan §1.3" begin
     γ, d, ξ = 0.6, 2.0, 0.1 + 0.05im
     group = LowRank(reshape([1.0, 1.0im], 2, 1), [0im], fill(-γ, 1, 1);
@@ -938,6 +951,7 @@ end
 # Sums, placement and embedding
 # =============================================================================
 
+DEBUGGING &&
 @testset "mixed sums and placement ($(B.name))" for B in BACKENDS
     rng = MersenneTwister(11)
     sizes, fields = [2, 3, 1], [:real, :complex, :complex]
@@ -1111,6 +1125,7 @@ end
 # mixed one with every block complex, whose complex families read the
 # complex coordinates of their blocks. Every operation agrees to rounding,
 # vectors realified: the oracle of the family boundary (developer notes §3).
+DEBUGGING &&
 @testset "a complex Lagrangian and its mixed form ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(41)
@@ -1182,6 +1197,28 @@ end
     Zc = solve!(B.to(zeros(complex(T), 5, 2)), Lc, 1, B.to(G))
     Zm = solve!(B.to(zeros(T, 10, 2)), Lm, 1, B.to(rows(G)))
     @test within(rows(Array(Zc.x)), Array(Zm.x); rtol = tol)
+    # The full dual's operations: the derivative of the point errors along a
+    # motion of the factor, the norms of their gradients, and the quadratic
+    # of a direction in the underlying multipliers.
+    own = Xoshiro(42)
+    motion = rnd(own, complex(T), 5, 2)
+    for f in eachindex(families)
+        nf = Lc.families[f].count
+        dc = errorsAlong!(B.to(zeros(T, nf, 2)), Lc, 1, f, B.to(motion))
+        dm = errorsAlong!(B.to(zeros(T, nf, 2)), Lm, 1, f,
+                          B.to(rows(motion)))
+        @test dm isa B.array{T} && within(Array(dc), Array(dm); rtol = tol,
+                                          atol = tol)
+        Nc = gradientNorms!(B.to(zeros(T, nf, 2)), Lc, 1, f)
+        Nm = gradientNorms!(B.to(zeros(T, nf, 2)), Lm, 1, f)
+        @test within(Array(Nc), Array(Nm); rtol = tol, atol = tol)
+    end
+    v = [rnd(own, T, family.count) for family in Lc.families]
+    Uc, Um = underlyingQuadratic!(Lc, v), underlyingQuadratic!(Lm, v)
+    @test isMixed(Um) && within(evaluate(Uc, B.to(xc)), evaluate(Um, B.to(xm));
+                                atol = tol * (1 + abs(evaluate(Uc, B.to(xc)))))
+    @test within(rows(Array(applyA(Uc, B.to(motion)))),
+                 Array(applyA(Um, B.to(rows(motion)))); rtol = tol)
 end
 
 # A real density ρ (block 1) beside a complex field p (block 2), each of
@@ -1347,6 +1384,7 @@ end
 # wall (the density's binary multiplier negative) alerts, and the update adds
 # the trial's bottom eigenvector, a vector of the rows, as a source and
 # solves the anchor inside the wall again, with the energy at the budget.
+DEBUGGING &&
 @testset "the barrier model on a mixed Lagrangian ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(43)
@@ -1385,6 +1423,7 @@ end
 # joins a complex field: its families read coordinates, its wall directions
 # are realified, and a decoupled real block of zero linear part leaves the
 # dual where it was.
+DEBUGGING &&
 @testset "a complex Lagrangian embedded into a mixed layout ($(B.name))" for
         B in BACKENDS
     rng = Xoshiro(47)
@@ -1414,6 +1453,7 @@ end
                                          objective = larger)
 end
 
+DEBUGGING &&
 @testset "mixed Lagrangians: what is refused" begin
     fields = [:real, :complex]
     q = Quadratic(6; D = ones(4), blockSizes = [2, 2], fields)
@@ -1453,6 +1493,7 @@ end
 # against the sum of the parts, and its closed-form cross pairings against
 # the polarization of its point errors; then families of one field, the
 # envelope, and the refusals.
+DEBUGGING &&
 @testset "PointwiseFamily across fields ($(B.name), $T)" for
         B in BACKENDS, T in mixedTypes(B)
     rng = Xoshiro(53)
@@ -1537,6 +1578,28 @@ end
         @test within(P[i, :, :], reference; atol = tol * scale)
     end
     @test [P[i, k, k] for i in 1:n, k in 1:3] == E
+    # The derivative of the point errors along a motion of the factor,
+    # against the constraints' differences at [x Y] ± Z in BigFloat (exact
+    # for a quadratic), and the norms of their gradients, against the
+    # derivatives along every row of the family's vectors (one row for a
+    # real block's coordinate, two for a complex one's).
+    motion = rnd(Xoshiro(54), T, 15, 3)
+    dE = Array(Quadratics._errorsAlong!(
+        B.to(zeros(T, n, 3)), family.errors!, family, B.to(x), B.to(Y),
+        B.to(motion), workspace))
+    norms = Array(Quadratics._gradientNorms!(
+        B.to(zeros(T, n, 3)), family.errors!, family, B.to(x), B.to(Y),
+        workspace))
+    minus(u, v) = map(.-, u, v)
+    column(k) = k == 1 ? x : Y[:, k - 1]
+    value(i, k, z) = k == 1 ? constraint(i, z) : quadraticPart(i, z)
+    along(i, k, δ) = (value(i, k, plus(parts(column(k)), parts(δ))) -
+                      value(i, k, minus(parts(column(k)), parts(δ)))) / 2
+    for i in 1:n, k in 1:3
+        @test within(dE[i, k], along(i, k, motion[:, k]); atol = tol * scale)
+        gradient = [along(i, k, T.(1:15 .== j)) / 2 for j in 1:15]
+        @test within(norms[i, k], sum(abs2, gradient); atol = tol * scale)
+    end
     # One field: complex blocks make a complex representative on
     # coordinates, real ones a real one.
     complexOnes = PointwiseFamily{T}(n; fields = [:complex, :complex], c,

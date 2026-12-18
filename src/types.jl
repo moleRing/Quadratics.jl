@@ -122,6 +122,22 @@ struct LUFactorization{T, B<:LinearAlgebraBackend, P}
     info::Int
 end
 
+# Internal: the factorization PAPᵀ = LBLᴴ of a Hermitian matrix A by
+# symmetric pivoting, B block diagonal with 1 × 1 and 2 × 2 blocks, with its
+# factors in one form for every backend (`_factorLBLt`,
+# src/linalg/backends.jl), for the certificate of its inertia (developer
+# notes §6, "Certified counts"): L unit lower triangular (zero above the
+# diagonal), B's real diagonal `d` and its subdiagonal `s` (a nonzero s[i]
+# marks the 2 × 2 block at (i, i + 1)), the permutation `p`, (PAPᵀ)ᵢⱼ =
+# A[p[i], p[j]], and the inertia (i₊, i₋, i₀) of B.
+struct _LBLtFactors{T, RealT}
+    L::Matrix{T}
+    d::Vector{RealT}
+    s::Vector{T}
+    p::Vector{Int}
+    inertia::NTuple{3, Int}
+end
+
 # =============================================================================
 # 2. Workspaces (src/workspace.jl)
 # =============================================================================
@@ -376,22 +392,47 @@ end
 
 """
     RuleTerm(block, rule, ϑ)
+    RuleTerm(blocks, rule, ϑ)                # over variable fields
 
 A rule part of a quadratic: the rule `rule` (a [`RulePart`](@ref)) with its
 parameter `ϑ` on block `block`, entering the quadratic as −x_bᴴR(ϑ)x_b in
 addition to its stored parts on that block. Give it to [`Quadratic`](@ref) as
-`rules` (one term, or a vector with at most one per block). The rule is
+`rules` (one term, or a vector of them, no two on one block). The rule is
 shared, not copied, by `copy`, weighted sums and placement; the parameter is
 the quadratic's own. Terms that a weighted sum puts on one block must share
 their rule (the same object, or rules equal by `==`), and their parameters
 combine; the reference rules compare their matrices, so that copies made by
 moving terms to a device one by one still combine.
+
+Over a range `blocks` of adjacent blocks of one size, a [`PortRule`](@ref)
+acts on m + 1 *variable fields* at once (developer notes §11, "The rule over
+variable fields"): block f of the range holds field f, x's first, each over
+the rule's pixels, and the parameter, a [`PortParameter`](@ref) of order
+(m + 1)r per pixel for the rule's r ports, couples them: port j of field f is
+its index (f − 1)r + j, and the term enters as −Σ_fg x_fᴴR_fg(ϑ)x_g with
+
+    R_fg(ϑ) = Σⱼₗ Lⱼᴴ Diagonal(ϑ.blocks[:, (f − 1)r + j, (g − 1)r + l]) Lₗ.
+
+Its products apply each port to every field in one call. The field
+`blocks` is the range (`b:b` for one block).
 """
 struct RuleTerm{R<:RulePart, P}
-    block::Int
+    blocks::UnitRange{Int}
     rule::R
     ϑ::P
+    # Internal: the fields as given; `_resolveRules` checks them against a
+    # layout (src/rules/structure.jl).
+    function RuleTerm{R, P}(blocks::UnitRange{Int}, rule, ϑ
+                            )::RuleTerm{R, P} where {R<:RulePart, P}
+        return new{R, P}(blocks, rule, ϑ)
+    end
 end
+
+RuleTerm(block::Integer, rule::RulePart, ϑ)::RuleTerm =
+    RuleTerm(Int(block):Int(block), rule, ϑ)
+(RuleTerm(blocks::AbstractUnitRange{<:Integer}, rule::R, ϑ::P
+          )::RuleTerm{R, P}) where {R<:RulePart, P} =
+    RuleTerm{R, P}(UnitRange{Int}(blocks), rule, ϑ)
 
 """
     RuleCouplingError(message)
@@ -427,15 +468,17 @@ end
 # (one side on a rule, as (coupling, rule, port, the package side is block k)),
 # and those between two rules; for each of the rules' couplings, `indices`
 # holds its package side's coordinates in the flat x and its rule side's
-# rows, as index sets on the device, and `channelOf` the channel of its rule
-# side's rows (1 but for a realified rule, whose pixel is a complex
-# coordinate on two rows, the channels 1 and 2: developer notes §11). For each
+# rows, as index sets on the device, and `realFicOf` the realification's row
+# of its rule side's rows (1 but for a realified rule, whose pixel is a
+# complex coordinate on two rows, the real one, 1, and the imaginary one, 2:
+# developer notes §11). For each
 # rule: `pixelOf`, the pixel of the rule that each coordinate's package
 # component touches (a device vector over the flat x, the sentinel m + 1 where
 # none), `touching`, the coordinates of the components that touch each pixel (a
 # device m × w index matrix, padded with the sentinel n + 1), `portPairs`, the
-# pairs (J, L), J ≤ L, of port-channels (the ports themselves for a rule of one
-# channel) that one component touches at one pixel: the entries of ϑ that
+# pairs (J, L), J ≤ L, of port rows (a port on one row of the realification;
+# the ports themselves for a rule that is not realified) that one component
+# touches at one pixel: the entries of ϑ that
 # eliminations update, and for a realified rule `properPixels`, where every
 # component that touches the pixel is proper (complex, with its pivots paired; a
 # device Bool vector over the pixels), nothing otherwise, and `pairedRows`,
@@ -450,7 +493,7 @@ struct _RuleStructure{TI, TM, TB}
     packageCouplings::Vector{Int}
     ruleCouplings::Vector{NTuple{4, Int}}
     indices::Vector{Tuple{_Indices{TI}, _Indices{TI}}}
-    channelOf::Vector{Int}
+    realFicOf::Vector{Int}
     pixelOf::Vector{TI}
     touching::Vector{TM}
     portPairs::Vector{Vector{Tuple{Int, Int}}}
@@ -544,8 +587,8 @@ struct _IdentityPreconditioner end
 # ImproperParameter, its parameter there), and write back real and
 # imaginary parts; its ports are the rule's, realified, and its norms,
 # preconditioner, factorization and witnesses the rule's, through the same
-# views. A pixel is a complex coordinate, its two rows the channels of the
-# closure (src/rules/structure.jl).
+# views. A pixel is a complex coordinate, its two rows the realification's
+# rows of the closure (src/rules/structure.jl).
 struct _RealifiedRule{R<:RulePart} <: RulePart
     rule::R
 end
@@ -641,25 +684,35 @@ struct _GivenParts end
 
 # A factored part, −(Uᴴx + β)ᴴ C (Uᴴx + β): the directions U (the rows of the
 # support's blocks only), one offset per direction β, the Hermitian core C,
-# and the support, a list of blocks (nothing for every block). Constructors
-# and documentation: src/quadratic.jl.
+# and the support, a list of blocks (nothing for every block). `hard` marks
+# an equality group (`Equalities`): its core is zero, so that it adds
+# nothing to the quadratic's value, and its measurements are held at zero,
+# Uᴴx + β = 0, by what solves or checks the quadratic (developer notes §2,
+# "Equalities"). Constructors and documentation: src/quadratic.jl.
 struct LowRank{T<:Number, TU<:AbstractMatrix{T}, TB<:AbstractVector{T},
                TC<:AbstractMatrix{T}}
     U::TU
     β::TB
     C::TC
     support::Union{Nothing, Vector{Int}}
+    hard::Bool
     function LowRank{T}(U::AbstractMatrix, β::AbstractVector,
                         C::AbstractMatrix;
                         support = nothing)::LowRank{T} where {T<:Number}
         # Checked and copied as T, on one device (src/quadratic.jl).
         (; U, β, C, support) = _lowRankParts(T, U, β, C, support)
-        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support)
+        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support,
+                                                       false)
     end
+    # Parts that are already checked and of type T, with the mark given: no
+    # default, so that code that makes a group from another says what
+    # becomes of its mark.
     function LowRank{T}(::_GivenParts, U::AbstractMatrix{T},
                         β::AbstractVector{T}, C::AbstractMatrix{T},
-                        support::Vector{Int})::LowRank{T} where {T<:Number}
-        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support)
+                        support::Union{Nothing, Vector{Int}},
+                        hard::Bool)::LowRank{T} where {T<:Number}
+        return new{T, typeof(U), typeof(β), typeof(C)}(U, β, C, support,
+                                                       hard)
     end
 end
 
@@ -919,10 +972,11 @@ struct SumPlan
     # offsets are compared when the plan is built and copied at every sum,
     # like fixed columns, so they must not change in between.
     offsets::Vector{Tuple{Vector{Int}, Vector{Tuple{Int, Int}}}}
-    # The rule parts, one per container block that has one, in order of first
-    # appearance: the block and its members (term, rule term), which share
-    # one rule, so that the sum's parameter is Σₜ αₜϑₜ.
-    rules::Vector{Tuple{Int, Vector{Tuple{Int, Int}}}}
+    # The rule parts, one per container block that has one (or range of
+    # blocks, for a rule over variable fields), in block order: the blocks
+    # and the members (term, rule term), which share one rule, so that the
+    # sum's parameter is Σₜ αₜϑₜ.
+    rules::Vector{Tuple{UnitRange{Int}, Vector{Tuple{Int, Int}}}}
 end
 
 # =============================================================================
@@ -1256,6 +1310,9 @@ struct DirectSolve <: SolveMethod
     # coordinates that join the small set to keep its reduced parameter
     # proper (src/rules/coupled.jl).
     ruleSchurLimit::Int
+    # The small set's pivot test (src/solve/bordered.jl, `_partition`): i
+    # joins S also when |dᵢ − σ| < smallPivot·aᵢ; 0 turns it off.
+    smallPivot::Float64
     function DirectSolve(smallDiagonal::Real, coreTolerance::Real,
                          singularTolerance::Real, refinementSteps::Integer,
                          pointwise::PointwiseFactorization,
@@ -1263,14 +1320,15 @@ struct DirectSolve <: SolveMethod
                          ruleTolerance::Real = sqrt(eps(Float64)),
                          ruleIterations::Integer = 1000,
                          ruleRefinementSteps::Integer = 10,
-                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
-                         )::DirectSolve
+                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT,
+                         smallPivot::Real = 0.0)::DirectSolve
         _checkNonnegative(; smallDiagonal, coreTolerance, singularTolerance,
                           refinementSteps, ruleTolerance, ruleIterations,
-                          ruleRefinementSteps, ruleSchurLimit)
+                          ruleRefinementSteps, ruleSchurLimit, smallPivot)
         return new(smallDiagonal, coreTolerance, singularTolerance,
                    refinementSteps, pointwise, statusCounts, ruleTolerance,
-                   ruleIterations, ruleRefinementSteps, ruleSchurLimit)
+                   ruleIterations, ruleRefinementSteps, ruleSchurLimit,
+                   smallPivot)
     end
 end
 
@@ -1292,7 +1350,7 @@ struct ConjugateGradient <: SolveMethod
                                )::ConjugateGradient
         _checkNonnegative(; tolerance, maxIterations, curvatureTolerance,
                           stiffness, coreTolerance)
-        _checkPreconditioner(preconditioner)
+        _checkPreconditioner(preconditioner; auto = true)
         return new(tolerance, maxIterations, curvatureTolerance,
                    preconditioner, pointwise, stiffness, coreTolerance)
     end
@@ -1325,8 +1383,24 @@ The result of [`solve`](@ref) and [`solve!`](@ref), with its certificates:
   factorizations P − σ = T D_T Tᴴ the method used; 0 when it used none.
 - `coreRank`: the numerical rank of the factored part, the number of core
   values the direct method kept (resolved to coreTolerance in their own
-  components, after the columns that add nothing to A left); `nothing` for
-  the iterative methods.
+  components, after the columns that add nothing to A left, an equality's
+  columns among those kept); `nothing` for the iterative methods.
+- `equalityError`: for a quadratic held to equalities
+  ([`Equalities`](@ref)), the largest of |Fᴴx + φ| over the equalities (of
+  |Fᴴy| for the fields `solve(q, W)`), the equalities' own error; 0 without
+  equalities.
+- `reformations`: how many of the direct method's counts formed their
+  bordered system again in the extended precision, where the working
+  precision's certificate of its inertia failed at an order of at most 200
+  (developer notes §6, "B formed again"): at such an order a failed
+  certificate flags that something may be going wrong. 0 for the iterative
+  methods.
+
+With equalities the solve is the one on S = {x : Fᴴx + φ = 0}: `x` is the
+maximizer over S (for `solve(q, W)`, the fields Z(ZᴴAZ)⁻¹ZᴴW with Z a
+basis of S's directions), `residual` is that of the error projected onto
+S's directions, P(rhs − Ax), and `negativeCount` counts the negative
+eigenvalues of A restricted to them.
 """
 struct SolveResult{TX, TD}
     x::TX
@@ -1338,6 +1412,8 @@ struct SolveResult{TX, TD}
     negativeCount::Union{Int, Nothing}
     factorizationError::Float64
     coreRank::Union{Int, Nothing}
+    equalityError::Float64
+    reformations::Int
 end
 
 """
@@ -1360,16 +1436,19 @@ struct DirectEigen <: EigenMethod
     coreTolerance::Float64
     pointwise::PointwiseFactorization
     ruleSchurLimit::Int                 # as DirectSolve's
+    smallPivot::Float64                 # as DirectSolve's
     function DirectEigen(tolerance::Real, maxBisections::Integer,
                          inverseIterations::Integer, smallDiagonal::Real,
                          coreTolerance::Real,
                          pointwise::PointwiseFactorization,
-                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
-                         )::DirectEigen
+                         ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT,
+                         smallPivot::Real = 0.0)::DirectEigen
         _checkNonnegative(; tolerance, maxBisections, inverseIterations,
-                          smallDiagonal, coreTolerance, ruleSchurLimit)
+                          smallDiagonal, coreTolerance, ruleSchurLimit,
+                          smallPivot)
         return new(tolerance, maxBisections, inverseIterations,
-                   smallDiagonal, coreTolerance, pointwise, ruleSchurLimit)
+                   smallDiagonal, coreTolerance, pointwise, ruleSchurLimit,
+                   smallPivot)
     end
 end
 
@@ -1386,6 +1465,7 @@ struct PreconditionedLanczos <: EigenMethod
     pointwise::PointwiseFactorization
     signCounts::Bool
     singularTolerance::Float64
+    smallPivot::Float64                 # as DirectSolve's, for signCounts
     function PreconditionedLanczos(blockSize::Integer, tolerance::Real,
                                    krylovDimension::Integer,
                                    maxIterations::Integer,
@@ -1393,18 +1473,19 @@ struct PreconditionedLanczos <: EigenMethod
                                    preconditioner::Symbol,
                                    smallDiagonal::Real,
                                    pointwise::PointwiseFactorization,
-                                   signCounts::Bool, singularTolerance::Real
+                                   signCounts::Bool, singularTolerance::Real,
+                                   smallPivot::Real = 0.0
                                    )::PreconditionedLanczos
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         krylovDimension >= 2 * blockSize || throw(ArgumentError(
             "krylovDimension must be at least 2·blockSize = " *
             "$(2 * blockSize)"))
         _checkNonnegative(; tolerance, maxIterations, innerTolerance,
-                          smallDiagonal, singularTolerance)
+                          smallDiagonal, singularTolerance, smallPivot)
         _checkPreconditioner(preconditioner)
         return new(blockSize, tolerance, krylovDimension, maxIterations,
                    innerTolerance, preconditioner, smallDiagonal, pointwise,
-                   signCounts, singularTolerance)
+                   signCounts, singularTolerance, smallPivot)
     end
 end
 
@@ -1494,6 +1575,7 @@ struct TwoPathDavidson <: EigenMethod
     # Rayleigh–Ritz over the complex span of the basis where every rule
     # block is complex (plan R7: J without copies).
     complexSpan::Bool
+    smallPivot::Float64                 # as DirectSolve's
     function TwoPathDavidson(tolerance::Real, maxIterations::Integer,
                              blockSize::Integer, basisSize::Integer,
                              restartSize::Integer, paths::Symbol,
@@ -1504,10 +1586,12 @@ struct TwoPathDavidson <: EigenMethod
                              ownWeight::Real, marginResolution::Real,
                              smallDiagonal::Real, coreTolerance::Real,
                              pointwise::PointwiseFactorization,
-                             complexSpan::Bool = true)::TwoPathDavidson
+                             complexSpan::Bool = true,
+                             smallPivot::Real = 0.0)::TwoPathDavidson
         _checkNonnegative(; tolerance, maxIterations, newtonTolerance,
                           newtonSteps, deflatedNewtonSteps, packageTolerance,
-                          poleMargin, smallDiagonal, coreTolerance)
+                          poleMargin, smallDiagonal, coreTolerance,
+                          smallPivot)
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         1 <= restartSize < basisSize || throw(ArgumentError(
             "need 1 ≤ restartSize < basisSize; got $restartSize and " *
@@ -1523,7 +1607,7 @@ struct TwoPathDavidson <: EigenMethod
                    restartSize, paths, couplingCorrection, newtonTolerance,
                    newtonSteps, deflatedNewtonSteps, packageTolerance,
                    poleMargin, ownWeight, marginResolution, smallDiagonal,
-                   coreTolerance, pointwise, complexSpan)
+                   coreTolerance, pointwise, complexSpan, smallPivot)
     end
 end
 
@@ -1612,6 +1696,7 @@ struct ShiftInvertDavidson <: EigenMethod
     # a cold start).
     startMethod::Union{Nothing, EigenMethod}
     ruleSchurLimit::Int                 # as DirectSolve's
+    smallPivot::Float64                 # as DirectSolve's
     function ShiftInvertDavidson(tolerance::Real, maxIterations::Integer,
                                  blockSize::Integer, basisSize::Integer,
                                  restartSize::Integer,
@@ -1624,12 +1709,13 @@ struct ShiftInvertDavidson <: EigenMethod
                                  smallDiagonal::Real, coreTolerance::Real,
                                  pointwise::PointwiseFactorization,
                                  startMethod::Union{Nothing, EigenMethod},
-                                 ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
+                                 ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT,
+                                 smallPivot::Real = 0.0
                                  )::ShiftInvertDavidson
         _checkNonnegative(; tolerance, maxIterations, innerTolerance,
                           borderTolerance, resolution, reshift,
                           minimumMargin, smallDiagonal, coreTolerance,
-                          ruleSchurLimit)
+                          ruleSchurLimit, smallPivot)
         blockSize >= 1 || throw(ArgumentError("blockSize must be at least 1"))
         innerIterations >= 1 && borderIterations >= 1 || throw(ArgumentError(
             "innerIterations and borderIterations must be at least 1"))
@@ -1644,7 +1730,8 @@ struct ShiftInvertDavidson <: EigenMethod
                    restartSize, innerIterations, innerTolerance,
                    borderIterations, borderTolerance, gapFraction,
                    resolution, reshift, minimumMargin, smallDiagonal,
-                   coreTolerance, pointwise, startMethod, ruleSchurLimit)
+                   coreTolerance, pointwise, startMethod, ruleSchurLimit,
+                   smallPivot)
     end
 end
 
@@ -1672,15 +1759,16 @@ struct InertiaCount <: EigenMethod
     coreTolerance::Float64
     pointwise::PointwiseFactorization
     ruleSchurLimit::Int                 # as DirectSolve's
+    smallPivot::Float64                 # as DirectSolve's
     function InertiaCount(singularTolerance::Real, smallDiagonal::Real,
                           coreTolerance::Real,
                           pointwise::PointwiseFactorization,
-                          ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT
-                          )::InertiaCount
+                          ruleSchurLimit::Integer = _RULE_SCHUR_LIMIT,
+                          smallPivot::Real = 0.0)::InertiaCount
         _checkNonnegative(; singularTolerance, smallDiagonal, coreTolerance,
-                          ruleSchurLimit)
+                          ruleSchurLimit, smallPivot)
         return new(singularTolerance, smallDiagonal, coreTolerance, pointwise,
-                   ruleSchurLimit)
+                   ruleSchurLimit, smallPivot)
     end
 end
 
@@ -1709,12 +1797,17 @@ certificates:
   `ShiftInvertDavidson` also the products with a rule block (one per column)
   of its MINRES solves and of the error checks of its rule solves.
 - `negativeCount`: the number of negative eigenvalues of A (direct only;
-  `InertiaCount`: those below −singularTolerance·d_max), otherwise `nothing`.
+  `InertiaCount`: those below −singularTolerance·d_max), otherwise `nothing`,
+  as where the count is not certified (`DirectEigen`: unless the bracket
+  lies at or above 0; developer notes §6, "Certified counts").
 - `factorizationError` and `coreRank`: as in [`SolveResult`](@ref).
 - `bracket`: `(lower, upper)`, the bounds on λ_min that the method certifies,
   ±Inf where it certifies none. `DirectEigen`: the bisection bracket, count 0
-  at `lower` and at least 1 at `upper`, so lower ≤ λ_min < upper to the
-  rounding of the counts (λ itself, twice, for the trivial structures).
+  at `lower` and at least 1 at `upper`, each count certified against the
+  rounding of its factorization (developer notes §6, "Certified counts"), so
+  lower ≤ λ_min < upper to the rounding of the bordered systems' formation;
+  around shifts whose counts cannot be certified, the bracket is wider than
+  the tolerance (λ itself, twice, for the trivial structures).
   `PreconditionedLanczos`: below, the shift of the confirming run, under
   which it found no eigenvalue, or the converged shift less the rounding of
   that run's Ritz values where that is lower (developer notes §7; −Inf
@@ -1744,6 +1837,9 @@ certificates:
   search's λ decided), a split certificate's `split`, and
   `failureProbability`, the probability that the lower end is wrong (0 but
   where the filtered certificate certified).
+- `reformations`: as in [`SolveResult`](@ref), for the counts of the direct
+  methods (`DirectEigen`, `InertiaCount`) and of `ShiftInvertDavidson`; 0
+  for the others.
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
@@ -1757,6 +1853,44 @@ struct EigenResult{TR, TW, TB}
     coreRank::Union{Int, Nothing}
     bracket::Tuple{TB, TB}
     details::NamedTuple
+    reformations::Int
+end
+
+"""
+    EqualityProjector
+
+The projector onto the directions of S, {v : Fᴴv = 0}, of a quadratic held
+to equalities ([`Equalities`](@ref)): P = I − F G⁻¹ Fᴴ with the Gram matrix
+G = FᴴF of the equalities' columns, formed and factored once, on the host.
+[`equalityProjector`](@ref) makes one and [`ontoEqualities!`](@ref) applies
+it. Its fields: the equality groups as the quadratic holds them (`groups`,
+on its `layout`), each group's columns in their stacking (`columns`),
+`gram` with its `factorization`, and the equalities' offsets φ in the same
+stacking (`offsets`), on the host. It holds the equalities as they were
+when it was made.
+"""
+struct EqualityProjector{TG, TM<:AbstractMatrix, TF, TO<:AbstractVector}
+    layout::BlockLayout
+    groups::Vector{TG}
+    columns::Vector{UnitRange{Int}}
+    gram::TM
+    factorization::TF
+    offsets::TO
+end
+
+# Internal: a quadratic held to equalities as the iterative methods take it
+# (src/solve/restricted.jl): the restricted quadratic, an ordinary one whose
+# operator is A on S's directions and σ on the equalities' span; the
+# projector onto the directions; σ; normBound of the quadratic itself, the
+# scale of the certificates taken back to it; and the products with the
+# pointwise part that forming it took (one per equality). A Lagrangian's
+# evaluation slot keeps the one of its assembled quadratic (`_EvalSlot`).
+struct _Restricted{TQ<:Quadratic, TP<:EqualityProjector, RealT<:Real}
+    quadratic::TQ
+    projector::TP
+    σ::RealT
+    normA::RealT
+    products::Int
 end
 
 # Internal: the direct methods' compressed structure and bordered systems.
@@ -1792,8 +1926,9 @@ struct _Compressed{RealT, TD, TP, TG, TL, TGU, TR}
 end
 
 # The split of the coordinates into the small set S, |dᵢ − center| ≤
-# threshold (with rule parts also the rows that keep a rule's reduced
-# parameter proper, src/rules/coupled.jl), and the rest S̄, with what the
+# threshold or failing the pivot test (`_smallPivots`; with rule parts also
+# the rows that keep a rule's reduced parameter proper,
+# src/rules/coupled.jl), and the rest S̄, with what the
 # bordered systems need of S on the host. One partition serves every shift σ
 # with |dᵢ − σ| bounded away from zero on S̄.
 struct _Partition{TM, TS, T, RealT}
@@ -1803,9 +1938,38 @@ struct _Partition{TM, TS, T, RealT}
     dS::Vector{RealT}        # d_S, on the host
 end
 
+# The pieces a bordered matrix is formed from, for its count: what bounds
+# the rounding of its formation (src/solve/bordered.jl; developer notes §6,
+# "The bordered matrix's formation"). Before its equilibration the matrix is
+#
+#     [ D_S − σ   U_S ]
+#     [ U_Sᴴ      −G  ] − Σ (LᴴR + RᴴL)/2,
+#
+# G = Λ⁻¹ + U_restᴴ(D_rest − σ)⁻¹U_rest, from the compressed structure's d,
+# groups and Λ, with S the coordinates that `small` marks and `rest` those
+# eliminated through the diagonal, the others (of those that `loose` marks,
+# for a border), and each product term (L, R, columns) taken off B at
+# `columns`: a coupled system's rule blocks (W, Z) and a border's chunks
+# (Ũ_b,c, X_c; for a chunk in complex coordinates, the product's real part),
+# L and R as the working precision formed them. `workspace` holds the
+# bound's scratch arrays.
+struct _Formation{TC, TM, TL, RealT}
+    compressed::TC
+    σ::RealT
+    small::TM                # the device mask of S
+    loose::TL                # a border's loose coordinates, or nothing
+    S::Vector{Int}           # the indices of S, on the host
+    dS::Vector{RealT}        # d_S, on the host
+    # The most rounded terms and runs of shared blocks in a sum of the
+    # weighted Gram (`_weightedGram`).
+    terms::Int
+    products::Vector{Any}
+    workspace::Workspace
+end
+
 # The bordered system of A − σI: the coordinates of S stay in the system and
 # those of S̄ are eliminated through the diagonal (src/solve/bordered.jl).
-struct _BorderedSystem{TI, TS, TB, RealT}
+struct _BorderedSystem{TI, TS, TB, RealT, TF}
     # 1/(dᵢ − σ) on S̄, 0 on S (nothing when only counting); workspace
     # storage, valid until the next system for solving is built.
     inverseDiagonal::TI
@@ -1813,9 +1977,37 @@ struct _BorderedSystem{TI, TS, TB, RealT}
     B::TB                    # the equilibrated matrix, on the host
     equilibration::Vector{RealT}
     negativeRest::Int        # #{i ∈ S̄: dᵢ < σ}
+    formation::TF            # B's pieces (`_Formation`)
     # B's LU factorization, made by the first solve with the system and kept
     # for the others (`_smallSolve`); nothing until then.
     factorization::Base.RefValue{Union{Nothing, LUFactorization}}
+end
+
+# A count of A's eigenvalues below a shift, from the inertia of a bordered
+# system (src/solve/bordered.jl; developer notes §6, "Certified counts"):
+# `value`, the count from its factorization, and bounds `low` ≤ the count ≤
+# `high` that hold for the bordered matrix of the stored pieces (`_Formation`;
+# as stored, without them), both `value` where its inertia is certified;
+# `reformed`, how many of the bordered matrices behind it were formed again
+# in the extended precision where the working precision's certificate
+# failed ("The revision: B formed again").
+struct _Count
+    value::Int
+    low::Int
+    high::Int
+    reformed::Int
+end
+
+# The bracket of λ_min that a bisection on counts builds (src/solve/direct.jl):
+# lo, below which a certified count found no eigenvalue, hi, below which one
+# found at least one, and the shifts between them whose counts were not
+# certified (developer notes §6, "Certified counts"). In the quadratic's
+# real type: an abstract one would leave the callers' results abstract, and
+# the inference of a dual loop above them took minutes.
+mutable struct _CountBracket{RealT<:Real}
+    lo::RealT
+    hi::RealT
+    uncertain::Vector{RealT}
 end
 
 # The shifted systems A − σ of one call of a direct method, with what does not
@@ -1840,6 +2032,9 @@ struct _ShiftedSystems{Q, M, P, G, F, RealT, RS}
     # The block plan: the pairs of groups that may share rows, which the
     # compressions take (src/blockPlan.jl).
     plan::BlockPlan
+    # The counts so far whose bordered systems were formed again in the
+    # extended precision (`_Count`'s `reformed`).
+    reformations::Base.RefValue{Int}
 end
 
 # Internal: what the coupled direct methods share at every shift of one call
@@ -1972,13 +2167,13 @@ end
 # group reaches it); the border's own bordered system over the loose
 # coordinates of its small set and the border's core, with the chunks' Schur
 # complements Ũ_{b,c}ᴴX_c taken off its core block; and the number of A's
-# eigenvalues below σ, the chunks' counts and the border's added.
+# eigenvalues below σ, the chunks' counts and the border's added (`_Count`).
 struct _BorderedShift{RealT, B<:_BorderedSystem}
     σ::RealT
     chunks::Vector{Any}
     X::Vector{Any}
     system::B
-    count::Int
+    count::_Count
 end
 
 # What every right-hand side of a direct solve by a block plan's chunks
@@ -1999,6 +2194,57 @@ struct _ChunkedSetup{RealT}
     status::Symbol
     border::Union{Nothing, _Border}
     shift::Union{Nothing, _BorderedShift}
+    reformations::Int        # of the counts taken for the status
+end
+
+# The wall's span for the direct methods (src/solve/wall.jl; developer notes
+# §6, "The wall's span eliminated"): Z, an orthonormal basis of the columns
+# a caller names (n × K, on the quadratic's device), W = AZ and
+# ΠW = W − Z(ZᴴW), ZᴴAZ from the parts in the extended precision (K × K, on
+# the host), A′'s value s along the span, above every shift a direct method
+# takes, the bound ‖A‖ ≤ normA, and the quadratic on the host, for the
+# extended precision's products.
+struct _WallSpan{TZ<:AbstractMatrix, TG<:AbstractMatrix, RealT<:Real, TQ}
+    Z::TZ
+    W::TZ
+    ΠW::TZ
+    ZAZ::TG
+    s::RealT
+    normA::RealT
+    host::TQ
+end
+
+# A′'s structure at the shifts of the counts with the wall's span
+# (src/solve/wall.jl): the quadratic A′ and the method, and either the
+# shifted systems of the whole quadratic or a block plan's parts (the plan,
+# the chunks' quadratics and shifted systems, the scales, the border and its
+# workspace), with the whole quadratic's systems made where a shift cannot
+# be composed; d_max of A′ (A's where A has a pointwise part).
+struct _WallShifts{TQ, TM, RealT<:Real}
+    quadratic::TQ
+    method::TM
+    whole::Base.RefValue{Any}
+    chunked::Any
+    dMax::RealT
+    workspace::Workspace
+end
+
+# A direct solve's setup with the wall's span eliminated (src/solve/wall.jl):
+# the setup of A′, A with the span's factor group (`inner`, of `quadratic`),
+# the span, X_W = B⁺ΠW on range(Π), the K × K Schur complement S on the span
+# and its factorization, the shifts for the counts, and the count of
+# negative eigenvalues and the status from them.
+struct _WallSetup{TI, TQ, TS<:_WallSpan, TX<:AbstractMatrix,
+                  TM<:AbstractMatrix, TF, TW}
+    inner::TI
+    quadratic::TQ
+    span::TS
+    XW::TX
+    S::TM
+    factorization::TF
+    shifts::TW
+    negativeCount::Union{Nothing, Int}
+    status::Symbol
 end
 
 # Internal: conjugate gradients.
@@ -2042,13 +2288,16 @@ end
 # (errors!), their number n_f (which sizes the point errors E_f,
 # n_f × (1 + K)), the placement of the family's blocks, its label, the
 # columns that no function writes, and optionally the cross pairings of the
-# fields with the underlying constraints (crossPairings!) and the pairings
-# of the moment's columns with each of them (pairings!), nothing for the
-# built-in closed forms or the polarization of errors!. A family without a
+# fields with the underlying constraints (crossPairings!), the pairings of
+# the moment's columns with each of them (pairings!), the derivative of the
+# point errors along a motion of the moment's factor (errorsAlong!) and the
+# squared norms of the errors' gradients there (gradientNorms!), nothing for
+# the built-in closed forms or what errors! gives without them (its
+# polarization; for the norms, an estimate by probes). A family without a
 # combine function (FC = Nothing) is a scalar constraint: one constraint,
 # entering as λR, with no compressed constraint. Constructors and
 # documentation: src/qcqp/families.jl.
-struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP, FQ}
+struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP, FQ, FA, FN}
     representative::Q
     update!::FU
     combine!::FC
@@ -2059,6 +2308,8 @@ struct ConstraintFamily{Q<:Quadratic, FU, FC, FE, FX, FP, FQ}
     fixedColumns::FX                     # an entry of sumPlan's fixedColumns
     crossPairings!::FP                   # nothing: closed form or polarization
     pairings!::FQ                        # nothing: closed form or polarization
+    errorsAlong!::FA                     # nothing: closed form or polarization
+    gradientNorms!::FN                   # nothing: closed form or probes
 end
 
 # The functions of the built-in structures, as callable structs that hold the
@@ -2135,11 +2386,129 @@ struct _PointwiseErrors{C, TB, TD, TΞ}
     layout::BlockLayout
 end
 
+# RuleFamily: on one block, the n pixels of a port rule with r ports, one
+# constraint at each pixel, qᵢ = cᵢ + 2Re(conj(bᵢ)xᵢ)
+# − Σⱼₗ conj((Lⱼx)ᵢ)Θ[i, j, l](Lₗx)ᵢ: c real, b, Θ Hermitian at each pixel
+# (n × r × r, as a PortParameter's blocks), the rule, and G, the Gram of the
+# ports' rows at each pixel, G[i, j, l] = (LⱼLₗᴴ)ᵢᵢ (L₁ = I), from which the
+# gradient norms are closed forms. The update writes r into the constant,
+# the linear part and the rule term's parameter r ∘ Θ; the errors read the
+# ports' values of their columns.
+struct _RuleData{C, TB, TΘ, TG, R<:RulePart}
+    c::C                          # n, real
+    b::TB                         # n
+    Θ::TΘ                         # n × r × r
+    G::TG                         # n × r × r
+    rule::R
+end
+struct _RuleUpdate{TData<:_RuleData}
+    data::TData
+end
+struct _RuleCombine end
+struct _RuleErrors{TData<:_RuleData}
+    data::TData
+end
+
 # ScalarConstraint: one constraint q, whose point errors pair q with each
 # column.
 struct _ScalarUpdate end
 struct _ScalarErrors{Q<:Quadratic}
     q::Q
+end
+
+# LiftedFamily: the pairing of two columns of a lift's moment under each
+# constraint of a pointwise structure (a PointwiseFamily's data, or a
+# DiagonalFamily's as one block: c, and B, D and Ξ as columns, as
+# `_PointwiseUpdate` holds them). A column is the point's, (1, x), or a
+# variable field's, (wᵀx, y), with the direction w on x; `kind` names the
+# pairing: `:point` (the point's column with a field's), `:square` (a
+# field's with itself) or `:cross` (two fields'). The family's variable is
+# x, every block of it (rows 1:nₓ), then the structure's m blocks of each
+# variable field: y, and y′ for `:cross`. `W` holds the directions as
+# columns (w, and w′ for `:cross`) and `at` the rows in x of the structure's
+# blocks. With `complex`, the complex lift (route 1; developer notes §10,
+# "Lifted copies"): the structure on complex blocks, B, Ξ and W complex (c
+# and D real), the scalar of a field's column xᴴw, and a copy between two
+# different columns complex, its real and imaginary parts two constraints
+# (rows 1:n and n+1:2n of the point errors). Every block is then complex,
+# nₓ and `at` count coordinates, and the family's vectors are the realified
+# rows of its blocks. `rule` is nothing, or for the copies of a RuleFamily
+# its data (real), the structure then one block (B = b, D zero, no pairs)
+# whose terms through Aᵢ are the rule's: a rule term over the two columns'
+# blocks, x's block of the base the last of x's for `:point` (developer
+# notes §11, "A rule family and its lifted copies").
+struct _LiftedData{C, TB, TD, TΞ, TW, TR}
+    kind::Symbol
+    c::C                          # n
+    B::TB                         # n × m
+    D::TD                         # n × m
+    pairs::Vector{Tuple{Int, Int}}
+    Ξ::TΞ                         # n × (number of pairs)
+    W::TW                         # nₓ × 1, or nₓ × 2 for :cross
+    at::Vector{UnitRange{Int}}
+    nx::Int
+    complex::Bool
+    rule::TR                      # nothing, or a _RuleData
+end
+# The data of a rule family's lifted copies, for dispatch.
+const _RuleLiftedData = _LiftedData{<:Any, <:Any, <:Any, <:Any, <:Any,
+                                    <:_RuleData}
+
+# Where the update writes the representative's parts: the factor groups
+# whose core carries Σᵢ rᵢcᵢ (`coreGroup`, 0 for none, with the core's
+# pattern, so that C = (Σᵢ rᵢcᵢ)·pattern) and those whose first column
+# carries r ∘ Bₖ on the rows `written[j][k]` of group `columnGroups[j]`'s
+# support; the rows of r ∘ Dₖ in the diagonal (`:square`); and for each
+# coupling of the representative, in its order, the column of D or Ξ its
+# values are r times (`couplingSources`: (:D, k) or (:Ξ, p); a half of
+# them where a term through Aᵢ joins two different columns, `halved`).
+# For the complex lift, with ρ = r[1:n] + i·r[n+1:2n] (ρ = r for
+# `:square`) and κ = Σᵢ conj(ρᵢ)cᵢ: the core is
+# κ·pattern + conj(κ)·conjugatePattern; a written group's first two columns
+# hold the real and imaginary parts' columns of ρ ∘ Bₖ, or of
+# conj(ρ) ∘ Bₖ where `conjugated[j]`, on the realified rows `written[j][k]`
+# (its last two, the direction's, fixed); a coupling's values are ρ times
+# its column for `:square` and otherwise conj(ρ) times half of it, the
+# source (:Ξ̄, p) conjugating Ξₚ; and the diagonal's rows are realified.
+# For a rule family's copies the update also writes the rule term's
+# parameter: r ∘ Θ for `:square`, and otherwise r ∘ Θ/2 between the two
+# columns' ports (`_writeRuleLifted!`).
+struct _LiftedUpdate{TData<:_LiftedData, TP}
+    data::TData
+    coreGroup::Int
+    pattern::TP
+    conjugatePattern::TP
+    columnGroups::Vector{Int}
+    written::Vector{Vector{UnitRange{Int}}}
+    conjugated::Vector{Bool}
+    diagonalRows::Vector{UnitRange{Int}}
+    couplingSources::Vector{Tuple{Symbol, Int}}
+    halved::Bool
+end
+# The combine rule: the core of group `coreGroup`, and the first `written`
+# columns of every other group (one, or two for the complex lift); and a
+# rule family's copies' rule term, by combineParameters!.
+struct _LiftedCombine
+    coreGroup::Int
+    written::Int
+end
+struct _LiftedErrors{TData<:_LiftedData}
+    data::TData
+end
+
+# DefinitionFamily: qᵢ(x, y) = yᵢ − xᵢ(wᵀx), the definition of the variable
+# field y = x(wᵀx) of a lift along the direction w, on x's blocks and their
+# copies (rows 1:nₓ and nₓ+1:2nₓ). With `complex`, the complex lift's,
+# qᵢ = yᵢ − xᵢ(xᴴw) on complex blocks, whose real and imaginary parts are
+# two constraints (rows 1:nₓ and nₓ+1:2nₓ of the point errors).
+struct _DefinitionUpdate
+    nx::Int
+    complex::Bool
+end
+struct _DefinitionCombine end
+struct _DefinitionErrors{TW}
+    w::TW
+    complex::Bool
 end
 
 # The built-in structures, as aliases of ConstraintFamily with their
@@ -2161,6 +2530,14 @@ const PointwiseFamily{T} = ConstraintFamily{<:Quadratic{T},
                                             <:_PointwiseUpdate,
                                             _PointwiseCombine,
                                             <:_PointwiseErrors}
+const RuleFamily{T} = ConstraintFamily{<:Quadratic{T}, <:_RuleUpdate,
+                                       _RuleCombine, <:_RuleErrors}
+const LiftedFamily{T} = ConstraintFamily{<:Quadratic{T}, <:_LiftedUpdate,
+                                         _LiftedCombine, <:_LiftedErrors}
+const DefinitionFamily{T} = ConstraintFamily{<:Quadratic{T},
+                                             _DefinitionUpdate,
+                                             _DefinitionCombine,
+                                             <:_DefinitionErrors}
 
 # =============================================================================
 # 11. The barrier model (src/qcqp/barrierModel.jl)
@@ -2429,9 +2806,11 @@ end
 # vector that came with it), the results of its last solve and definite
 # check, its definiteness label and its stage; the setup of its last direct
 # solve, valid while it is solved, in storage of its own (by the block
-# plan's chunks where it has several), the report of its last Hessian, and
-# the Gram matrix of its factor groups kept across solves (`_KeptGram`).
-# Built and documented in src/qcqp/lagrangian.jl.
+# plan's chunks where it has several), the report of its last Hessian, the
+# Gram matrix of its factor groups kept across solves (`_KeptGram`), and,
+# held to equalities, the restricted quadratic of its methods by products,
+# valid while it is assembled. Built and documented in
+# src/qcqp/lagrangian.jl.
 mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
                          M<:AbstractMatrix}
     # λ family by family, instance by instance (M entries), then ν family by
@@ -2483,12 +2862,19 @@ mutable struct _EvalSlot{RealT<:Real, Q<:Quadratic, V<:AbstractVector,
     # solves, checks and kept setup run (`_structural`, src/qcqp/
     # evalSlots.jl); nothing for a slot of one field.
     realification::Union{Nothing, Quadratic}
+    # Held to equalities, the restricted quadratic of its assembled
+    # quadratic, on which its solves, checks and Hessian by products run:
+    # formed at the first of them after an assembly and kept until the next
+    # (`_slotRestricted`, src/qcqp/evalSlots.jl); nothing until then.
+    restricted::Union{Nothing, _Restricted}
 end
 
 # What a workspace keeps for a sum Q(v) = Σⱼ vⱼqⱼ of the Lagrangian's terms:
 # copies of the families' structures and a quadratic of the evaluation
 # slots' structure without the objective, into which the sum is assembled.
-# hessianTimes! keeps one and directionQuadratic! another, which it returns.
+# hessianTimes! keeps one, directionQuadratic! another, which it returns,
+# and underlyingQuadratic! a third, for the sum over the underlying
+# constraints, which it returns.
 struct _WorkspaceScratch{Q<:Quadratic}
     copies::Vector{Union{Nothing, Quadratic}}
     quadratic::Q
@@ -2497,17 +2883,22 @@ end
 
 # The Lagrangian L(λ, ν) = q₀ + Σ_f (Σᵢ λ_{f,i} R_{f,i} + Σⱼ ν_{f,j} Q_{f,j})
 # of an objective and constraint families, assembled in evaluation slots at
-# several multiplier points. It owns its storage: the objective, the
-# families' representatives (m_f instances R_{f,1}, …, R_{f,m_f} of family f,
-# laid out family by family: M = Σ_f m_f of them) and compressed constraints
-# (s_f stores Q_{f,1}, …, Q_{f,s_f} of family f, into which its instances
-# fold, laid out alike: M_ν = Σ_f s_f of them), shared by the evaluation
-# slots; the wall sources; the evaluation slots; and the workspaces the caller
-# asked for, each with its scratch for hessianTimes! and for
-# directionQuadratic!. Constructor and documentation: src/qcqp/lagrangian.jl.
+# several multiplier points. It owns its storage: the objective (with the
+# projector of its equalities, formed once), the families' representatives
+# (m_f instances R_{f,1}, …, R_{f,m_f} of family f, laid out family by
+# family: M = Σ_f m_f of them) and compressed constraints (s_f stores
+# Q_{f,1}, …, Q_{f,s_f} of family f, into which its instances fold, laid out
+# alike: M_ν = Σ_f s_f of them), shared by the evaluation slots; the wall
+# sources; the evaluation slots; and the workspaces the caller asked for,
+# each with its scratch for hessianTimes!, for directionQuadratic! and for
+# underlyingQuadratic!. Constructor and documentation:
+# src/qcqp/lagrangian.jl.
 mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
                           M<:AbstractMatrix, SM, EM}
     const objective::Q
+    # The projector of the objective's equalities, which are every slot's
+    # (nothing without any), formed once.
+    const projector::Union{Nothing, EqualityProjector}
     const families::Vector{ConstraintFamily}
     const instances::Vector{Int}         # m_f, the representatives of family f
     const offsets::Vector{Int}           # o_f: R_{f,i} and λ_{f,i} at o_f + i
@@ -2529,6 +2920,7 @@ mutable struct Lagrangian{T<:Number, RealT<:Real, Q<:Quadratic, S<:_EvalSlot,
     const workspaces::Vector{Workspace}
     const scratch::Vector{Union{Nothing, _WorkspaceScratch}}
     const directionScratch::Vector{Union{Nothing, _WorkspaceScratch}}
+    const underlyingScratch::Vector{Union{Nothing, _WorkspaceScratch}}
     # Unit directions, n × K_max; replaced when the capacity grows.
     Ŵ::M
     const μ::Vector{RealT}               # magnitudes of the K active sources

@@ -63,7 +63,9 @@ include("solve/compression.jl")    # their compression
 include("solve/bordered.jl")       # and bordered systems,
 include("solve/iterative.jl")      # the iterative methods,
 include("solve/hessian.jl")        # the Hessian's solves,
-include("solve/helpers.jl")        # and the helpers they share
+include("solve/helpers.jl")        # the helpers they share,
+include("solve/restricted.jl")     # equalities by products,
+include("solve/wall.jl")           # and the wall's span eliminated
 include("splitCertificate.jl")       # the split certificate of λ_min
 include("rules/coupled.jl")         # the direct methods with rule parts,
 include("rules/iterative.jl")       # and for rules without factorizations,
@@ -77,6 +79,7 @@ include("qcqp/lagrangian.jl")        # the type and its shared state,
 include("qcqp/evalSlots.jl")         # the operations on an evaluation slot,
 include("qcqp/walls.jl")             # the wall sources' recombination and
                                      # Grams,
+include("qcqp/underlying.jl")        # the full dual's operations,
 include("qcqp/barrierModel.jl")      # and the barrier model
 
 # =============================================================================
@@ -92,10 +95,15 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 
 # Quadratics and their parts.
 #   Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal  src/quadratic.jl
+#   the equalities a quadratic is held to: Equalities, isEquality,
+#   equalityCount, equalityErrors, equalityProjector,
+#   ontoEqualities!, EqualityProjector                    src/quadratic.jl
 #   PointwiseCoupling                                     src/blocks.jl
 #   RuleTerm and the built-in rules' parameters           src/rules/interface.jl
 #   ImproperParameter                                     src/rules/realified.jl
 @compat public Quadratic, ComplexQuadratic, LowRank, OffsetDiagonal,
+               Equalities, isEquality, equalityCount, equalityErrors,
+               equalityProjector, ontoEqualities!, EqualityProjector,
                PointwiseCoupling, RuleTerm, DiagonalParameter, PortParameter,
                ImproperParameter
 
@@ -176,7 +184,8 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #   solve! and definiteCheck! (public above) for a slot, with
 #   solve!(Z, L, k, G) for a caller's right-hand sides    src/qcqp/evalSlots.jl
 @compat public ConstraintFamily, DiagonalFamily, ProductFamily,
-               DifferenceFamily, ScalarConstraint, PointwiseFamily
+               DifferenceFamily, ScalarConstraint, PointwiseFamily,
+               RuleFamily, LiftedFamily, DefinitionFamily
 @compat public Lagrangian, StaleEvalSlotError
 @compat public currentEvalSlot, quadratic, moments, multipliers,
                multiplierIndices, activeMultipliers, labels, definiteness,
@@ -193,6 +202,11 @@ include("qcqp/barrierModel.jl")      # and the barrier model
 #                                                         src/qcqp/walls.jl
 @compat public recombineWallSources!, wallGrams, wallRitz, wallRitzVectors,
                slotCrossGram, crossPairings!, pairings!
+#   the full dual, in the underlying multipliers: the quadratic of a
+#   direction in them, the derivative of a family's point errors along a
+#   motion of the moment's factor, and the norms of their gradients there
+#                                                    src/qcqp/underlying.jl
+@compat public underlyingQuadratic!, errorsAlong!, gradientNorms!
 #   the barrier model, an option of the Lagrangian: a memory of wall
 #   directions on the host, the sources as combinations of it, its response
 #   to a wall, and the operations that keep the barrier accurate and of low
@@ -202,7 +216,7 @@ include("qcqp/barrierModel.jl")      # and the barrier model
                barrierModel, updateBarrier!, recentreWalls!, refreshWalls!,
                shrinkWalls!, barrierBudget, setBarrierBudget!,
                deflationReport, truncateWalls!, packingReport, packWalls!,
-               observeWall!, observeStep!, consolidateWalls!,
+               observeWall!, observeStep!, wallCoverage, consolidateWalls!,
                consolidateMemory!, barrierReport
 
 # Moving a quadratic, or any array, between host and device: Adapt.adapt,

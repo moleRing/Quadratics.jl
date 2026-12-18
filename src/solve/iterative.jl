@@ -7,12 +7,17 @@
 # Conjugate gradients
 # =============================================================================
 
-# (A block plan is the direct methods': ignored here.)
+# (A block plan is the direct methods', which conjugate gradients take only
+# for ‖A‖, normBound's factored term by its chunks, `_cgSetup`. A quadratic
+# held to equalities is solved through its restricted quadratic,
+# src/solve/restricted.jl.)
 function _solve!(method::ConjugateGradient, q::Quadratic, X, W,
                  workspace::Workspace; deflation = nothing,
                  plan = nothing)::SolveResult
-    return _cgSolve!(X, _cgSetup(method, q, workspace; deflation), method, q,
-                     W, workspace)
+    _hasEqualities(q) &&
+        return _heldSolve!(method, q, X, W, workspace; deflation)
+    return _cgSolve!(X, _cgSetup(method, q, workspace; deflation, plan),
+                     method, q, W, workspace)
 end
 
 # The two solves of solve!(x, Y, q, W) share the preconditioner (and its
@@ -21,7 +26,9 @@ end
 function _solveBoth!(method::ConjugateGradient, q::Quadratic, x, Y, W,
                      workspace::Workspace; deflation = nothing, plan = nothing
                      )::Tuple{SolveResult, SolveResult}
-    setup = _cgSetup(method, q, workspace; deflation)
+    _hasEqualities(q) &&
+        return _heldSolveBoth!(method, q, x, Y, W, workspace; deflation)
+    setup = _cgSetup(method, q, workspace; deflation, plan)
     return _cgSolve!(x, setup, method, q, nothing, workspace),
            _cgSolve!(Y, setup, method, q, W, workspace)
 end
@@ -29,24 +36,46 @@ end
 # What the right-hand sides share (`_CGSetup`): ‖A‖, the preconditioner,
 # with couplings T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization at 0, and the deflation
 # space: the stiff columns and the caller's directions (`deflation`), or
-# nothing.
+# nothing. ‖A‖ is normBound(q), by `plan` where a caller holds q's (an
+# evaluation slot's), which spares planning q again.
 function _cgSetup(method::ConjugateGradient, q::Quadratic{T},
                   workspace::Workspace; deflate::Bool = true,
-                  deflation = nothing)::_CGSetup where {T}
+                  deflation = nothing,
+                  plan::Union{Nothing, BlockPlan} = nothing
+                  )::_CGSetup where {T}
     RealT = real(T)
-    normA = normBound(q)
-    factor = (method.preconditioner === :diagonal && q.pointwise !== nothing) ?
+    normA = isMixed(q) || plan === nothing ? normBound(q) :
+            _normBound(q, _pointwiseNorm(q); plan = _planOf(q, plan))
+    # |D| (with couplings, from the factorization at 0) for :diagonal, and
+    # for :auto where the pointwise part is positive definite, the case it
+    # is made for (`_positivePointwise`); none for :none, and for :auto
+    # where the part is not (developer notes §7, "The preconditioner").
+    preconditioned = method.preconditioner !== :none
+    factor = (preconditioned && q.pointwise !== nothing) ?
              _factorPointwise(q, zero(RealT), method.pointwise; workspace) :
              nothing
-    Minv = _diagonalPreconditioner(q, method.preconditioner, normA, factor)
+    if method.preconditioner === :auto && !_positivePointwise(q, factor)
+        factor, Minv = nothing, nothing
+    else
+        Minv = _diagonalPreconditioner(q, method.preconditioner, normA,
+                                       factor)
+    end
     # With rule parts, the rule rows take each rule's preconditioner.
-    rules = method.preconditioner === :diagonal && q.rules !== nothing ?
+    rules = preconditioned && q.rules !== nothing ?
             _rulePreconditioners(q) : nothing
     space, setupProducts = deflate ?
                            _deflationSpace(method, q, normA, deflation) :
                            (nothing, 0)
     return _CGSetup(normA, factor, Minv, rules, space, setupProducts)
 end
+
+# Whether the pointwise part is positive definite, where |D| is the
+# preconditioner of A = D + (rank r) that converges in r + 1 steps: every
+# diagonal entry positive, or with couplings every pivot of its
+# factorization at 0. Without a diagonal it is not.
+_positivePointwise(q::Quadratic, factor)::Bool =
+    factor !== nothing ? all(d -> real(d) > 0, factor.d) :
+    q.D !== nothing && all(d -> real(d) > 0, q.D.diag)
 
 # Conjugate gradients without a deflation space: the iteration of the
 # Hessian's quadrature (`_quadratureSolve!`) without a node, every column
@@ -94,7 +123,7 @@ function _cgResult(Xout::AbstractVecOrMat, X::AbstractMatrix,
     return SolveResult(Xout, status, Float64(maximum(residuals)), iterations,
                        products, direction, nothing,
                        factor === nothing ? 0.0 : factor.backwardError,
-                       nothing)
+                       nothing, 0.0)
 end
 
 # Whether a right-hand side is finite, from its columns' norms: where a norm
@@ -112,7 +141,7 @@ function _nonFiniteSolve(Xout::AbstractVecOrMat, factor)::SolveResult
     fill!(Xout, NaN)
     return SolveResult(Xout, :singular, Inf, 0, 0, nothing, nothing,
                        factor === nothing ? 0.0 : factor.backwardError,
-                       nothing)
+                       nothing, 0.0)
 end
 
 # A deflated solve whose caller's directions hold one of negative curvature
@@ -135,7 +164,7 @@ function _negativeCurvatureSolve!(Xout::AbstractVecOrMat, setup::_CGSetup,
                        nothing,
                        setup.factor === nothing ? 0.0 :
                                                   setup.factor.backwardError,
-                       nothing)
+                       nothing, 0.0)
 end
 
 # Conjugate gradients deflated by the coarse basis Z of `_deflationSpace`
@@ -597,8 +626,13 @@ end
 # =============================================================================
 
 function _definiteCheck(method::PreconditionedLanczos, q::Quadratic{T},
-                        warmStart, rng,
-                        workspace::Workspace)::EigenResult where {T}
+                        warmStart, rng, workspace::Workspace,
+                        restricted::Union{Nothing, _Restricted} = nothing
+                        )::EigenResult where {T}
+    # Held to equalities: on the restricted quadratic
+    # (src/solve/restricted.jl), the caller's when it keeps it.
+    _hasEqualities(q) &&
+        return _heldCheck(method, q, warmStart, rng, workspace, restricted)
     RealT = real(T)
     pointwiseNorm = _pointwiseNorm(q)
     # The rule terms' norms, for ‖A‖ and for the congruence at every shift,
@@ -803,19 +837,32 @@ function _lanczosSign(method::PreconditionedLanczos, q::Quadratic{T},
     # which one count more finds. A bound the counts certify takes its
     # place, −window where they found an eigenvalue below it, and otherwise
     # the direct methods' bound from the structure (`_bracket`). Both ends
-    # then hold λ_min to the window.
-    if _countBelow(systems, window) == 0             # λ_min ≥ +window
+    # then hold λ_min to the window. A count that is not certified
+    # (developer notes §6, "Certified counts") certifies no end: an upper end
+    # that a count does not certify takes the structure's bound, the other
+    # ends stay the products' where it would have moved them, and the count
+    # of negative eigenvalues is nothing.
+    above = _countBelow(systems, window)
+    if _noneBelow(above)                             # λ_min ≥ +window
         lo, negativeCount = max(lo, window), 0
-        (hi < lo || (isfinite(hi) && _countBelow(systems, hi) == 0)) &&
+        (hi < lo || (isfinite(hi) && !_someBelow(_countBelow(systems, hi)))) &&
             (hi = max(lo, RealT(last(_bracket(systems)))))
     else
-        negativeCount = _countBelow(systems, -window)
-        if negativeCount > 0                         # λ_min < −window
-            (hi < -window && _countBelow(systems, hi) > 0) || (hi = -window)
+        below = _countBelow(systems, -window)
+        negativeCount = _certainValue(below)
+        if _someBelow(below)                         # λ_min < −window
+            (hi < -window && _someBelow(_countBelow(systems, hi))) ||
+                (hi = -window)
             lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
-        else                                         # in the window
+        elseif _noneBelow(below) && _someBelow(above)   # in the window
             lo, hi = max(lo, -window), min(hi, window)
             lo > hi && ((lo, hi) = (-window, window))
+        elseif _noneBelow(below)                     # not below −window
+            lo = max(lo, -window)
+            hi < lo && (hi = max(lo, RealT(last(_bracket(systems)))))
+        elseif _someBelow(above)                     # below +window
+            hi = min(hi, window)
+            lo > hi && (lo = min(hi, RealT(first(_bracket(systems)))))
         end
     end
     return (lo, hi), negativeCount, systems.coreRank[]
@@ -827,7 +874,8 @@ function _signSystems(method::PreconditionedLanczos, q::Quadratic,
                       workspace::Workspace)::_ShiftedSystems
     counter = InertiaCount(real(eltype(q));
                            singularTolerance = method.singularTolerance,
-                           pointwise = method.pointwise)
+                           pointwise = method.pointwise,
+                           smallPivot = method.smallPivot)
     return _ShiftedSystems(q, counter, _subWorkspace(workspace, :sign))
 end
 

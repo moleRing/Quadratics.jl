@@ -57,8 +57,8 @@ function pointwiseCase(rng, T, kind)
 end
 
 # The shifts to test: 0, outside the spectrum, between eigenvalues, and within
-# 1e-9 of eigenvalues (resolvable, but with tiny pivots); a sample of them in
-# the default tier.
+# 1e-9 of eigenvalues (resolvable, but with tiny pivots); a sample of them
+# outside the extended tier.
 function testShifts(P)
     λ = eigvals(Hermitian(ComplexF64.(P)))
     gaps = (λ[1:end-1] .+ λ[2:end]) ./ 2

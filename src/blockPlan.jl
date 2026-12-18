@@ -1,6 +1,6 @@
 # Block plans: how the direct methods split a quadratic's structure into
-# chunks (developer notes §6, "Block plans"; the design is in
-# docs/plans/blockDecomposition.md). The types are in src/types.jl.
+# chunks (developer notes §6, "Block plans", with the design and its
+# reasons). The types are in src/types.jl.
 #
 # A plan is made once from the structure alone, like a SumPlan or a
 # PointwiseStructure one level up: its nodes are the blocks and the factor
@@ -83,6 +83,14 @@ function blockPlan(q::Quadratic; path::Symbol = :auto,
     path in (:blocks, :grouped) && q.rules !== nothing && throw(ArgumentError(
         "a quadratic with rule parts cannot take the block path: its " *
         "chunks would need the rule's couplings across them; use :whole"))
+    # Equalities are held on the whole path alone: the chunks' systems do
+    # not hold their columns.
+    if _hasEqualities(q)
+        path in (:blocks, :grouped) && throw(ArgumentError(
+            "a quadratic held to equalities (Equalities) cannot take the " *
+            "block path: its chunks do not hold them; use :whole"))
+        path = :whole
+    end
     border isa Symbol && border !== :auto && throw(ArgumentError(
         "border must be :auto or a vector of factor groups; got :$border"))
     layout = q.layout
@@ -175,16 +183,27 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
                      blockPlan(quadratics[c]; path = :whole); scales)
     end
     if !bordered
-        negativeCount = sum(_realDimension(plan.chunks[c], quadratics[c]) *
-                            setups[c].negativeCount for c in eachindex(setups))
+        # A chunk's count is nothing where it is not certified (developer
+        # notes §6, "Certified counts"), and so is the sum. The statuses
+        # compose as the counts do: a chunk with an eigenvalue below −window
+        # makes A's :notConcave, else one with an eigenvalue in the window,
+        # or a count not certified, :singular.
+        negativeCount = 0
+        for c in eachindex(setups)
+            count = setups[c].negativeCount
+            count === nothing && (negativeCount = nothing; break)
+            negativeCount += _realDimension(plan.chunks[c], quadratics[c]) *
+                             count
+        end
         statuses = [setup.status for setup in setups]
         status = !method.statusCounts ? :converged :
-                 negativeCount > 0 ?
-                 (any(==(:notConcave), statuses) ? :notConcave : :singular) :
-                 (any(==(:singular), statuses) ? :singular : :converged)
+                 any(==(:notConcave), statuses) ? :notConcave :
+                 any(==(:singular), statuses) ? :singular : :converged
         return _ChunkedSetup{RealT}(plan, quadratics, setups, workspaces,
                                     scales, negativeCount, status, nothing,
-                                    nothing)
+                                    nothing,
+                                    sum(setup -> _setupReformations(setup),
+                                        setups; init = 0))
     end
     border = _borderParts(q, plan, method, scales, quadratics)
     shift = _borderedShift(border, quadratics, plan, method, scales,
@@ -195,19 +214,25 @@ function _chunkedSetup(method::DirectSolve, q::Quadratic{T},
     shift === nothing &&
         return _directSetup(method, q, workspace, blockPlan(q; path = :whole);
                             scales)
-    negativeCount = shift.count
-    status = :converged
-    if method.statusCounts
-        window = RealT(method.singularTolerance) * scales.dMax
-        σ = negativeCount > 0 ? -window : window
-        count = _composedCount(border, quadratics, plan, method, scales, σ,
-                               c -> setups[c].systems,
-                               _subWorkspace(workspace, :borderCount), q)
-        status = negativeCount > 0 ? (count > 0 ? :notConcave : :singular) :
-                                     (count > 0 ? :singular : :converged)
+    window = RealT(method.singularTolerance) * scales.dMax
+    # The counts' bordered systems formed again: the composed counts' and
+    # the chunks' own.
+    reformations = Ref(shift.count.reformed +
+                       sum(setup -> _setupReformations(setup), setups;
+                           init = 0))
+    function countAt(σ)::_Count
+        c = _composedCount(border, quadratics, plan, method, scales, σ,
+                           c -> setups[c].systems,
+                           _subWorkspace(workspace, :borderCount), q)
+        reformations[] += c.reformed
+        return c
     end
+    negativeCount, status =
+        method.statusCounts ? _solveStatus(shift.count, countAt, window) :
+                              (_certainValue(shift.count), :converged)
     return _ChunkedSetup{RealT}(plan, quadratics, setups, workspaces, scales,
-                                negativeCount, status, border, shift)
+                                negativeCount, status, border, shift,
+                                reformations[])
 end
 
 # What _directSolve! reads of a chunked setup (src/solve/direct.jl,
@@ -216,6 +241,7 @@ end
 # included) and the promoted element type; and the solve, chunk by chunk on
 # the chunk's rows, in tasks, through the border's system where there is one.
 _setupNormA(setup::_ChunkedSetup)::Real = setup.scales.normA
+_setupReformations(setup::_ChunkedSetup)::Int = setup.reformations
 _setupFactorizationError(setup::_ChunkedSetup)::Float64 =
     maximum(_setupFactorizationError, setup.setups; init = 0.0)
 _setupCoreRank(setup::_ChunkedSetup)::Int =
@@ -338,9 +364,10 @@ function _chunkedCheck(method::InertiaCount, q::Quadratic{T}, plan::BlockPlan,
         dimension = _realDimension(plan.chunks[c], quadratics[c])
         # A = 0 counts nothing (below); a window of zero, asked with
         # singularTolerance = 0, still counts.
-        above = iszero(scales.dMax) ? 0 :
+        above = iszero(scales.dMax) ? _Count(0) :
                 dimension * _countBelow(systems, window)
-        below = above > 0 ? dimension * _countBelow(systems, -window) : 0
+        below = _noneBelow(above) ? _Count(0) :
+                dimension * _countBelow(systems, -window)
         (; above, below, error = systems.factorizationError[],
          rank = dimension * max(systems.coreRank[], 0))
     end
@@ -351,18 +378,24 @@ function _chunkedCheck(method::InertiaCount, q::Quadratic{T}, plan::BlockPlan,
                            factorizationError, coreRank,
                            (zero(RealT), zero(RealT)))
     end
-    if sum(chunk -> chunk.above, chunks) == 0
+    # The sums, named apart from the chunks' own: a name assigned here as
+    # well would be one variable with theirs, shared by the runs' tasks.
+    totalAbove, totalBelow = _Count(0), _Count(0)
+    for chunk in chunks                  # (loops: see `_CountBracket`)
+        totalAbove += chunk.above
+        totalBelow += chunk.below
+    end
+    if _noneBelow(totalAbove)
         counts, negativeCount = 1, 0
         status, bracket = :definite, (window, RealT(Inf))
     else
-        negativeCount = sum(chunk -> chunk.below, chunks)
         counts = 2
-        status, bracket = negativeCount > 0 ?
-                          (:notConcave, (RealT(-Inf), -window)) :
-                          (:singular, (-window, window))
+        status, bracket, negativeCount =
+            _windowVerdict(totalAbove, totalBelow, window)
     end
     return EigenResult(nothing, nothing, NaN, status, counts, 0,
-                       negativeCount, factorizationError, coreRank, bracket)
+                       negativeCount, factorizationError, coreRank, bracket,
+                       (;), totalAbove.reformed + totalBelow.reformed)
 end
 
 # DirectEigen by chunks: λ_min is the smallest of the chunks' λ_min, and the
@@ -394,9 +427,10 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
                  for c in eachindex(quadratics)]
     first₀ = _inRuns(plan) do c
         systems = systemsOf(c)
-        (; bracket = _initialBracket(systems),
-         error = systems.factorizationError[],
-         rank = dimension[c] * max(systems.coreRank[], 0))
+        bracket = _initialBracket(systems)
+        (; bracket, error = systems.factorizationError[],
+         rank = dimension[c] * max(systems.coreRank[], 0),
+         reformations = systems.reformations[])
     end
     brackets = [chunk.bracket for chunk in first₀]
     tolerance = RealT(method.tolerance)
@@ -410,12 +444,14 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
     results = _inRuns(plan) do c
         !candidate[c] && first(brackets[c]) - step > 0 &&
             return (; count = 0, rank = first₀[c].rank,
-                    error = first₀[c].error)
+                    error = first₀[c].error, reformations = 0)
         systems = systemsOf(c)
         if !candidate[c]
-            count = _countBelow(systems, zero(RealT))
+            # (Nothing where the count is not certified.)
+            count = _certainValue(_countBelow(systems, zero(RealT)))
             return (; count, rank = dimension[c] * max(systems.coreRank[], 0),
-                    error = systems.factorizationError[])
+                    error = systems.factorizationError[],
+                    reformations = systems.reformations[])
         end
         return _definiteCheck(method, quadratics[c], nothing,
                               Xoshiro(seeds[c]), runWorkspace[c], systems)
@@ -432,10 +468,12 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
              minimum(c -> first(brackets[c]), findall(!, candidate);
                      init = RealT(Inf)))
     hi = minimum(c -> results[c].bracket[2], checked)
-    negativeCount = sum(c -> dimension[c] *
-                             (candidate[c] ? results[c].negativeCount :
-                                             results[c].count),
-                        eachindex(results))
+    negativeCount = 0
+    for c in eachindex(results)
+        count = candidate[c] ? results[c].negativeCount : results[c].count
+        count === nothing && (negativeCount = nothing; break)
+        negativeCount += dimension[c] * count
+    end
     status = all(c -> results[c].status === :converged, checked) ?
              :converged : :maxIterations
     factorizationError = max(maximum(chunk -> chunk.error, first₀),
@@ -446,10 +484,13 @@ function _chunkedCheck(method::DirectEigen, q::Quadratic{T}, plan::BlockPlan,
     coreRank = sum(c -> candidate[c] ? dimension[c] * results[c].coreRank :
                                        results[c].rank, eachindex(results))
     residual = _eigenResidual(q, w, chosen.λ, scales.normA)
+    reformations = sum(chunk -> chunk.reformations, first₀) +
+                   sum(result -> result.reformations, results)
     return EigenResult(chosen.λ, w, residual, status,
                        sum(c -> results[c].iterations, checked),
                        sum(c -> results[c].products, checked), negativeCount,
-                       factorizationError, coreRank, (RealT(lo), RealT(hi)))
+                       factorizationError, coreRank, (RealT(lo), RealT(hi)),
+                       (;), reformations)
 end
 
 # =============================================================================
@@ -741,26 +782,39 @@ function _borderedShift(border::_Border, quadratics, plan::BlockPlan, method,
              real.(Array(multiply(border.rows[c]', part.X))) :
              Array(multiply(border.rows[c]', part.X))
              for (c, part) in enumerate(parts)]
+    # Each term's factors, for the count's formation bound
+    # (`_borderSystem`).
+    factors = [part.X === nothing ? nothing : (border.rows[c], part.X)
+               for (c, part) in enumerate(parts)]
     # (Not `system` or `count`, which the tasks above would share.)
     borderSystem = _borderSystem(border, σ, RealT(method.smallDiagonal) *
-                                            scales.dMax, terms, workspace)
-    total = sum(part -> part.count, parts) +
-            _inertiaCount(border.compressed, borderSystem)
+                                            scales.dMax, terms, workspace;
+                                 pivot = method.smallPivot, factors)
+    total = _inertiaCount(border.compressed, borderSystem)
+    for part in parts                    # (a loop: see `_CountBracket`)
+        total = total + part.count
+    end
     return _BorderedShift{RealT, typeof(borderSystem)}(
         σ, Any[part.structure for part in parts], Any[part.X for part in parts],
         borderSystem, total)
 end
 
 # The border's bordered system at σ: over the loose coordinates of its small
-# set S_L (|dᵢ − σ| ≤ threshold) and the border's columns, those of S̄_L
+# set S_L (|dᵢ − σ| ≤ threshold, or failing the pivot test at `pivot`:
+# `_smallPivots`) and the border's columns, those of S̄_L
 # eliminated through the diagonal, with each chunk's Schur complement
 # `terms[c]` = Ũ_b,cᴴX_c (on the host, Hermitian to rounding, so taken as
 # its Hermitian part) taken off the core block at the chunk's columns; its
 # inverse diagonal is (dᵢ − σ)⁻¹ on S̄_L and zero elsewhere, so that the
 # chunks' rows keep their own solutions (`_composedSolve!`). Equilibrated as
-# every bordered system (`_equilibration`).
+# every bordered system (`_equilibration`). `factors[c]`, (Ũ_b,c, X_c) or
+# nothing, makes the terms product terms of the system's pieces
+# (`_Formation`): a count is then certified for the products of Ũ_b,c and
+# X_c as the chunks' solves formed X_c (developer notes §6, "The bordered
+# matrix's formation"). Without factors the count is for B as stored.
 function _borderSystem(border::_Border, σ::Real, threshold::Real, terms,
-                       workspace::Workspace)::_BorderedSystem
+                       workspace::Workspace; pivot::Real = 0,
+                       factors = nothing)::_BorderedSystem
     compressed = border.compressed
     (; layout, d, groups, Λhost) = compressed
     RealT = eltype(d)
@@ -768,6 +822,7 @@ function _borderSystem(border::_Border, σ::Real, threshold::Real, terms,
     σ = RealT(σ)
     loose = border.loose
     small = loose .& (abs.(d .- σ) .<= threshold)
+    pivot > 0 && (small .|= loose .& _smallPivots(compressed, σ, pivot))
     inverseDiagonal = _scratch(workspace, :inverseDiagonal, d, RealT,
                                length(d))
     inverseDiagonal .= ifelse.(loose .& .!small, inv.(d .- σ), zero(RealT))
@@ -807,8 +862,14 @@ function _borderSystem(border::_Border, σ::Real, threshold::Real, terms,
     end
     equilibration = _equilibration(B, m)
     B .= equilibration .* B .* transpose(equilibration)
+    formation = factors === nothing ? nothing :
+        _formation(compressed, σ, small, S, dS, loose, workspace;
+                   products = Any[(factor..., m .+ columns)
+                                  for (columns, factor) in
+                                      zip(border.columns, factors)
+                                  if factor !== nothing])
     return _BorderedSystem(inverseDiagonal, S, B, equilibration, negativeRest,
-                           _noFactorization())
+                           formation, _noFactorization())
 end
 
 # (A − σ)X = rhs through the composition at σ, with the groups' offsets β
@@ -1030,7 +1091,7 @@ end
 # composition cannot be trusted at σ.
 function _composedCount(border::_Border, quadratics, plan::BlockPlan, method,
                         scales::NamedTuple, σ::Real, systemsOf,
-                        workspace::Workspace, q::Quadratic)::Int
+                        workspace::Workspace, q::Quadratic)::_Count
     shifted = [_ShiftedSystems(systemsOf(c), method,
                                _subWorkspace(workspace, (:chunk, c)))
                for c in eachindex(plan.chunks)]
@@ -1080,9 +1141,12 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
     shiftAt(σ)::Union{Nothing, _BorderedShift} =
         _borderedShift(border, quadratics, plan, method, scales, σ,
                        c -> systems[c], borderWorkspace)
-    function below(σ)::Int
+    reformations = Ref(0)      # of the counts below, as each is taken
+    function below(σ)::_Count
         shift = shiftAt(σ)
-        return shift === nothing ? _countBelow(wholeSystems(), σ) : shift.count
+        c = shift === nothing ? _countBelow(wholeSystems(), σ) : shift.count
+        reformations[] += c.reformed
+        return c
     end
     factorizationError()::Float64 = max(
         maximum(s -> s.factorizationError[], systems; init = 0.0),
@@ -1098,24 +1162,24 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
                                (zero(RealT), zero(RealT)))
         end
         window = RealT(method.singularTolerance) * scales.dMax
-        if below(window) == 0
+        above = below(window)
+        if _noneBelow(above)
             counts, negativeCount = 1, 0
             status, bracket = :definite, (window, RealT(Inf))
         else
-            negativeCount, counts = below(-window), 2
-            status, bracket = negativeCount > 0 ?
-                              (:notConcave, (RealT(-Inf), -window)) :
-                              (:singular, (-window, window))
+            counts = 2
+            status, bracket, negativeCount =
+                _windowVerdict(above, below(-window), window)
         end
         return EigenResult(nothing, nothing, NaN, status, counts, 0,
                            negativeCount, factorizationError(), coreRank(),
-                           bracket)
+                           bracket, (;), reformations[])
     end
     tolerance = RealT(method.tolerance)
-    countAtZero = Ref(-1)
-    counted(σ)::Int = !iszero(σ) ? below(σ) :
-                      countAtZero[] >= 0 ? countAtZero[] :
-                      (countAtZero[] = below(σ))
+    countAtZero = Ref{Union{Nothing, _Count}}(nothing)
+    counted(σ)::_Count = !iszero(σ) ? below(σ) :
+                         countAtZero[] !== nothing ? countAtZero[] :
+                         (countAtZero[] = below(σ))
     resolution(x...)::Real = tolerance * max(maximum(abs, x), scales.dMax)
     resolved(lo, hi)::Bool = hi - lo <= resolution(lo, hi)
     solveAt(rhs, shift)::AbstractMatrix =
@@ -1124,24 +1188,29 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
                         borderWorkspace)
     lo, hi = _borderBracket(q, scales)
     step = max(tolerance * scales.dMax, floatmin(RealT))
-    lo = _widen(lo, -step, σ -> counted(σ) > 0)
-    hi = _widen(hi, step, σ -> counted(σ) == 0)
+    lo = _widen(lo, -step, σ -> !_noneBelow(counted(σ)))
+    hi = _widen(hi, step, σ -> !_someBelow(counted(σ)))
     # The bisection accelerated as where every count refactors
     # (`_acceleratedBisection`): every composed count refactors every chunk,
     # and its solve of the current vector gives the next, and the next shift,
     # its Rayleigh quotient; once that settles, two counts around it close the
-    # bracket.
+    # bracket. A count that is not certified moves neither end, and the
+    # search bisects the parts of the bracket beside such shifts
+    # (`_nextShift`; developer notes §6, "Certified counts").
     w = _randomBlock(rng, _prototype(q), T, q.n, 1)
     w ./= norm(w)
     ρ = nothing
     bisections = 0
-    while !resolved(lo, hi) && bisections < method.maxBisections
-        σ = (ρ !== nothing && lo < ρ < hi) ? ρ : _bisectionPoint(lo, hi)
-        (σ <= lo || σ >= hi) && break        # no representable point inside
+    bracket = _CountBracket{RealT}(lo, hi, RealT[])
+    while bisections < method.maxBisections
+        point = _nextShift(bracket, resolved)
+        point === nothing && break
+        σ = (ρ !== nothing && isempty(bracket.uncertain) &&
+             bracket.lo < ρ < bracket.hi) ? ρ : point
         shift = shiftAt(σ)
-        count = shift === nothing ? _countBelow(wholeSystems(), σ) :
-                                    shift.count
-        count == 0 ? (lo = σ) : (hi = σ)
+        c = shift === nothing ? _countBelow(wholeSystems(), σ) : shift.count
+        reformations[] += c.reformed
+        _record!(bracket, σ, c)
         bisections += 1
         ρ = nothing
         shift === nothing && continue        # the whole quadratic's: bisect
@@ -1160,22 +1229,22 @@ function _borderedCheck(method::Union{DirectEigen, InertiaCount},
         δ = RealT(0.45) * resolution(ρ)
         abs(ρ - σ) <= δ || continue
         for σc in (ρ - δ, ρ + δ)             # settled: certify around ρ
-            lo < σc < hi || continue
-            counted(σc) == 0 ? (lo = σc) : (hi = σc)
+            bracket.lo < σc < bracket.hi || continue
+            _record!(bracket, σc, counted(σc))
             bisections += 1
         end
     end
-    σ = _bisectionPoint(lo, hi)
-    status = (resolved(lo, hi) || σ <= lo || σ >= hi) ? :converged :
+    lo, hi = bracket.lo, bracket.hi
+    status = _nextShift(bracket, resolved) === nothing ? :converged :
                                                          :maxIterations
     λ = (lo + hi) / 2
-    negativeCount = counted(zero(RealT))
+    negativeCount = _negativeCount(counted(zero(RealT)), lo)
     w, residual, products = _composedInverseIteration(
         q, method, scales, λ, lo, hi, rng, shiftAt, solveAt, wholeSystems;
         start = w)
     return EigenResult(λ, w, residual, status, bisections, products,
                        negativeCount, factorizationError(), coreRank(),
-                       (lo, hi))
+                       (lo, hi), (;), reformations[])
 end
 
 # Inverse iteration with the shift σ just below the bracket, through the
@@ -1683,7 +1752,8 @@ function _blockChunk(q::Quadratic{T}, blocks::Vector{Int},
     rows = _globalRows(layout, blocks)
     lowRank = isempty(groups) ? nothing :
               [LowRank{T}(_GivenParts(), q.lowRank[g].U, q.lowRank[g].β,
-                          q.lowRank[g].C, local₀[supports[g]])
+                          q.lowRank[g].C, local₀[supports[g]],
+                          q.lowRank[g].hard)
                for g in groups]
     pointwise = isempty(couplings) ? nothing :
                 [PointwiseCoupling(local₀[x.k], local₀[x.l], x.rows, x.cols,
@@ -1762,13 +1832,32 @@ function _chunkQuadratics(q::Quadratic, plan::BlockPlan)::Tuple
     pointwiseNorm = _pointwiseNorm(q)
     made = _inRuns(plan) do c
         chunk = _chunkQuadratic(q, plan.chunks[c])
-        (chunk, _factoredNorm(chunk))
+        (chunk, _wholeFactoredNorm(chunk))
     end
     quadratics = Quadratic[first(made_c) for made_c in made]
     border = isempty(plan.border) ? 0 : _borderNorm(q, plan.border)
     return quadratics, _chunkScales(q, pointwiseNorm,
                                     [last(made_c) for made_c in made], border)
 end
+
+# The factored part's term of normBound(q) by the chunks of `plan`
+# (`_factoredNorm`), each chunk's from its own groups' Gram matrix: as the
+# direct methods take it on the block path (`_chunkScales`).
+function _plannedFactoredNorm(q::Quadratic{T},
+                              plan::BlockPlan)::real(T) where {T}
+    norms = _inRuns(plan) do c
+        _wholeFactoredNorm(_chunkQuadratic(q, plan.chunks[c]))
+    end
+    border = isempty(plan.border) ? 0 : _borderNorm(q, plan.border)
+    return _chunkFactored(real(T), norms, border)
+end
+
+# The factored part's term from the chunks' and the border's: the largest
+# chunk's, the chunks' groups sharing no block, plus the border's (the
+# triangle inequality); at most twice the whole's ‖U|C|Uᴴ‖, each term being
+# at most that (a sum of semidefinite parts).
+_chunkFactored(::Type{RealT}, factoredNorms, border::Real) where {RealT} =
+    RealT(maximum(factoredNorms; init = zero(RealT)) + RealT(border))
 
 # The border groups' term of normBound, ‖U_b|C_b|U_bᴴ‖ (`_factoredScale`).
 function _borderNorm(q::Quadratic{T}, border::Vector{Int})::real(T) where {T}
@@ -1797,7 +1886,7 @@ function _chunkQuadratic(q::Quadratic{T},
     D = q.D === nothing ? nothing : Diagonal(q.D.diag[chunk.rows])
     lowRank = template.lowRank === nothing ? nothing :
               [LowRank{T}(_GivenParts(), q.lowRank[g].U, q.lowRank[g].β,
-                          q.lowRank[g].C, planned.support)
+                          q.lowRank[g].C, planned.support, q.lowRank[g].hard)
                for (g, planned) in zip(chunk.groups, template.lowRank)]
     couplings = template.couplings === nothing ? nothing :
                 [_coupling(planned.k, planned.l, planned.rows, planned.cols,
@@ -2002,7 +2091,7 @@ end
 function _chunkScales(q::Quadratic{T}, pointwiseNorm::Real, factoredNorms,
                       border::Real = 0)::NamedTuple where {T}
     RealT = real(T)
-    factored = maximum(factoredNorms; init = zero(RealT)) + RealT(border)
+    factored = _chunkFactored(RealT, factoredNorms, border)
     normA = _checkFinite(pointwiseNorm + factored)
     scale = q.pointwise === nothing ? zero(RealT) : RealT(pointwiseNorm)
     dMax = pointwiseNorm > 0 ? RealT(pointwiseNorm) : factored

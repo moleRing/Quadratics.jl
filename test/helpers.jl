@@ -8,18 +8,30 @@
 # The tiers and the backends; random quadratics and tolerances
 # =============================================================================
 
-# The test tiers. Test time is almost all compilation, one specialization per
-# element type, backend and structure, so the tiers split by element type. The
-# default tier runs every battery twice: in Float64 on the CPU and in
-# ComplexF64 on JLArrays, so real and complex arithmetic, the host and a
-# device each run once. Outside src/linalg/ the package is one code path for
-# both kinds of array, the backends' own routines are tested in every element
-# type (test_linalg.jl), and compact testsets run every operation once in the
-# high-precision types. The extended tier (QUADRATICS_EXTENDED=true, run
-# nightly in CI) runs every battery in every element type, on both kinds of
-# array where the type allows, with the full grids of the precision
-# measurements behind the developer notes.
+# The test tiers. A check up the chain flags what goes wrong lower down it,
+# so the standard tier, the default, runs the checks at the top of each
+# chain: the Lagrangian and its slots against dense references, the lifted
+# and held programs, the barrier model's loop, the randomized campaigns and
+# the manual; and one compact check of each contract that nothing above
+# reaches (the public interface and its refusals, the backends, a device,
+# the high-precision types). The debugging tier (QUADRATICS_DEBUGGING=true)
+# adds the fine-grained batteries below them, which pinpoint an error: the
+# testsets marked DEBUGGING and the files of DEBUGGING_FILES (runtests.jl).
+# Test time is almost all compilation, one specialization per element type,
+# backend and structure, so the tiers split by element type as well: both
+# run every battery twice, in Float64 on the CPU and in ComplexF64 on
+# JLArrays, so real and complex arithmetic, the host and a device each run
+# once. Outside src/linalg/ the package is one code path for both kinds of
+# array; the debugging tier tests the backends' own routines in every
+# element type (test_linalg.jl), and compact testsets run every operation
+# once in the high-precision types. The extended tier
+# (QUADRATICS_EXTENDED=true, run nightly in CI) runs the debugging tier's
+# batteries in every element type, on both kinds of array where the type
+# allows, with the full grids of the precision measurements behind the
+# developer notes.
 const EXTENDED = get(ENV, "QUADRATICS_EXTENDED", "false") == "true"
+const DEBUGGING = EXTENDED ||
+                  get(ENV, "QUADRATICS_DEBUGGING", "false") == "true"
 
 # Backends: a name, an adaptor, the array type the backend keeps its arrays
 # in, whether its kernels may fuse a multiply and an add, and the element
@@ -36,9 +48,10 @@ const BACKENDS = NamedTuple[
      fuses = false, eltypes = EXTENDED ? (Float64, ComplexF64) :
                                          (ComplexF64,))]
 # A real GPU, when runtests.jl has loaded CUDA.jl (QUADRATICS_CUDA=true), in
-# real and complex arithmetic in either tier: a run opted into for the device
-# covers there what the default tier splits between the CPU and JLArrays. It
-# comes last, so the lists below that pick backends by position keep theirs.
+# real and complex arithmetic in every tier: a run opted into for the device
+# covers there what the standard and debugging tiers split between the CPU
+# and JLArrays. It comes last, so the lists below that pick backends by
+# position keep theirs.
 CUDA_TESTS && push!(BACKENDS, (name = "CuArray", to = x -> adapt(CuArray, x),
                                array = CuArray, fuses = true,
                                eltypes = (Float64, ComplexF64)))
@@ -51,23 +64,24 @@ singleTypes(B) = map(T -> T <: Complex ? ComplexF32 : Float32, machineTypes(B))
 
 # The element types of the batteries whose claims are about precision (the
 # solvers on plain quadratics; a Lagrangian's certificates and its Hessian's
-# energy split): on the CPU they keep Double64 in the default tier, where a
-# tolerance written for Float64 passes every test in Float64.
+# energy split): on the CPU they keep Double64 outside the extended tier,
+# where a tolerance written for Float64 passes every test in Float64.
 precisionTypes(B) = B.name == "CPU" && !EXTENDED ? (B.eltypes..., Double64) :
                                                    B.eltypes
 
 # The element types of the batteries on mixed quadratics, whose element type
 # is real and whose complex parts are of its complex type: the real types of
-# a backend's element types, so that the default tier runs them in Float64
-# on the CPU and on JLArrays alike.
+# a backend's element types, so that the standard and debugging tiers run
+# them in Float64 on the CPU and on JLArrays alike.
 mixedTypes(B) = Tuple(unique(map(real, B.eltypes)))
 
 # The backends of a testset written in one real element type. On JLArrays it
-# is a specialization that no battery of the default tier shares, so there
-# it runs on the CPU; and the backend of the testsets about Float32, for the
-# same reason one in the default tier, the device's.
-const REAL_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[1:1]
-const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:2]
+# is a specialization that no battery outside the extended tier shares, so
+# there it runs on the CPU; and the backend of the testsets about Float32,
+# for the same reason one outside it, the device's. A run with CUDA, opted
+# into for the device, takes both to CuArrays too (developer notes §9).
+const REAL_BACKENDS = EXTENDED ? BACKENDS : [BACKENDS[1]; BACKENDS[3:end]]
+const SINGLE_BACKENDS = EXTENDED ? BACKENDS : BACKENDS[2:end]
 
 # Whether a JLArray can hold elements of type T: only types stored inline.
 # BigFloat is not (JLArrays refuses it on Julia 1.10, and from JLArrays 0.5
@@ -197,7 +211,8 @@ function denseHomogeneous(q)
             add!(1 + i, 1 + i, -big(qc.D.diag[i]))
         end
     end
-    ruleOn = Dict(term.block => term for term in something(qc.rules, ()))
+    ruleOn = Dict(block => term for term in something(qc.rules, ())
+                  for block in term.blocks)
     for x in something(qc.couplings, ())
         k, l = rows(x.k), rows(x.l)
         if x.ports == (1, 1)
@@ -231,12 +246,57 @@ function denseHomogeneous(q)
         M[index, index] .+= abs.(Û) * abs.(C) * abs.(Û)'
     end
     for term in something(qc.rules, ())
-        R = denseRule(term.rule, term.ϑ, BigFloat)
-        Q[rows(term.block), rows(term.block)] .-= R
-        M[rows(term.block), rows(term.block)] .+= abs.(R)
+        R = denseTermRule(term, BigFloat)
+        index = reduce(vcat, [collect(rows(k)) for k in term.blocks])
+        Q[index, index] .-= R
+        M[index, index] .+= abs.(R)
     end
     return Q, M
 end
+
+# The equalities a quadratic is held to (`Equalities`), F̂ᴴx̂ = 0 for
+# x̂ = (1, x): the homogeneous columns f̂ = (conj(φ), f) of its equality
+# groups, in their order, from the groups' stored parts on the host, each
+# entry converted to BigFloat ((n + 1) × m; no code of the package places a
+# row). For a quadratic on one field (a mixed one's are its realification's).
+function denseEqualities(q)
+    qc = adapt(Array, q)
+    n, layout = qc.n, qc.layout
+    T = eltype(qc) <: Complex ? Complex{BigFloat} : BigFloat
+    rows(k) = 1 + layout.offsets[k] .+ (1:layout.sizes[k])
+    columns = Vector{T}[]
+    for group in something(qc.lowRank, ())
+        Quadratics.isEquality(group) || continue
+        index = reduce(vcat, (collect(rows(k)) for k in group.support))
+        for j in axes(group.U, 2)
+            column = zeros(T, n + 1)
+            column[1] = conj(big(group.β[j]))
+            column[index] .= big.(group.U[:, j])
+            push!(columns, column)
+        end
+    end
+    return isempty(columns) ? zeros(T, n + 1, 0) : reduce(hcat, columns)
+end
+
+# The columns of a matrix as a sorted list, for comparing two sets of
+# equalities whatever their order.
+columnSet(F) = sort([F[:, j] for j in axes(F, 2)];
+                    by = column -> (real.(column), imag.(column)))
+
+# Whether two sets of dense equalities agree, column for column after
+# sorting, each entry within tolerance(T) of its size (exactly for
+# tol = 0).
+function sameEqualities(F, G, T; tol = tolerance(T))
+    size(F) == size(G) || return false
+    return all(all(abs.(f .- g) .<= tol .* max.(abs.(f), abs.(g)))
+               for (f, g) in zip(columnSet(F), columnSet(G)))
+end
+
+# The rows of a homogeneous array (first row the homogeneous one) on the
+# blocks `blocks` of `layout`, in their order.
+homogeneousRows(layout, blocks) =
+    vcat(1, reduce(vcat, (1 .+ collect(blockRange(layout, k))
+                          for k in blocks); init = Int[]))
 
 ε(T) = eps(real(T))
 
@@ -399,7 +459,8 @@ const FAMILIES = (:random, :psdWall, :repeated, :badlyScaled, :lagrangian)
 # =============================================================================
 
 using Quadratics: Lagrangian, ConstraintFamily, DiagonalFamily, ProductFamily,
-    DifferenceFamily, ScalarConstraint, StaleEvalSlotError, DualCertificates,
+    DifferenceFamily, PointwiseFamily, ScalarConstraint, StaleEvalSlotError,
+    DualCertificates,
     assemble!,
     certificates, gradient!, errors!, pairings!, hessian!, hessianTimes!,
     setMultipliers!,
@@ -495,6 +556,111 @@ function solved!(L, evalSlot; kwargs...)
     return certificates(L, evalSlot)
 end
 
+# The scaled fields Y = Ŷ diag(μ) of a solved slot, on the host.
+scaledFields(L, k) = Array(moments(L, k)[2]) .* transpose(wallSources(L)[2])
+
+# A program held to equalities, reduced to S, in BigFloat: the dense
+# homogeneous matrix Q̂ of its slot's quadratic and, for each active
+# multiplier, its index in the layout with its term's dense matrix on the
+# whole layout (`terms`), the equalities' dense columns F̂
+# (`denseEqualities`), and the unit wall sources Ŵ (n × K) of magnitudes μ.
+# With q(x) = c + 2Re(bᴴx) − xᴴAx the quadratic of Q̂, F and φ the
+# equalities' and Z an orthonormal basis of S's directions,
+# A_S⁺ = Z(ZᴴAZ)⁻¹Zᴴ inverts A there, and
+#
+# - `x`, `D`: the maximizer over S, x₀ + A_S⁺(b − Ax₀) from any x₀ ∈ S, and
+#   the dual value q(x);
+# - `Ŷ`, `R`: the unit fields A_S⁺Ŵ and the energy Σₖ μₖ²ŵₖᴴŷₖ;
+# - `values`: the eigenvalues of ZᴴAZ, ascending;
+# - `g`, `H`: the gradient and the Hessian of the penalized dual D + R in
+#   the active multipliers, by their indices in the layout: with the moment
+#   F̂ₘ = [(1, x) (0, μₖŷₖ)…] and term j's dense matrix Q̂ⱼ,
+#   gⱼ = tr(F̂ₘᴴQ̂ⱼF̂ₘ) and H_ij = 2 Re tr(ĜᵢᴴA_S⁺Ĝⱼ), Ĝⱼ the body of Q̂ⱼF̂ₘ;
+# - `condition`, `scale`: the condition number of the saddle-point matrix
+#   [A F; Fᴴ 0] in the 1-norm, and the size of the dual value's terms.
+function programOnS(Q̂, terms, F̂, Ŵ, μ)
+    c, A, b = real(Q̂[1, 1]), -Q̂[2:end, 2:end], Q̂[2:end, 1]
+    F, φ = F̂[2:end, :], conj.(F̂[1, :])
+    n, count = size(F)
+    W = eltype(Q̂)
+    Z = (qr(F).Q * Matrix{W}(I, n, n))[:, count+1:n]
+    restricted = Z' * A * Z
+    restricted = (restricted .+ restricted') ./ 2
+    values = hermitianEigen(JuliaBackend(), restricted)[1]
+    inverse = Z * (restricted \ Matrix(Z'))
+    x₀ = -F * ((F' * F) \ φ)
+    x = x₀ .+ inverse * (b .- A * x₀)
+    K = length(μ)
+    Ŷ = inverse * Ŵ
+    D = c + 2 * real(b' * x) - real(x' * A * x)
+    R = sum(k -> μ[k]^2 * real(Ŵ[:, k]' * Ŷ[:, k]), 1:K; init = zero(c))
+    moment = hcat(vcat(1, x), vcat(zeros(W, 1, K), Ŷ .* transpose(μ)))
+    g = Dict(index => real(tr(moment' * Q̂ⱼ * moment))
+             for (index, Q̂ⱼ) in terms)
+    bodies = Dict(index => (Q̂ⱼ * moment)[2:end, :] for (index, Q̂ⱼ) in terms)
+    H = Dict((i, j) => 2 * real(tr(bodies[i]' * inverse * bodies[j]))
+             for i in keys(bodies), j in keys(bodies))
+    saddle = [A F; F' zeros(W, count, count)]
+    condition = Float64(opnorm(saddle, 1) * opnorm(inv(saddle), 1))
+    scale = Float64(abs(c) + 2 * abs.(b)' * abs.(x) +
+                    abs.(x)' * abs.(A) * abs.(x))
+    return (; c, A, b, F, φ, Z, inverse, x, Ŷ, D, R, values, g, H, bodies,
+            condition, scale, n, count, active = first.(terms))
+end
+
+# The stored wall sources of a Lagrangian in BigFloat: the unit directions
+# and the magnitudes.
+storedSources(L) = (big.(Array(wallSources(L)[1])), big.(wallSources(L)[2]))
+
+# The underlying constraints of a built-in family, each a quadratic on the
+# family's own blocks built from the family's data: the reference of the
+# pairings (densePairings) and of the full dual's operations (a
+# ScalarConstraint's is its quadratic; a PointwiseFamily's on blocks of one
+# field).
+function underlyingConstraints(family)
+    errors = adapt(Array, family.errors!)
+    R = family.representative
+    n, sizes, T = R.n, R.layout.sizes, eltype(R)
+    unit(i) = T.(1:n .== i)
+    if family isa DiagonalFamily
+        return [Quadratic{T}(n; c = errors.c₀[i], b = errors.b₀[i] .* unit(i),
+                             D = errors.d₀[i] .* real.(unit(i)))
+                for i in 1:family.count]
+    elseif family isa ProductFamily
+        return [Quadratic{T}(n; blockSizes = sizes, lowRank = LowRank(
+                    [((conj(errors.s[i]) .* unit(errors.rows[i]), errors.t[i]),
+                      (errors.a, errors.α))]; weights = [-1]))
+                for i in 1:family.count]
+    elseif family isa DifferenceFamily
+        a, b = Array(errors.aEnds), Array(errors.bEnds)
+        return [Quadratic{T}(n; blockSizes = sizes,
+                             lowRank = LowRank(unit(a[m]) .- unit(b[m])))
+                for m in 1:family.count]
+    elseif family isa PointwiseFamily
+        (; c, B, D, pairs, Ξ) = errors
+        count = family.count
+        at(i) = 1:count .== i          # constraint i's coordinate of a block
+        coupled(i) = isempty(pairs) ? nothing :
+                     [PointwiseCoupling(k, l, T.(Ξ[:, p] .* at(i)))
+                      for (p, (k, l)) in enumerate(pairs)]
+        return [Quadratic{T}(n; blockSizes = sizes, c = c[i],
+                             b = T.(vec(B .* at(i))),
+                             D = real.(vec(D .* at(i))),
+                             couplings = coupled(i))
+                for i in 1:count]
+    end
+    return [adapt(Array, errors.q)]
+end
+
+# Point errors that no closed form knows: a built-in family's function behind
+# a wrapper, so that what the family's errors give without a closed form
+# (the polarization, the probes) is what runs.
+struct OpaqueErrors{F}
+    errors::F
+end
+(e::OpaqueErrors)(E, x, Y) = e.errors(E, x, Y)
+Adapt.@adapt_structure OpaqueErrors
+
 # =============================================================================
 # Rule parts
 # =============================================================================
@@ -541,6 +707,25 @@ function denseRule(rule::DensePortRule, ϑ::PortParameter, W = nothing)
 end
 portMatrix(rule::DensePortRule, j, W = nothing) =
     _as(W, Array(rule.ports[j - 1]))
+# The dense operator of a rule term: its rule's R(ϑ) on one block, and over
+# variable fields the blocks R_fg = Σⱼₗ Lⱼᴴ Diagonal(ϑ[:, (f − 1)r + j,
+# (g − 1)r + l]) Lₗ from the port matrices, first principles for the
+# package's batched products.
+function denseTermRule(term::Quadratics.RuleTerm, W = nothing)
+    length(term.blocks) == 1 && return denseRule(term.rule, term.ϑ, W)
+    blocks = _as(W, Array(term.ϑ.blocks))
+    m, fields = size(blocks, 1), length(term.blocks)
+    r = size(blocks, 2) ÷ fields
+    Φ = [j == 1 ? Matrix{eltype(blocks)}(I, m, m) :
+                  portMatrix(term.rule, j, W) for j in 1:r]
+    R = zeros(eltype(blocks), fields * m, fields * m)
+    for f in 1:fields, g in 1:fields, j in 1:r, l in 1:r
+        R[(f - 1) * m .+ (1:m), (g - 1) * m .+ (1:m)] .+=
+            Φ[j]' * Diagonal(blocks[:, (f - 1) * r + j, (g - 1) * r + l]) *
+            Φ[l]
+    end
+    return R
+end
 # A complex rule in a mixed quadratic's realification (realified.jl): R(ϑ)
 # and its ports on interleaved rows, with the improper part's
 # Bx̄ = Σⱼₗ Lⱼᴴ(conj(Kⱼₗ) ∘ conj(Lₗx)), from the rule's matrices.
@@ -1052,4 +1237,107 @@ function complexQuadratic(data, ::Type{T} = Float64; factorization = true,
                                  rules = isempty(rules) ? nothing : rules,
                                  blockSizes = data.sizes,
                                  completeSquares = false)
+end
+
+# The reference's data (mixedReference.jl) of a mixed quadratic's stored
+# parts, read on the host as they are stored: c, b and the diagonal on the
+# rows, the complex groups on their supports' coordinates and the real ones
+# on their rows, the couplings on coordinates; `denseMixed` of it is the
+# quadratic's realified homogeneous matrix built from its parts by loops,
+# with the magnitudes of each entry's terms (the lifted families of complex
+# data and their slots, test_lifted.jl and test_stress.jl).
+function mixedDataOf(q)
+    qc = adapt(Array, q)
+    (Quadratics.isMixed(qc) && qc.offsets === nothing &&
+     qc.rules === nothing) ||
+        throw(ArgumentError("mixedDataOf: a mixed quadratic without " *
+                            "offsets or rules"))
+    layout = qc.layout
+    groups, groupsRows = [], []
+    for g in something(qc.lowRank, [])
+        push!(eltype(g) <: Complex ? groups : groupsRows,
+              (U = g.U, β = g.β, C = g.C, support = g.support))
+    end
+    couplings = [(k = x.k, l = x.l, rows = x.rows, cols = x.cols, ξ = x.ξ,
+                  ports = x.ports) for x in something(qc.couplings, [])]
+    return (sizes = [Quadratics.blockSize(layout, k)
+                     for k in 1:blockCount(layout)],
+            fields = layout.fields, c = qc.c, bRows = qc.b,
+            DRows = qc.D === nothing ? nothing : qc.D.diag, groups,
+            groupsRows, couplings)
+end
+
+# =============================================================================
+# Lifted copies: the dense references
+# =============================================================================
+
+# The helpers of the lifted families' tests (test_lifted.jl and
+# test_ruleFamily.jl): a lifted family's column maps, weighted and placed
+# dense constraints, and what a Lagrangian gives of a family, densely.
+
+# The map H from a lifted family's homogeneous variable, (1, x, y, (y′)) on
+# N rows, to a homogeneous column of the structure: the point's, (1, x_F)
+# with x_F the structure's blocks of x (rows `at`), or the column of field
+# `field` along w, (wᵀx, the field's blocks).
+function columnMap(n, m, nx, N, at; w = nothing, field = 0)
+    H = zeros(BigFloat, 1 + m * n, 1 + N)
+    if w === nothing
+        H[1, 1] = 1
+        for k in 1:m, i in 1:n
+            H[1 + (k-1)*n + i, 1 + at[k][i]] = 1
+        end
+    else
+        H[1, 2:1+nx] .= w
+        for k in 1:m, i in 1:n
+            H[1 + (k-1)*n + i, 1 + nx + ((field-1)*m + k - 1)*n + i] = 1
+        end
+    end
+    return H
+end
+
+# Σᵢ rᵢ times dense constraints, and the magnitudes of the sum's terms.
+weighted(dense, r) = (sum(big(r[i]) .* dense[i][1] for i in eachindex(r)),
+                      sum(abs(big(r[i])) .* dense[i][2] for i in eachindex(r)))
+
+# The dense constraints of a family placed on a Lagrangian's variable: the
+# family's blocks `into` of `layout`.
+function placedConstraints(dense, layout, into)
+    N = sum(layout.sizes)
+    rows = reduce(vcat, [collect(blockRange(layout, b)) for b in into])
+    index = [1; 1 .+ rows]
+    return map(dense) do (P, M)
+        Q, terms = zeros(eltype(P), N + 1, N + 1), zeros(BigFloat, N + 1, N + 1)
+        Q[index, index] .= P
+        terms[index, index] .= M
+        (Q, terms)
+    end
+end
+
+# Everything a Lagrangian gives of a family at the factor [x Y] and along
+# the motion Z, from the family's dense constraints on the Lagrangian's
+# variable: the point errors, the pairings, the largest cross pairings,
+# the derivative along Z and the gradients' norms, each with the magnitudes
+# of its terms.
+function denseOperations(constraints, x, Y, Z)
+    K = size(Y, 2)
+    W = eltype(x) <: Complex || eltype(Y) <: Complex ? Complex{BigFloat} :
+                                                         BigFloat
+    Ẑ = [one(W) zeros(W, 1, K); W.(x) W.(Y)]
+    Zb = W.(Z)
+    count = length(constraints)
+    P, Pterms = zeros(BigFloat, count, 1 + K, 1 + K),
+                zeros(BigFloat, count, 1 + K, 1 + K)
+    dE, dEterms, N, Nterms = (zeros(BigFloat, count, 1 + K) for _ in 1:4)
+    for (i, (Q, M)) in enumerate(constraints)
+        P[i, :, :] .= real.(Ẑ' * Q * Ẑ)
+        Pterms[i, :, :] .= abs.(Ẑ)' * M * abs.(Ẑ)
+        g, gTerms = (Q * Ẑ)[2:end, :], (M * abs.(Ẑ))[2:end, :]
+        for k in 1:1+K
+            dE[i, k] = 2 * real(dot(g[:, k], Zb[:, k]))
+            dEterms[i, k] = 2 * dot(gTerms[:, k], abs.(Zb[:, k]))
+            N[i, k] = sum(abs2, g[:, k])
+            Nterms[i, k] = sum(abs2, gTerms[:, k])
+        end
+    end
+    return (; P, Pterms, dE, dEterms, N, Nterms)
 end

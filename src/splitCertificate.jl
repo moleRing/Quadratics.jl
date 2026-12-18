@@ -169,7 +169,14 @@ function CarriedSplit(fresh::SplitLanczos, from, moved::Real;
 end
 
 function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
-                        rng, workspace::Workspace)::EigenResult where {T}
+                        rng, workspace::Workspace,
+                        restricted::Union{Nothing, _Restricted} = nothing
+                        )::EigenResult where {T}
+    # Held to equalities: the split of the restricted quadratic
+    # (src/solve/restricted.jl), whose cluster lies on S's directions; the
+    # caller's when it keeps it.
+    _hasEqualities(q) &&
+        return _heldCheck(method, q, warmStart, rng, workspace, restricted)
     RealT = real(T)
     normA = normBound(q)
     normA > 0 ||
@@ -238,12 +245,13 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
     # window (`_lanczosSign`), so only a value below it is in doubt, and a
     # count settles that, the counts set up once more (a compression). The
     # first run's ends and estimate stand where the value lies below the
-    # lower end or the count finds nothing below it, as Lanczos's own do
-    # against its counts.
+    # lower end or the count does not find an eigenvalue below it (finds
+    # none, or is not certified: developer notes §6, "Certified counts"), as
+    # Lanczos's own do against its counts.
     if λ < lower || (first.negativeCount !== nothing &&
                      λ < first.bracket[2] &&
-                     _countBelow(_signSystems(method.lanczos, q, workspace),
-                                 λ) == 0)
+                     !_someBelow(_countBelow(
+                         _signSystems(method.lanczos, q, workspace), λ)))
         upper = max(lower, RealT(first.bracket[2]))
         λ, w = clamp(RealT(first.λ), lower, upper), first.w
         residual = first.residual
@@ -258,7 +266,14 @@ function _definiteCheck(method::SplitLanczos, q::Quadratic{T}, warmStart,
 end
 
 function _definiteCheck(method::CarriedSplit, q::Quadratic{T}, warmStart,
-                        rng, workspace::Workspace)::EigenResult where {T}
+                        rng, workspace::Workspace,
+                        restricted::Union{Nothing, _Restricted} = nothing
+                        )::EigenResult where {T}
+    # Held to equalities, the check is made afresh: the restricted
+    # quadratic's σ moves with ‖A‖, and the bound on the operator's move
+    # says nothing of it (developer notes §7, "Equalities by products").
+    _hasEqualities(q) && return _heldCheck(method.fresh, q, warmStart, rng,
+                                           workspace, restricted)
     RealT = real(T)
     fresh = method.fresh
     normA = normBound(q)

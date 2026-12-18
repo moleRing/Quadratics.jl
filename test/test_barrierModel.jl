@@ -15,7 +15,7 @@ using Quadratics: BarrierOptions, BarrierModel, BarrierReport, setBarrier!,
     refreshWalls!, shrinkWalls!, barrierBudget, setBarrierBudget!,
     deflationReport, truncateWalls!, packingReport, packWalls!, observeWall!,
     observeStep!, consolidateWalls!, consolidateMemory!, barrierReport,
-    growWalls!, wallCapacity
+    growWalls!, wallCapacity, wallCoverage
 
 # -----------------------------------------------------------------------------
 # Instances and references
@@ -45,9 +45,6 @@ attach!(L; options...) = (setBarrier!(L, BarrierOptions(; options...));
 # The dense A_λ of an assembled slot.
 denseA(L, k) = (q = adapt(Array, quadratic(L, k));
                 Matrix(applyA(q, Matrix{eltype(q)}(I, q.n, q.n))))
-
-# The scaled fields Y = Ŷ diag(μ) on the host.
-scaledFields(L, k) = Array(moments(L, k)[2]) .* transpose(wallSources(L)[2])
 
 # max xᵀWx subject to xᵢ² = 1 (the Shor relaxation of Max-Cut's form): the
 # objective q₀ = xᵀWx, A₀ = −W, as a factor group, and one diagonal family
@@ -163,6 +160,7 @@ end
 # The Lagrangian's primitives
 # =============================================================================
 
+DEBUGGING &&
 @testset "recombination: a unitary T keeps the certificates, the gradient \
           and the Hessian; a general T is a fresh solve \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
@@ -241,6 +239,7 @@ end
                                             nothing
 end
 
+DEBUGGING &&
 @testset "recombination: a T that cancels refines the fields it spoils \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(507)
@@ -298,6 +297,7 @@ end
         wallInstance(rng, T, B.to)[1], Matrix{T}(I, 3, 3); refineFactor = 0.5)
 end
 
+DEBUGGING &&
 @testset "wallGrams, wallRitz and slotCrossGram against dense Rayleigh–Ritz \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(502)
@@ -346,6 +346,7 @@ end
     @test_throws StaleEvalSlotError wallGrams(L, 2)
 end
 
+DEBUGGING &&
 @testset "wallRitz where the fields' norms are graded" begin
     # Sources along eigenvectors of eigenvalues 10⁻⁹ to 1: the fields' norms
     # span nine orders, and none is dependent.
@@ -368,6 +369,7 @@ end
     @test ritz.θ ≈ reference rtol = 1e-8
 end
 
+DEBUGGING &&
 @testset "crossPairings!: the closed forms against the polarization and the \
           constraints one by one ($(B.name), $T)" for B in BACKENDS,
                                                        T in B.eltypes
@@ -455,6 +457,7 @@ end
                                            point = B.to(zeros(T, n + 1)))
 end
 
+DEBUGGING &&
 @testset "a family's own crossPairings! is the one called" begin
     n = 5
     calls = Ref(0)
@@ -477,40 +480,7 @@ end
     @test embed(L, [n, 2], [1]).families[1].crossPairings! === own
 end
 
-# The underlying constraints of a built-in family, each a quadratic on the
-# family's own blocks built from the family's data, the reference of the
-# pairings with densePairings (a ScalarConstraint's is its quadratic).
-function underlyingConstraints(family)
-    errors = adapt(Array, family.errors!)
-    R = family.representative
-    n, sizes, T = R.n, R.layout.sizes, eltype(R)
-    unit(i) = T.(1:n .== i)
-    if family isa DiagonalFamily
-        return [Quadratic{T}(n; c = errors.c₀[i], b = errors.b₀[i] .* unit(i),
-                             D = errors.d₀[i] .* real.(unit(i)))
-                for i in 1:family.count]
-    elseif family isa ProductFamily
-        return [Quadratic{T}(n; blockSizes = sizes, lowRank = LowRank(
-                    [((conj(errors.s[i]) .* unit(errors.rows[i]), errors.t[i]),
-                      (errors.a, errors.α))]; weights = [-1]))
-                for i in 1:family.count]
-    elseif family isa DifferenceFamily
-        a, b = Array(errors.aEnds), Array(errors.bEnds)
-        return [Quadratic{T}(n; blockSizes = sizes,
-                             lowRank = LowRank(unit(a[m]) .- unit(b[m])))
-                for m in 1:family.count]
-    end
-    return [adapt(Array, errors.q)]
-end
-
-# Point errors that no closed form knows: a built-in family's function behind
-# a wrapper, so that the family's pairings come from the polarization.
-struct OpaqueErrors{F}
-    errors::F
-end
-(e::OpaqueErrors)(E, x, Y) = e.errors(E, x, Y)
-Adapt.@adapt_structure OpaqueErrors
-
+DEBUGGING &&
 @testset "pairings!: the closed forms against the underlying constraints \
           formed densely, and the polarization ($(B.name), $T)" for B in
                                                                    BACKENDS,
@@ -644,6 +614,7 @@ Adapt.@adapt_structure OpaqueErrors
                                               2, 1)
 end
 
+DEBUGGING &&
 @testset "a family's own pairings! is the one called, and gives \
           crossPairings!" begin
     n = 5
@@ -689,6 +660,7 @@ end
     @test Quadratics._familyInEltype(Float32, family).pairings! === own
 end
 
+DEBUGGING &&
 @testset "the weighted cross Grams from the terms' sum, with instances and \
           stores ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(523)
@@ -747,6 +719,7 @@ end
 # The barrier model
 # =============================================================================
 
+DEBUGGING &&
 @testset "re-centring: equal shares, the fields Ritz vectors, the shrink \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(504)
@@ -791,6 +764,7 @@ end
     @test_throws StaleEvalSlotError recentreWalls!(L, 2)
 end
 
+DEBUGGING &&
 @testset "the barrier model as the Lagrangian's option" begin
     rng = Xoshiro(520)
     n = 7
@@ -925,6 +899,7 @@ end
                                             direction = B.to(rnd(rng, T, n)))
 end
 
+DEBUGGING &&
 @testset "re-centring at eigenvector sources: the log barrier's weights, \
           and the majorizer tangent" begin
     # A_λ diagonal: eigenvector sources, μₖ² = rθₖ, slack zero, and the
@@ -957,6 +932,7 @@ end
               range(-0.4, 3; length = 50))
 end
 
+DEBUGGING &&
 @testset "truncation: the dropped outer products, point errors and energy \
           exactly ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(505)
@@ -1031,6 +1007,7 @@ end
     @test sort(single.sources) == [1, 2]
 end
 
+DEBUGGING &&
 @testset "packing: exact on decoupled blocks; on coupled ones the gradient \
           kept at the anchor and the value offset by the objective's \
           pairing ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
@@ -1127,6 +1104,7 @@ end
     @test packWalls!(L, 1).packable == 0 && length(wallSources(L)[2]) == 2
 end
 
+DEBUGGING &&
 @testset "a pack dissolved at its blind spot, its constituents returned \
           ($(B.name))" for B in REAL_BACKENDS
     rng = Xoshiro(513)
@@ -1208,6 +1186,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "a memory full of the packs' constituents: the largest pack \
           frozen ($(B.name))" for B in REAL_BACKENDS
     rng = Xoshiro(522)
@@ -1264,6 +1243,7 @@ end
     @test_throws ArgumentError attach!(L; budget = 1, reserve = 0)
 end
 
+DEBUGGING &&
 @testset "the proactive rank-up: a cluster beyond K brings the memory's \
           bottom direction in" begin
     n = 8
@@ -1297,6 +1277,7 @@ end
     @test wallSources(L)[2][1:2] ≈ sqrt(2 / 3) .* μ₀ rtol = 1e-14
 end
 
+DEBUGGING &&
 @testset "the budgeted colouring: proper, and within the budgets" begin
     rng = Xoshiro(507)
     for _ in 1:20
@@ -1320,6 +1301,7 @@ end
     @test colours[1] == colours[2] != colours[3]
 end
 
+DEBUGGING &&
 @testset "crashes: the memory, the rank-up and its shares, the capacity \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(508)
@@ -1368,6 +1350,7 @@ end
     @test_throws ArgumentError observeWall!(L, 1; direction = nothing)
 end
 
+DEBUGGING &&
 @testset "a full model: its compaction try, then growth, then the alert \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(531)
@@ -1506,6 +1489,7 @@ end
     @test_throws ArgumentError crash!(L)
 end
 
+DEBUGGING &&
 @testset "growing the room for wall sources keeps the sources, the fields \
           and the model ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     RealT = real(T)
@@ -1616,6 +1600,7 @@ end
     @test out.dissolved == 1 && barrierReport(L).packSizes == [1, 1, 1]
 end
 
+DEBUGGING &&
 @testset "the memory's consolidation keeps the sources and ranks the rest \
           by Ritz values ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(509)
@@ -1628,7 +1613,7 @@ end
     recentreWalls!(L, 1)
     # Crash directions fill the memory beyond the sources.
     for _ in 1:4
-        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, rnd(rng, T, n)),
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, L, rnd(rng, T, n)),
                             :crash)
     end
     @test bm.columns == 6
@@ -1657,6 +1642,7 @@ end
     @test norm(bottom - E * (E' * bottom)) < 1e2 * tol
 end
 
+DEBUGGING &&
 @testset "a coarser memory: ComplexF32 for a ComplexF64 Lagrangian" begin
     rng = Xoshiro(510)
     L, _, _ = wallInstance(rng, ComplexF64, identity; K = 3)
@@ -1673,6 +1659,7 @@ end
                                             memoryType = Float64)
 end
 
+DEBUGGING &&
 @testset "changes made without the model are adopted" begin
     rng = Xoshiro(511)
     L, _, _ = wallInstance(rng, Float64, identity; K = 2, capacity = 4)
@@ -1703,6 +1690,7 @@ function principalAngle(X₁, X₂)
                                0, 1)))
 end
 
+DEBUGGING &&
 @testset "the refresh: Rayleigh–Ritz over the memory and the fields, the \
           fields by products, equal shares ($(B.name), $T)" for B in BACKENDS,
                                                                  T in B.eltypes
@@ -1716,7 +1704,7 @@ end
     recentreWalls!(L, 1)
     # Directions that only the memory holds, and a second solved slot.
     for _ in 1:3
-        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, rnd(rng, T, n)),
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, L, rnd(rng, T, n)),
                             :crash)
     end
     setMultipliers!(L, 2, multipliers(L, 1) .* 1.01)
@@ -1815,6 +1803,7 @@ end
     @test within(certificates(L, 1).energy, 1e-2) rtol = tol
 end
 
+DEBUGGING &&
 @testset "the refresh reaches a wall direction that only the memory holds; \
           over the memory alone ($(B.name), $T)" for B in BACKENDS,
                                                     T in B.eltypes
@@ -1867,7 +1856,7 @@ end
     A = denseA(L, 1)
     for planted in (false, true)
         planted && Quadratics._absorb!(
-            bm, Quadratics._hostUnit(bm, rnd(rng, T, n)), :crash)
+            bm, Quadratics._hostUnit(bm, L, rnd(rng, T, n)), :crash)
         E₀ = bm.memory[:, 1:bm.columns]
         report = refreshWalls!(L, 1; trial = :memory)
         θ, U = eigen(Hermitian(E₀' * A * E₀))
@@ -1884,6 +1873,7 @@ end
     end
 end
 
+DEBUGGING &&
 @testset "the refresh: room made in a full memory, packs dissolved, a \
           coarser memory, the indicators, checks" begin
     rng = Xoshiro(532)
@@ -1894,7 +1884,7 @@ end
     bm = attach!(L; budget = 1e-2, memoryCapacity = 7, reserve = 2)
     recentreWalls!(L, 1)
     for _ in 1:2
-        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)),
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, L, randn(rng, n)),
                             :crash)
     end
     A = denseA(L, 1)
@@ -1940,8 +1930,8 @@ end
     cm = attach!(C; budget = 1e-2, memoryCapacity = 8,
                       memoryType = ComplexF32)
     recentreWalls!(C, 1)
-    Quadratics._absorb!(cm, Quadratics._hostUnit(cm, randn(rng, ComplexF64, n)),
-                        :crash)
+    Quadratics._absorb!(
+        cm, Quadratics._hostUnit(cm, C, randn(rng, ComplexF64, n)), :crash)
     report = refreshWalls!(C, 1)
     Ac = denseA(C, 1)
     Ŷ, Ŵ = Array(moments(C, 1)[2]), Array(wallSources(C)[1])
@@ -1981,6 +1971,7 @@ end
     @test_throws ArgumentError refreshWalls!(L, 2)
 end
 
+DEBUGGING &&
 @testset "the refresh at an unverified point past the wall: a negative \
           Ritz value throws and nothing changes" begin
     # A_λ = D with one negative entry: conjugate gradients from sources that
@@ -2010,6 +2001,7 @@ end
     @test L.evalSlots[1].stage === :solved
 end
 
+DEBUGGING &&
 @testset "the budget in place: raised by a factor, and set \
           ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
     rng = Xoshiro(533)
@@ -2097,6 +2089,7 @@ function clusterStep(d, J, λ₂, sources)
     return observeStep!(L, 1, 2), bm, L
 end
 
+DEBUGGING &&
 @testset "the cluster test on constructed spectra: an isolated bottom, an \
           avoided crossing, a triple cluster" begin
     e(k, n) = Float64.(1:n .== k)
@@ -2153,6 +2146,7 @@ end
     @test bm.angles ≈ fresh
 end
 
+DEBUGGING &&
 @testset "the cluster test across a representative update: the fields held \
           from the quadratic before ($(B.name), $T)" for B in BACKENDS,
                                                          T in B.eltypes
@@ -2236,6 +2230,7 @@ end
     @test observeStep!(L, 1, 2) == 0
 end
 
+DEBUGGING &&
 @testset "reports and checks" begin
     rng = Xoshiro(512)
     L, _, _ = wallInstance(rng, Float64, identity; K = 3, capacity = 4)
@@ -2276,6 +2271,7 @@ end
     @test_throws ArgumentError recentreWalls!(L, 2)
 end
 
+DEBUGGING &&
 @testset "with rule parts: the model through the rules' products" begin
     rng = Xoshiro(514)
     n = 6
@@ -2323,8 +2319,10 @@ end
     @test deflationReport(L, 1).tail == 0
     report = packingReport(L, 1)
     @test size(report.pairings) == (3, 3)
-    Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)), :crash)
-    Quadratics._absorb!(bm, Quadratics._hostUnit(bm, randn(rng, n)), :crash)
+    for _ in 1:2
+        Quadratics._absorb!(bm, Quadratics._hostUnit(bm, L, randn(rng, n)),
+                            :crash)
+    end
     E₀ = bm.memory[:, 1:bm.columns]
     memory = consolidateMemory!(L, 1)
     @test memory.kept == 3 && memory.products == 2 &&
@@ -2394,4 +2392,48 @@ end
     report = barrierReport(L)
     @test report.faceCount == face
     @test report.pataki == 4                          # p(p + 1)/2 ≤ 13
+end
+
+DEBUGGING &&
+@testset "wallCoverage: the barrier model's test, asked from outside \
+          ($(B.name), $T)" for B in BACKENDS, T in B.eltypes
+    rng = Xoshiro(1217)
+    RealT = real(T)
+    n, K = 8, 3
+    objective = Quadratic{T}(n; b = rnd(rng, T, n),
+                             D = 4 .+ rand(rng, RealT, n))
+    family = DiagonalFamily(zeros(RealT, n), fill(T(0.5), n), ones(RealT, n);
+                            label = :equality)
+    L = Lagrangian(B.to(objective), family; multipliers = [0.3],
+                   wallCapacity = K + 2,
+                   barrier = BarrierOptions(budget = 1.0, memoryCapacity = n))
+    @test_throws DimensionMismatch wallCoverage(L, zeros(T, n - 1))
+    # No source: nothing is covered.
+    @test wallCoverage(L, B.to(rnd(rng, T, n))) == 0
+    # Sources through the model: an orthonormal set, so that the reference
+    # is the weight in their span.
+    U = Matrix(qr(rnd(rng, T, n, K)).Q)[:, 1:K]
+    assemble!(L, 1)
+    for k in 1:K
+        observeWall!(L, 1; direction = B.to(U[:, k]))
+        solved!(L, 1)
+    end
+    @test length(wallSources(L)[2]) == K
+    tol = 1e3 * eps(RealT)
+    for _ in 1:4
+        w = rnd(rng, T, n)
+        reference = Float64(sum(abs2, big.(U)' * big.(w)) / sum(abs2, big.(w)))
+        @test within(wallCoverage(L, B.to(w)), reference; atol = tol)
+        # A host vector and a device vector alike, at any length.
+        @test wallCoverage(L, w) == wallCoverage(L, B.to(w))
+        @test within(wallCoverage(L, 3 .* w), reference; atol = tol)
+    end
+    @test within(wallCoverage(L, B.to(U[:, 2])), 1; atol = tol)
+    @test within(wallCoverage(L, B.to(U * rnd(rng, T, K))), 1; atol = tol)
+    outside = (I - U * U') * rnd(rng, T, n)
+    @test within(wallCoverage(L, B.to(outside)), 0; atol = tol)
+    # Without a barrier model there is no memory to ask.
+    bare = Lagrangian(B.to(objective), family; multipliers = [0.3])
+    @test_throws ArgumentError wallCoverage(bare, B.to(rnd(rng, T, n)))
+    @test_throws ArgumentError wallCoverage(L, zeros(T, n))
 end

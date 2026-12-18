@@ -16,19 +16,19 @@
 function _solve!(method::DirectSolve, q::Quadratic, X, W,
                  workspace::Workspace; deflation = nothing,
                  plan::Union{Nothing, BlockPlan} = nothing,
-                 norms = nothing)::SolveResult
+                 norms = nothing, wall = nothing)::SolveResult
     x, Y = W === nothing ? (X, nothing) : (nothing, X)
     stationary, fields, _ = _directSolves!(x, Y, q, W, method, workspace,
-                                           workspace, plan; norms)
+                                           workspace, plan; norms, wall)
     return something(stationary, fields)
 end
 
 function _solveBoth!(method::DirectSolve, q::Quadratic, x, Y, W,
                      workspace::Workspace; deflation = nothing,
-                     plan::Union{Nothing, BlockPlan} = nothing
-                     )::Tuple{SolveResult, SolveResult}
+                     plan::Union{Nothing, BlockPlan} = nothing,
+                     wall = nothing)::Tuple{SolveResult, SolveResult}
     stationary, fields, _ = _directSolves!(x, Y, q, W, method, workspace,
-                                           workspace, plan)
+                                           workspace, plan; wall)
     return stationary, fields
 end
 
@@ -38,19 +38,21 @@ end
 # its definite checks. The arrays must live on the quadratic's device (no copy
 # is made), and the results are those of solve! bit for bit. The slot's
 # Hessian and checks read the whole quadratic's setup as it is, unscaled,
-# with `plan` its whole quadratic's. `norms` and `keptGram`: what the caller
-# keeps (`_ShiftedSystems`), or nothing.
+# with `plan` its whole quadratic's. `norms`, `keptGram` and `projector`
+# (that of q's equalities): what the caller keeps (`_ShiftedSystems`,
+# `_directSolves!`), or nothing (missing for a projector formed here).
 function _solveKeepingSetup!(x::AbstractVector, Y, q::Quadratic, W,
                              method::DirectSolve, workspace::Workspace,
                              setupWorkspace::Workspace;
                              plan::BlockPlan = blockPlan(q; path = :whole),
-                             norms = nothing, keptGram = nothing)::Tuple
+                             norms = nothing, keptGram = nothing,
+                             projector = missing)::Tuple
     _checkRules(q, "solve!")
     _checkSolution(q, x, nothing, "x")
     Y === nothing || _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, (Y === nothing ? (x,) : (x, Y))...)
     return _directSolves!(x, Y, q, W, method, workspace, setupWorkspace,
-                          plan; rescale = false, norms, keptGram)
+                          plan; rescale = false, norms, keptGram, projector)
 end
 
 # The direct solves of one call from one setup, built in `setupWorkspace`:
@@ -61,12 +63,15 @@ end
 # solutions as they are; with `rescale = false`, for a caller that keeps the
 # setup, it is refused instead (developer notes §6, "The range by powers of
 # two"). `norms` and `keptGram` (`_ShiftedSystems`) are q's own, and are
-# not used when q is rescaled (with rule parts it never is).
+# not used when q is rescaled (with rule parts it never is); so is the
+# projector of its equalities, which both solves share, formed here unless
+# the caller keeps it (`projector`, an `EqualityProjector` or nothing).
 function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
                         workspace::Workspace, setupWorkspace::Workspace,
                         plan::Union{Nothing, BlockPlan};
                         rescale::Bool = true, norms = nothing,
-                        keptGram = nothing)::Tuple
+                        keptGram = nothing, projector = missing,
+                        wall = nothing)::Tuple
     a, k = _rangeExponents(q)
     if !iszero(a) || any(!iszero, k)
         rescale || throw(ArgumentError(
@@ -75,12 +80,20 @@ function _directSolves!(x, Y, q::Quadratic, W, method::DirectSolve,
             "constraints"))
         q, W = _rescaled(q, a, k), _rescaledRightHandSide(W, a)
         norms = keptGram = nothing
+        projector = missing
     end
-    setup = _directSetup(method, q, setupWorkspace, plan; norms, keptGram)
+    projector === missing && (projector = _equalityProjector(q))
+    # With the wall's span: the setup of A′ and the span's Schur complement
+    # (src/solve/wall.jl).
+    setup = wall === nothing ?
+            _directSetup(method, q, setupWorkspace, plan; norms, keptGram) :
+            _wallSetup(method, q, _wallSpan(q, wall, plan), setupWorkspace,
+                       plan)
     stationary = x === nothing ? nothing :
-                 _directSolve!(x, setup, method, q, nothing, workspace)
+                 _directSolve!(x, setup, method, q, nothing, workspace;
+                               projector)
     fields = Y === nothing ? nothing :
-             _directSolve!(Y, setup, method, q, W, workspace)
+             _directSolve!(Y, setup, method, q, W, workspace; projector)
     return stationary, fields, setup
 end
 
@@ -106,48 +119,52 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
     factor, compressed, _ = _shifted(systems, zero(RealT))
     systems.rules === nothing ||
         return _ruleDirectSetup(method, systems, factor, compressed)
-    threshold = _threshold(systems)
-    part = _partition(compressed, zero(RealT), threshold)
+    threshold, pivot = _threshold(systems), _pivot(systems)
+    part = _partition(compressed, zero(RealT), threshold; pivot)
     system = _borderedSystem(compressed, zero(RealT), part, workspace)
 
     # Definiteness from inertia counts, which grow with the shift: besides
-    # the count at 0, one count decides the status, below −window when A has
-    # a negative eigenvalue (:notConcave if one lies below −window,
-    # :singular if not) and below +window when it has none (:singular or
-    # :converged). The partition at 0 serves ±window too while window <
-    # threshold (then |dᵢ ∓ window| > 0 on S̄), and so does the compression
-    # when it holds at every shift; otherwise the count factors P − σ anew.
-    negativeCount = _inertiaCount(compressed, system)
+    # the count at 0, one count decides the status (`_solveStatus`). The
+    # partition at 0 serves ±window too while window < threshold (then
+    # |dᵢ ∓ window| > 0 on S̄), and so does the compression when it holds at
+    # every shift; otherwise the count factors P − σ anew.
+    atZero = _tallied(systems, _inertiaCount(compressed, system))
     window = RealT(method.singularTolerance) * compressed.dMax
-    if !method.statusCounts              # the count at 0 only: no status
-        status = :converged
-    else
-        σ = negativeCount > 0 ? -window : window
-        count = systems.fixed === nothing ? _countBelow(systems, σ) :
-                _inertiaCount(compressed,
-                              _borderedSystem(compressed, σ,
-                                              window < threshold ? part :
-                                              _partition(compressed, σ,
-                                                         threshold),
-                                              workspace; forSolving = false))
-        status = negativeCount > 0 ? (count > 0 ? :notConcave : :singular) :
-                                     (count > 0 ? :singular : :converged)
-    end
+    countAt(σ)::_Count =
+        systems.fixed === nothing ? _countBelow(systems, σ) :
+        _tallied(systems,
+                 _inertiaCount(compressed,
+                               _borderedSystem(compressed, σ,
+                                               window < threshold ? part :
+                                               _partition(compressed, σ,
+                                                          threshold; pivot),
+                                               workspace;
+                                               forSolving = false)))
+    negativeCount, status =
+        method.statusCounts ? _solveStatus(atZero, countAt, window) :
+                              (_certainValue(atZero), :converged)
     return _DirectSetup(systems, factor, compressed, part, system,
                         negativeCount, status)
 end
 
 # The solve of one right-hand side from the setup, into Xout (a vector for x⊛
-# or a vector W, otherwise a matrix), with its own refinement.
+# or a vector W, otherwise a matrix), with its own refinement. `projector`:
+# that of q's equalities (`_directSolves!`).
 function _directSolve!(Xout::AbstractVecOrMat,
-                       setup::Union{_DirectSetup, _ChunkedSetup},
+                       setup::Union{_DirectSetup, _ChunkedSetup, _WallSetup},
                        method::DirectSolve, q::Quadratic{T}, W,
-                       workspace::Workspace)::SolveResult where {T}
+                       workspace::Workspace;
+                       projector = _equalityProjector(q)
+                       )::SolveResult where {T}
     RealT = real(T)
     (; negativeCount) = setup
     normA = _setupNormA(setup)
     status = setup.status
     Wmatrix = _columns(q, W)
+    # With equalities the solve is on S: the solution is moved onto it (the
+    # solve leaves it there to rounding), every error is projected onto its
+    # directions, and the equalities' own error is reported beside the
+    # residual (developer notes §6, "Equalities"). Nothing without them.
     if W === nothing                     # rhs b, the offsets β kept apart
         b = _explicitLinear(q)           # b, the diagonal's offsets as D_t o_t
         rhs = _asMatrix(b === nothing ?
@@ -169,8 +186,11 @@ function _directSolve!(Xout::AbstractVecOrMat,
         fill!(X, NaN)
         return SolveResult(Xout, :singular, Inf, 0, 0, nothing, negativeCount,
                            _setupFactorizationError(setup),
-                           _setupCoreRank(setup))
+                           _setupCoreRank(setup),
+                           projector === nothing ? 0.0 : Inf,
+                           _setupReformations(setup))
     end
+    _ontoEqualities!(X, projector, offsets)
 
     # Iterative refinement, column by column, keeping only improvements. The
     # errors come from the raw q in x, so refinement also corrects the
@@ -178,8 +198,9 @@ function _directSolve!(Xout::AbstractVecOrMat,
     # factorization) takes the rule's steps of refinement.
     inexact = _setupInexact(setup)
     TE = promote_type(T, eltype(X))
-    E = _solveErrors!(_scratch(workspace, :errors, X, TE, size(X)...), q, X,
-                      Wmatrix)
+    E = _ontoEqualities!(_solveErrors!(_scratch(workspace, :errors, X, TE,
+                                                size(X)...), q, X, Wmatrix),
+                         projector, false)
     residuals = _residuals(E, X, normA, rhsNorms)
     products = size(X, 2)
     steps = 0
@@ -198,8 +219,11 @@ function _directSolve!(Xout::AbstractVecOrMat,
                              promote_type(eltype(X), eltype(correction)),
                              size(X)...)
         candidate .= X .+ correction
-        candidateE = _solveErrors!(_scratch(workspace, :candidateErrors, X, TE,
-                                            size(X)...), q, candidate, Wmatrix)
+        _ontoEqualities!(candidate, projector, offsets)
+        candidateE = _ontoEqualities!(
+            _solveErrors!(_scratch(workspace, :candidateErrors, X, TE,
+                                   size(X)...), q, candidate, Wmatrix),
+            projector, false)
         candidateResiduals = _residuals(candidateE, candidate, normA,
                                         rhsNorms)
         products += size(X, 2)
@@ -217,7 +241,9 @@ function _directSolve!(Xout::AbstractVecOrMat,
                                                               :maxIterations)
     return SolveResult(Xout, status, Float64(maximum(residuals)), steps,
                        products, nothing, negativeCount,
-                       _setupFactorizationError(setup), _setupCoreRank(setup))
+                       _setupFactorizationError(setup), _setupCoreRank(setup),
+                       _equalityError(X, projector, offsets),
+                       _setupReformations(setup))
 end
 
 # What _directSolve! reads of a setup: ‖A‖, the largest backward error of the
@@ -230,6 +256,7 @@ _setupNormA(setup::_DirectSetup)::Real = setup.compressed.normA
 _setupFactorizationError(setup::_DirectSetup)::Float64 =
     setup.systems.factorizationError[]
 _setupCoreRank(setup::_DirectSetup)::Int = length(setup.compressed.Λhost)
+_setupReformations(setup::_DirectSetup)::Int = setup.systems.reformations[]
 _setupInexact(setup::_DirectSetup)::Bool =
     setup.system isa _CoupledSystem && !setup.system.counted
 _setupEltype(setup::_DirectSetup, E::AbstractArray)::Type =
@@ -239,6 +266,15 @@ _setupSolve!(X::AbstractMatrix, setup::_DirectSetup, q::Quadratic,
              workspace::Workspace)::AbstractMatrix =
     _shiftedSolve!(X, setup.factor, setup.compressed, setup.system, q, rhs,
                    offsets, workspace)
+# A setup without a system (with rule parts, a rule block singular at 0:
+# `_ruleDirectSetup`) solves nothing: the breakdown that a solve reports as
+# `:singular`.
+_setupSolve!(::AbstractMatrix,
+             ::_DirectSetup{<:_ShiftedSystems, <:Any, <:_Compressed,
+                            <:_Partition, Nothing},
+             ::Quadratic, ::AbstractMatrix, ::Bool,
+             ::Workspace)::AbstractMatrix =
+    throw(SingularException(0))
 
 # What a Lagrangian's evaluation slot reads of the setup its solve kept
 # (src/qcqp/evalSlots.jl): the method it was made with; the backward error
@@ -281,53 +317,73 @@ function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
         # A diagonal that is identically zero is no diagonal: on the general
         # path it would leave the bisection no scale but normBound(q), which
         # can exceed ‖A‖ by orders (a large core value on a short column).
-        (q.couplings === nothing &&
+        # (With equalities the general path: the factored form's
+        # eigenvalues are A's, not those of A on S.)
+        (q.couplings === nothing && !_hasHardColumns(compressed) &&
          (q.D === nothing || !any(!iszero, q.D.diag))) &&
             return _factoredEigen(q, compressed, method, rng)
     end
+    equalityCount(q) < q.n || throw(ArgumentError(
+        "the quadratic's $(equalityCount(q)) equalities leave no " *
+        "direction among its n = $(q.n): A on S has no eigenvalue"))
     tolerance = RealT(method.tolerance)
     # The count at 0, which bisection takes first when the bracket holds 0
     # and negativeCount reads at the end, is taken once.
-    countAtZero = Ref(-1)
-    below(σ)::Int = !iszero(σ) ? _countBelow(systems, σ) :
-                    countAtZero[] >= 0 ? countAtZero[] :
-                    (countAtZero[] = _countBelow(systems, σ))
+    countAtZero = Ref{Union{Nothing, _Count}}(nothing)
+    below(σ)::_Count = !iszero(σ) ? _countBelow(systems, σ) :
+                       countAtZero[] !== nothing ? countAtZero[] :
+                       (countAtZero[] = _countBelow(systems, σ))
     # The bracket is resolved when it is below tolerance·max(|λ|, d_max):
     # relative accuracy for λ, with the diagonal scale as the floor near zero.
     resolved(lo, hi)::Bool =
         hi - lo <= tolerance * max(abs(lo), abs(hi), systems.dMax)
 
-    # The bracket, widened where rounding in the counts disagrees (count(lo)
-    # must be 0 and count(hi) at least 1).
+    # The bracket, widened where rounding in the counts disagrees (lo must
+    # certainly have no eigenvalue below it and hi at least one).
     lo, hi = _bracket(systems)
     step = max(tolerance * systems.dMax, floatmin(RealT))
-    lo = _widen(lo, -step, σ -> below(σ) > 0)
-    hi = _widen(hi, step, σ -> below(σ) == 0)
+    lo = _widen(lo, -step, σ -> !_noneBelow(below(σ)))
+    hi = _widen(hi, step, σ -> !_someBelow(below(σ)))
 
     if systems.fixed === nothing         # every count factors P − σ: accelerate
-        lo, hi, bisections, start = _acceleratedBisection(systems, lo, hi, rng)
+        lo, hi, bisections, start, settled =
+            _acceleratedBisection(systems, lo, hi, rng)
     else
+        # Bisection on the certified counts, closing on the shifts whose
+        # counts are not certified where there are such (`_nextShift`).
+        bracket = _CountBracket{RealT}(lo, hi, RealT[])
         bisections, start = 0, nothing
-        while !resolved(lo, hi) && bisections < method.maxBisections
-            σ = _bisectionPoint(lo, hi)
-            (σ <= lo || σ >= hi) && break    # no representable point inside
-            below(σ) >= 1 ? (hi = σ) : (lo = σ)
+        while bisections < method.maxBisections
+            σ = _nextShift(bracket, resolved)
+            σ === nothing && break
+            _record!(bracket, σ, below(σ))
             bisections += 1
         end
+        lo, hi = bracket.lo, bracket.hi
+        settled = _nextShift(bracket, resolved) === nothing
     end
-    σ = _bisectionPoint(lo, hi)
-    status = (resolved(lo, hi) || σ <= lo || σ >= hi) ? :converged :
-                                                         :maxIterations
+    status = settled ? :converged : :maxIterations
     λ = (lo + hi) / 2
     # With count 0 at lo ≥ 0 no eigenvalue is negative (and P − σ need not be
-    # factored at 0).
+    # factored at 0); where the count at 0 is not certified, the bracket
+    # says so where it can.
     negativeCount = (systems.fixed === nothing && lo >= 0) ? 0 :
-                    below(zero(RealT))
+                    _negativeCount(below(zero(RealT)), lo)
 
-    w, residual, products = _inverseIteration(systems, λ, lo, hi, rng; start)
+    projector = _equalityProjector(q)
+    w, residual, products = _inverseIteration(systems, λ, lo, hi, rng; start,
+                                              projector)
+    projector === nothing ||
+        return EigenResult(λ, w, residual, status, bisections, products,
+                           negativeCount, systems.factorizationError[],
+                           systems.coreRank[], (lo, hi),
+                           (; equalityError = _equalityError(
+                                  reshape(w, :, 1), projector, false)),
+                           systems.reformations[])
     return EigenResult(λ, w, residual, status, bisections, products,
                        negativeCount, systems.factorizationError[],
-                       systems.coreRank[], (lo, hi))
+                       systems.coreRank[], (lo, hi), (;),
+                       systems.reformations[])
 end
 
 # =============================================================================
@@ -350,19 +406,57 @@ function _definiteCheck(method::InertiaCount, q::Quadratic{T}, warmStart, rng,
                            (zero(RealT), zero(RealT)))
     end
     window = RealT(method.singularTolerance) * systems.dMax
-    if _countBelow(systems, window) == 0
+    above = _countBelow(systems, window)
+    if _noneBelow(above)
         counts, negativeCount = 1, 0
         status, bracket = :definite, (window, RealT(Inf))
     else
-        negativeCount = _countBelow(systems, -window)
         counts = 2
-        status, bracket = negativeCount > 0 ?
-                          (:notConcave, (RealT(-Inf), -window)) :
-                          (:singular, (-window, window))
+        status, bracket, negativeCount =
+            _windowVerdict(above, _countBelow(systems, -window), window)
     end
     return EigenResult(nothing, nothing, NaN, status, counts, 0,
                        negativeCount, systems.factorizationError[],
-                       systems.coreRank[], bracket)
+                       systems.coreRank[], bracket, (;),
+                       systems.reformations[])
+end
+
+# InertiaCount's verdict where its count below +window does not certify
+# A ≻ 0, from that count and the count below −window: :notConcave where some
+# eigenvalue certainly lies below −window; otherwise :singular, with the
+# ends its counts certify (−window where none lies below it, +window where
+# some lie below that, ±Inf where a count is not certified: developer notes
+# §6, "Certified counts"). Returns the status, the bracket and the count
+# below −window where it is certified (nothing where not).
+function _windowVerdict(above::_Count, below::_Count,
+                        window::RealT)::Tuple where {RealT<:Real}
+    _someBelow(below) &&
+        return :notConcave, (RealT(-Inf), -window), _certainValue(below)
+    return :singular, (_noneBelow(below) ? -window : RealT(-Inf),
+                       _someBelow(above) ? window : RealT(Inf)),
+           _certainValue(below)
+end
+
+# A direct solve's count of negative eigenvalues and its status, from its
+# count at 0 and, by `countAt(σ)`, one count more, since counts grow with
+# the shift: with a negative eigenvalue the count below −window says whether
+# one lies below the window (:notConcave) or all lie in it (:singular);
+# without, the count below +window whether one lies in it (:singular) or
+# none does (:converged). Where the count at 0 is not certified (developer
+# notes §6, "Certified counts"), the two counts decide what they certify,
+# :notConcave below −window or :converged with none below +window, and
+# otherwise the status is :singular; the count of negative eigenvalues is
+# then nothing, unless none lies below +window. (One call of countAt for
+# each shift: where the compiler does not cache a caller's frames, it infers
+# countAt again at each call.)
+function _solveStatus(atZero::_Count, countAt, window::Real)::Tuple
+    if !_noneBelow(atZero)              # a negative eigenvalue, or uncertain
+        _someBelow(countAt(-window)) &&
+            return _certainValue(atZero), :notConcave
+        _someBelow(atZero) && return _certainValue(atZero), :singular
+    end
+    _noneBelow(countAt(window)) && return 0, :converged
+    return _noneBelow(atZero) ? 0 : nothing, :singular
 end
 
 # =============================================================================
@@ -420,7 +514,7 @@ function _ShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
     pairs = _pairEigen(q, workspace)
     onPairs = _groupsOnPairs(q, pairs, workspace)
     scale = scales === nothing ? _pointwiseNorm(q) : scales.scale
-    normA = scales === nothing ? _normBound(q, scale) : scales.normA
+    normA = scales === nothing ? _normBound(q, scale; plan) : scales.normA
     _checkFinite(normA)
     factorizationError = Ref(0.0)
     fixed = nothing
@@ -439,6 +533,14 @@ function _ShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
                            scale, dMax, factorizationError, coreRank, nothing,
                            plan)
 end
+
+# Shifted systems that have formed no bordered system again yet
+# (`reformations`, which `_countBelow` adds to).
+_ShiftedSystems(q, method, workspace::Workspace, pairs, onPairs, fixed, normA,
+                scale, dMax, factorizationError, coreRank, rules,
+                plan::BlockPlan)::_ShiftedSystems =
+    _ShiftedSystems(q, method, workspace, pairs, onPairs, fixed, normA, scale,
+                    dMax, factorizationError, coreRank, rules, plan, Ref(0))
 
 # The shifted systems of a later direct call at the same quadratic, from those
 # of an earlier one (a solve's, kept by a Lagrangian's evaluation slot): what
@@ -480,6 +582,9 @@ _sharesCompression(systems::_ShiftedSystems, method)::Bool =
 _threshold(systems::_ShiftedSystems)::Real =
     systems.method.smallDiagonal * systems.dMax
 
+# And those that fail the pivot test at this ratio (`_smallPivots`).
+_pivot(systems::_ShiftedSystems)::Float64 = systems.method.smallPivot
+
 # The structure at the shift σ: the factorization (nothing without
 # couplings), the compression in its factor basis, and the shift its bordered
 # systems take. Where P − σ is factored at every shift, both live in
@@ -503,13 +608,30 @@ function _shifted(systems::_ShiftedSystems, σ,
     return factor, compressed, zero(σ)
 end
 
-# The number of eigenvalues of A below σ.
-function _countBelow(systems::_ShiftedSystems, σ)::Int
+# The number of eigenvalues of A below σ, certified where it can be
+# (`_inertiaCount`). Compiled for the systems that arrive and never
+# inferred for a caller's (as `Quadratic{T}`'s constructor, developer notes
+# §9, "Compile time"): its factorizations and compressions, inferred again
+# at every call site of a caller whose frames the compiler does not cache,
+# took a direct solve's setup from 19 to 100 s to infer for a quadratic of
+# a type not known (§6, "Certified counts").
+function _countBelow(systems::_ShiftedSystems, σ)::_Count
+    count = Base.inferencebarrier(_countBelowAt)
+    return _tallied(systems, count(systems, σ)::_Count)
+end
+
+# A count of `systems`, its bordered matrices formed again added to theirs.
+function _tallied(systems::_ShiftedSystems, c::_Count)::_Count
+    systems.reformations[] += c.reformed
+    return c
+end
+
+function _countBelowAt(systems::_ShiftedSystems, σ)::_Count
     systems.rules === nothing || return _ruleCountBelow(systems, σ)
     _, compressed, σᵦ = _shifted(systems, σ,
                                  _subWorkspace(systems.workspace, :count))
     return _inertiaCount(compressed, σᵦ, _threshold(systems),
-                         systems.workspace)
+                         systems.workspace; pivot = _pivot(systems))
 end
 
 # The bordered system of `compressed` (from the factorization `factor`) at
@@ -521,7 +643,7 @@ function _solvingSystem(systems::_ShiftedSystems, factor, compressed, σᵦ,
         return _coupledSystem(systems, factor, compressed, σᵦ, σ,
                               systems.workspace)
     return _borderedSystem(compressed, σᵦ, _threshold(systems),
-                           systems.workspace)
+                           systems.workspace; pivot = _pivot(systems))
 end
 
 # (A − σ)X = rhs into X (which must not alias rhs) through the bordered
@@ -559,7 +681,12 @@ _shiftedEltype(factor, compressed, rhs)::Type =
 # shift. Above: the smallest Rayleigh quotient of a coordinate vector,
 # dᵢ + (UΛUᴴ)ᵢᵢ (Ξ has no diagonal), and, where the compression holds at every
 # shift, by interlacing the (1 + p₊)-th smallest dᵢ, p₊ the number of
-# positive Λᵢ.
+# positive Λᵢ. With equalities the bracket is that of A on S's directions:
+# the lower end stands (a restriction's least eigenvalue is no smaller), a
+# coordinate vector is no direction of S, and the interlacing bound holds
+# with the equalities' columns among the positive ones, as they are
+# (Λ = ∞); where the compression does not hold at every shift, ‖A‖'s bound
+# is the upper end.
 function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     q = systems.q
     RealT = real(eltype(q))
@@ -569,7 +696,8 @@ function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
         (; d, Λhost) = compressed
         lo = minimum(d) -
              max(zero(RealT), -minimum(Λhost)) * _normU²(compressed)
-        hi = minimum(d .+ _factorDiagonal(compressed))
+        hi = _hasHardColumns(compressed) ? systems.normA :
+             minimum(d .+ _factorDiagonal(compressed))
         positiveCore = count(>(0), Λhost)
         positiveCore < q.n && (hi = min(hi, _kthSmallest(d, positiveCore + 1)))
         return lo, hi
@@ -579,7 +707,8 @@ function _bracket(systems::_ShiftedSystems)::Tuple{Real, Real}
     lo = minimum(d .- _couplingRadii(q)) -
          max(zero(RealT), -minimum(raw.Λhost; init = zero(RealT))) *
          _normU²(raw)
-    hi = minimum(d .+ _factorDiagonal(raw))
+    hi = _hasHardColumns(raw) ? systems.normA :
+         minimum(d .+ _factorDiagonal(raw))
     return lo, hi
 end
 
@@ -599,24 +728,48 @@ end
 # the resolution, close the bracket bisection would end with; if either
 # disagrees, the search carries on from the bracket they leave. The
 # certificate is bisection's: count 0 below and at least 1 above, within the
-# resolution. Returns the bracket, the number of counts and the last vector,
-# a start for inverse iteration.
+# resolution, each count certified; where a count is not (developer notes
+# §6, "Certified counts"), the search bisects the parts of the bracket
+# below and above such shifts (`_nextShift`). Returns the bracket, the
+# number of counts, the last vector, a start for inverse iteration, and
+# whether the search settled (false where it ran out of counts).
 function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
-                               rng)::Tuple{Real, Real, Int, AbstractMatrix}
+                               rng)::Tuple{Real, Real, Int, AbstractMatrix,
+                                           Bool}
     (; q, method, workspace) = systems
     T, RealT = eltype(q), real(eltype(q))
     tolerance = RealT(method.tolerance)
     resolution(x...)::Real = tolerance * max(maximum(abs, x), systems.dMax)
+    resolved(a, b)::Bool = b - a <= resolution(a, b)
     w = _randomBlock(rng, _prototype(q), T, q.n, 1)
     w ./= norm(w)
     ρ = nothing
     counts = 0
-    while hi - lo > resolution(lo, hi) && counts < method.maxBisections
-        σ = (ρ !== nothing && lo < ρ < hi) ? ρ : _bisectionPoint(lo, hi)
-        (σ <= lo || σ >= hi) && break       # no representable point inside
+    bracket = _CountBracket{RealT}(lo, hi, RealT[])
+    while counts < method.maxBisections
+        point = _nextShift(bracket, resolved)
+        point === nothing && break
+        σ = (ρ !== nothing && isempty(bracket.uncertain) &&
+             bracket.lo < ρ < bracket.hi) ? ρ : point
         factor, compressed, σᵦ = _shifted(systems, σ)
-        system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
-        _inertiaCount(compressed, system) == 0 ? (lo = σ) : (hi = σ)
+        system = _systemOrNothing(systems, factor, compressed, σᵦ, σ)
+        if system === nothing
+            # A rule block is singular at σ, exactly, and this elimination
+            # has no system there (developer notes §11, "A rule block
+            # singular at the shift": one coupled to nothing, say, whose
+            # eigenvalue the Rayleigh quotient reached to the last bit). The
+            # counts on either side of σ move the bracket, as when the
+            # quotient settles; with neither inside it, the bracket is as
+            # narrow as the counts resolve.
+            tried = _countsAround!(bracket, systems, σ,
+                                   RealT(0.45) * resolution(σ))
+            tried == 0 && break
+            counts += tried
+            ρ = nothing
+            continue
+        end
+        _record!(bracket, σ,
+                 _tallied(systems, _inertiaCount(compressed, system)))
         counts += 1
         y = try
             next = _otherIterate(workspace, :rayleighIterate, w,
@@ -638,13 +791,84 @@ function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
         w = y
         δ = RealT(0.45) * resolution(ρ)
         abs(ρ - σ) <= δ || continue
-        for σc in (ρ - δ, ρ + δ)             # settled: certify around ρ
-            lo < σc < hi || continue
-            _countBelow(systems, σc) == 0 ? (lo = σc) : (hi = σc)
-            counts += 1
-        end
+        counts += _countsAround!(bracket, systems, ρ, δ)    # settled
     end
-    return lo, hi, counts, w
+    return bracket.lo, bracket.hi, counts, w,
+           _nextShift(bracket, resolved) === nothing
+end
+
+# The counts at σ − δ and σ + δ, each where it lies inside the bracket,
+# recorded in it (`_record!`). Returns the number of counts taken.
+function _countsAround!(bracket::_CountBracket, systems::_ShiftedSystems, σ,
+                        δ)::Int
+    taken = 0
+    for σc in (σ - δ, σ + δ)
+        bracket.lo < σc < bracket.hi || continue
+        _record!(bracket, σc, _countBelow(systems, σc))
+        taken += 1
+    end
+    return taken
+end
+
+# A count at the shift σ, inside the bracket, recorded in it: a count that
+# certainly finds no eigenvalue below σ raises lo to σ, one that certainly
+# finds some lowers hi to σ, and one that is not certified (developer notes
+# §6, "Certified counts") moves neither, σ joining the shifts whose counts
+# were not; those that a new end leaves outside the bracket are dropped.
+function _record!(bracket::_CountBracket, σ, c::_Count)::Nothing
+    if _noneBelow(c)
+        bracket.lo = σ
+    elseif _someBelow(c)
+        bracket.hi = σ
+    else
+        push!(bracket.uncertain, σ)
+    end
+    filter!(u -> bracket.lo < u < bracket.hi, bracket.uncertain)
+    return nothing
+end
+
+# The next shift of a bisection on counts, nothing once it is done: while
+# no count in the bracket was uncertain, its bisection point
+# (`_bisectionPoint`) until the bracket is resolved; otherwise the
+# bisection point of the part below the shifts whose counts were not
+# certified, and then of the part above them, until each is resolved, so
+# that the bracket closes on the shifts that the counts cannot decide.
+# Nothing as well where no representable point lies inside the part to
+# bisect.
+function _nextShift(bracket::_CountBracket{RealT},
+                    resolved)::Union{Nothing, RealT} where {RealT}
+    (; lo, hi, uncertain) = bracket
+    isempty(uncertain) && return _pointInside(lo, hi, resolved)
+    σ = _pointInside(lo, minimum(uncertain), resolved)
+    return σ === nothing ? _pointInside(maximum(uncertain), hi, resolved) : σ
+end
+
+# The bisection point of (a, b), nothing where the part is resolved or no
+# representable point lies inside it.
+function _pointInside(a::RealT, b::RealT,
+                      resolved)::Union{Nothing, RealT} where {RealT}
+    resolved(a, b) && return nothing
+    σ = _bisectionPoint(a, b)
+    return a < σ < b ? σ : nothing
+end
+
+# The count of negative eigenvalues of a bisection on counts: the count at
+# 0 where it is certified, 0 where the bracket's lower end lies at or above
+# 0 (a certified count of none there), and nothing otherwise.
+_negativeCount(atZero::_Count, lo::Real)::Union{Int, Nothing} =
+    _isCertain(atZero) ? atZero.value : lo >= 0 ? 0 : nothing
+
+# The system for solving at the shift σ (`_solvingSystem`), or nothing where
+# it has none: with rule parts, where a rule block is singular at σ and its
+# factorization's solve throws a SingularException.
+function _systemOrNothing(systems::_ShiftedSystems, factor, compressed, σᵦ,
+                          σ)::Union{Nothing, _BorderedSystem, _CoupledSystem}
+    try
+        return _solvingSystem(systems, factor, compressed, σᵦ, σ)
+    catch err
+        err isa SingularException || rethrow()
+        return nothing
+    end
 end
 
 # Of the two workspace arrays that `role` alternates between for the
@@ -719,12 +943,16 @@ end
 # each step solves in the factor basis at the shift,
 # w′ = T⁻ᴴ(bordered solve)(T⁻¹w), and the residual is taken on the raw q.
 function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
-                           start = nothing
+                           start = nothing,
+                           projector = _equalityProjector(systems.q)
                            )::Tuple{AbstractVector, Float64, Int}
     (; q, method, workspace) = systems
     T, RealT = eltype(q), real(eltype(q))
     target = RealT(method.tolerance) * max(abs(λ), systems.dMax)
     gap = max(hi - lo, target, floatmin(RealT))
+    # With equalities: the iterate on S's directions, where the solves
+    # leave it to rounding, and the residual projected onto them (by the
+    # projector of q's equalities, the caller's when it has formed it).
     if start === nothing                     # a random unit start
         start = _randomBlock(rng, _prototype(q), T, q.n, 1)
         start ./= norm(start)
@@ -741,7 +969,8 @@ function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
     for offset in offsets
         σ = lo - offset
         factor, compressed, σᵦ = _shifted(systems, σ)
-        system = _solvingSystem(systems, factor, compressed, σᵦ, σ)
+        system = _systemOrNothing(systems, factor, compressed, σᵦ, σ)
+        system === nothing && continue      # a rule block singular at σ
         w = start
         residual = RealT(Inf)
         try
@@ -752,10 +981,16 @@ function _inverseIteration(systems::_ShiftedSystems, λ, lo, hi, rng;
                                    false, workspace)
                 w ./= norm(w)
                 all(isfinite, w) || throw(SingularException(0))
+                if projector !== nothing
+                    _ontoEqualities!(w, projector, false)
+                    w ./= norm(w)
+                end
                 Aw = applyA!(_scratch(workspace, :product, w,
                                       promote_type(T, eltype(w)), size(w)...),
                              q, w)
-                residual = norm(Aw .= Aw .- λ .* w)          # ‖Aw − λw‖
+                Aw .= Aw .- λ .* w
+                _ontoEqualities!(Aw, projector, false)
+                residual = norm(Aw)                          # ‖Aw − λw‖
                 products += 1
                 residual <= target && break
             end
@@ -1010,18 +1245,24 @@ function _rangeExponents(q::Quadratic{T})::Tuple{Int, Vector{Int}} where {T}
     q.rules === nothing || return 0, k
     limit = _rangeLimit(real(T))
     small = precision(real(T)) ÷ 2               # the exponent of 1/√ε
-    largest(x)::Union{Nothing, Int} =
-        (m = _maxAbs(x); m > 0 && isfinite(m) ? exponent(m) : nothing)
-    pointwise = Int[]
-    add!(x)::Nothing = (e = largest(x); e === nothing || push!(pointwise, e);
-                        nothing)
-    q.D === nothing || add!(q.D.diag)
-    foreach(x -> add!(x.ξ), something(q.couplings, ()))
+    # The parts' largest magnitudes, read from a device in one transfer:
+    # the diagonal's, each coupling's, and each group's U and C.
+    couplings = something(q.couplings, ())
+    parts = AbstractArray[x.ξ for x in couplings]
+    q.D === nothing || pushfirst!(parts, q.D.diag)
+    foreach(group -> push!(parts, group.U, group.C), groups)
+    magnitudes = _maxAbsAll(parts)
+    exponentOf(m)::Union{Nothing, Int} =
+        m > 0 && isfinite(m) ? exponent(m) : nothing
+    pointwiseParts = length(parts) - 2 * length(groups)
+    pointwise = Int[e for e in exponentOf.(magnitudes[1:pointwiseParts])
+                    if e !== nothing]
     eP = isempty(pointwise) ? nothing : maximum(pointwise)
     scales = eP === nothing ? Int[] : [eP]
     within = eP === nothing || 2 * abs(eP) <= limit
     for (g, group) in enumerate(groups)
-        eU, eC = largest(group.U), largest(group.C)
+        eU = exponentOf(magnitudes[pointwiseParts + 2g - 1])
+        eC = exponentOf(magnitudes[pointwiseParts + 2g])
         eU === nothing && continue
         k[g] = eU
         within &= 2 * abs(eU) <= limit &&
@@ -1052,8 +1293,9 @@ end
 function _rescaled(q::Quadratic{T}, a::Integer,
                    k::AbstractVector{<:Integer})::Quadratic{T} where {T}
     groups = q.lowRank === nothing ? nothing :
-             [LowRank{T}(_atScale.(group.U, kg), _atScale.(group.β, kg),
-                         _atScale.(group.C, a - 2kg); support = group.support)
+             [_groupLike(T, group, _atScale.(group.U, kg),
+                         _atScale.(group.β, kg), _atScale.(group.C, a - 2kg),
+                         group.support)
               for (group, kg) in zip(q.lowRank, k)]
     couplings = q.couplings === nothing ? nothing :
                 [_coupling(x.k, x.l, x.rows, x.cols, _atScale.(x.ξ, a),
@@ -1074,7 +1316,7 @@ _unscaled(r::EigenResult, a::Integer)::EigenResult =
     EigenResult(r.λ === nothing ? nothing : ldexp(r.λ, a), r.w, r.residual,
                 r.status, r.iterations, r.products, r.negativeCount,
                 r.factorizationError, r.coreRank, ldexp.(r.bracket, a),
-                r.details)
+                r.details, r.reformations)
 
 # Right-hand sides for the quadratic rescaled by 2⁻ᵃ: W·2⁻ᵃ, a copy (nothing
 # for none, and W itself for a = 0).

@@ -6,9 +6,10 @@
 # =============================================================================
 
 """
-    DirectSolve(T = Float64; smallDiagonal, coreTolerance, singularTolerance,
-                refinementSteps, pointwise, statusCounts, ruleTolerance,
-                ruleIterations, ruleRefinementSteps, ruleSchurLimit)
+    DirectSolve(T = Float64; smallDiagonal, smallPivot, coreTolerance,
+                singularTolerance, refinementSteps, pointwise, statusCounts,
+                ruleTolerance, ruleIterations, ruleRefinementSteps,
+                ruleSchurLimit)
 
 The direct solve (developer notes §6). The core C is compressed to an
 invertible diagonal Λ₊; the coordinates whose diagonal entry is not small are
@@ -31,6 +32,13 @@ system.
   cost is O(n r²) and a dense solve of order |S| + r; `smallDiagonal = Inf`
   keeps every coordinate in the system, the dense bordered solve, as a
   reference.
+- `smallPivot = 0`: a pivot test beside it: coordinate i also joins S when
+  |dᵢ| < smallPivot·aᵢ, where aᵢ = Σⱼ |Λⱼ| |U₊ᵢⱼ|² (over the compressed
+  columns) is the magnitude of what eliminating it couples. A dᵢ above the
+  threshold can still be small against its own coupling, and eliminating
+  through it amplifies rounding by up to aᵢ/|dᵢ|, which the refinement,
+  through the same elimination, does not remove; the test caps that at
+  1/smallPivot. `0` turns it off.
 - `coreTolerance = 100ε`: the compression's resolution. Columns of a group
   that are parallel to within coreTolerance collapse into one, and in each
   connected component of a group's core a value, or an entry formed while
@@ -56,9 +64,15 @@ system.
   in x, so they cover any error in T.
 - `statusCounts = true`: decide the status by one more count, at
   −singularTolerance·d_max when the count at zero finds a negative
-  eigenvalue and at +singularTolerance·d_max otherwise. With `false` the
-  solve keeps only its count at zero, `negativeCount`, which comes from the
-  systems it solves, and skips the count that classifies the status (one
+  eigenvalue and at +singularTolerance·d_max otherwise. Counts are certified
+  against the rounding of their factorization (as for
+  [`DirectEigen`](@ref)); where the count at zero is not, both counts are
+  taken, the status is `:notConcave` or `:converged` only as they certify
+  it and `:singular` otherwise, and `negativeCount` is `nothing` unless none
+  lies below +singularTolerance·d_max. With `false` the
+  solve keeps only its count at zero, `negativeCount` (`nothing` where it is
+  not certified), which comes from the systems it solves, and skips the
+  count that classifies the status (one
   more bordered system, or one more factorization of the pointwise part where
   it has components larger than pairs). The status is then `:converged`, or
   `:singular` for a breakdown,
@@ -97,10 +111,12 @@ DirectSolve(T::Type{<:Number} = Float64; smallDiagonal = sqrt(eps(real(T))),
             pointwise = PointwiseFactorization(),
             statusCounts = true, ruleTolerance = sqrt(eps(real(T))),
             ruleIterations = 1000, ruleRefinementSteps = 10,
-            ruleSchurLimit = _RULE_SCHUR_LIMIT)::DirectSolve =
+            ruleSchurLimit = _RULE_SCHUR_LIMIT,
+            smallPivot = 0.0)::DirectSolve =
     DirectSolve(smallDiagonal, coreTolerance, singularTolerance,
                 refinementSteps, pointwise, statusCounts, ruleTolerance,
-                ruleIterations, ruleRefinementSteps, ruleSchurLimit)
+                ruleIterations, ruleRefinementSteps, ruleSchurLimit,
+                smallPivot)
 
 """
     ConjugateGradient(T = Float64; tolerance, maxIterations,
@@ -134,11 +150,16 @@ Defaults for the precision of `T` (ε = `eps(real(T))`):
 - `curvatureTolerance = 100ε`: curvature within this of zero, relative to
   ‖A‖ (to the deflated operator's scale where columns are deflated), is
   unresolved, and below it negative.
-- `preconditioner = :diagonal`: `:none`, or `:diagonal` for |D| (‖A‖ where
-  dᵢ = 0). With |D|, A = D + (rank r) converges in at most r + 1 iterations
-  in exact arithmetic when D ≻ 0. With couplings the preconditioner is
-  T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization P = T D_T Tᴴ at σ = 0, the
-  absolute-value preconditioner of Gill, Murray, Ponceleón and Saunders.
+- `preconditioner = :auto`: `:none`, `:diagonal` for |D| (‖A‖ where
+  dᵢ = 0), or `:auto`, |D| where D ≻ 0 and none otherwise. With |D|,
+  A = D + (rank r) converges in at most r + 1 iterations in exact
+  arithmetic when D ≻ 0; where D has entries of both signs, small ones
+  among them (a Lagrangian's), |D| can slow the iteration by orders, and
+  none does better there (developer notes §7). With couplings the
+  preconditioner is T⁻ᴴ|D_T|⁻¹T⁻¹ from the factorization P = T D_T Tᴴ at
+  σ = 0, the absolute-value preconditioner of Gill, Murray, Ponceleón and
+  Saunders, and `:auto` takes it where P ≻ 0. Rule rows take their rules'
+  preconditioners but with `:none`.
 - `pointwise = PointwiseFactorization()`: how that factorization is computed.
 
 - `stiffness = 1/√ε`: the factored columns of the direct methods'
@@ -162,7 +183,7 @@ is large; the direct method avoids this.
 ConjugateGradient(T::Type{<:Number} = Float64;
                   tolerance = eps(real(T))^(2 / 3), maxIterations = 1000,
                   curvatureTolerance = 100 * eps(real(T)),
-                  preconditioner = :diagonal,
+                  preconditioner = :auto,
                   pointwise = PointwiseFactorization(),
                   stiffness = inv(sqrt(eps(real(T)))),
                   coreTolerance = 100 * eps(real(T)))::ConjugateGradient =
@@ -171,17 +192,24 @@ ConjugateGradient(T::Type{<:Number} = Float64;
 
 """
     DirectEigen(T = Float64; tolerance, maxBisections, inverseIterations,
-                smallDiagonal, coreTolerance, pointwise, ruleSchurLimit)
+                smallDiagonal, smallPivot, coreTolerance, pointwise,
+                ruleSchurLimit)
 
 The direct eigenvalue method (developer notes §6): Haynsworth inertia counts,
 `count(σ)` the number of eigenvalues of A below the shift σ, from the same
 bordered system as [`DirectSolve`](@ref); bisection on `count` for the
 minimum eigenvalue, from Weyl and Rayleigh-quotient bounds; inverse iteration
-for its eigenvector. `negativeCount = count(0)` decides definiteness exactly
-up to rounding in the small system, which the sign of a computed λ_min
-cannot. Bisection tests σ = 0 first when the bracket contains it, takes
-geometric midpoints while the bracket spans more than a factor of two, and
-arithmetic ones after.
+for its eigenvector. `negativeCount = count(0)` decides definiteness up to
+rounding in the formation of the small system, which the sign of a computed
+λ_min cannot: each count is certified against the rounding of its
+factorization, and where the working precision's is not, the same system is
+factored again in the extended one (Double64 for Float64; developer notes
+§6, "Certified counts"). A count that neither certifies moves neither end of
+the bracket: bisection closes the bracket on the shifts it could not decide,
+which can leave it wider than the tolerance, and `negativeCount` is then
+`nothing` unless the bracket lies at or above 0. Bisection tests σ = 0
+first when the bracket contains it, takes geometric midpoints while the
+bracket spans more than a factor of two, and arithmetic ones after.
 
 Defaults for the precision of `T` (ε = `eps(real(T))`, d_max as in
 `DirectSolve`):
@@ -193,8 +221,8 @@ Defaults for the precision of `T` (ε = `eps(real(T))`, d_max as in
 - `inverseIterations = 3`: at most this many steps of inverse iteration, with
   the shift just below the bracket, stopping once
   ‖Aw − λw‖ ≤ tolerance·max(|λ|, d_max).
-- `smallDiagonal = √ε`, `coreTolerance = 100ε`: as in `DirectSolve`, for the
-  shifted diagonal dᵢ − σ.
+- `smallDiagonal = √ε`, `smallPivot = 0`, `coreTolerance = 100ε`: as in
+  `DirectSolve`, for the shifted diagonal dᵢ − σ.
 - `pointwise = PointwiseFactorization()`: with couplings, every count factors
   P − σ = T D_T Tᴴ and runs in its factor basis; the bracket starts from
   Gershgorin's bound for D + Ξ, and inverse iteration maps its iterates back,
@@ -218,17 +246,18 @@ function DirectEigen(T::Type{<:Number} = Float64; tolerance = 4 * eps(real(T)),
                      smallDiagonal = sqrt(eps(real(T))),
                      coreTolerance = 100 * eps(real(T)),
                      pointwise = PointwiseFactorization(),
-                     ruleSchurLimit = _RULE_SCHUR_LIMIT)::DirectEigen
+                     ruleSchurLimit = _RULE_SCHUR_LIMIT,
+                     smallPivot = 0.0)::DirectEigen
     return DirectEigen(tolerance, maxBisections, inverseIterations,
                        smallDiagonal, coreTolerance, pointwise,
-                       ruleSchurLimit)
+                       ruleSchurLimit, smallPivot)
 end
 
 """
     PreconditionedLanczos(T = Float64; blockSize, tolerance, krylovDimension,
                           maxIterations, innerTolerance, preconditioner,
                           smallDiagonal, pointwise, signCounts,
-                          singularTolerance)
+                          singularTolerance, smallPivot)
 
 Preconditioned block Lanczos with shift updates (after Morgan and Scott
 1993), through `applyA!` only (developer notes §7). For a shift σ and a
@@ -318,6 +347,8 @@ Defaults (ε = `eps(real(T))`):
   dense).
 - `singularTolerance = 100ε`: the window ±singularTolerance·d_max, as for
   `InertiaCount`.
+- `smallPivot = 0`: the small set's pivot test of those counts, as in
+  `DirectSolve`.
 """
 PreconditionedLanczos(T::Type{<:Number} = Float64; blockSize = 2,
                       tolerance = eps(real(T))^(2 / 3), krylovDimension = 40,
@@ -326,16 +357,16 @@ PreconditionedLanczos(T::Type{<:Number} = Float64; blockSize = 2,
                       smallDiagonal = sqrt(eps(real(T))),
                       pointwise = PointwiseFactorization(),
                       signCounts = true,
-                      singularTolerance = 100 * eps(real(T))
-                      )::PreconditionedLanczos =
+                      singularTolerance = 100 * eps(real(T)),
+                      smallPivot = 0.0)::PreconditionedLanczos =
     PreconditionedLanczos(blockSize, tolerance, krylovDimension,
                           maxIterations, innerTolerance, preconditioner,
                           smallDiagonal, pointwise, signCounts,
-                          singularTolerance)
+                          singularTolerance, smallPivot)
 
 """
-    InertiaCount(T = Float64; singularTolerance, smallDiagonal, coreTolerance,
-                 pointwise, ruleSchurLimit)
+    InertiaCount(T = Float64; singularTolerance, smallDiagonal, smallPivot,
+                 coreTolerance, pointwise, ruleSchurLimit)
 
 The definite check by inertia counts alone: the classification that
 [`DirectSolve`](@ref) makes for its status, without the solve, and the
@@ -354,21 +385,24 @@ is
   so A has a negative eigenvalue, certified;
 - `:singular`: some below +singularTolerance·d_max, none below
   −singularTolerance·d_max: the sign of λ_min is not resolved at the
-  tolerance (A = 0 counts here too);
+  tolerance (A = 0 counts here too); or a count that would decide is not
+  certified (developer notes §6, "Certified counts"), and the bracket's end
+  it would have set is ±Inf, `negativeCount` `nothing`;
 
 and its bracket says the same in numbers. Defaults, with ε = `eps(real(T))`:
-`singularTolerance = 100ε`, `smallDiagonal = √ε`, `coreTolerance = 100ε` and
-`ruleSchurLimit = 2048`, as in `DirectSolve` and [`DirectEigen`](@ref), and
-`pointwise = PointwiseFactorization()`.
+`singularTolerance = 100ε`, `smallDiagonal = √ε`, `smallPivot = 0`,
+`coreTolerance = 100ε` and `ruleSchurLimit = 2048`, as in `DirectSolve` and
+[`DirectEigen`](@ref), and `pointwise = PointwiseFactorization()`.
 """
 InertiaCount(T::Type{<:Number} = Float64;
              singularTolerance = 100 * eps(real(T)),
              smallDiagonal = sqrt(eps(real(T))),
              coreTolerance = 100 * eps(real(T)),
              pointwise = PointwiseFactorization(),
-             ruleSchurLimit = _RULE_SCHUR_LIMIT)::InertiaCount =
+             ruleSchurLimit = _RULE_SCHUR_LIMIT,
+             smallPivot = 0.0)::InertiaCount =
     InertiaCount(singularTolerance, smallDiagonal, coreTolerance, pointwise,
-                 ruleSchurLimit)
+                 ruleSchurLimit, smallPivot)
 
 # The result of a method without counts of its own beyond its fields: the
 # details empty.
@@ -377,6 +411,20 @@ EigenResult(λ, w, residual::Real, status::Symbol, iterations::Integer,
             coreRank, bracket::Tuple)::EigenResult =
     EigenResult(λ, w, residual, status, iterations, products, negativeCount,
                 factorizationError, coreRank, bracket, NamedTuple())
+
+# The results of methods that formed no bordered system again (`reformations`
+# 0): the iterative methods', and the direct ones' copied without it.
+EigenResult(λ, w, residual::Real, status::Symbol, iterations::Integer,
+            products::Integer, negativeCount, factorizationError::Real,
+            coreRank, bracket::Tuple, details::NamedTuple)::EigenResult =
+    EigenResult(λ, w, residual, status, iterations, products, negativeCount,
+                factorizationError, coreRank, bracket, details, 0)
+SolveResult(x, status::Symbol, residual::Real, iterations::Integer,
+            products::Integer, direction, negativeCount,
+            factorizationError::Real, coreRank,
+            equalityError::Real)::SolveResult =
+    SolveResult(x, status, residual, iterations, products, direction,
+                negativeCount, factorizationError, coreRank, equalityError, 0)
 
 function Base.show(io::IO, result::SolveResult)::Nothing
     print(io, "SolveResult(status = :", result.status, ", residual = ",
@@ -388,6 +436,8 @@ function Base.show(io::IO, result::SolveResult)::Nothing
     iszero(result.factorizationError) ||
         print(io, ", factorizationError = ", result.factorizationError)
     result.coreRank === nothing || print(io, ", coreRank = ", result.coreRank)
+    iszero(result.equalityError) ||
+        print(io, ", equalityError = ", result.equalityError)
     print(io, ")")
 end
 

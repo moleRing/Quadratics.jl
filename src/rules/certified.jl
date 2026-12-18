@@ -187,9 +187,18 @@ end
 # rule that factors proper parameters only where the realification's
 # reduced parameter is improper and the forced rows cannot keep it proper
 # within DirectEigen's ruleSchurLimit (§11, "The routes" and "Counts at an
-# improper reduced parameter"; the test of `_checkCountable`).
+# improper reduced parameter"; the test of `_checkCountable`). A rule over
+# variable fields takes PreconditionedLanczos so far (`_overFields`).
 _defaultEigenMethod(q::Quadratic)::EigenMethod =
+    _overFields(q) ? PreconditionedLanczos(eltype(q)) :
     _countsFail(q) ? CertifiedDavidson(eltype(q)) : DirectEigen(eltype(q))
+
+# Whether q has a rule over variable fields, which only the methods that
+# need its products alone take so far (`_termBlock`): its default check is
+# PreconditionedLanczos, which bounds λ_min below.
+_overFields(q)::Bool =
+    q isa Quadratic && q.rules !== nothing &&
+    any(term -> length(term.blocks) > 1, q.rules)
 
 # A Lagrangian's, from its objective and its families' representatives,
 # before any slot exists: a rule known only by its products, or one that
@@ -210,11 +219,14 @@ function _defaultEigenMethod(objective::Quadratic{T},
         (q isa Quadratic && q.rules !== nothing) || return false
         return any(q.rules) do term
             hasRuleFactorization(term.rule) || return true
-            block = into === nothing ? term.block : into[term.block]
+            block = into === nothing ? first(term.blocks) :
+                                       into[first(term.blocks)]
             return isMixed(objective) && !hasImproperFactorization(term.rule) &&
                    blockField(objective, block) === :complex
         end
     end
+    any(((q, _),) -> _overFields(q), placed) &&
+        return PreconditionedLanczos(T)
     return fails ? CertifiedDavidson(T) : DirectEigen(T)
 end
 
@@ -227,7 +239,7 @@ function _countsFail(q::Quadratic)::Bool
     q.rules === nothing && return false
     any(term -> !hasRuleFactorization(term.rule), q.rules) && return true
     (isMixed(q) &&
-     any(term -> _isComplexBlock(q.layout, term.block) &&
+     any(term -> _isComplexBlock(q.layout, first(term.blocks)) &&
                  !hasImproperFactorization(term.rule), q.rules)) ||
         return false
     return !_countsServe(_realification(q),

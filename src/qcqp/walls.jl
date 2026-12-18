@@ -255,7 +255,9 @@ built-in structures: a `DiagonalFamily` from b₀ᵢ − d₀ᵢxᵢ and the
 coordinates, a `ProductFamily` from the 1 + K inner products aᴴx + α and
 aᴴyₖ and entrywise products, a `DifferenceFamily` from the differences of
 the columns at each pair, a `PointwiseFamily` from the coordinates of its
-blocks, a `ScalarConstraint` from one product with Q̂; each pairing to
+blocks, a `LiftedFamily` from the pairings of its two homogeneous
+columns, a `DefinitionFamily` from the inner products wᵀξ, a
+`ScalarConstraint` from one product with Q̂; each pairing to
 rounding relative to the terms it sums, the diagonal from `errors!` to the
 bit. Otherwise by the polarization of the family's point errors: the
 point–wall pairings from the errors at x ± tₗyₗ, tₗ = max(1, ‖x‖/‖yₗ‖), and
@@ -400,7 +402,10 @@ function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
     Ŷ, Ŵ = view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K)
     errors = workspaceArray(workspace, (:walls, :errors), L.Ŵ, T,
                             L.objective.n, K)
-    _solveErrors!(errors, s.quadratic, Ŷ, Ŵ)
+    # (With equalities, on S's directions: the errors projected.)
+    projector = L.projector
+    _ontoEqualities!(_solveErrors!(errors, s.quadratic, Ŷ, Ŵ), projector,
+                     false)
     residuals = _residuals(errors, Ŷ, _slotNormBound(L, s),
                            ones(real(T), K))
     old = s.fields
@@ -421,7 +426,8 @@ function _recombinedFields(L::Lagrangian{T}, s::_EvalSlot,
                        products, nothing,
                        old === nothing ? nothing : old.negativeCount,
                        old === nothing ? 0.0 : old.factorizationError,
-                       old === nothing ? nothing : old.coreRank)
+                       old === nothing ? nothing : old.coreRank,
+                       _equalityError(Ŷ, projector, false))
 end
 
 # One step of iterative refinement of the fields `stale` of the slot s, whose
@@ -441,10 +447,11 @@ function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
     columns = _indexSet(L.Ŵ, stale)
     G = errors[:, columns]
     Δ = similar(G)
-    result = _slotSolve!(Δ, s, G, L.solveMethod, workspace, nothing)
+    result = _slotSolve!(Δ, L, s, G, L.solveMethod, workspace, nothing)
     candidate = copyto!(similar(Ŷ), Ŷ)
     view(candidate, :, columns) .+= Δ
-    _solveErrors!(errors, s.quadratic, candidate, Ŵ)
+    _ontoEqualities!(_solveErrors!(errors, s.quadratic, candidate, Ŵ),
+                     L.projector, false)
     after = _residuals(errors, candidate, _slotNormBound(L, s),
                        ones(real(T), K))
     # (A residual that is not finite is never lower.)
@@ -452,6 +459,43 @@ function _refineFields!(L::Lagrangian{T}, s::_EvalSlot, errors::AbstractMatrix,
     Ŷ .= ifelse.(_deviceRow(L.Ŵ, better), candidate, Ŷ)
     refined = _withCounts(_withSolution(result, Δ), 0, K)
     return ifelse.(better, after, residuals), refined
+end
+
+# With equalities (`Equalities`) a wall source acts through its part on S's
+# directions alone: the penalized dual's term μ²ŵᴴ(A_λ|S)⁻¹ŵ is the same
+# for ŵ and for Pŵ. The sources are therefore kept there, so that every
+# relation of the walls and of the barrier model holds with A_λ on S's
+# directions in place of A_λ (developer notes §10, "Equalities"). The part
+# of a direction w there, Pw, in the Lagrangian's element type and on its
+# device; w itself without equalities.
+function _onDirections(L::Lagrangian{T},
+                       w::AbstractVector)::AbstractVector where {T}
+    projector = L.projector
+    projector === nothing && return w
+    part = similar(L.Ŵ, T, length(w))
+    part .= _movedTo(L.Ŵ, w)
+    _ontoEqualities!(reshape(part, :, 1), projector, false)
+    return part
+end
+
+# The sources `columns` of Ŵ, unit directions as written, onto S's
+# directions in place: each becomes Pŵ/‖Pŵ‖ and its magnitude μ‖Pŵ‖, the
+# same term of the penalized dual. Nothing to do without equalities; a
+# source with no part on S's directions is refused.
+function _sourcesOntoEqualities!(L::Lagrangian{T, RealT},
+                                 columns::UnitRange{Int}
+                                 )::Nothing where {T, RealT}
+    projector = L.projector
+    (projector === nothing || isempty(columns)) && return nothing
+    Ŵ = view(L.Ŵ, :, columns)
+    _ontoEqualities!(Ŵ, projector, false)
+    ν = RealT.(_columnNorms(Ŵ))
+    all(x -> isfinite(x) && x > 0, ν) || throw(ArgumentError(
+        "a wall source has no part on the directions of S, where the " *
+        "objective's equalities hold; leave it out"))
+    Ŵ .*= _deviceRow(L.Ŵ, inv.(ν))
+    view(L.μ, columns) .*= ν
+    return nothing
 end
 
 # The three Grams of a solved slot, Hermitian (G symmetrized).
@@ -702,6 +746,99 @@ function _crossPairings!(P::AbstractMatrix, errors::_ScalarErrors, family,
     return P
 end
 
+# LiftedFamily: the fields k and l pair under a copy as their homogeneous
+# columns do under Q̂ᵢ, half the first of each with the second of the other
+# (`_addLiftedPairings!`, src/qcqp/families.jl), summed into the columns
+# l ≥ k of a workspace.
+function _crossPairings!(P::AbstractMatrix, errors::_LiftedErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    K = size(Y, 2)
+    data = errors.data
+    sums = workspaceArray(workspace, (:walls, :liftedCross), Y,
+                          promote_type(real(eltype(Y)), eltype(data.c)),
+                          family.count, K)
+    for k in 1:K
+        W = fill!(view(sums, :, k:K), 0)
+        _addLiftedPairings!(W, data, _liftedColumns(data, view(Y, :, k), 0),
+                            _liftedColumns(data, view(Y, :, k:K), 0))
+        maxima = vec(Array(_columnMaxima(abs, W)))
+        P[k, k:K] .= maxima
+        P[k:K, k] .= maxima
+    end
+    return P
+end
+
+# RuleFamily: the fields k and l pair under Q̂ᵢ through their ports'
+# values, from one product with each port on Y (`_addRulePairing!`,
+# src/qcqp/families.jl), summed into the columns l ≥ k of a workspace; and
+# a rule family's lifted copies through the ports' values of their two
+# sides (`_addRuleLiftedPairings!`).
+function _crossPairings!(P::AbstractMatrix, errors::_RuleErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    side = _ruleSide(data, Y, zero(real(eltype(Y))))
+    pair!(W, k, K)::AbstractMatrix =
+        _addRulePairing!(W, data, 1, _sideColumns(side, k:k),
+                         _sideColumns(side, k:K))
+    return _crossPairingsBy!(P, pair!, family, Y, workspace)
+end
+
+function _crossPairings!(P::AbstractMatrix,
+                         errors::_LiftedErrors{<:_RuleLiftedData}, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    data = errors.data
+    a, b = _ruleLiftedSides(data, Y, zero(real(eltype(Y))))
+    pair!(W, k, K)::AbstractMatrix = _addRuleLiftedPairings!(
+        W, data.rule, (_sideColumns(a, k:k), _sideColumns(b, k:k)),
+        (_sideColumns(a, k:K), _sideColumns(b, k:K)))
+    return _crossPairingsBy!(P, pair!, family, Y, workspace)
+end
+
+# The cross pairings from `pair!(W, k, K)`, which adds the pairings of field
+# k with the fields k to K into the n_f × (K − k + 1) W: their largest
+# magnitudes over the constraints.
+function _crossPairingsBy!(P::AbstractMatrix, pair!::F, family,
+                           Y::AbstractMatrix,
+                           workspace::Workspace)::AbstractMatrix where {F}
+    K = size(Y, 2)
+    sums = workspaceArray(workspace, (:walls, :ruleCross), Y,
+                          real(eltype(Y)), family.count, K)
+    for k in 1:K
+        W = fill!(view(sums, :, k:K), 0)
+        pair!(W, k, K)
+        maxima = vec(Array(_columnMaxima(abs, W)))
+        P[k, k:K] .= maxima
+        P[k:K, k] .= maxima
+    end
+    return P
+end
+
+# DefinitionFamily: −yᴴA_{f,i}y = −Re[conj(ξᵢ)(wᵀξ)] for a field (ξ, η), a
+# product family's form with s = 1 on x's rows, so the cross pairing is
+# |Re[conj(ξₖᵢ)(wᵀξₗ) + conj(ξₗᵢ)(wᵀξₖ)]|/2. For the complex lift the
+# fields pair to −[ξₖᵢ(ξₗᴴw) + ξₗᵢ(ξₖᴴw)]/2, the conjugate of the same sum
+# with wᴴξ: its real and imaginary parts, the larger of the two.
+function _crossPairings!(P::AbstractMatrix, errors::_DefinitionErrors,
+                         family, x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractMatrix
+    K, w = size(Y, 2), errors.w
+    rows = 1:length(w)
+    h = vec(Array(_columnSums(_innerTerm, w, view(Y, rows, :))))   # wᵀξₖ
+    cross = errors.complex ? _complexProductCross : _productCross
+    for k in 1:K
+        maxima = vec(Array(_columnMaxima(cross, true,
+                                         view(Y, rows, k), h[k],
+                                         view(Y, rows, k:K),
+                                         _deviceRow(Y, h[k:K]))))
+        P[k, k:K] .= maxima
+        P[k:K, k] .= maxima
+    end
+    return P
+end
+
 # Any other family: Re(yₖᴴA_{f,i}yₗ) = (eₖ + eₗ − e_{k+l})/2 from the point
 # errors e of the fields alone and of their sums, one call of errors! per k
 # with the K − k sums.
@@ -737,6 +874,11 @@ _diagonalCross(d::Real, a::Number, b::Number)::Real = abs(d * real(conj(a) * b))
 _productCross(s::Number, yₖ::Number, hₖ::Number, yₗ::Number,
               hₗ::Number)::Real =
     abs(real(conj(s * yₖ) * hₗ + conj(s * yₗ) * hₖ)) / 2
+function _complexProductCross(s::Number, yₖ::Number, hₖ::Number, yₗ::Number,
+                              hₗ::Number)::Real
+    z = conj(s * yₖ) * hₗ + conj(s * yₗ) * hₖ
+    return max(abs(real(z)), abs(imag(z))) / 2
+end
 _polarized(eₖ::Real, eₗ::Real, eₖₗ::Real)::Real = abs(eₖ + eₗ - eₖₗ) / 2
 _absReal(z::Number)::Real = abs(real(z))
 
@@ -925,6 +1067,106 @@ function _upperPairings!(P::AbstractArray, errors::_ScalarErrors, family,
     H = Array(multiply(body', Ĝ.body))
     view(H, 1, :) .+= Array(Ĝ.top)
     P .= _onDeviceOf(P, reshape(real.(H .+ H') ./ 2, 1, 1 + K, 1 + K))
+    return P
+end
+
+# LiftedFamily: the moment's columns k and l pair under a copy as their
+# homogeneous columns do under Q̂ᵢ (`_addLiftedPairings!`), the point's
+# first column with the top entry 1 and a field's with 0.
+function _upperPairings!(P::AbstractArray, errors::_LiftedErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    data = errors.data
+    _addLiftedPairings!(fill!(view(P, :, 1, 2:1+K), 0), data,
+                        _liftedColumns(data, x, 1),
+                        _liftedColumns(data, Y, 0))
+    for k in 1:K-1
+        _addLiftedPairings!(fill!(view(P, :, 1 + k, 2+k:1+K), 0), data,
+                            _liftedColumns(data, view(Y, :, k), 0),
+                            _liftedColumns(data, view(Y, :, k+1:K), 0))
+    end
+    return P
+end
+
+# RuleFamily: the moment's columns pair under Q̂ᵢ through their ports'
+# values, from one product with each port on [x Y] (`_addRulePairing!`),
+# the point's column with the top entry 1 and a field's with 0; and a rule
+# family's lifted copies through those of their two sides
+# (`_addRuleLiftedPairings!`).
+function _upperPairings!(P::AbstractArray, errors::_RuleErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    data = errors.data
+    side = _ruleSide(data, _withPoint(x, Y), _topRow(Y))
+    for k in 1:K
+        _addRulePairing!(fill!(view(P, :, k, k+1:1+K), 0), data, 1,
+                         _sideColumns(side, k:k),
+                         _sideColumns(side, k+1:1+K))
+    end
+    return P
+end
+
+function _upperPairings!(P::AbstractArray,
+                         errors::_LiftedErrors{<:_RuleLiftedData}, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K = size(Y, 2)
+    K == 0 && return P
+    data = errors.data
+    a, b = _ruleLiftedSides(data, _withPoint(x, Y), _topRow(Y))
+    for k in 1:K
+        _addRuleLiftedPairings!(
+            fill!(view(P, :, k, k+1:1+K), 0), data.rule,
+            (_sideColumns(a, k:k), _sideColumns(b, k:k)),
+            (_sideColumns(a, k+1:1+K), _sideColumns(b, k+1:1+K)))
+    end
+    return P
+end
+
+# DefinitionFamily: q̂ᵢ(ẑ) = Re[conj(z₀)ηᵢ − conj(ξᵢ)(wᵀξ)] for ẑ = (z₀, ξ, η),
+# so the columns k and l pair to
+# Re[conj(z₀ₖ)ηₗᵢ + conj(z₀ₗ)ηₖᵢ − conj(ξₖᵢ)(wᵀξₗ) − conj(ξₗᵢ)(wᵀξₖ)]/2,
+# with z₀ = 1 for the point's column and 0 for a field's. For the complex
+# lift, q̂ᵢ(ẑ) = z₀ηᵢ − ξᵢ(ξᴴw), real-bilinear in the realified rows: the
+# real and imaginary parts of [z₀ₖηₗᵢ + z₀ₗηₖᵢ − ξₖᵢ(ξₗᴴw) − ξₗᵢ(ξₖᴴw)]/2.
+function _upperPairings!(P::AbstractArray, errors::_DefinitionErrors, family,
+                         x::AbstractVector, Y::AbstractMatrix,
+                         workspace::Workspace)::AbstractArray
+    K, w = size(Y, 2), errors.w
+    K == 0 && return P
+    nx = length(w)
+    ξ₀, ξ = view(x, 1:nx), view(Y, 1:nx, :)
+    if errors.complex
+        re, im = 1:nx, nx+1:2nx
+        t₀ = _sumOf(_innerTerm, ξ₀, w)                   # xᴴw
+        t = _columnSums(_innerTerm, ξ, w)                # ξₗᴴw, 1 × K
+        η = view(Y, nx+1:2nx, :)
+        view(P, re, 1, 2:1+K) .= real.(η .- ξ₀ .* t .- ξ .* t₀) ./ 2
+        view(P, im, 1, 2:1+K) .= imag.(η .- ξ₀ .* t .- ξ .* t₀) ./ 2
+        for k in 1:K-1
+            later = k+1:K
+            ξₖ, tₖ = view(ξ, :, k), view(t, :, k)
+            view(P, re, 1 + k, 1 .+ later) .=
+                .-real.(ξₖ .* view(t, :, later) .+ view(ξ, :, later) .* tₖ) ./ 2
+            view(P, im, 1 + k, 1 .+ later) .=
+                .-imag.(ξₖ .* view(t, :, later) .+ view(ξ, :, later) .* tₖ) ./ 2
+        end
+        return P
+    end
+    t₀ = _sumOf(_innerTerm, w, ξ₀)                       # wᵀx
+    t = _columnSums(_innerTerm, w, ξ)                    # wᵀξₗ, 1 × K
+    view(P, :, 1, 2:1+K) .= real.(view(Y, nx+1:2nx, :) .- conj.(ξ₀) .* t .-
+                                  conj.(ξ) .* t₀) ./ 2
+    for k in 1:K-1
+        later = k+1:K
+        view(P, :, 1 + k, 1 .+ later) .=
+            .-real.(conj.(view(ξ, :, k)) .* view(t, :, later) .+
+                    conj.(view(ξ, :, later)) .* view(t, :, k)) ./ 2
+    end
     return P
 end
 

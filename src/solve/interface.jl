@@ -41,8 +41,8 @@
 
 """
     solve(q; method = DirectSolve(eltype(q)), workspace = Workspace(),
-          deflation = nothing, plan = nothing)
-    solve(q, W; method, workspace, deflation, plan)
+          deflation = nothing, plan = nothing, wall = nothing)
+    solve(q, W; method, workspace, deflation, plan, wall)
 
 `solve(q)` is the stationary point x⊛ = A⁻¹(b − UCβ) of q, its maximizer when
 A ≻ 0; `solve(q, W)` is A⁻¹W, the fields yₖ = A⁻¹wₖ of the wall sources wₖ,
@@ -63,51 +63,71 @@ it. One elsewhere than the quadratic is copied there, with a warning.
 
 `plan`, a [`BlockPlan`](@ref) of q's structure ([`blockPlan`](@ref)), says
 how the direct methods split q's blocks into chunks; a call without one
-makes one. The iterative methods ignore it.
+makes one. Conjugate gradients take it only for ‖A‖ ([`normBound`](@ref),
+whose factored term goes by the plan's chunks), sparing a plan of their own.
+
+`wall`, a vector or an n × K matrix, names the wall's span, the near-null
+space of A, such as the span of the wall sources' fields at a nearby point,
+for [`DirectSolve`](@ref) to eliminate: it solves on A′ = ΠAΠ + sZZᴴ,
+Z an orthonormal basis of its columns and Π = I − ZZᴴ, whose block on Z's
+complement keeps A's conditioning but the wall's, and takes the span by the
+K × K Schur complement, ZᴴAZ formed from the parts in the extended
+precision; its counts, `negativeCount` and the status, add the Schur
+complement's inertia, certified, to the complement's (developer notes §6,
+"The wall's span eliminated"). Near the wall the solution is then accurate
+to the rounding of A where the structured path alone can lose it. Its
+columns need not be orthonormal, but must be independent; it is refused
+with rule parts and with equalities, and the iterative methods ignore it.
 """
 function solve(q::Quadratic; method::SolveMethod = DirectSolve(eltype(q)),
                workspace::Workspace = Workspace(),
                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
-               plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+               plan::Union{Nothing, BlockPlan} = nothing,
+               wall::Union{Nothing, AbstractVecOrMat} = nothing)::SolveResult
     _checkRules(q, "solve")
+    _checkEqualities(q, method, "solve")
     # A mixed quadratic is solved on its realification (src/mixed.jl), whose
     # vectors are its own, by q's plan (`_mixedPlan`: its chunks' lenses).
     if isMixed(q)
         R = _realification(q)
-        return solve(R; method, workspace, deflation,
+        return solve(R; method, workspace, deflation, wall,
                      plan = _mixedPlan(q, R, plan, method))
     end
     deflation = _checkDeflation(q, deflation, "solve")
     return _solve!(method, q, similar(_prototype(q), eltype(q), q.n),
-                   nothing, workspace; deflation, plan)
+                   nothing, workspace; deflation, plan,
+                   _wallKeyword(q, method, wall, "solve")...)
 end
 
 function solve(q::Quadratic, W::AbstractVecOrMat;
                method::SolveMethod = DirectSolve(eltype(q)),
                workspace::Workspace = Workspace(),
                deflation::Union{Nothing, AbstractVecOrMat} = nothing,
-               plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+               plan::Union{Nothing, BlockPlan} = nothing,
+               wall::Union{Nothing, AbstractVecOrMat} = nothing)::SolveResult
     _checkRules(q, "solve")
+    _checkEqualities(q, method, "solve")
     size(W, 1) == q.n || throw(DimensionMismatch(
         "W has $(size(W, 1)) rows; expected n = $(q.n)"))
     _checkRealified(q, W)
     if isMixed(q)
         R = _realification(q)
-        return solve(R, W; method, workspace, deflation,
+        return solve(R, W; method, workspace, deflation, wall,
                      plan = _mixedPlan(q, R, plan, method))
     end
     W = _matchDevice(_deviceArray(q), W, "solve", "W")
     deflation = _checkDeflation(q, deflation, "solve")
     return _solve!(method, q,
                    similar(W, promote_type(eltype(q), eltype(W)), size(W)),
-                   W, workspace; deflation, plan)
+                   W, workspace; deflation, plan,
+                   _wallKeyword(q, method, wall, "solve")...)
 end
 
 """
     solve!(x, q; method = DirectSolve(eltype(q)), workspace = Workspace(),
-           deflation = nothing, plan = nothing)
-    solve!(Y, q, W; method, workspace, deflation, plan)
-    solve!(x, Y, q, W; method, workspace, deflation, plan)
+           deflation = nothing, plan = nothing, wall = nothing)
+    solve!(Y, q, W; method, workspace, deflation, plan, wall)
+    solve!(x, Y, q, W; method, workspace, deflation, plan, wall)
 
 [`solve`](@ref) into the caller's arrays: `solve!(x, q)` writes x⊛ into the
 vector `x` and `solve!(Y, q, W)` writes A⁻¹W into `Y`, of the shape of `W`,
@@ -133,18 +153,22 @@ function solve!(x::AbstractVector, q::Quadratic;
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace(),
                 deflation::Union{Nothing, AbstractVecOrMat} = nothing,
-                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+                plan::Union{Nothing, BlockPlan} = nothing,
+                wall::Union{Nothing, AbstractVecOrMat} = nothing
+                )::SolveResult
     _checkRules(q, "solve!")
+    _checkEqualities(q, method, "solve!")
     if isMixed(q)
         R = _realification(q)
-        return solve!(x, R; method, workspace, deflation,
+        return solve!(x, R; method, workspace, deflation, wall,
                       plan = _mixedPlan(q, R, plan, method))
     end
     _checkSolution(q, x, nothing, "x")
     _checkUnaliased(q, nothing, x)
     deflation = _checkDeflation(q, deflation, "solve!")
+    keyword = _wallKeyword(q, method, wall, "solve!")
     return _intoCallerArrays(q, "solve!", x) do X
-        _solve!(method, q, X, nothing, workspace; deflation, plan)
+        _solve!(method, q, X, nothing, workspace; deflation, plan, keyword...)
     end
 end
 
@@ -152,20 +176,24 @@ function solve!(Y::AbstractVecOrMat, q::Quadratic, W::AbstractVecOrMat;
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace(),
                 deflation::Union{Nothing, AbstractVecOrMat} = nothing,
-                plan::Union{Nothing, BlockPlan} = nothing)::SolveResult
+                plan::Union{Nothing, BlockPlan} = nothing,
+                wall::Union{Nothing, AbstractVecOrMat} = nothing
+                )::SolveResult
     _checkRules(q, "solve!")
+    _checkEqualities(q, method, "solve!")
     if isMixed(q)
         _checkRealified(q, W)
         R = _realification(q)
-        return solve!(Y, R, W; method, workspace, deflation,
+        return solve!(Y, R, W; method, workspace, deflation, wall,
                       plan = _mixedPlan(q, R, plan, method))
     end
     _checkSolution(q, Y, W, "Y")
     _checkUnaliased(q, W, Y)
     W = _matchDevice(_deviceArray(q), W, "solve!", "W")
     deflation = _checkDeflation(q, deflation, "solve!")
+    keyword = _wallKeyword(q, method, wall, "solve!")
     return _intoCallerArrays(q, "solve!", Y) do X
-        _solve!(method, q, X, W, workspace; deflation, plan)
+        _solve!(method, q, X, W, workspace; deflation, plan, keyword...)
     end
 end
 
@@ -174,13 +202,15 @@ function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
                 method::SolveMethod = DirectSolve(eltype(q)),
                 workspace::Workspace = Workspace(),
                 deflation::Union{Nothing, AbstractVecOrMat} = nothing,
-                plan::Union{Nothing, BlockPlan} = nothing
+                plan::Union{Nothing, BlockPlan} = nothing,
+                wall::Union{Nothing, AbstractVecOrMat} = nothing
                 )::Tuple{SolveResult, SolveResult}
     _checkRules(q, "solve!")
+    _checkEqualities(q, method, "solve!")
     if isMixed(q)
         _checkRealified(q, W)
         R = _realification(q)
-        return solve!(x, Y, R, W; method, workspace, deflation,
+        return solve!(x, Y, R, W; method, workspace, deflation, wall,
                       plan = _mixedPlan(q, R, plan, method))
     end
     _checkSolution(q, x, nothing, "x")
@@ -188,14 +218,16 @@ function solve!(x::AbstractVector, Y::AbstractVecOrMat, q::Quadratic,
     _checkUnaliased(q, W, x, Y)
     W = _matchDevice(_deviceArray(q), W, "solve!", "W")
     deflation = _checkDeflation(q, deflation, "solve!")
+    keyword = _wallKeyword(q, method, wall, "solve!")
     return _intoCallerArrays(q, "solve!", x, Y) do X, Z
-        _solveBoth!(method, q, X, Z, W, workspace; deflation, plan)
+        _solveBoth!(method, q, X, Z, W, workspace; deflation, plan,
+                    keyword...)
     end
 end
 
 """
     definiteCheck(q; method, warmStart = nothing, rng = Xoshiro(0),
-                  workspace = Workspace(), plan = nothing)
+                  workspace = Workspace(), plan = nothing, wall = nothing)
 
 The minimum eigenvalue of A and a unit eigenvector, with the convention that
 a positive definite A has positive eigenvalues (q is concave exactly when
@@ -218,26 +250,35 @@ quadratic's device, and a warm start elsewhere is copied there, with a
 warning. `plan`, a [`BlockPlan`](@ref) of q's structure, says how the
 direct methods ([`DirectEigen`](@ref), [`InertiaCount`](@ref)) split q's
 blocks into chunks; a call without one makes one, and the other methods
-ignore it.
+ignore it. `wall` names the wall's span for the direct methods to
+eliminate, as for [`solve`](@ref): each count below μ is the count of the
+complement's block below μ and the inertia of the span's Schur complement
+at μ, certified (Haynsworth), so that a bracket resolves λ_min at the wall
+where the structured counts alone cannot; `DirectEigen` bisects from the
+span's Rayleigh quotients and its vector is the eigenvector the Schur
+complement gives.
 """
 function definiteCheck(q::Quadratic;
                        method::EigenMethod = _defaultEigenMethod(q),
                        warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
                        workspace::Workspace = Workspace(),
-                       plan::Union{Nothing, BlockPlan} = nothing
+                       plan::Union{Nothing, BlockPlan} = nothing,
+                       wall::Union{Nothing, AbstractVecOrMat} = nothing
                        )::EigenResult
     if isMixed(q)
         R = _realification(q)
-        return definiteCheck(R; method, warmStart, rng, workspace,
+        return definiteCheck(R; method, warmStart, rng, workspace, wall,
                              plan = _mixedPlan(q, R, plan, method))
     end
     return _checkedDefiniteCheck(q, method, warmStart, rng, workspace, nothing;
-                                 plan)
+                                 plan,
+                                 _wallKeyword(q, method, wall,
+                                              "definiteCheck")...)
 end
 
 """
     definiteCheck!(w, q; method, warmStart = nothing, rng = Xoshiro(0),
-                   workspace = Workspace(), plan = nothing)
+                   workspace = Workspace(), plan = nothing, wall = nothing)
 
 [`definiteCheck`](@ref) with the unit eigenvector written into the caller's
 vector `w`, of length n and element type `eltype(q)`, and returned as the
@@ -249,20 +290,49 @@ function definiteCheck!(w::AbstractVector, q::Quadratic;
                         method::EigenMethod = _defaultEigenMethod(q),
                         warmStart = nothing, rng::AbstractRNG = Xoshiro(0),
                         workspace::Workspace = Workspace(),
-                        plan::Union{Nothing, BlockPlan} = nothing
+                        plan::Union{Nothing, BlockPlan} = nothing,
+                        wall::Union{Nothing, AbstractVecOrMat} = nothing
                         )::EigenResult
     if isMixed(q)
         R = _realification(q)
-        return definiteCheck!(w, R; method, warmStart, rng, workspace,
+        return definiteCheck!(w, R; method, warmStart, rng, workspace, wall,
                               plan = _mixedPlan(q, R, plan, method))
     end
     return _definiteCheckInto!(w, q, method, warmStart, rng, workspace,
-                               nothing; plan)
+                               nothing; plan,
+                               _wallKeyword(q, method, wall,
+                                            "definiteCheck!")...)
 end
 
 # =============================================================================
 # Helpers
 # =============================================================================
+
+# Whether a method holds a quadratic's equalities (`Equalities`): its solve
+# or check is then the one on S = {x : Fᴴx + φ = 0}, with its certificates
+# stated there (developer notes §2, "Equalities").
+_holdsEqualities(::SolveMethod)::Bool = false
+_holdsEqualities(::EigenMethod)::Bool = false
+_holdsEqualities(::Union{DirectSolve, DirectEigen, InertiaCount})::Bool = true
+# (The iterative methods, through the restricted quadratic:
+# src/solve/restricted.jl.)
+_holdsEqualities(::Union{ConjugateGradient, PreconditionedLanczos,
+                         SplitLanczos, CarriedSplit})::Bool = true
+
+# A quadratic with equalities is solved or checked by a method that holds
+# them, or refused: no method treats it as the quadratic without them.
+function _checkEqualities(q::Quadratic, method,
+                          operation::String)::Nothing
+    _hasEqualities(q) || return nothing
+    _holdsEqualities(method) || throw(ArgumentError(
+        "$operation: the quadratic is held to $(equalityCount(q)) " *
+        "equalities (Equalities), which $(nameof(typeof(method))) does " *
+        "not hold; use a method that holds them (the manual lists them)"))
+    q.rules === nothing || throw(ArgumentError(
+        "$operation: no method holds equalities (Equalities) on a " *
+        "quadratic with rule parts"))
+    return nothing
+end
 
 # The checks of the methods' options.
 function _checkNonnegative(; fields...)::Nothing
@@ -272,9 +342,13 @@ function _checkNonnegative(; fields...)::Nothing
     end
 end
 
-_checkPreconditioner(kind::Symbol)::Bool = kind in (:none, :diagonal) ||
+# A preconditioner's name: :none or :diagonal, and :auto where `auto`
+# (conjugate gradients').
+_checkPreconditioner(kind::Symbol; auto::Bool = false)::Bool =
+    kind in (:none, :diagonal) || (auto && kind === :auto) ||
     throw(ArgumentError(
-        "preconditioner must be :none or :diagonal; got :$kind"))
+        "preconditioner must be " * (auto ? ":auto, " : "") *
+        ":none or :diagonal; got :$kind"))
 
 # The checks of an output of solve!: the solution's shape (x⊛ for
 # W = nothing: a vector of length n; otherwise the shape of W) and element
@@ -291,6 +365,14 @@ function _checkSolution(q::Quadratic, X::AbstractVecOrMat, W,
         "$name has element type $(eltype(X)); the solution has $T"))
     return nothing
 end
+
+# The wall's span as the keyword a method takes (`_checkWall`): the direct
+# methods' (DirectSolve, DirectEigen, InertiaCount), and none for the others,
+# which ignore it.
+_wallKeyword(q::Quadratic, method, wall, operation::String)::NamedTuple =
+    wall === nothing ||
+    !(method isa Union{DirectSolve, DirectEigen, InertiaCount}) ? (;) :
+    (; wall = _checkWall(q, wall, operation))
 
 # A deflation space for solve and solve! (`deflation`): nothing, or n rows,
 # on the quadratic's device (copied there, with a warning, from elsewhere),
@@ -358,9 +440,10 @@ function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
                                rng::AbstractRNG, workspace::Workspace,
                                systems;
                                plan::Union{Nothing, BlockPlan} = nothing,
-                               norms = nothing,
-                               keptGram = nothing)::EigenResult
+                               norms = nothing, keptGram = nothing,
+                               wall = nothing)::EigenResult
     _checkRules(q, "definiteCheck")
+    _checkEqualities(q, method, "definiteCheck")
     q.n >= 1 || throw(ArgumentError("A is 0 × 0 and has no eigenvalues"))
     warmStart === nothing || size(warmStart, 1) == q.n ||
         throw(DimensionMismatch(
@@ -378,7 +461,9 @@ function _checkedDefiniteCheck(q::Quadratic, method::EigenMethod, warmStart,
         a, k = _rangeExponents(q)
         (iszero(a) && all(iszero, k)) || return _unscaled(
             _checkedDefiniteCheck(_rescaled(q, a, k), method, warmStart, rng,
-                                  workspace, nothing; plan), a)
+                                  workspace, nothing; plan, wall), a)
+        wall === nothing ||
+            return _wallCheck(method, q, wall, rng, workspace, plan)
         plan = _planOf(q, plan)
         _isChunked(plan) &&
             return _chunkedCheck(method, q, plan, rng, workspace)
@@ -394,15 +479,15 @@ function _definiteCheckInto!(w::AbstractVector, q::Quadratic,
                              method::EigenMethod, warmStart, rng::AbstractRNG,
                              workspace::Workspace, systems;
                              plan::Union{Nothing, BlockPlan} = nothing,
-                             norms = nothing,
-                             keptGram = nothing)::EigenResult
+                             norms = nothing, keptGram = nothing,
+                             wall = nothing)::EigenResult
     length(w) == q.n || throw(DimensionMismatch(
         "w has length $(length(w)); expected n = $(q.n)"))
     eltype(w) == eltype(q) || throw(ArgumentError(
         "w has element type $(eltype(w)); the eigenvector has the " *
         "quadratic's, $(eltype(q))"))
     result = _checkedDefiniteCheck(q, method, warmStart, rng, workspace,
-                                   systems; plan, norms, keptGram)
+                                   systems; plan, norms, keptGram, wall)
     result.w === nothing && return result
     like = _deviceArray(q)
     like === nothing || _sameDevice(like, w) || _warnDeviceCopy(
@@ -418,11 +503,11 @@ end
 _withSolution(r::SolveResult, X)::SolveResult =
     SolveResult(X, r.status, r.residual, r.iterations, r.products,
                 r.direction, r.negativeCount, r.factorizationError,
-                r.coreRank)
+                r.coreRank, r.equalityError, r.reformations)
 _withEigenvector(r::EigenResult, w)::EigenResult =
     EigenResult(r.λ, w, r.residual, r.status, r.iterations, r.products,
                 r.negativeCount, r.factorizationError, r.coreRank, r.bracket,
-                r.details)
+                r.details, r.reformations)
 
 # A result with `iterations` and `products` more counted: the work of the
 # stages or rounds around the solve or check that gave it.
@@ -430,9 +515,10 @@ _withCounts(r::SolveResult, iterations::Integer,
             products::Integer)::SolveResult =
     SolveResult(r.x, r.status, r.residual, r.iterations + iterations,
                 r.products + products, r.direction, r.negativeCount,
-                r.factorizationError, r.coreRank)
+                r.factorizationError, r.coreRank, r.equalityError,
+                r.reformations)
 _withCounts(r::EigenResult, iterations::Integer,
             products::Integer)::EigenResult =
     EigenResult(r.λ, r.w, r.residual, r.status, r.iterations + iterations,
                 r.products + products, r.negativeCount, r.factorizationError,
-                r.coreRank, r.bracket, r.details)
+                r.coreRank, r.bracket, r.details, r.reformations)

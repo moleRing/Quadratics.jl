@@ -73,6 +73,7 @@ function assemble!(L::Lagrangian, evalSlot::Integer)::Lagrangian
     isMixed(s.quadratic) && (s.realification = _realification(s.quadratic))
     s.stage = :assembled
     s.setup = nothing                # kept only while the slot is solved
+    s.restricted = nothing           # formed again at its first use
     return L
 end
 
@@ -123,15 +124,35 @@ function solve!(L::Lagrangian, evalSlot::Integer; workspace::Integer = 1,
         stationary, fields, setup =
             _solveKeepingSetup!(s.x, Ŷ, q, Ŵ, method, ws, s.setupWorkspace;
                                 plan = s.blockPlan, norms = _keptNorms(L, q),
-                                keptGram = _slotGram(s))
+                                keptGram = _slotGram(s),
+                                projector = _slotProjector(L, s))
         s.setup = setup
-    elseif K == 0
-        stationary = solve!(s.x, q; method, workspace = ws, deflation)
-        fields = nothing
+    elseif (restricted = _slotRestricted(L, s, method)) !== nothing
+        # Held to equalities, by products: on the slot's restricted
+        # quadratic, kept from one call to the next while it is assembled.
+        deflation = _checkDeflation(q, deflation, "solve!")
+        if K == 0
+            stationary = _heldSolve!(method, q, s.x, nothing, ws; deflation,
+                                     restricted)
+            fields = nothing
+        else
+            stationary, fields = _heldSolveBoth!(
+                method, q, s.x, view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K), ws;
+                deflation, restricted)
+        end
     else
-        stationary, fields = solve!(s.x, view(s.Ŷ, :, 1:K), q,
-                                    view(L.Ŵ, :, 1:K); method, workspace = ws,
-                                    deflation)
+        # The slot's plan spares the iterative methods planning q again for
+        # ‖A‖ (a mixed slot's is its realification's business).
+        plan = isMixed(q) ? nothing : s.blockPlan
+        if K == 0
+            stationary = solve!(s.x, q; method, workspace = ws, deflation,
+                                plan)
+            fields = nothing
+        else
+            stationary, fields = solve!(s.x, view(s.Ŷ, :, 1:K), q,
+                                        view(L.Ŵ, :, 1:K); method,
+                                        workspace = ws, deflation, plan)
+        end
     end
     s.stationary, s.fields = stationary, fields
     s.stage = :solved
@@ -185,7 +206,7 @@ function solve!(Z::AbstractMatrix, L::Lagrangian{T}, evalSlot::Integer,
         "G and Z have sizes $(size(G)) and $(size(Z)); both are $n × N"))
     Base.mightalias(Z, G) && throw(ArgumentError("Z must not alias G"))
     _needStage(L, evalSlot, :assembled, "solve!")
-    return _slotSolve!(Z, s, G, method, ws, deflation)
+    return _slotSolve!(Z, L, s, G, method, ws, deflation)
 end
 
 # One right-hand side, as vectors: the same solve on n × 1 views.
@@ -288,6 +309,9 @@ function definiteCheck!(L::Lagrangian, evalSlot::Integer;
     keptGram = systems === nothing &&
                method isa Union{DirectEigen, InertiaCount} ?
                _slotGram(s) : nothing
+    # Held to equalities, the iterative checks run on the slot's restricted
+    # quadratic, kept while it is assembled.
+    systems === nothing && (systems = _slotRestricted(L, s, method))
     q = _structural(s)
     result = _definiteCheckInto!(s.wall, q, method, warmStart, rng, ws,
                                  systems; plan = s.blockPlan,
@@ -353,6 +377,7 @@ function certificates(L::Lagrangian{T, RealT}, evalSlot::Integer;
         "certificates(…; refine = true): the refinement computes residuals " *
         "in twice the working precision, which a rule's products need not " *
         "take; it is for quadratics without rule parts (developer notes §1)"))
+    refine && _checkEqualities(s.quadratic, refineMethod, "certificates")
     refineRounds >= 0 || throw(ArgumentError(
         "refineRounds is at least 0; got $refineRounds"))
     _needStage(L, evalSlot, :solved, "certificates")
@@ -549,6 +574,7 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
     # With rule parts the direct method takes the solve-based form (the
     # energy split of its coupled systems is not built; developer notes §11).
     q = _structural(s)
+    _checkEqualities(q, method, "hessian!")
     Hm, report = method isa DirectSolve && q.rules === nothing ?
                  _energyHessian(_slotSetup(s, method, ws), q, G, m, K, ws) :
                  method isa DirectSolve ?
@@ -556,7 +582,9 @@ function hessian!(H::AbstractMatrix, L::Lagrangian{T, RealT},
                                 norms = _keptNorms(L, q)) :
                  _quadratureHessian(q, G, m, K, indices, layout, method,
                                     something(tolerance, method.tolerance),
-                                    eigenMethod, ws)
+                                    eigenMethod, ws;
+                                    restricted = _slotRestricted(L, s,
+                                                                 method))
     fill!(H, 0)
     H[indices, indices] .= (Hm .+ Hm') ./ 2
     s.hessian = report
@@ -602,6 +630,7 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T},
                                     1 + K)), Q, lifted)
     Z = workspaceArray(ws, (:lagrangian, :hessianTimesZ), s.x, T, n, 1 + K)
     q = _structural(s)
+    _checkEqualities(q, method, "hessianTimes!")
     if method isa DirectSolve && q.rules === nothing
         try
             _splitSolve!(Z, _slotSetup(s, method, ws), q, Ĝ.body, ws;
@@ -612,6 +641,8 @@ function hessianTimes!(Hv::AbstractVector, L::Lagrangian{T},
         end
     elseif method isa DirectSolve        # with the rules' kept norms
         _solve!(method, q, Z, Ĝ.body, ws; norms = _keptNorms(L, q))
+    elseif (restricted = _slotRestricted(L, s, method)) !== nothing
+        _heldSolve!(method, q, Z, Ĝ.body, ws; restricted)
     else
         solve!(Z, q, Ĝ.body; method, workspace = ws)
     end
@@ -1160,6 +1191,12 @@ _startBlockSize(method::ShiftInvertDavidson)::Int =
 # or `CarriedSplit`, where that is smaller), and the first-order bounds on
 # the gradient and on R that follow. Each is Inf without a positive
 # λ_lower, and 0 for a zero residual.
+#
+# With equalities (`Equalities`) the bounds are those of the program on S,
+# with λ_lower that of A on S's directions: the residuals are projected
+# onto them, since their part along F is the multipliers' Fη and no error,
+# and each bound takes what the point and the fields being off S leaves
+# uncertain (`_offEqualities!`; developer notes §10, "Equalities").
 function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
                          Y::AbstractMatrix, workspace::Workspace,
                          refineMethod, refineRounds::Integer
@@ -1173,9 +1210,19 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     _solveErrors!(view(E, :, 1:1), s.quadratic, reshape(s.x, :, 1), nothing)
     K > 0 && _solveErrors!(view(E, :, 2:1+K), s.quadratic,
                            view(s.Ŷ, :, 1:K), view(L.Ŵ, :, 1:K))
+    projector = L.projector
+    off = projector === nothing ? nothing :
+          _offEqualities!(E, L, s, projector)
     errorNorms = RealT.(_columnNorms(E))
+    # (Off S by −Ne, the projected point's residual is at most that much
+    # larger: ‖P(g + ANe)‖ ≤ ‖Pg‖ + ‖A‖‖Ne‖.)
+    off === nothing || (errorNorms .+= off.normA .* off.distances)
     displacement = over(errorNorms[1])
     dualCorrection = errorNorms[1] * displacement
+    if off !== nothing
+        displacement += off.distances[1]
+        dualCorrection += off.correction
+    end
     refined = refineMethod !== nothing && lower > 0
     refinement = nothing
     if refined && !iszero(errorNorms[1])
@@ -1191,13 +1238,25 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
     split = s.check === nothing ? nothing : get(s.check.details, :split,
                                                 nothing)
     if split !== nothing && !iszero(errorNorms[1])
-        dualCorrection = min(dualCorrection,
-                             RealT(only(_splitCorrection(split,
-                                                         view(E, :, 1:1)))))
+        bySplit = RealT(only(_splitCorrection(split, view(E, :, 1:1))))
+        # With equalities the split bounds the energy of the projected
+        # residual at x̃; the one at x̃_S is within ‖A‖‖Ne‖ of it, which
+        # the triangle inequality of that energy's norm adds, with what
+        # the value at x̃ misses of the one at x̃_S.
+        off === nothing ||
+            (bySplit = lower > 0 ?
+                       (sqrt(bySplit) +
+                        off.normA * off.distances[1] / sqrt(lower))^2 +
+                       off.correction : RealT(Inf))
+        dualCorrection = min(dualCorrection, bySplit)
     end
-    fieldDisplacements = [L.μ[k] * over(errorNorms[1 + k]) for k in 1:K]
-    energyError = sum(k -> L.μ[k]^2 * over(errorNorms[1 + k]), 1:K;
-                      init = zero(RealT))
+    # A field's distance from the exact one (and with ‖ŵₖ‖ = 1 its
+    # energy's first-order error): its residual's part, and its own
+    # distance from S's directions.
+    apart(k) = over(errorNorms[1 + k]) +
+               (off === nothing ? zero(RealT) : off.distances[1 + k])
+    fieldDisplacements = [L.μ[k] * apart(k) for k in 1:K]
+    energyError = sum(k -> L.μ[k]^2 * apart(k), 1:K; init = zero(RealT))
     gradientError = zero(RealT)
     # Without a finite displacement the bound is Inf: no norms needed (the
     # common case of a trial point that no check has bounded).
@@ -1224,6 +1283,36 @@ function _residualBounds(L::Lagrangian{T, RealT}, s::_EvalSlot,
             gradientError, energyError)
 end
 
+# What a slot's point and fields being off S leave uncertain, for a
+# quadratic held to equalities, with the errors E = [b − Ax̃  Ŵ − AŶ]
+# projected onto S's directions in place. With e = Fᴴx̃ + φ the equalities'
+# error at the point, N = F G⁻¹ and x̃_S = x̃ − Ne the nearest point of S,
+#
+#     q(x̃_S) = q(x̃) − 2Re(η̂ᴴe) − (Ne)ᴴA(Ne),   η̂ = G⁻¹Fᴴ(b − Ax̃),
+#
+# η̂ the least-squares multipliers: the gradient's part along F is not small,
+# so a point off S by e misses the value on S by about 2Re(η̂ᴴe). Returns
+# the bound 2|Re(η̂ᴴe)| + ‖A‖‖Ne‖² on that difference (`correction`), the
+# distances ‖Ne‖ of the point and of each field from S and its directions
+# (`distances`, 1 + K), and the bound on ‖A‖ used (`normA`).
+function _offEqualities!(E::AbstractMatrix, L::Lagrangian{T, RealT},
+                         s::_EvalSlot, projector::EqualityProjector
+                         )::NamedTuple where {T, RealT}
+    K = size(E, 2) - 1
+    normA = RealT(_slotNormBound(L, s))
+    multipliers = _gramSolve(projector, _equalityMeasure(projector, E))
+    _subtractEqualities!(E, projector, multipliers)
+    step, e = _stepsOntoEqualities(reshape(s.x, :, 1), projector, true)
+    distances = RealT.(_columnNorms(step))
+    if K > 0
+        steps, _ = _stepsOntoEqualities(view(s.Ŷ, :, 1:K), projector, false)
+        append!(distances, RealT.(_columnNorms(steps)))
+    end
+    correction = 2 * abs(real(dot(view(multipliers, :, 1), view(e, :, 1)))) +
+                 normA * distances[1]^2
+    return (; correction = RealT(correction), distances, normA)
+end
+
 # The dual's correction and the point's displacement certified with the
 # residual in twice the working precision and one more solve (developer notes
 # §1, "Before reporting a dual value"): r = b − Ax̃ in the extended type,
@@ -1242,21 +1331,38 @@ end
 # `SolveResult` with the iterations and products of all. On the host, for a
 # quadratic without rule parts, whose products the extended type reaches
 # exactly.
+#
+# With equalities the same on S, the projector formed in the extended type
+# (`_projectorIn`): r is the projected residual at x̃_S, the nearest point of
+# S to x̃, z̃ and r₂ are projected, and the bounds take what x̃ being off S
+# adds, |q(x̃_S) − q(x̃)| for the dual (computed in that type from the step
+# δ = x̃_S − x̃ as 2Re(gᴴδ) − δᴴAδ, g = b − Ax̃) and ‖δ‖ for the distance.
 function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
                         method::SolveMethod, rounds::Integer
                         )::Tuple where {T}
     host = adapt(Array, q)
     TE = _extendedType(T)
     RE = real(TE)
-    r, λ, ρ = _extended(T) do
-        r = _solveErrors!(zeros(TE, q.n, 1), host,
+    working = _equalityProjector(host)
+    r, λ, ρ, projector, offValue, offDistance = _extended(T) do
+        g = _solveErrors!(zeros(TE, q.n, 1), host,
                           reshape(TE.(Array(x)), :, 1), nothing)
-        return r, RE(lower), norm(r)
+        working === nothing &&
+            return g, RE(lower), norm(g), nothing, zero(RE), zero(RE)
+        projector = _projectorIn(TE, working)
+        δ, _ = _stepsOntoEqualities(reshape(TE.(Array(x)), :, 1), projector,
+                                    true)
+        Aδ = applyA!(zeros(TE, q.n, 1), host, δ)
+        offValue = abs(2 * real(dot(g, δ)) - real(dot(δ, Aδ)))
+        r = _ontoEqualities!(g .- Aδ, projector, false)
+        return r, RE(lower), norm(r), projector, offValue, norm(δ)
     end
     # What a solution z of Az = r certifies: a², the displacement, whether
     # its own residual sets a², and that residual.
     certified(z)::Tuple = _extended(T) do
-        r₂ = _solveErrors!(zeros(TE, q.n, 1), host, z, r)
+        _ontoEqualities!(z, projector, false)
+        r₂ = _ontoEqualities!(_solveErrors!(zeros(TE, q.n, 1), host, z, r),
+                              projector, false)
         β = norm(r₂) / sqrt(λ)
         γ = max(real(dot(r, z)), zero(RE))
         a = (β + sqrt(β^2 + 4γ)) / 2
@@ -1279,7 +1385,8 @@ function _refinedBounds(q::Quadratic{T}, x::AbstractVector, lower::Real,
         distance = smaller(distance, distanceNext)
     end
     correction, distance = _extended(T) do
-        return smaller(ρ^2 / λ, correction), smaller(ρ / λ, distance)
+        return smaller(ρ^2 / λ, correction) + offValue,
+               smaller(ρ / λ, distance) + offDistance
     end
     return correction, distance, result
 end
@@ -1292,16 +1399,22 @@ end
 # with it. In working precision the form rounds where A is stiff, through
 # the measurement of ŷₖ along the stiff directions, far beyond the first
 # order form's error after a direct solve (developer notes §1, "Rounding and
-# residuals"); from extended residuals it does not. On the host.
+# residuals"); from extended residuals it does not. On the host. With
+# equalities the fields are projected onto S's directions in the extended
+# type, and their residuals with them: the terms are then the values on S
+# of the quadratics whose maxima there are the fields' energies.
 function _refinedEnergy(L::Lagrangian{T, RealT}, s::_EvalSlot,
                         lower::Real)::Tuple where {T, RealT}
     K = length(L.μ)
     host = adapt(Array, s.quadratic)
     TE = _extendedType(T)
+    working = _equalityProjector(host)
     energy, bound = _extended(T) do
-        Ŷ = TE.(Array(view(s.Ŷ, :, 1:K)))
+        projector = working === nothing ? nothing : _projectorIn(TE, working)
+        Ŷ = _ontoEqualities!(TE.(Array(view(s.Ŷ, :, 1:K))), projector, false)
         Ŵ = TE.(Array(view(L.Ŵ, :, 1:K)))
-        R = _solveErrors!(zeros(TE, length(s.x), K), host, Ŷ, Ŵ)
+        R = _ontoEqualities!(_solveErrors!(zeros(TE, length(s.x), K), host,
+                                           Ŷ, Ŵ), projector, false)
         λ = real(TE)(lower)
         energy, bound = zero(real(TE)), zero(real(TE))
         for k in 1:K
@@ -1448,9 +1561,13 @@ _keptRule(rule::_RealifiedRule)::RulePart = rule.rule
 # a compressed constraint or an evaluation slot's sum), its rules' norms read
 # from the Lagrangian's kept ones: the same value bit for bit. A mixed one's
 # through its realification, as normBound's.
-_keptNormBound(L::Lagrangian, q::Quadratic)::Real =
-    isMixed(q) ? _keptNormBound(L, _realification(q)) :
-                 _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q))
+_keptNormBound(L::Lagrangian, q::Quadratic;
+               plan::Union{Nothing, BlockPlan} = nothing)::Real =
+    isMixed(q) ? _keptNormBound(L, _realification(q);
+                                plan = plan === nothing || _isChunked(plan) ?
+                                       nothing : plan) :
+                 _normBound(q, _pointwiseNorm(q); norms = _keptNorms(L, q),
+                            plan)
 
 # normBound of an evaluation slot's quadratic likewise, its factored term
 # from the Gram matrix the slot keeps where it keeps one (`_slotGram`): the
@@ -1466,9 +1583,9 @@ function _slotNormBound(L::Lagrangian, s::_EvalSlot)::Real
         s.setup isa _ChunkedSetup && return _setupNormA(s.setup)
         return last(_chunkQuadratics(q, s.blockPlan)).normA
     end
-    _keepsGram(q) || return _keptNormBound(L, q)
+    _keepsGram(q) || return _keptNormBound(L, q; plan = s.blockPlan)
     kept = _slotGram(s)
-    kept === nothing && return _keptNormBound(L, q)
+    kept === nothing && return _keptNormBound(L, q; plan = s.blockPlan)
     RealT = real(eltype(q))
     return RealT(_pointwiseNorm(q) + RealT(kept.factored))
 end
@@ -1498,12 +1615,24 @@ function _gradient!(g::AbstractVector, L::Lagrangian, s::_EvalSlot,
 end
 
 # The solve of `solve!(Z, L, evalSlot, G)` at the slot s, its arguments
-# checked: with the slot's setup for a direct method, else `solve!(Z, q, G)`.
-function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
-                     method::SolveMethod, ws::Workspace,
+# checked: with the slot's setup for a direct method, held to equalities by
+# products on its restricted quadratic (`_slotRestricted`), with solve!'s
+# checks, and else `solve!(Z, q, G)`.
+function _slotSolve!(Z::AbstractMatrix, L::Lagrangian, s::_EvalSlot,
+                     G::AbstractMatrix, method::SolveMethod, ws::Workspace,
                      deflation)::SolveResult
     T = eltype(s.quadratic)
     q = _structural(s)
+    restricted = _sameDevice(Z, s.x) && _sameDevice(G, s.x) ?
+                 _slotRestricted(L, s, method) : nothing
+    if restricted !== nothing
+        _checkSolution(q, Z, G, "Y")
+        _checkUnaliased(q, G, Z)
+        return _heldSolve!(method, q, Z, G, ws;
+                           deflation = _checkDeflation(q, deflation,
+                                                       "solve!"),
+                           restricted)
+    end
     (method isa DirectSolve && q.rules === nothing &&
      _sameDevice(Z, s.x) && _sameDevice(G, s.x)) ||
         return solve!(Z, q, G; method, workspace = ws, deflation,
@@ -1515,15 +1644,19 @@ function _slotSolve!(Z::AbstractMatrix, s::_EvalSlot, G::AbstractMatrix,
         err isa SingularException || rethrow()
         fill!(Z, NaN)                # A_λ is singular: so is the solve's Z
     end
-    E = _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
+    # (With equalities, on S's directions: the error projected.)
+    projector = _slotProjector(L, s)
+    E = _ontoEqualities!(
+        _solveErrors!(workspaceArray(ws, (:lagrangian, :solveErrors), s.x,
                                      promote_type(T, eltype(Z)), size(Z)...),
-                      q, Z, G)
+                      q, Z, G), projector, false)
     residuals = _residuals(E, Z, _setupNormA(setup), _columnNorms(G))
     finite = all(isfinite, residuals)
     return SolveResult(Z, finite ? :converged : :singular,
                        finite ? Float64(maximum(residuals; init = 0.0)) : Inf,
                        0, size(G, 2), nothing, nothing,
-                       _setupZeroShiftError(setup), nothing)
+                       _setupZeroShiftError(setup), nothing,
+                       finite ? _equalityError(Z, projector, false) : 0.0)
 end
 
 # The setup of a direct solve with `method` of the solved evaluation slot's
@@ -1542,6 +1675,35 @@ end
 # The quadratic an evaluation slot's solves, checks and setups run on: its
 # own, or a mixed one's realification, made at its assembly (assemble!).
 _structural(s::_EvalSlot)::Quadratic = something(s.realification, s.quadratic)
+
+# The projector of the equalities of that quadratic: the Lagrangian's, its
+# objective's, whose equality groups every slot's quadratic copies in their
+# order (so it is the one the slot's would give, bit for bit); for a mixed
+# slot, that of its realification, formed here.
+_slotProjector(L::Lagrangian, s::_EvalSlot
+               )::Union{Nothing, EqualityProjector} =
+    s.realification === nothing ? L.projector :
+                                  _equalityProjector(s.realification)
+
+# The restricted quadratic of a slot held to equalities, for a method that
+# holds them through it (conjugate gradients and the Lanczos checks,
+# developer notes §7, "Equalities by products"): formed with the slot's
+# projector (`_slotProjector`) at the first such call after an assembly,
+# and kept with the slot until it is assembled again or its quadratic is
+# reset (`assemble!`, `_invalidate!`), so that the slot's solves, checks,
+# Hessian and solves for a caller's right-hand sides share it; their results
+# are those of one formed for each. Nothing without equalities, with rule
+# parts (which no method holds equalities beside) and for another method.
+function _slotRestricted(L::Lagrangian, s::_EvalSlot,
+                         method)::Union{Nothing, _Restricted}
+    method isa Union{ConjugateGradient, PreconditionedLanczos, SplitLanczos,
+                     CarriedSplit} || return nothing
+    q = _structural(s)
+    (_hasEqualities(q) && q.rules === nothing) || return nothing
+    s.restricted === nothing &&
+        (s.restricted = _restricted(q, _slotProjector(L, s)))
+    return s.restricted
+end
 
 
 # The columns from which an evaluation slot keeps its factor groups' Gram
@@ -1619,6 +1781,7 @@ _withoutStatusCounts(method::DirectSolve)::DirectSolve =
 
 _sameSetup(a::DirectSolve, b::DirectSolve)::Bool =
     a.smallDiagonal == b.smallDiagonal &&
+    a.smallPivot == b.smallPivot &&
     a.coreTolerance == b.coreTolerance &&
     a.pointwise == b.pointwise &&
     a.ruleTolerance == b.ruleTolerance &&
@@ -1713,9 +1876,21 @@ function _quadratureHessian(q::Quadratic{T}, G::AbstractMatrix, m::Integer,
                             K::Integer, indices::AbstractVector{<:Integer},
                             multipliers::Integer, method::ConjugateGradient,
                             tolerance::Real, eigenMethod::EigenMethod,
-                            workspace::Workspace
+                            workspace::Workspace;
+                            restricted::Union{Nothing, _Restricted} = nothing
                             )::Tuple{Matrix, HessianReport} where {T}
     RealT = real(T)
+    if _hasEqualities(q)
+        # On S: the same on the restricted quadratic (the slot's, where it
+        # keeps one), the columns on S's directions (src/solve/
+        # restricted.jl), whose energies are those of the constrained
+        # inverse.
+        restricted === nothing && (restricted = _restricted(q))
+        _ontoEqualities!(G, restricted.projector, false)
+        return _quadratureHessian(restricted.quadratic, G, m, K, indices,
+                                  multipliers, method, tolerance,
+                                  eigenMethod, workspace)
+    end
     # (Its own iteration: the quadrature deflates nothing, §7.)
     setup = _cgSetup(method, q, workspace; deflate = false)
     μ = _preconditionedBound(q, setup, eigenMethod, workspace)
