@@ -222,7 +222,8 @@ function _heldCheck(method::EigenMethod, q::Quadratic{T}, warmStart,
                        inner.iterations,
                        inner.products + 1 + restricted.products,
                        inner.negativeCount, inner.factorizationError,
-                       inner.coreRank, inner.bracket, details)
+                       inner.coreRank, inner.bracket, details,
+                       inner.reformations)
 end
 
 # The columns of X (right-hand sides, a caller's directions, a warm start)
@@ -284,5 +285,6 @@ function _heldResult(inner::SolveResult, q::Quadratic{T}, restricted,
                        inner.products + size(X, 2) + setupProducts,
                        direction, inner.negativeCount,
                        inner.factorizationError, inner.coreRank,
-                       finite ? _equalityError(X, projector, offsets) : Inf)
+                       finite ? _equalityError(X, projector, offsets) : Inf,
+                       inner.reformations)
 end

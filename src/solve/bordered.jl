@@ -312,9 +312,11 @@ end
 # |B − B*| ≤ E entrywise (`_formationTimes`). The factorization of B counts
 # where the certificate of its inertia holds for B*, its backward error and
 # E together (`_inertiaCertificate`: no eigenvalue of B* within them of
-# zero); elsewhere the count is its value with the bounds they leave
-# (`_inertiaBounds`), and decides only what its bounds do: no extended
-# precision factors B again (Sean's decision, 2026-12-17). Rows of B that
+# zero). Where it fails on a B of order at most `_REFORMED_ORDER`, B is
+# formed again from its pieces in the extended precision and counted there
+# (`_reformedCount`), and the count reports it; elsewhere the count is its
+# value with the bounds they leave (`_inertiaBounds`), and decides only what
+# its bounds do (Sean's decisions, 2026-12-17). Rows of B that
 # are exactly zero and that E does not reach (of the Hermitian matrix its
 # lower triangle describes, which is what the factorizations read) are set
 # aside first: each is an exact zero eigenvalue of B*, which no rounding
@@ -347,8 +349,35 @@ function _certifiedNegativeInertia(host::Matrix{T}, formation,
     bound = _formationBound(formation, equilibration, rows, T)
     F = _factorLBLt(B)
     _certified(B, F, bound) && return _Count(F.inertia[2])
+    formation === nothing || length(rows) > _REFORMED_ORDER ||
+        return _reformedCount(formation, equilibration, rows, T)
     low, high = _inertiaBounds(B, F; formation = bound)
     return _Count(F.inertia[2], low, high)
+end
+
+# The largest order of a bordered matrix formed again in the extended
+# precision where the working precision's certificate fails (Sean, 2026-12-17:
+# at a small order a failed certificate flags that something may be going
+# wrong, and forming it again costs little).
+const _REFORMED_ORDER = 200
+
+# The count of `_certifiedNegativeInertia` with B formed again from its
+# pieces in the extended precision (`_extendedType`: Double64 for Float64;
+# `_formedAgain`) and factored there, certified where that arithmetic's
+# certificate holds with its own formation bound, otherwise with the bounds
+# they leave; marked as formed again.
+function _reformedCount(formation::_Formation, equilibration::Vector,
+                        rows::Vector{Int}, ::Type{T})::_Count where {T}
+    return _extended(real(T)) do
+        TE = _extendedType(T)
+        B = _formedAgain(formation, equilibration, rows, TE)
+        bound = _formationBound(formation, equilibration, rows, TE)
+        F = _factorLBLt(B)
+        _certified(B, F, bound) &&
+            return _Count(F.inertia[2], F.inertia[2], F.inertia[2], 1)
+        low, high = _inertiaBounds(B, F; formation = bound)
+        return _Count(F.inertia[2], low, high, 1)
+    end
 end
 
 # Whether an LBLᴴ factorization's inertia is certified for A, or with the
@@ -361,22 +390,26 @@ _certified(A::AbstractMatrix, F::_LBLtFactors, formation = nothing)::Bool =
     _inertiaCertificate(A, F; formation) <= 1 / 2 ||
     _inertiaCertificate(A, F; inverse = true, formation) <= 1 / 2
 
-# A certified count.
+# A certified count, and a count with its bounds, of a bordered matrix the
+# working precision formed.
 _Count(value::Integer)::_Count = _Count(value, value, value)
+_Count(value::Integer, low::Integer, high::Integer)::_Count =
+    _Count(value, low, high, 0)
 
 # The count from i₋(B) and the rest of Haynsworth's formula, `offset` =
 # #{i ∈ S̄: dᵢ < σ} − i₊(Λ): A's count, or a block plan's border's term of
 # it, which can be negative (`_borderedShift`).
 _offsetCount(negativeB::_Count, offset::Integer)::_Count =
     _Count(negativeB.value + offset, negativeB.low + offset,
-           negativeB.high + offset)
+           negativeB.high + offset, negativeB.reformed)
 
 # Counts add (a block plan's chunks and its border), and a chunk's counts in
-# complex dimensions count twice.
+# complex dimensions count twice (its matrices formed again once).
 Base.:+(a::_Count, b::_Count)::_Count =
-    _Count(a.value + b.value, a.low + b.low, a.high + b.high)
+    _Count(a.value + b.value, a.low + b.low, a.high + b.high,
+           a.reformed + b.reformed)
 Base.:*(k::Integer, c::_Count)::_Count =
-    _Count(k * c.value, k * c.low, k * c.high)
+    _Count(k * c.value, k * c.low, k * c.high, c.reformed)
 
 # Whether a count certainly finds no eigenvalue below its shift, whether it
 # certainly finds some, and whether it is certified exactly; the count where
@@ -470,11 +503,95 @@ function _formationTimes(formation::_Formation, ::Type{T},
         end
     end
     for (L, Rt, columns) in products
-        aP, bP = _formationUnits(promote_type(eltype(L), eltype(Rt)))
+        # The product's own arithmetic: the working precision's, or for B
+        # formed again (`_formedAgain`), the extended precision's.
+        P = promote_type(eltype(L), eltype(Rt))
+        real(P) == real(T) || (P = _extendedType(P))
+        aP, bP = _formationUnits(P)
         x[columns] .+= γ(size(L, 1) + 1, aP, bP) / 2 .*
                        R.(_absProductTimes(L, Rt, z[columns]))
     end
     return x
+end
+
+# The bordered matrix of `formation`'s pieces formed again in the element
+# type TE (the extended precision's, `_reformedCount`), on the host,
+# equilibrated by `equilibration` and restricted to `rows`: d, U_S, Λ and
+# the product terms' L and R converted exactly, and B formed from them as
+# `_borderedSystem` forms it (the weighted Gram row by row,
+# `_weightedGramAgain`; a product's real part where B is real). Its own
+# rounding is the formation bound's in the arithmetic of TE
+# (`_formationTimes`).
+function _formedAgain(formation::_Formation, equilibration::Vector,
+                      rows::Vector{Int}, ::Type{TE})::Matrix{TE} where {TE}
+    (; compressed, σ, S, dS, products) = formation
+    Λ = compressed.Λhost
+    RE = real(TE)
+    m, p = length(S), length(Λ)
+    B = zeros(TE, m + p, m + p)
+    for k in 1:m
+        B[k, k] = RE(dS[k]) - RE(σ)
+    end
+    if p > 0
+        if m > 0
+            US = _factorRows(compressed, S)
+            B[1:m, m+1:m+p] .= US
+            B[m+1:m+p, 1:m] .= US'
+        end
+        G = _weightedGramAgain(formation, TE)
+        core = view(B, m+1:m+p, m+1:m+p)
+        core .= .-(G .+ G') ./ 2
+        for i in 1:p
+            isfinite(Λ[i]) && (core[i, i] -= inv(RE(Λ[i])))
+        end
+    end
+    for (L, R, columns) in products
+        C = _extendedType(eltype(L)).(_onHost(L))' *
+            _extendedType(eltype(R)).(_onHost(R))
+        view(B, columns, columns) .-= TE <: Real ? real.(C .+ C') ./ 2 :
+                                                  (C .+ C') ./ 2
+    end
+    B .= equilibration .* B .* transpose(equilibration)
+    return B[rows, rows]
+end
+
+# The weighted Gram U_restᴴ(D_rest − σ)⁻¹U_rest of `formation`'s pieces in
+# the element type TE (p × p, on the host): Σ conj(uᵣ)uᵣᵀ/(d_r − σ) over the
+# eliminated rows r (those of S̄, of `loose` for a border, with d_r finite),
+# from the pairs of groups that may share a block, as `_weightedGram`.
+function _weightedGramAgain(formation::_Formation,
+                            ::Type{TE})::Matrix{TE} where {TE}
+    (; compressed, σ, small, loose) = formation
+    (; layout, d, groups) = compressed
+    RE = real(TE)
+    dHost, smallHost = _onHost(d), _onHost(small)
+    looseHost = loose === nothing ? nothing : _onHost(loose)
+    eliminated(i)::Bool = !smallHost[i] && isfinite(dHost[i]) &&
+                          (looseHost === nothing || looseHost[i])
+    p = length(compressed.Λhost)
+    G = zeros(TE, p, p)
+    pairs = length(groups) == 1 ? [(1, 1)] : compressed.pairs
+    for (g, h) in pairs
+        runs = _sharedRuns(layout, groups[g].support, groups[h].support)
+        isempty(runs) && continue
+        Ug, Uh = _onHost(groups[g].U), _onHost(groups[h].U)
+        rowsOf = _globalRows(layout, groups[g].support)
+        block = zeros(TE, size(Ug, 2), size(Uh, 2))
+        for (rowsG, rowsH) in runs, (r, s) in zip(rowsG, rowsH)
+            i = rowsOf[r]
+            eliminated(i) || continue
+            w = inv(RE(dHost[i]) - RE(σ))
+            for c in axes(Uh, 2)
+                t = TE(Uh[s, c]) * w
+                for a in axes(Ug, 2)
+                    block[a, c] += conj(TE(Ug[r, a])) * t
+                end
+            end
+        end
+        G[groups[g].columns, groups[h].columns] .= block
+        g == h || (G[groups[h].columns, groups[g].columns] .= block')
+    end
+    return G
 end
 
 # |U_rest|ᴴ diag(w)|U_rest| z for the stacked groups' U of `formation`'s
@@ -537,9 +654,18 @@ end
 # of a sum's γ_k, (a·k + b)ε for k rounded terms and runs, and those of S's
 # diagonal (c_S) and of Λᵢ⁻¹ on the core's diagonal (c_Λ). IEEE arithmetic
 # and BigFloat's, rounded correctly, round an operation by u = ε/2, and a
-# complex product's fused multiply–adds round each part twice.
+# complex product's fused multiply–adds round each part twice. Double64's
+# operations are not rounded correctly: double-word arithmetic's proven
+# bounds (Joldes, Muller and Popescu, 2017) are 3u², 5u² and 9.8u² (u =
+# 2⁻⁵³) for a sum, a product and a quotient, 0.75, 1.25 and 2.45 of
+# ε = 4u² (measured against BigFloat at 320 bits: at most 0.66ε), so that a
+# weighted Gram's term, two products and a reciprocal of a difference, is
+# within 6ε and each sum adds 0.75ε; its complex products, three times a
+# real one's per term, as IEEE's, with twice the fixed part.
 _formationUnits(::Type{T}) where {T} =
-    (T <: Complex ? (1.5, 3.0, 1.0, 1.0) :
+    (real(T) <: Double64 ? (T <: Complex ? (3.0, 24.0, 1.0, 6.0) :
+                                           (1.0, 12.0, 1.0, 6.0)) :
+     T <: Complex ? (1.5, 3.0, 1.0, 1.0) :
                     (0.5, 3.0, 1.0, 1.0))::NTuple{4, Float64}
 
 # Solve (A − σI) X = rhs (offsets = false), or the stationarity system with

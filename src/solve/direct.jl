@@ -128,16 +128,18 @@ function _directSetup(method::DirectSolve, q::Quadratic{T},
     # partition at 0 serves ±window too while window < threshold (then
     # |dᵢ ∓ window| > 0 on S̄), and so does the compression when it holds at
     # every shift; otherwise the count factors P − σ anew.
-    atZero = _inertiaCount(compressed, system)
+    atZero = _tallied(systems, _inertiaCount(compressed, system))
     window = RealT(method.singularTolerance) * compressed.dMax
     countAt(σ)::_Count =
         systems.fixed === nothing ? _countBelow(systems, σ) :
-        _inertiaCount(compressed,
-                      _borderedSystem(compressed, σ,
-                                      window < threshold ? part :
-                                      _partition(compressed, σ, threshold;
-                                                 pivot),
-                                      workspace; forSolving = false))
+        _tallied(systems,
+                 _inertiaCount(compressed,
+                               _borderedSystem(compressed, σ,
+                                               window < threshold ? part :
+                                               _partition(compressed, σ,
+                                                          threshold; pivot),
+                                               workspace;
+                                               forSolving = false)))
     negativeCount, status =
         method.statusCounts ? _solveStatus(atZero, countAt, window) :
                               (_certainValue(atZero), :converged)
@@ -185,7 +187,8 @@ function _directSolve!(Xout::AbstractVecOrMat,
         return SolveResult(Xout, :singular, Inf, 0, 0, nothing, negativeCount,
                            _setupFactorizationError(setup),
                            _setupCoreRank(setup),
-                           projector === nothing ? 0.0 : Inf)
+                           projector === nothing ? 0.0 : Inf,
+                           _setupReformations(setup))
     end
     _ontoEqualities!(X, projector, offsets)
 
@@ -239,7 +242,8 @@ function _directSolve!(Xout::AbstractVecOrMat,
     return SolveResult(Xout, status, Float64(maximum(residuals)), steps,
                        products, nothing, negativeCount,
                        _setupFactorizationError(setup), _setupCoreRank(setup),
-                       _equalityError(X, projector, offsets))
+                       _equalityError(X, projector, offsets),
+                       _setupReformations(setup))
 end
 
 # What _directSolve! reads of a setup: ‖A‖, the largest backward error of the
@@ -252,6 +256,7 @@ _setupNormA(setup::_DirectSetup)::Real = setup.compressed.normA
 _setupFactorizationError(setup::_DirectSetup)::Float64 =
     setup.systems.factorizationError[]
 _setupCoreRank(setup::_DirectSetup)::Int = length(setup.compressed.Λhost)
+_setupReformations(setup::_DirectSetup)::Int = setup.systems.reformations[]
 _setupInexact(setup::_DirectSetup)::Bool =
     setup.system isa _CoupledSystem && !setup.system.counted
 _setupEltype(setup::_DirectSetup, E::AbstractArray)::Type =
@@ -373,10 +378,12 @@ function _definiteCheck(method::DirectEigen, q::Quadratic{T}, warmStart, rng,
                            negativeCount, systems.factorizationError[],
                            systems.coreRank[], (lo, hi),
                            (; equalityError = _equalityError(
-                                  reshape(w, :, 1), projector, false)))
+                                  reshape(w, :, 1), projector, false)),
+                           systems.reformations[])
     return EigenResult(λ, w, residual, status, bisections, products,
                        negativeCount, systems.factorizationError[],
-                       systems.coreRank[], (lo, hi))
+                       systems.coreRank[], (lo, hi), (;),
+                       systems.reformations[])
 end
 
 # =============================================================================
@@ -410,7 +417,8 @@ function _definiteCheck(method::InertiaCount, q::Quadratic{T}, warmStart, rng,
     end
     return EigenResult(nothing, nothing, NaN, status, counts, 0,
                        negativeCount, systems.factorizationError[],
-                       systems.coreRank[], bracket)
+                       systems.coreRank[], bracket, (;),
+                       systems.reformations[])
 end
 
 # InertiaCount's verdict where its count below +window does not certify
@@ -526,6 +534,14 @@ function _ShiftedSystems(q::Quadratic{T}, method, workspace::Workspace,
                            plan)
 end
 
+# Shifted systems that have formed no bordered system again yet
+# (`reformations`, which `_countBelow` adds to).
+_ShiftedSystems(q, method, workspace::Workspace, pairs, onPairs, fixed, normA,
+                scale, dMax, factorizationError, coreRank, rules,
+                plan::BlockPlan)::_ShiftedSystems =
+    _ShiftedSystems(q, method, workspace, pairs, onPairs, fixed, normA, scale,
+                    dMax, factorizationError, coreRank, rules, plan, Ref(0))
+
 # The shifted systems of a later direct call at the same quadratic, from those
 # of an earlier one (a solve's, kept by a Lagrangian's evaluation slot): what
 # depends on neither the shift nor the method's options is shared, read only
@@ -601,7 +617,13 @@ end
 # a type not known (§6, "Certified counts").
 function _countBelow(systems::_ShiftedSystems, σ)::_Count
     count = Base.inferencebarrier(_countBelowAt)
-    return count(systems, σ)::_Count
+    return _tallied(systems, count(systems, σ)::_Count)
+end
+
+# A count of `systems`, its bordered matrices formed again added to theirs.
+function _tallied(systems::_ShiftedSystems, c::_Count)::_Count
+    systems.reformations[] += c.reformed
+    return c
 end
 
 function _countBelowAt(systems::_ShiftedSystems, σ)::_Count
@@ -746,7 +768,8 @@ function _acceleratedBisection(systems::_ShiftedSystems, lo, hi,
             ρ = nothing
             continue
         end
-        _record!(bracket, σ, _inertiaCount(compressed, system))
+        _record!(bracket, σ,
+                 _tallied(systems, _inertiaCount(compressed, system)))
         counts += 1
         y = try
             next = _otherIterate(workspace, :rayleighIterate, w,
@@ -1293,7 +1316,7 @@ _unscaled(r::EigenResult, a::Integer)::EigenResult =
     EigenResult(r.λ === nothing ? nothing : ldexp(r.λ, a), r.w, r.residual,
                 r.status, r.iterations, r.products, r.negativeCount,
                 r.factorizationError, r.coreRank, ldexp.(r.bracket, a),
-                r.details)
+                r.details, r.reformations)
 
 # Right-hand sides for the quadratic rescaled by 2⁻ᵃ: W·2⁻ᵃ, a copy (nothing
 # for none, and W itself for a = 0).

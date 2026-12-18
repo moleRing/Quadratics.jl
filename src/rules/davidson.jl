@@ -251,7 +251,8 @@ function _twoPathCheck(method::TwoPathDavidson, q::Quadratic{T}, warmStart,
                                max(fallback.factorizationError,
                                    _davidsonError(systems, Qsystems,
                                                   deflation, packageError)),
-                               nothing, fallback.bracket)
+                               nothing, fallback.bracket, (;),
+                               fallback.reformations)
         end
         θ, c, y, CVr, Zr = root
         # The completed Ritz vector and its product, from the stored products

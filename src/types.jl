@@ -1389,6 +1389,12 @@ The result of [`solve`](@ref) and [`solve!`](@ref), with its certificates:
   ([`Equalities`](@ref)), the largest of |Fᴴx + φ| over the equalities (of
   |Fᴴy| for the fields `solve(q, W)`), the equalities' own error; 0 without
   equalities.
+- `reformations`: how many of the direct method's counts formed their
+  bordered system again in the extended precision, where the working
+  precision's certificate of its inertia failed at an order of at most 200
+  (developer notes §6, "B formed again"): at such an order a failed
+  certificate flags that something may be going wrong. 0 for the iterative
+  methods.
 
 With equalities the solve is the one on S = {x : Fᴴx + φ = 0}: `x` is the
 maximizer over S (for `solve(q, W)`, the fields Z(ZᴴAZ)⁻¹ZᴴW with Z a
@@ -1407,6 +1413,7 @@ struct SolveResult{TX, TD}
     factorizationError::Float64
     coreRank::Union{Int, Nothing}
     equalityError::Float64
+    reformations::Int
 end
 
 """
@@ -1830,6 +1837,9 @@ certificates:
   search's λ decided), a split certificate's `split`, and
   `failureProbability`, the probability that the lower end is wrong (0 but
   where the filtered certificate certified).
+- `reformations`: as in [`SolveResult`](@ref), for the counts of the direct
+  methods (`DirectEigen`, `InertiaCount`) and of `ShiftInvertDavidson`; 0
+  for the others.
 """
 struct EigenResult{TR, TW, TB}
     λ::TR
@@ -1843,6 +1853,7 @@ struct EigenResult{TR, TW, TB}
     coreRank::Union{Int, Nothing}
     bracket::Tuple{TB, TB}
     details::NamedTuple
+    reformations::Int
 end
 
 """
@@ -1976,11 +1987,15 @@ end
 # system (src/solve/bordered.jl; developer notes §6, "Certified counts"):
 # `value`, the count from its factorization, and bounds `low` ≤ the count ≤
 # `high` that hold for the bordered matrix of the stored pieces (`_Formation`;
-# as stored, without them), both `value` where its inertia is certified.
+# as stored, without them), both `value` where its inertia is certified;
+# `reformed`, how many of the bordered matrices behind it were formed again
+# in the extended precision where the working precision's certificate
+# failed ("The revision: B formed again").
 struct _Count
     value::Int
     low::Int
     high::Int
+    reformed::Int
 end
 
 # The bracket of λ_min that a bisection on counts builds (src/solve/direct.jl):
@@ -2017,6 +2032,9 @@ struct _ShiftedSystems{Q, M, P, G, F, RealT, RS}
     # The block plan: the pairs of groups that may share rows, which the
     # compressions take (src/blockPlan.jl).
     plan::BlockPlan
+    # The counts so far whose bordered systems were formed again in the
+    # extended precision (`_Count`'s `reformed`).
+    reformations::Base.RefValue{Int}
 end
 
 # Internal: what the coupled direct methods share at every shift of one call
@@ -2176,6 +2194,7 @@ struct _ChunkedSetup{RealT}
     status::Symbol
     border::Union{Nothing, _Border}
     shift::Union{Nothing, _BorderedShift}
+    reformations::Int        # of the counts taken for the status
 end
 
 # The wall's span for the direct methods (src/solve/wall.jl; developer notes

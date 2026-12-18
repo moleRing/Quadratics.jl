@@ -394,11 +394,11 @@ end
     # their norm, whose signs the working precision's factorization got
     # wrong, so that the bracket missed λ_min by about its own size: the
     # first two were certified inside the wall, the third outside it. Their
-    # counts are certified now, or uncertain where the certificate fails
-    # (developer notes §6, "Certified counts"): on the dense path the
-    # bracket holds λ_min and decides nothing (:singular, the shifts it
-    # could not decide about zero), where the default path decides λ_min's
-    # sign; up to a Lagrangian's label.
+    # counts are certified now (developer notes §6, "Certified counts"): on
+    # the dense path, where the working precision's certificate fails on
+    # these bordered systems of order 3 to 6, by B formed again from its
+    # pieces in Double64 ("B formed again"), so that both paths decide
+    # λ_min's sign; up to a Lagrangian's label.
     difference(n, i) = [j == i ? 1.0 : j == i + 1 ? -1.0 : 0.0 for j in 1:n]
     stiff(d) = Quadratic(length(d); D = Diagonal(d), lowRank = [
         LowRank(difference(length(d), i), 0, 1e10) for i in 1:length(d)-1])
@@ -416,17 +416,20 @@ end
                                 (false, DirectEigen(Float64)))
             check = definiteCheck(q; method)
             @test check.bracket[1] <= λmin <= check.bracket[2]
-            @test Quadratics._definitenessLabel(check) in
-                  (dense ? (label, :singular) : (label,))
+            @test Quadratics._definitenessLabel(check) === label
+            # The bisection's last shifts lie within the rounding of λ_min
+            # on both paths, and their bordered systems were formed again.
+            @test check.reformations > 0
         end
         for (dense, path) in ((true, (; smallDiagonal = Inf)), (false, (;)))
             count = definiteCheck(q; method = InertiaCount(Float64; path...))
-            @test count.status in ((λmin > 0 ? :definite : :notConcave),
-                                   (dense ? (:singular,) : ())...)
+            @test count.status === (λmin > 0 ? :definite : :notConcave)
             result = solve(q; method = DirectSolve(Float64; path...))
-            @test (result.status, result.negativeCount) in
-                  ((λmin > 0 ? (:converged, 0) : (:notConcave, 1)),
-                   (dense ? ((:singular, nothing),) : ())...)
+            @test (result.status, result.negativeCount) ==
+                  (λmin > 0 ? (:converged, 0) : (:notConcave, 1))
+            # The counts about zero formed again on the dense path only.
+            @test (count.reformations > 0) == (result.reformations > 0) ==
+                  dense
         end
     end
     # Up the chain: a Lagrangian whose slot is the first, its diagonal a
@@ -435,15 +438,14 @@ end
     objective = Quadratic(3; lowRank = [LowRank(difference(3, i), 0, 1e10)
                                         for i in 1:2])
     family = DiagonalFamily(zeros(3), zeros(3), d; label = :equality)
-    for (dense, path) in ((true, (; smallDiagonal = Inf)), (false, (;)))
+    for path in ((; smallDiagonal = Inf), (;))
         L = Lagrangian(objective, [family]; multipliers = [1.0],
                        eigenMethod = DirectEigen(Float64; path...))
         assemble!(L, 1)
         identity = Matrix(1.0I, 3, 3)
         @test applyA(quadratic(L, 1), identity) ≈ applyA(stiff(d), identity)
         definiteCheck!(L, 1)
-        @test definiteness(L, 1) in
-              (dense ? (:violated, :singular) : (:violated,))
+        @test definiteness(L, 1) === :violated
     end
 end
 

@@ -111,6 +111,8 @@ _setupNormA(setup::_WallSetup)::Real = setup.span.normA
 _setupFactorizationError(setup::_WallSetup)::Float64 =
     _setupFactorizationError(setup.inner)
 _setupCoreRank(setup::_WallSetup)::Int = _setupCoreRank(setup.inner)
+_setupReformations(setup::_WallSetup)::Int =
+    _setupReformations(setup.inner)
 _setupInexact(setup::_WallSetup)::Bool = _setupInexact(setup.inner)
 _setupEltype(setup::_WallSetup, E::AbstractArray)::Type =
     promote_type(_setupEltype(setup.inner, E), eltype(setup.span.Z))
