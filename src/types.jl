@@ -1927,9 +1927,38 @@ struct _Partition{TM, TS, T, RealT}
     dS::Vector{RealT}        # d_S, on the host
 end
 
+# The pieces a bordered matrix is formed from, for its count: what bounds
+# the rounding of its formation (src/solve/bordered.jl; developer notes §6,
+# "The bordered matrix's formation"). Before its equilibration the matrix is
+#
+#     [ D_S − σ   U_S ]
+#     [ U_Sᴴ      −G  ] − Σ (LᴴR + RᴴL)/2,
+#
+# G = Λ⁻¹ + U_restᴴ(D_rest − σ)⁻¹U_rest, from the compressed structure's d,
+# groups and Λ, with S the coordinates that `small` marks and `rest` those
+# eliminated through the diagonal, the others (of those that `loose` marks,
+# for a border), and each product term (L, R, columns) taken off B at
+# `columns`: a coupled system's rule blocks (W, Z) and a border's chunks
+# (Ũ_b,c, X_c; for a chunk in complex coordinates, the product's real part),
+# L and R as the working precision formed them. `workspace` holds the
+# bound's scratch arrays.
+struct _Formation{TC, TM, TL, RealT}
+    compressed::TC
+    σ::RealT
+    small::TM                # the device mask of S
+    loose::TL                # a border's loose coordinates, or nothing
+    S::Vector{Int}           # the indices of S, on the host
+    dS::Vector{RealT}        # d_S, on the host
+    # The most rounded terms and runs of shared blocks in a sum of the
+    # weighted Gram (`_weightedGram`).
+    terms::Int
+    products::Vector{Any}
+    workspace::Workspace
+end
+
 # The bordered system of A − σI: the coordinates of S stay in the system and
 # those of S̄ are eliminated through the diagonal (src/solve/bordered.jl).
-struct _BorderedSystem{TI, TS, TB, RealT}
+struct _BorderedSystem{TI, TS, TB, RealT, TF}
     # 1/(dᵢ − σ) on S̄, 0 on S (nothing when only counting); workspace
     # storage, valid until the next system for solving is built.
     inverseDiagonal::TI
@@ -1937,6 +1966,7 @@ struct _BorderedSystem{TI, TS, TB, RealT}
     B::TB                    # the equilibrated matrix, on the host
     equilibration::Vector{RealT}
     negativeRest::Int        # #{i ∈ S̄: dᵢ < σ}
+    formation::TF            # B's pieces (`_Formation`)
     # B's LU factorization, made by the first solve with the system and kept
     # for the others (`_smallSolve`); nothing until then.
     factorization::Base.RefValue{Union{Nothing, LUFactorization}}
@@ -1944,10 +1974,9 @@ end
 
 # A count of A's eigenvalues below a shift, from the inertia of a bordered
 # system (src/solve/bordered.jl; developer notes §6, "Certified counts"):
-# `value`, the count from the factorization taken (the extended precision's
-# where the working precision's inertia was not certified), and bounds
-# `low` ≤ the count ≤ `high` that hold for the bordered matrix as stored,
-# both `value` where its inertia is certified.
+# `value`, the count from its factorization, and bounds `low` ≤ the count ≤
+# `high` that hold for the bordered matrix of the stored pieces (`_Formation`;
+# as stored, without them), both `value` where its inertia is certified.
 struct _Count
     value::Int
     low::Int

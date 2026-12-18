@@ -374,9 +374,12 @@ end
 # "Certified counts"). The computed factors are those of PAPᵀ + ΔA, with
 # |ΔA| ≤ Γ = γ(|PAPᵀ| + |L||B||Lᴴ|) (Higham, Accuracy and Stability of
 # Numerical Algorithms, Theorem 11.3, whose constant is a linear polynomial
-# in the order N; γ = (2N + 4)ε here), so B has A's inertia when no
+# in the order N; `_eliminationConstant`), so B has A's inertia when no
 # eigenvalue of LBLᴴ − tΔA = L(B − tL⁻¹ΔAL⁻ᴴ)Lᴴ crosses zero for t in
 # [0, 1], which holds when the spectral radius of B⁻¹L⁻¹ΔAL⁻ᴴ is below one.
+# With `formation`, a bound E on A's distance to the matrix A* it was formed
+# to be (z ↦ Ez, z ≥ 0; developer notes §6, "The bordered matrix's
+# formation"), Γ + PEPᵀ takes Γ's place, and the inertia certified is A*'s.
 # With |L⁻¹| ≤ M(L)⁻¹ for L's comparison matrix M(L) (unit diagonal, −|lᵢⱼ|
 # below it) and the similarity by S, block by block the square root of the
 # block's smallest eigenvalue in magnitude (so that a small pivot is weighed
@@ -395,7 +398,7 @@ end
 # Returns κ (Inf where B has a zero eigenvalue or κ is not finite): κ ≤ 1/2
 # certifies the inertia, the half covering the rounding of κ itself.
 function _inertiaCertificate(A::AbstractMatrix, F::_LBLtFactors;
-                             inverse::Bool = false)::Real
+                             inverse::Bool = false, formation = nothing)::Real
     (; L, d, s, p) = F
     N = length(d)
     RealT = eltype(d)
@@ -421,7 +424,9 @@ function _inertiaCertificate(A::AbstractMatrix, F::_LBLtFactors;
     LBLz = _absLowerTimes(L, _absBlockTimes(F, blocks,
                                             _absLowerAdjointTimes(L, z),
                                             false))
-    x = (2N + 4) * eps(RealT) .* (_absPermutedTimes(A, p, z) .+ LBLz)
+    x = _eliminationConstant(RealT, N) .*
+        (_absPermutedTimes(A, p, z) .+ LBLz)
+    formation === nothing || (x .+= _permutedBound(formation, p, z))
     y = _absBlockTimes(F, blocks, scale .* inverseTimes(x), true)
     κ = maximum(y)
     return isfinite(κ) ? κ : RealT(Inf)
@@ -434,9 +439,10 @@ end
 # σ_max(L)², σ_min(L)⁻² = ‖L⁻¹‖₂² ≤ ‖M(L)⁻¹‖₁‖M(L)⁻¹‖_∞. So with
 # t = η‖M(L)⁻¹‖₁‖M(L)⁻¹‖_∞, the eigenvalues of B below −t are A's negative
 # ones and those above t positive: (#{μ < −t}, #{μ ≤ t}) over B's
-# eigenvalues μ.
-function _inertiaBounds(A::AbstractMatrix,
-                        F::_LBLtFactors)::Tuple{Int, Int}
+# eigenvalues μ. With `formation` (as for `_inertiaCertificate`),
+# η = ‖Γ + E‖_∞ and the bounds are those of A*.
+function _inertiaBounds(A::AbstractMatrix, F::_LBLtFactors;
+                        formation = nothing)::Tuple{Int, Int}
     (; L, d, s, p) = F
     N = length(d)
     RealT = eltype(d)
@@ -446,8 +452,10 @@ function _inertiaBounds(A::AbstractMatrix,
     LBL1 = _absLowerTimes(L, _absBlockTimes(F, blocks,
                                             _absLowerAdjointTimes(L, ones₁),
                                             false))
-    η = (2N + 4) * eps(RealT) *
-        maximum(_absPermutedTimes(A, p, ones₁) .+ LBL1)
+    x = _eliminationConstant(RealT, N) .*
+        (_absPermutedTimes(A, p, ones₁) .+ LBL1)
+    formation === nothing || (x .+= _permutedBound(formation, p, ones₁))
+    η = maximum(x)
     t = η * maximum(_comparisonSolve!(ones(RealT, N), L)) *
         maximum(_comparisonAdjointSolve!(ones(RealT, N), L))
     isfinite(t) || return 0, N
@@ -459,6 +467,29 @@ function _inertiaBounds(A::AbstractMatrix,
         high += (μ₁ <= t) + (order == 2 && μ₂ <= t)
     end
     return low, high
+end
+
+# The constant γ of an LBLᴴ factorization's componentwise backward error,
+# |PAPᵀ − LBLᴴ| ≤ γ(|PAPᵀ| + |L||B||Lᴴ|), at order N in the arithmetic of
+# RealT: (2N + 40)ε, which covers the three factorizations as they run,
+# faer's, LAPACK's sytrf/hetrf (blocked beyond order 64) and the Julia
+# reference, in Double64 too (developer notes §6, "The elimination's
+# constant"). To first order an entry's sums round it once per pivot in
+# real arithmetic and twice per part in complex (a complex product's fused
+# multiply–adds), ≈ 1.41Nε, and a 2 × 2 pivot's multipliers, which
+# Higham's analysis asks to be solved backward stably componentwise, add up
+# to 25ε (faer's complex) given the pivots' |ac| < α²|b|²; in Double64,
+# whose sums round by 3u² and ε = 4u², 0.75Nε and 33ε.
+_eliminationConstant(::Type{RealT}, N::Integer) where {RealT} =
+    ((2N + 40) * eps(RealT))::RealT
+
+# (PEPᵀ)z for a bound E on A's entries (z ↦ Ez) and an LBLᴴ factorization's
+# permutation p, (PAPᵀ)ᵢⱼ = A[p[i], p[j]].
+function _permutedBound(formation, p::Vector{Int},
+                        z::AbstractVector)::Vector
+    y = similar(z)
+    y[p] .= z
+    return formation(y)[p]
 end
 
 # The blocks of an LBLᴴ factorization's B, (first row, order).

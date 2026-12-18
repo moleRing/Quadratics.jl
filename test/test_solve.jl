@@ -394,8 +394,11 @@ end
     # their norm, whose signs the working precision's factorization got
     # wrong, so that the bracket missed λ_min by about its own size: the
     # first two were certified inside the wall, the third outside it. Their
-    # counts are certified now, in Double64 where Float64's are not
-    # (developer notes §6, "Certified counts"), up to a Lagrangian's label.
+    # counts are certified now, or uncertain where the certificate fails
+    # (developer notes §6, "Certified counts"): on the dense path the
+    # bracket holds λ_min and decides nothing (:singular, the shifts it
+    # could not decide about zero), where the default path decides λ_min's
+    # sign; up to a Lagrangian's label.
     difference(n, i) = [j == i ? 1.0 : j == i + 1 ? -1.0 : 0.0 for j in 1:n]
     stiff(d) = Quadratic(length(d); D = Diagonal(d), lowRank = [
         LowRank(difference(length(d), i), 0, 1e10) for i in 1:length(d)-1])
@@ -408,18 +411,23 @@ end
         end
         λmin = minimum(hermitianEigenvalues(JuliaBackend(), (A + A') / 2))
         label = λmin > 0 ? :verified : :violated
-        for method in (DirectEigen(Float64; smallDiagonal = Inf),
-                       DirectEigen(Float64))
+        for (dense, method) in ((true, DirectEigen(Float64;
+                                                   smallDiagonal = Inf)),
+                                (false, DirectEigen(Float64)))
             check = definiteCheck(q; method)
             @test check.bracket[1] <= λmin <= check.bracket[2]
-            @test Quadratics._definitenessLabel(check) === label
+            @test Quadratics._definitenessLabel(check) in
+                  (dense ? (label, :singular) : (label,))
         end
-        count = definiteCheck(q; method = InertiaCount(Float64;
-                                                       smallDiagonal = Inf))
-        @test count.status === (λmin > 0 ? :definite : :notConcave)
-        result = solve(q; method = DirectSolve(Float64; smallDiagonal = Inf))
-        @test result.status === (λmin > 0 ? :converged : :notConcave) &&
-              result.negativeCount == (λmin > 0 ? 0 : 1)
+        for (dense, path) in ((true, (; smallDiagonal = Inf)), (false, (;)))
+            count = definiteCheck(q; method = InertiaCount(Float64; path...))
+            @test count.status in ((λmin > 0 ? :definite : :notConcave),
+                                   (dense ? (:singular,) : ())...)
+            result = solve(q; method = DirectSolve(Float64; path...))
+            @test (result.status, result.negativeCount) in
+                  ((λmin > 0 ? (:converged, 0) : (:notConcave, 1)),
+                   (dense ? ((:singular, nothing),) : ())...)
+        end
     end
     # Up the chain: a Lagrangian whose slot is the first, its diagonal a
     # family's, labels the slot by λ_min's sign (−2.0 × 10⁻⁷).
@@ -427,13 +435,114 @@ end
     objective = Quadratic(3; lowRank = [LowRank(difference(3, i), 0, 1e10)
                                         for i in 1:2])
     family = DiagonalFamily(zeros(3), zeros(3), d; label = :equality)
-    L = Lagrangian(objective, [family]; multipliers = [1.0],
-                   eigenMethod = DirectEigen(Float64; smallDiagonal = Inf))
-    assemble!(L, 1)
-    identity = Matrix(1.0I, 3, 3)
-    @test applyA(quadratic(L, 1), identity) ≈ applyA(stiff(d), identity)
-    definiteCheck!(L, 1)
-    @test definiteness(L, 1) === :violated
+    for (dense, path) in ((true, (; smallDiagonal = Inf)), (false, (;)))
+        L = Lagrangian(objective, [family]; multipliers = [1.0],
+                       eigenMethod = DirectEigen(Float64; path...))
+        assemble!(L, 1)
+        identity = Matrix(1.0I, 3, 3)
+        @test applyA(quadratic(L, 1), identity) ≈ applyA(stiff(d), identity)
+        definiteCheck!(L, 1)
+        @test definiteness(L, 1) in
+              (dense ? (:violated, :singular) : (:violated,))
+    end
+end
+
+@testset "direct methods: the bordered matrix's formation and the bound \
+          of its rounding" begin
+    # B is formed from the compressed structure's pieces in the working
+    # precision, and a count is certified for the matrix B* of the pieces in
+    # exact arithmetic: B lies within the bound E of its formation's
+    # rounding (developer notes §6, "The bordered matrix's formation"). Graded
+    # diagonals beside cores of up to 10⁶, at shifts on A's eigenvalues so
+    # that the core cancels, S empty or not, one group on every block or two
+    # sharing one, the systems that count and those that solve; and product
+    # terms taken off the core, as a coupled system's rule blocks and a
+    # border's chunks are, real or complex (a real B taking a complex
+    # product's real part, as a border takes a chunk's in complex
+    # coordinates), their factors graded.
+    Q = Quadratics
+    function exactB(compressed, σ, S)
+        (; layout, d, groups, Λhost) = compressed
+        n, p, m = length(d), length(Λhost), length(S)
+        T = eltype(compressed.prototype) <: Complex ? Complex{BigFloat} :
+                                                     BigFloat
+        U = zeros(T, n, p)
+        for g in groups
+            U[Q._globalRows(layout, g.support), g.columns] .= Array(g.U)
+        end
+        dd = big.(Array(d)) .- big(σ)
+        rest = setdiff(1:n, S)
+        B = zeros(T, m + p, m + p)
+        B[1:m, 1:m] .= Diagonal(dd[S])
+        B[1:m, m+1:end] .= U[S, :]
+        B[m+1:end, 1:m] .= U[S, :]'
+        G = U[rest, :]' * Diagonal(inv.(dd[rest])) * U[rest, :]
+        for i in 1:p
+            G[i, i] += inv(big(Λhost[i]))
+        end
+        B[m+1:end, m+1:end] .= .-G
+        return B
+    end
+    # E as a matrix, column by column.
+    bound(formation, T, N) =
+        reduce(hcat, [Q._formationTimes(formation, T, real(T).(1:N .== j))
+                      for j in 1:N])
+    rng = Xoshiro(53)
+    setprecision(BigFloat, 256) do
+        for T in (Float64, ComplexF64), shared in (false, true)
+            n = 12
+            d = 10.0 .^ (4 .* rand(rng, n) .- 2) .* rand(rng, (-1, 1), n)
+            core() = Diagonal(10.0 .^ (6 .* rand(rng, 2)))
+            q = shared ?
+                Quadratic(n; blockSizes = [4, 4, 4], D = Diagonal(d),
+                          lowRank = [LowRank(rnd(rng, T, 8, 2), zeros(T, 2),
+                                             core(); support = [1, 2]),
+                                     LowRank(rnd(rng, T, 8, 2), zeros(T, 2),
+                                             core(); support = [2, 3])]) :
+                Quadratic(n; D = Diagonal(d),
+                          lowRank = LowRank(rnd(rng, T, n, 2), zeros(T, 2),
+                                            core()))
+            values = eigvals(Hermitian(applyA(q, Matrix{T}(I, n, n))))
+            systems = Q._ShiftedSystems(q, DirectEigen(Float64),
+                                        Q.Workspace())
+            for σ in (values[1], values[5], d[3]), forSolving in (true, false)
+                _, compressed, σᵦ = Q._shifted(systems, σ)
+                system = Q._borderedSystem(compressed, σᵦ,
+                                           Q._threshold(systems),
+                                           systems.workspace; forSolving)
+                (; B, equilibration, formation, S) = system
+                N = size(B, 1)
+                exact = exactB(compressed, σᵦ, Array(S))
+                stored = big.(B ./ (equilibration .* equilibration'))
+                @test all(abs.(stored .- exact) .<=
+                          big.(bound(formation, T, N)))
+                forSolving && continue
+                p = length(compressed.Λhost)
+                columns = N - p .+ (1:p)
+                for TP in (T <: Real ? (Float64, ComplexF64) : (T,))
+                    L = rnd(rng, TP, 30, p) .* 10.0 .^ (3 .* rand(rng, 30))
+                    R = rnd(rng, TP, 30, p)
+                    f = formation
+                    products = Q._Formation(f.compressed, f.σ, f.small,
+                                            f.loose, f.S, f.dS, f.terms,
+                                            Any[(L, R, columns)],
+                                            f.workspace)
+                    term = Array(Q.multiply(L', R))
+                    termExact = big.(L)' * big.(R)
+                    if T <: Real
+                        term, termExact = real.(term), real.(termExact)
+                    end
+                    formed = B ./ (equilibration .* equilibration')
+                    view(formed, columns, columns) .-= (term .+ term') ./ 2
+                    exactP = copy(exact)
+                    exactP[columns, columns] .-= (termExact .+ termExact') ./
+                                                 2
+                    @test all(abs.(big.(formed) .- exactP) .<=
+                              big.(bound(products, T, N)))
+                end
+            end
+        end
+    end
 end
 
 DEBUGGING &&

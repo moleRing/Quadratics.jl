@@ -220,7 +220,31 @@ function _borderedSystem(compressed::_Compressed{RealT}, σ::Real,
     equilibration = _equilibration(B, m)
     B .= equilibration .* B .* transpose(equilibration)
     return _BorderedSystem(inverseDiagonal, part.S, B, equilibration,
-                           negativeRest, _noFactorization())
+                           negativeRest,
+                           _formation(compressed, σ, part.small, part.S,
+                                      part.dS, nothing, workspace),
+                           _noFactorization())
+end
+
+# The pieces of a bordered system's matrix (`_Formation`) at σ, with the
+# small set S (its mask `small`, its indices and d_S) and the coordinates
+# eliminated through the diagonal: the others, or those of them that `loose`
+# marks (a border's). Its weighted Gram's sums run over at most `terms`
+# rounded terms and runs: the eliminated rows, and the most runs of shared
+# blocks over the pairs of groups (`_weightedGram`).
+function _formation(compressed::_Compressed, σ::Real, small, S,
+                    dS::Vector, loose, workspace::Workspace;
+                    products::Vector{Any} = Any[])::_Formation
+    (; layout, d, groups) = compressed
+    eliminated = loose === nothing ? length(d) - length(S) :
+                                     count(loose .& .!small)
+    runs = length(groups) == 1 && size(only(groups).U, 1) == length(d) ? 1 :
+        maximum(((g, h),) -> length(_sharedRuns(layout, groups[g].support,
+                                                groups[h].support)),
+                compressed.pairs; init = 1)
+    return _Formation(compressed, real(eltype(d))(σ), small, loose,
+                      Vector{Int}(Array(S)), dS, eliminated + runs, products,
+                      workspace)
 end
 
 # The powers of two that equilibrate a bordered matrix B = [D_S − σ, U_S;
@@ -270,73 +294,72 @@ end
 
 # The number of eigenvalues of A below the shift of `system`, with i₋(B)
 # from an LBLᴴ factorization of B (Sylvester's law of inertia), certified
-# (`_negativeInertia`).
+# for the matrix that B's pieces form (`_negativeInertia`).
 function _inertiaCount(compressed::_Compressed,
                        system::_BorderedSystem)::_Count
-    negativeB = isempty(system.B) ? _Count(0) : _negativeInertia(system.B)
+    negativeB = isempty(system.B) ? _Count(0) :
+                _negativeInertia(system.B, system.formation,
+                                 system.equilibration)
     return _offsetCount(negativeB,
                         system.negativeRest - count(>(0), compressed.Λhost))
 end
 
-# i₋(B) of a bordered matrix as stored, certified (developer notes §6,
-# "Certified counts"). The working precision's factorization counts where
-# the certificate of its inertia holds (`_inertiaCertificate`: no eigenvalue
-# of B within the factorization's backward error of zero); otherwise the
-# same B, exactly, is factored again in the extended precision
-# (`_extendedType`: Double64 for Float64) by the Julia pipeline, whose count
-# stands where its certificate holds, and where neither does, the count is
-# the extended factorization's with the bounds its backward error leaves
-# (`_inertiaBounds`). Rows of B that are exactly zero (of the Hermitian
-# matrix its lower triangle describes, which is what the factorizations
-# read) are set aside first: each is an exact zero eigenvalue, which no
-# rounding moves and which a certificate could not see past (a zero pivot).
-# A B on a device is counted on the host. B must be finite: factoring a
-# matrix with an entry that is not finite gives pivots that are not
-# numbers, each backend its own, and counting the negative ones would count
-# nothing. Finite parts get here only where their scales overflow in B (a
-# square, or the reciprocal of a subnormal).
-function _negativeInertia(B::AbstractMatrix)::_Count
+# i₋ of the bordered matrix B* that the pieces `formation` describe
+# (`_Formation`), equilibrated by `equilibration`, from B as the working
+# precision formed it, certified (developer notes §6, "Certified counts"
+# and "The bordered matrix's formation"); without pieces (`formation`
+# nothing), of B as stored. B differs from B* by its formation's rounding,
+# |B − B*| ≤ E entrywise (`_formationTimes`). The factorization of B counts
+# where the certificate of its inertia holds for B*, its backward error and
+# E together (`_inertiaCertificate`: no eigenvalue of B* within them of
+# zero); elsewhere the count is its value with the bounds they leave
+# (`_inertiaBounds`), and decides only what its bounds do: no extended
+# precision factors B again (Sean's decision, 2026-12-17). Rows of B that
+# are exactly zero and that E does not reach (of the Hermitian matrix its
+# lower triangle describes, which is what the factorizations read) are set
+# aside first: each is an exact zero eigenvalue of B*, which no rounding
+# moves and which a certificate could not see past (a zero pivot). A B on a
+# device is counted on the host. B must be finite: factoring a matrix with
+# an entry that is not finite gives pivots that are not numbers, each
+# backend its own, and counting the negative ones would count nothing.
+# Finite parts get here only where their scales overflow in B (a square, or
+# the reciprocal of a subnormal).
+function _negativeInertia(B::AbstractMatrix, formation = nothing,
+                          equilibration = nothing)::_Count
     all(isfinite, B) || throw(ArgumentError(
         "the bordered system of A − σ has entries that are not finite: the " *
         "scales of A's parts overflow in it, so no count can be trusted; " *
         "rescale the quadratic"))
-    host = B isa Matrix ? B : Matrix(B)
-    N = size(host, 1)
-    rows = findall(i -> any(!iszero, view(host, i, 1:i)) ||
-                        any(!iszero, view(host, i+1:N, i)), 1:N)
-    kept = length(rows) < N ? host[rows, rows] : host
-    isempty(kept) && return _Count(0)
     # Compiled for the matrices that arrive and never inferred for a
     # caller's, as `_countBelow` (src/solve/direct.jl): the factorizations,
-    # the certificate and the extended precision's elimination.
+    # the certificate and the formation's bound.
     count = Base.inferencebarrier(_certifiedNegativeInertia)
-    return count(kept)::_Count
+    return count(B isa Matrix ? B : Matrix(B), formation,
+                 equilibration)::_Count
 end
 
-# i₋(B) of a B without zero rows, on the host (`_negativeInertia`). Its own
-# function so that the closure below captures nothing that is reassigned:
-# a captured variable that is would be boxed, and its type lost to the
-# inference of every caller.
-function _certifiedNegativeInertia(B::Matrix{T})::_Count where {T}
+# i₋ of a bordered matrix on the host (`_negativeInertia`).
+function _certifiedNegativeInertia(host::Matrix{T}, formation,
+                                   equilibration)::_Count where {T}
+    rows = _countedRows(host, formation, equilibration)
+    isempty(rows) && return _Count(0)
+    B = length(rows) < size(host, 1) ? host[rows, rows] : host
+    bound = _formationBound(formation, equilibration, rows, T)
     F = _factorLBLt(B)
-    _certified(B, F) && return _Count(F.inertia[2])
-    return _extended(real(T)) do
-        wide = _extendedType(T).(B)
-        G = _factorLBLt(wide)
-        _certified(wide, G) && return _Count(G.inertia[2])
-        low, high = _inertiaBounds(wide, G)
-        return _Count(G.inertia[2], low, high)
-    end
+    _certified(B, F, bound) && return _Count(F.inertia[2])
+    low, high = _inertiaBounds(B, F; formation = bound)
+    return _Count(F.inertia[2], low, high)
 end
 
-# Whether an LBLᴴ factorization's inertia is certified for A: by the bound
-# with L's comparison matrix (`_inertiaCertificate`), O(N²), and where that
-# fails, the same with L⁻¹ formed (O(N³/3)), which the comparison matrix
-# overestimates by orders where L is dense (developer notes §6, "Certified
-# counts").
-_certified(A::AbstractMatrix, F::_LBLtFactors)::Bool =
-    _inertiaCertificate(A, F) <= 1 / 2 ||
-    _inertiaCertificate(A, F; inverse = true) <= 1 / 2
+# Whether an LBLᴴ factorization's inertia is certified for A, or with the
+# bound E of A's formation (z ↦ Ez, or nothing) for the matrix A was formed
+# to be: by the bound with L's comparison matrix (`_inertiaCertificate`),
+# O(N²), and where that fails, the same with L⁻¹ formed (O(N³/3)), which the
+# comparison matrix overestimates by orders where L is dense (developer
+# notes §6, "Certified counts").
+_certified(A::AbstractMatrix, F::_LBLtFactors, formation = nothing)::Bool =
+    _inertiaCertificate(A, F; formation) <= 1 / 2 ||
+    _inertiaCertificate(A, F; inverse = true, formation) <= 1 / 2
 
 # A certified count.
 _Count(value::Integer)::_Count = _Count(value, value, value)
@@ -369,6 +392,155 @@ _inertiaCount(compressed::_Compressed, σ::Real, threshold::Real,
     _inertiaCount(compressed, _borderedSystem(compressed, σ, threshold,
                                               workspace; forSolving = false,
                                               pivot))
+
+# -----------------------------------------------------------------------------
+# The bordered matrix's formation: the bound of its rounding
+# -----------------------------------------------------------------------------
+
+# The rows of a bordered matrix B on the host that a count factors: all but
+# those exactly zero that the bound E of its formation (`_formationBound`)
+# does not reach, a zero row of E·1 with no formation: there the matrix of
+# the pieces has a zero row too.
+function _countedRows(B::Matrix{T}, formation,
+                      equilibration)::Vector{Int} where {T}
+    N = size(B, 1)
+    zeroRow(i)::Bool = all(iszero, view(B, i, 1:i)) &&
+                       all(iszero, view(B, i+1:N, i))
+    zeroRows = findall(zeroRow, 1:N)
+    isempty(zeroRows) && return collect(1:N)
+    formation === nothing && return setdiff(1:N, zeroRows)
+    reach = _formationBound(formation, equilibration, collect(1:N),
+                            T)(ones(real(T), N))
+    return sort!(vcat(setdiff(1:N, zeroRows),
+                      filter(i -> reach[i] > 0, zeroRows)))
+end
+
+# z ↦ Ez on B's `rows` (z ≥ 0, on the host, of any real type), for the
+# bound E of the rounding with which the arithmetic of T formed the bordered
+# matrix of `formation`'s pieces, equilibrated by `equilibration` (exactly:
+# powers of two); nothing without pieces.
+_formationBound(::Nothing, equilibration, rows, ::Type)::Nothing = nothing
+function _formationBound(formation::_Formation, equilibration::Vector,
+                         rows::Vector{Int}, ::Type{T})::Function where {T}
+    N = length(equilibration)
+    return function (z::AbstractVector)
+        y = zeros(eltype(z), N)
+        y[rows] .= z
+        y .*= equilibration
+        x = _formationTimes(formation, T, y)
+        x .*= equilibration
+        return x[rows]
+    end
+end
+
+# Ez for the bound E on the rounding of the bordered matrix that the
+# arithmetic of T forms from `formation`'s pieces (`_Formation`), before its
+# equilibration, z ≥ 0 over its rows on the host (developer notes §6, "The
+# bordered matrix's formation"), each sum of k rounded terms within
+# γ_k = c/(1 − c), c = (a·k + b)ε, its terms' magnitudes
+# (`_formationUnits`):
+#   - S's diagonal, dᵢ − σ, one subtraction: c_S ε|dᵢ − σ|;
+#   - the core, −(G̃ + G̃ᴴ)/2 − Λ⁻¹ with G̃ the weighted Gram's product:
+#     γ_K|U_rest|ᴴ|D_rest − σ|⁻¹|U_rest| (`_absWeightedGramTimes`), K the
+#     sums' terms and runs, and c_Λ ε|Λᵢ⁻¹| on its diagonal;
+#   - each product term (L, R), LᴴR's k = rows(L) terms, its Hermitian part
+#     and its subtraction: γ_{k+1}(|L|ᴴ|R| + |R|ᴴ|L|)/2 at its columns, γ in
+#     the product's own arithmetic (complex for a chunk in complex
+#     coordinates, whose real part a real border takes);
+# U_S is copied exactly.
+function _formationTimes(formation::_Formation, ::Type{T},
+                         z::AbstractVector)::Vector where {T}
+    (; compressed, σ, S, dS, terms, products) = formation
+    Λ = compressed.Λhost
+    a, b, unitS, unitΛ = _formationUnits(T)
+    R = eltype(z)
+    ε = eps(real(T))
+    γ(k, a, b)::R = (c = (a * k + b) * R(ε); c / (1 - c))
+    m, p = length(S), length(Λ)
+    x = zeros(R, m + p)
+    for k in 1:m
+        x[k] = unitS * R(ε) * abs(R(dS[k]) - R(σ)) * z[k]
+    end
+    if p > 0
+        gram = _absWeightedGramTimes(formation, z[m+1:m+p])
+        for i in 1:p
+            inverse = isfinite(Λ[i]) ? abs(inv(R(Λ[i]))) : zero(R)
+            x[m+i] = γ(terms, a, b) * R(gram[i]) +
+                     unitΛ * R(ε) * inverse * z[m+i]
+        end
+    end
+    for (L, Rt, columns) in products
+        aP, bP = _formationUnits(promote_type(eltype(L), eltype(Rt)))
+        x[columns] .+= γ(size(L, 1) + 1, aP, bP) / 2 .*
+                       R.(_absProductTimes(L, Rt, z[columns]))
+    end
+    return x
+end
+
+# |U_rest|ᴴ diag(w)|U_rest| z for the stacked groups' U of `formation`'s
+# pieces, w = 1/|dᵢ − σ| on the eliminated coordinates and 0 elsewhere (as
+# their rows of the weighted Gram's scratch, `_borderedSystem`): the
+# magnitudes of the weighted Gram times z (p, on the host), in two products
+# with |U| on the groups' device, O(np). |U_g| takes the scratch of the
+# group's weighted rows, which nothing reads once B is formed.
+function _absWeightedGramTimes(formation::_Formation,
+                               z::AbstractVector)::Vector
+    (; compressed, σ, small, loose, workspace) = formation
+    (; layout, d, groups) = compressed
+    RealT = eltype(d)
+    w = _scratch(workspace, :formationWeights, d, RealT, length(d))
+    if loose === nothing
+        w .= ifelse.(.!small .& isfinite.(d), inv.(abs.(d .- σ)),
+                     zero(RealT))
+    else
+        w .= ifelse.(loose .& .!small .& isfinite.(d), inv.(abs.(d .- σ)),
+                     zero(RealT))
+    end
+    y = fill!(_scratch(workspace, :formationRows, d, RealT, length(d)), 0)
+    magnitudes = [_scratch(workspace, (:weightedGroup, g), group.U, RealT,
+                           size(group.U)...)
+                  for (g, group) in enumerate(groups)]
+    runs = [_sharedRuns(layout, group.support, _allBlocks(layout))
+            for group in groups]
+    for (group, A, groupRuns) in zip(groups, magnitudes, runs)
+        A .= abs.(group.U)
+        zg = _onDeviceOf(A, RealT.(z[group.columns]))
+        for (rowsU, rows) in groupRuns
+            multiply!(view(y, rows), view(A, rowsU, :), zg, true, true)
+        end
+    end
+    y .*= w
+    out = zeros(RealT, length(z))
+    for (group, A, groupRuns) in zip(groups, magnitudes, runs)
+        part = fill!(similar(A, RealT, size(A, 2)), 0)
+        for (rowsU, rows) in groupRuns
+            multiply!(part, view(A, rowsU, :)', view(y, rows), true, true)
+        end
+        out[group.columns] .= Array(part)
+    end
+    return out
+end
+
+# |L|ᴴ(|R|z) + |R|ᴴ(|L|z) for a product term's L and R (k × c, on their
+# device) and z ≥ 0 (c, on the host), on the host.
+function _absProductTimes(L::AbstractMatrix, R::AbstractMatrix,
+                          z::AbstractVector)::Vector
+    absL, absR = abs.(L), abs.(R)
+    RealT = eltype(absL)
+    zd = _onDeviceOf(absL, RealT.(z))
+    return Array(multiply(absL', multiply(absR, zd))) .+
+           Array(multiply(absR', multiply(absL, zd)))
+end
+
+# The constants of the formation's rounding in the arithmetic of T, in units
+# of eps(T) (developer notes §6, "The bordered matrix's formation"): (a, b)
+# of a sum's γ_k, (a·k + b)ε for k rounded terms and runs, and those of S's
+# diagonal (c_S) and of Λᵢ⁻¹ on the core's diagonal (c_Λ). IEEE arithmetic
+# and BigFloat's, rounded correctly, round an operation by u = ε/2, and a
+# complex product's fused multiply–adds round each part twice.
+_formationUnits(::Type{T}) where {T} =
+    (T <: Complex ? (1.5, 3.0, 1.0, 1.0) :
+                    (0.5, 3.0, 1.0, 1.0))::NTuple{4, Float64}
 
 # Solve (A − σI) X = rhs (offsets = false), or the stationarity system with
 # the groups' offsets β (offsets = true, solve(q)), through the bordered

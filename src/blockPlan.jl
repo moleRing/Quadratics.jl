@@ -764,10 +764,14 @@ function _borderedShift(border::_Border, quadratics, plan::BlockPlan, method,
              real.(Array(multiply(border.rows[c]', part.X))) :
              Array(multiply(border.rows[c]', part.X))
              for (c, part) in enumerate(parts)]
+    # Each term's factors, for the count's formation bound
+    # (`_borderSystem`).
+    factors = [part.X === nothing ? nothing : (border.rows[c], part.X)
+               for (c, part) in enumerate(parts)]
     # (Not `system` or `count`, which the tasks above would share.)
     borderSystem = _borderSystem(border, σ, RealT(method.smallDiagonal) *
                                             scales.dMax, terms, workspace;
-                                 pivot = method.smallPivot)
+                                 pivot = method.smallPivot, factors)
     total = _inertiaCount(border.compressed, borderSystem)
     for part in parts                    # (a loop: see `_CountBracket`)
         total = total + part.count
@@ -785,10 +789,14 @@ end
 # its Hermitian part) taken off the core block at the chunk's columns; its
 # inverse diagonal is (dᵢ − σ)⁻¹ on S̄_L and zero elsewhere, so that the
 # chunks' rows keep their own solutions (`_composedSolve!`). Equilibrated as
-# every bordered system (`_equilibration`).
+# every bordered system (`_equilibration`). `factors[c]`, (Ũ_b,c, X_c) or
+# nothing, makes the terms product terms of the system's pieces
+# (`_Formation`): a count is then certified for the products of Ũ_b,c and
+# X_c as the chunks' solves formed X_c (developer notes §6, "The bordered
+# matrix's formation"). Without factors the count is for B as stored.
 function _borderSystem(border::_Border, σ::Real, threshold::Real, terms,
-                       workspace::Workspace; pivot::Real = 0
-                       )::_BorderedSystem
+                       workspace::Workspace; pivot::Real = 0,
+                       factors = nothing)::_BorderedSystem
     compressed = border.compressed
     (; layout, d, groups, Λhost) = compressed
     RealT = eltype(d)
@@ -836,8 +844,14 @@ function _borderSystem(border::_Border, σ::Real, threshold::Real, terms,
     end
     equilibration = _equilibration(B, m)
     B .= equilibration .* B .* transpose(equilibration)
+    formation = factors === nothing ? nothing :
+        _formation(compressed, σ, small, S, dS, loose, workspace;
+                   products = Any[(factor..., m .+ columns)
+                                  for (columns, factor) in
+                                      zip(border.columns, factors)
+                                  if factor !== nothing])
     return _BorderedSystem(inverseDiagonal, S, B, equilibration, negativeRest,
-                           _noFactorization())
+                           formation, _noFactorization())
 end
 
 # (A − σ)X = rhs through the composition at σ, with the groups' offsets β

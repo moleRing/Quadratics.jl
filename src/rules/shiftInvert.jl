@@ -67,11 +67,15 @@ that count finds an eigenvalue; only margins within the resolution
 tolerance·max(|λ|, d_max) are tried), certifies the bracket (λ − δ, λ); a
 count that finds an eigenvalue below λ − δ for every margin means the
 iteration missed the minimum, and it carries on below it, bisecting the
-counted bracket. There λ is the Rayleigh quotient σ + Re(yᴴu)/‖y‖² of one
-more exact solve (A − σ)y = u, which a product would round at ε‖A‖, and the
-iteration closes only once θ₁ has settled to the resolution. Converged or
-not, the bracket is the counts': below, the highest shift with no eigenvalue
-below it; above, the smaller of λ and the lowest shift with one.
+counted bracket. A count that is not certified decides neither: while none
+has found an eigenvalue, the margin steps up tenfold to the resolution, and
+where no count up to it is certified the iteration ends, the bracket's
+lower end the last certified count's. In this regime λ is the Rayleigh
+quotient σ + Re(yᴴu)/‖y‖² of one more exact solve (A − σ)y = u, which a
+product would round at ε‖A‖, and the iteration closes only once θ₁ has
+settled to the resolution. Converged or not, the bracket is the counts':
+below, the highest shift with no eigenvalue below it; above, the smaller of
+λ and the lowest shift with one.
 `negativeCount` is 0 when the lower end is above zero, otherwise `nothing`.
 
 Defaults, with ε = `eps(real(T))`: `tolerance = ε^(2/3)` (on ‖Aw − λw‖/‖A‖),
@@ -227,10 +231,13 @@ function _definiteCheck(method::ShiftInvertDavidson, q::Quadratic{T},
                     rnorm = RealT(norm(Au .- λ .* u))
                 end
                 θ₂ = length(θ) >= 2 ? θ[2] : RealT(Inf)
-                closed, lower, upper = _closingCount(
+                outcome, lower, upper = _closingCount(
                     systems, λ, rnorm, θ₂, lower, upper, resolve(λ),
                     rounding(λ), cost)
-                if closed
+                # Closed; or no count up to the resolution certified, which
+                # more iterations at the settled λ would not change: the
+                # bracket's lower end is the last certified count's.
+                if outcome !== :missed
                     status = :converged
                     break
                 end
@@ -374,9 +381,16 @@ end
 # first δ whose count finds no eigenvalue below λ − δ, of the resolution
 # asked for (resolve), Kato and Temple's 4‖r‖²/(θ₂ − λ) and Weyl's ‖r‖, those
 # within the resolution (each with the rounding of a count added, in
-# increasing order, a count each).
-# Returns whether it closed and the bracket of the counts, the failed
-# shifts' lowering its upper end.
+# increasing order, a count each). A count that is not certified (developer
+# notes §6, "Certified counts") decides neither way: while no count has
+# found an eigenvalue, the margin past the list steps up tenfold to the
+# resolution, so that the bracket closes at the first margin whose count is
+# certified, its lower end only ever a certified count's.
+# Returns :closed, :missed (a count found an eigenvalue below λ − δ: the
+# iteration missed the minimum) or :undecided (no count up to the
+# resolution was certified: the lower end stays where the certified counts
+# left it), and the bracket of the counts, the failed shifts' lowering its
+# upper end.
 function _closingCount(systems::_ShiftedSystems, λ::RealT, rnorm::RealT,
                        θ₂::RealT, lower::RealT, upper::RealT, resolve::RealT,
                        rounding::RealT,
@@ -387,15 +401,26 @@ function _closingCount(systems::_ShiftedSystems, λ::RealT, rnorm::RealT,
     # certify an interval too wide to tell anything.
     margins = filter(<=(resolve), unique(sort([min(resolve, temple), temple,
                                                rnorm]))) .+ rounding
-    for δ in margins
-        λ - δ <= lower && return true, lower, upper
+    widest = resolve + rounding
+    found = false                       # a count found an eigenvalue
+    k, δ = 1, first(margins)
+    while true
+        λ - δ <= lower && return :closed, lower, upper
         cost.counts += 1
         cost.factorizations += _factorsPerShift(systems)
         below = _countBelow(systems, λ - δ)
-        _noneBelow(below) && return true, λ - δ, upper
-        _someBelow(below) && (upper = min(upper, λ - δ))
+        _noneBelow(below) && return :closed, λ - δ, upper
+        _someBelow(below) && (upper = min(upper, λ - δ); found = true)
+        if k < length(margins)
+            k += 1
+            δ = margins[k]
+        elseif !found && δ < widest
+            δ = min(10δ, widest)
+        else
+            break
+        end
     end
-    return false, lower, upper
+    return found ? :missed : :undecided, lower, upper
 end
 
 # The unit vector y/‖y‖ and its Rayleigh quotient σ + Re(yᴴu)/‖y‖² for
